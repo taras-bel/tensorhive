@@ -53,19 +53,26 @@ in competitor engines:
   phones) dot products with runtime dispatch; the quantized row kernel avoids
   per-row allocation and runs f32 lanes with f64 block accumulation.
 
-### Measured on a laptop RTX 5090 (24 GB) + Core Ultra 9 285HX
+### Measured on a laptop RTX 5090 (24 GB) + Core Ultra 9 285HX, 64 GB RAM
 
-| Model | CPU | CUDA | Notes |
-|---|---|---|---|
-| Qwen2.5-0.5B Q4_K_M | 15 tok/s | 94 tok/s | 6.1x |
-| Qwen2.5-Coder-7B Q4_K_M | 1.5 tok/s | ~48 tok/s steady | 4.2 GB resident in VRAM |
-| Devstral-Small-2 24B Q4_K_M | - | runs, 1.2 tok/s incl. 13 GB weight upload | fits 24 GB VRAM |
+Generation speed (tok/s, higher is better); llama.cpp = `llama-bench` with its
+Vulkan backend, same GGUF files, greedy settings:
 
-For reference on the same laptop, llama.cpp (Vulkan backend) generates the 7B
-Q4_K_M at ~101 tok/s, so TensorHive is about 2x behind the mature reference on
-dense GPU decode. Closing that gap needs integer-dot (`dp4a`) kernels with
-16-byte vector loads; the split-K and contiguous-block work already took the
-7B from ~17 to ~50 tok/s.
+| Model | Device | llama.cpp | TensorHive | Ratio |
+|---|---|---|---|---|
+| Qwen2.5-0.5B Q4_K_M | GPU | 523 | ~120 | 4.4x slower |
+| Qwen2.5-0.5B Q4_K_M | CPU (24 threads) | 34.2 | 15.5 | 2.2x slower |
+| Qwen2.5-Coder-7B Q4_K_M | GPU | 68.1 | ~50 | 1.4x slower |
+| Qwen2.5-Coder-7B Q4_K_M | CPU (24 threads) | 10.8 | 2.6 | 4.2x slower |
+| Devstral-Small-2 24B Q4_K_M | GPU | 13.6 | ~7 | 1.9x slower |
+
+Prompt processing (prefill) is TensorHive's weakest number: llama.cpp does
+~3,870 tok/s on the 7B (batched GEMM), TensorHive ~27 tok/s (tokens are
+processed one by one). Batched prefill is the top remaining item.
+
+What TensorHive does do differently: weights are streamed from mmap/VRAM per
+layer instead of being copied into RAM as f32, so a 24B model runs inside
+24 GB of VRAM and MoE models larger than RAM are supported by design.
 
 Large models work because weights are streamed from the mmap/VRAM cache per
 layer instead of being copied into RAM as f32.
