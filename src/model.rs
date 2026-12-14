@@ -182,6 +182,17 @@ impl Model {
                  can read and inspect the GGUF but does not implement that forward pass"
             );
         }
+        // Hybrid architectures mix attention with SSM/GDN/linear layers, so
+        // the plain attention tensor set is absent for some layers. Refuse up
+        // front instead of failing later on a missing tensor mid-forward.
+        if !self.has("blk.0.attn_q.weight") && self.has("blk.0.attn_norm.weight") {
+            bail!(
+                "architecture '{}' is a hybrid (no blk.0.attn_q.weight); this engine \
+                 implements dense/MoE transformer attention only and can inspect \
+                 this GGUF but not run it",
+                self.cfg.arch
+            );
+        }
         Ok(())
     }
 
