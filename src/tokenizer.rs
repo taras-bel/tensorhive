@@ -232,10 +232,12 @@ impl Tokenizer {
     }
 
     /// True for chat/control tokens such as `<|im_end|>`: they decode to no
-    /// text, so generation must treat them as an end-of-turn marker.
+    /// text, so generation must treat them as an end-of-turn marker. Only the
+    /// `<|...|>` form counts; `<unk>`, `<s>` and `</s>` are ordinary special
+    /// tokens that may legitimately be produced.
     pub fn is_control(&self, id: u32) -> bool {
         match self.tokens.get(id as usize) {
-            Some(t) => t.starts_with('<') && t.ends_with('>'),
+            Some(t) => t.starts_with("<|") && t.ends_with('|'),
             None => false,
         }
     }

@@ -71,6 +71,8 @@ pub struct TensorInfo {
     pub dims: Vec<u64>,
     pub dtype: u32,
     pub offset: u64,
+    /// Index of the GGUF shard this tensor lives in (0 for single-file models).
+    pub shard: usize,
 }
 
 struct Reader<'a> {
@@ -146,58 +148,131 @@ pub struct Gguf {
     pub metadata: HashMap<String, MetaValue>,
     pub tensors: Vec<TensorInfo>,
     pub data_start: usize,
-    map: Mmap,
+    /// One mmap per shard; multi-part models (`...-00001-of-00002.gguf`) are
+    /// opened as a single logical model with tensors tagged by shard.
+    maps: Vec<Mmap>,
+    data_starts: Vec<usize>,
+}
+
+/// Split `model-00002-of-00003.gguf` into ("model", 2, 3).
+fn parse_shard_name(name: &str) -> Option<(String, u32, u32)> {
+    let stem = name.strip_suffix(".gguf")?;
+    // "model-00002-of-00003" -> ("model-00002-of", "00003")
+    let (head, tail) = stem.rsplit_once('-')?;
+    let total: u32 = tail.parse().ok()?;
+    let head = head.strip_suffix("-of")?;
+    let (prefix, idx) = head.rsplit_once('-')?;
+    let idx: u32 = idx.parse().ok()?;
+    if idx == 0 || total == 0 || idx > total || total > 9999 {
+        return None;
+    }
+    Some((prefix.to_string(), idx, total))
+}
+
+/// Parse one GGUF shard's header; tensors are tagged with `shard`.
+fn parse_shard(map: &Mmap, shard: usize) -> Result<(u32, HashMap<String, MetaValue>, Vec<TensorInfo>, usize)> {
+    if map.len() < 24 {
+        bail!("file too small for GGUF");
+    }
+    let mut r = Reader { data: map, pos: 0 };
+    let magic = r.u32()?;
+    if magic != GGUF_MAGIC {
+        bail!("not a GGUF file (magic 0x{magic:08x})");
+    }
+    let version = r.u32()?;
+    if version < 2 || version > 3 {
+        bail!("unsupported GGUF version {version}");
+    }
+    let tensor_count = r.u64()? as usize;
+    let meta_count = r.u64()? as usize;
+    let mut metadata = HashMap::with_capacity(meta_count);
+    for _ in 0..meta_count {
+        let key = r.string()?;
+        let ty = r.u32()?;
+        let value = r.value(ty)?;
+        metadata.insert(key, value);
+    }
+    let mut tensors = Vec::with_capacity(tensor_count);
+    for _ in 0..tensor_count {
+        let name = r.string()?;
+        let n_dims = r.u32()? as usize;
+        if n_dims > 8 {
+            bail!("tensor {name} has {n_dims} dimensions");
+        }
+        let mut dims = Vec::with_capacity(n_dims);
+        for _ in 0..n_dims {
+            dims.push(r.u64()?);
+        }
+        let dtype = r.u32()?;
+        let offset = r.u64()?;
+        tensors.push(TensorInfo { name, dims, dtype, offset, shard });
+    }
+    let alignment = metadata
+        .get("general.alignment")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(32) as usize;
+    let data_start = align_up(r.pos, alignment);
+    if data_start > map.len() {
+        bail!("tensor data offset beyond end of file");
+    }
+    Ok((version, metadata, tensors, data_start))
+}
+
+fn map_file(path: &Path) -> Result<Mmap> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    Ok(unsafe { Mmap::map(&file)? })
 }
 
 impl Gguf {
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let map = unsafe { Mmap::map(&file)? };
-        if map.len() < 24 {
-            bail!("file too small for GGUF");
-        }
-        let mut r = Reader { data: &map, pos: 0 };
-        let magic = r.u32()?;
-        if magic != GGUF_MAGIC {
-            bail!("not a GGUF file (magic 0x{magic:08x})");
-        }
-        let version = r.u32()?;
-        if version < 2 || version > 3 {
-            bail!("unsupported GGUF version {version}");
-        }
-        let tensor_count = r.u64()? as usize;
-        let meta_count = r.u64()? as usize;
-        let mut metadata = HashMap::with_capacity(meta_count);
-        for _ in 0..meta_count {
-            let key = r.string()?;
-            let ty = r.u32()?;
-            let value = r.value(ty)?;
-            metadata.insert(key, value);
-        }
-        let mut tensors = Vec::with_capacity(tensor_count);
-        for _ in 0..tensor_count {
-            let name = r.string()?;
-            let n_dims = r.u32()? as usize;
-            if n_dims > 8 {
-                bail!("tensor {name} has {n_dims} dimensions");
+        // Multi-part models: open every shard and merge the tensor tables.
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let mut shard_paths: Vec<std::path::PathBuf> = Vec::new();
+        if let Some((prefix, _idx, total)) = parse_shard_name(&fname) {
+            let dir = path.parent().unwrap_or(Path::new("."));
+            let mut all: Vec<std::path::PathBuf> = Vec::new();
+            let mut complete = true;
+            for i in 1..=total {
+                let p = dir.join(format!("{prefix}-{i:05}-of-{total:05}.gguf"));
+                if !p.exists() {
+                    complete = false;
+                    break;
+                }
+                all.push(p);
             }
-            let mut dims = Vec::with_capacity(n_dims);
-            for _ in 0..n_dims {
-                dims.push(r.u64()?);
+            // A name that merely looks like a shard must not break single-file
+            // models: only use the set if every shard is present.
+            if complete {
+                shard_paths = all;
+            } else {
+                shard_paths.push(path.to_path_buf());
             }
-            let dtype = r.u32()?;
-            let offset = r.u64()?;
-            tensors.push(TensorInfo { name, dims, dtype, offset });
+        } else {
+            shard_paths.push(path.to_path_buf());
         }
-        let alignment = metadata
-            .get("general.alignment")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(32) as usize;
-        let data_start = align_up(r.pos, alignment);
-        if data_start > map.len() {
-            bail!("tensor data offset beyond end of file");
+
+        let mut maps = Vec::with_capacity(shard_paths.len());
+        let mut data_starts = Vec::with_capacity(shard_paths.len());
+        let mut tensors: Vec<TensorInfo> = Vec::new();
+        let mut metadata: HashMap<String, MetaValue> = HashMap::new();
+        let mut version = 0u32;
+        for (i, p) in shard_paths.iter().enumerate() {
+            let map = map_file(p)?;
+            let (v, md, mut ts, ds) = parse_shard(&map, i)?;
+            if i == 0 {
+                version = v;
+                metadata = md;
+            }
+            tensors.append(&mut ts);
+            data_starts.push(ds);
+            maps.push(map);
         }
-        Ok(Self { version, metadata, tensors, data_start, map })
+        let data_start = data_starts[0];
+        Ok(Self { version, metadata, tensors, data_start, maps, data_starts })
     }
 
     pub fn get(&self, key: &str) -> Option<&MetaValue> {
@@ -229,11 +304,15 @@ impl Gguf {
     /// Raw tensor bytes (memory-mapped, no copy).
     pub fn tensor_bytes(&self, t: &TensorInfo) -> Result<&[u8]> {
         let len = self.tensor_nbytes(t)?;
-        let start = self.data_start + t.offset as usize;
-        if start + len > self.map.len() {
+        let map = self
+            .maps
+            .get(t.shard)
+            .with_context(|| format!("tensor {} refers to missing shard {}", t.name, t.shard))?;
+        let start = self.data_starts[t.shard] + t.offset as usize;
+        if start + len > map.len() {
             bail!("tensor {} extends past EOF", t.name);
         }
-        Ok(&self.map[start..start + len])
+        Ok(&map[start..start + len])
     }
 
     /// Dequantize a whole tensor into f32.
@@ -246,12 +325,15 @@ impl Gguf {
 
     /// Advise the OS that a byte range will be needed soon (SSD read-ahead).
     pub fn advise_range(&self, t: &TensorInfo, byte_off: u64, byte_len: u64) {
-        let start = self.data_start as u64 + t.offset + byte_off;
-        let end = (start + byte_len).min(self.map.len() as u64);
+        let Some(map) = self.maps.get(t.shard) else {
+            return;
+        };
+        let start = self.data_starts[t.shard] as u64 + t.offset + byte_off;
+        let end = (start + byte_len).min(map.len() as u64);
         if start >= end {
             return;
         }
-        let ptr = unsafe { self.map.as_ptr().add(start as usize) };
+        let ptr = unsafe { map.as_ptr().add(start as usize) };
         let len = (end - start) as usize;
         #[cfg(unix)]
         unsafe {
@@ -283,12 +365,16 @@ impl Gguf {
     }
 
     pub fn file_size(&self) -> usize {
-        self.map.len()
+        self.maps.iter().map(|m| m.len()).sum()
+    }
+
+    /// Number of GGUF shards in this model.
+    pub fn shards(&self) -> usize {
+        self.maps.len()
     }
 }
 
-fn align_up(v: usize, a: usize) -> usize {
-    if a == 0 {
+fn align_up(v: usize, a: usize) -> usize {    if a == 0 {
         v
     } else {
         (v + a - 1) / a * a
@@ -299,6 +385,19 @@ fn align_up(v: usize, a: usize) -> usize {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn shard_names_parse() {
+        assert_eq!(
+            parse_shard_name("model-00002-of-00003.gguf"),
+            Some(("model".to_string(), 2, 3))
+        );
+        assert_eq!(
+            parse_shard_name("dolphin-2.9.2-mixtral-8x22b.Q4_K_M-00001-of-00002.gguf"),
+            Some(("dolphin-2.9.2-mixtral-8x22b.Q4_K_M".to_string(), 1, 2))
+        );
+        assert!(parse_shard_name("stories15M-q4_0.gguf").is_none());
+    }
 
     fn put_str(out: &mut Vec<u8>, s: &str) {
         out.extend_from_slice(&(s.len() as u64).to_le_bytes());
