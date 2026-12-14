@@ -30,6 +30,7 @@ type CudaDeviceSynchronize = unsafe extern "C" fn() -> i32;
 type CudaGetDeviceCount = unsafe extern "C" fn(*mut i32) -> i32;
 
 type CublasCreate = unsafe extern "C" fn(*mut *mut c_void) -> i32;
+type CublasSetStream = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 #[allow(clippy::too_many_arguments)]
 type CublasGemmEx = unsafe extern "C" fn(
     *mut c_void,
@@ -53,6 +54,14 @@ type CublasGemmEx = unsafe extern "C" fn(
     i32,
 ) -> i32;
 
+type CuStreamCreate = unsafe extern "C" fn(*mut *mut c_void, u32) -> i32;
+type CuStreamBeginCapture = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+type CuStreamEndCapture = unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32;
+type CuGraphInstantiate = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u64) -> i32;
+type CuGraphInstantiateV2 =
+    unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut *mut c_void, *mut i8, usize) -> i32;
+type CuGraphLaunch = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+type CuGraphExecDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
 type CuModuleLoadData = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> i32;
 type CuModuleGetFunction = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const i8) -> i32;
 type CuLaunchKernel = unsafe extern "C" fn(
@@ -155,6 +164,20 @@ pub struct Cuda {
     gemm: CublasGemmEx,
     handle: *mut c_void,
     cu_launch: Option<CuLaunchKernel>,
+    /// Every kernel goes to this stream so a decode step can be captured into
+    /// a CUDA graph (capture is illegal on the legacy default stream).
+    stream: *mut c_void,
+    begin_capture: Option<CuStreamBeginCapture>,
+    end_capture: Option<CuStreamEndCapture>,
+    graph_instantiate: Option<CuGraphInstantiate>,
+    graph_instantiate_v2: Option<CuGraphInstantiateV2>,
+    graph_launch: Option<CuGraphLaunch>,
+    graph_exec_destroy: Option<CuGraphExecDestroy>,
+    /// Executable graphs handed out to engines, freed with the device.
+    graph_execs: Mutex<Vec<*mut c_void>>,
+    /// Bumped whenever a cached weight buffer is added or replaced. A captured
+    /// graph bakes in weight pointers, so it is only valid for one generation.
+    weight_gen: std::sync::atomic::AtomicU64,
     #[allow(dead_code)]
     module: *mut c_void,
     kernels: HashMap<&'static str, *mut c_void>,
@@ -342,6 +365,8 @@ impl Cuda {
             let sync: CudaDeviceSynchronize = *cudart_lib.get(b"cudaDeviceSynchronize\0").ok()?;
             let get_count: CudaGetDeviceCount = *cudart_lib.get(b"cudaGetDeviceCount\0").ok()?;
             let create: CublasCreate = *cublas_lib.get(b"cublasCreate_v2\0").ok()?;
+            let set_stream: Option<CublasSetStream> =
+                cublas_lib.get(b"cublasSetStream_v2\0").ok().map(|s| *s);
             let gemm: CublasGemmEx = *cublas_lib.get(b"cublasGemmEx\0").ok()?;
 
             let mut count = 0i32;
@@ -361,6 +386,13 @@ impl Cuda {
 
             // Driver API + PTX module (optional: needs nvcc at build time).
             let mut cu_launch = None;
+            let mut stream: *mut c_void = std::ptr::null_mut();
+            let mut begin_capture = None;
+            let mut end_capture = None;
+            let mut graph_instantiate = None;
+            let mut graph_instantiate_v2 = None;
+            let mut graph_launch = None;
+            let mut graph_exec_destroy = None;
             let mut module: *mut c_void = std::ptr::null_mut();
             let mut ptx_ready = false;
             let mut cuda_lib = None;
@@ -372,6 +404,31 @@ impl Cuda {
                         drv.get::<CuModuleGetFunction>(b"cuModuleGetFunction\0"),
                         drv.get::<CuLaunchKernel>(b"cuLaunchKernel\0"),
                     ) {
+                        if let Ok(create_stream) = drv.get::<CuStreamCreate>(b"cuStreamCreate\0") {
+                            let mut st: *mut c_void = std::ptr::null_mut();
+                            // Non-blocking: a blocking stream implicitly
+                            // synchronizes with the legacy stream, which makes
+                            // capture impossible while other threads work.
+                            if create_stream(&mut st, 0) == 0 {
+                                stream = st;
+                            }
+                            // cuBLAS must use our stream, or its GEMM races
+                            // the kernels (f32->f16 conversion) launched there.
+                            if let Some(set) = set_stream {
+                                if !stream.is_null() {
+                                    let _ = unsafe { set(handle, stream) };
+                                }
+                            }
+                        }
+                        // Versioned symbols: the unversioned names keep legacy ABIs.
+                        begin_capture = drv.get::<CuStreamBeginCapture>(b"cuStreamBeginCapture_v2\0")
+                            .or_else(|_| drv.get::<CuStreamBeginCapture>(b"cuStreamBeginCapture\0"))
+                            .ok().map(|f| *f);
+                        end_capture = drv.get::<CuStreamEndCapture>(b"cuStreamEndCapture\0").ok().map(|f| *f);
+                        graph_instantiate = drv.get::<CuGraphInstantiate>(b"cuGraphInstantiateWithFlags\0").ok().map(|f| *f);
+                        graph_instantiate_v2 = drv.get::<CuGraphInstantiateV2>(b"cuGraphInstantiate_v2\0").ok().map(|f| *f);
+                        graph_launch = drv.get::<CuGraphLaunch>(b"cuGraphLaunch\0").ok().map(|f| *f);
+                        graph_exec_destroy = drv.get::<CuGraphExecDestroy>(b"cuGraphExecDestroy\0").ok().map(|f| *f);
                         let mut ptx = PTX.as_bytes().to_vec();
                         ptx.push(0);
                         let rc = load(&mut module, ptx.as_ptr() as *const c_void);
@@ -479,6 +536,15 @@ impl Cuda {
                 gemm,
                 handle,
                 cu_launch,
+                stream,
+                begin_capture,
+                end_capture,
+                graph_instantiate,
+                graph_instantiate_v2,
+                graph_launch,
+                graph_exec_destroy,
+                graph_execs: Mutex::new(Vec::new()),
+                weight_gen: std::sync::atomic::AtomicU64::new(0),
                 module,
                 kernels,
                 total_vram: total,
@@ -636,7 +702,7 @@ impl Cuda {
             let mut args = [Self::arg_ptr(&mut a_src), Self::arg_ptr(&mut a_dst)];
             unsafe {
                 cu_launch(func, nblocks as u32, 1, 1, threads, 1, 1, 0,
-                    std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut()) == 0
+                    self.stream, args.as_mut_ptr(), std::ptr::null_mut()) == 0
             }
         };
         unsafe { (self.free)(src) };
@@ -868,7 +934,7 @@ impl Cuda {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream,
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             )
@@ -1189,7 +1255,7 @@ impl Cuda {
                 1,
                 1,
                 shared,
-                std::ptr::null_mut(),
+                self.stream,
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
@@ -1226,10 +1292,123 @@ impl Cuda {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream,
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             ) == 0
+        }
+    }
+
+    /// Monotonic id of the weight-cache contents.
+    pub fn weight_generation(&self) -> u64 {
+        self.weight_gen.load(Ordering::Relaxed)
+    }
+
+    /// True when a non-default stream was created (required for capture).
+    pub fn stream_ready(&self) -> bool {
+        !self.stream.is_null()
+    }
+
+    /// True when the driver exposes stream capture and graph launch.
+    pub fn graphs_available(&self) -> bool {
+        self.begin_capture.is_some()
+            && self.end_capture.is_some()
+            && (self.graph_instantiate.is_some() || self.graph_instantiate_v2.is_some())
+            && self.graph_launch.is_some()
+    }
+
+    /// Capture is a process-wide operation in practice: two engines
+    /// capturing at once (server pool, parallel tests) corrupt each other's
+    /// stream state. One capture at a time, the rest keep running normally.
+    pub fn capture_lock(&self) -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Start capturing launches on the stream into a graph.
+    pub fn begin_capture(&self) -> bool {
+        let mode: i32 = std::env::var("TENSORHIVE_CAPTURE_MODE")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        match self.begin_capture {
+            Some(f) => {
+                let rc = unsafe { f(self.stream, mode) };
+                if rc != 0 {
+                    eprintln!("[graph] begin_capture rc={rc} mode={mode}");
+                    return false;
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn end_capture(&self) -> *mut c_void {
+        let mut g: *mut c_void = std::ptr::null_mut();
+        match self.end_capture {
+            Some(f) => {
+                let rc = unsafe { f(self.stream, &mut g) };
+                if rc != 0 {
+                    eprintln!("[graph] end_capture rc={rc}");
+                    return std::ptr::null_mut();
+                }
+                g
+            }
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    fn instantiate_graph(&self, g: *mut c_void) -> *mut c_void {
+        let mut e: *mut c_void = std::ptr::null_mut();
+        if let Some(f) = self.graph_instantiate {
+            let rc = unsafe { f(&mut e, g, 0) };
+            if rc != 0 {
+                eprintln!("[graph] instantiate rc={rc}");
+                return std::ptr::null_mut();
+            }
+            return e;
+        }
+        if let Some(f) = self.graph_instantiate_v2 {
+            let mut err_node: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe { f(&mut e, g, &mut err_node, std::ptr::null_mut(), 0) };
+            if rc != 0 {
+                eprintln!("[graph] instantiate_v2 rc={rc}");
+                return std::ptr::null_mut();
+            }
+            return e;
+        }
+        std::ptr::null_mut()
+    }
+
+    /// Finish the capture, instantiate it and return a replayable handle.
+    pub fn end_capture_instantiate(&self) -> Option<usize> {
+        let g = self.end_capture();
+        if g.is_null() {
+            return None;
+        }
+        let e = self.instantiate_graph(g);
+        if e.is_null() {
+            return None;
+        }
+        if let Ok(mut v) = self.graph_execs.lock() {
+            v.push(e);
+        }
+        Some(e as usize)
+    }
+
+    /// Replay a captured graph on the stream.
+    pub fn launch_graph(&self, e: usize) -> bool {
+        let e = e as *mut c_void;
+        match self.graph_launch {
+            Some(f) => unsafe { f(e, self.stream) == 0 },
+            None => false,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn launch_graph_ptr(&self, e: *mut c_void) -> bool {
+        match self.graph_launch {
+            Some(f) => unsafe { f(e, self.stream) == 0 },
+            None => false,
         }
     }
 
@@ -1290,7 +1469,7 @@ impl Cuda {
         &self,
         q: &DevBuf,
         k: &DevBuf,
-        pos: usize,
+        pos: &DevBuf,
         n_head: usize,
         n_kv: usize,
         hd: usize,
@@ -1298,12 +1477,12 @@ impl Cuda {
     ) -> bool {
         let (mut a_q, mut a_k) = (q.ptr(), k.ptr());
         let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
-            (pos as i32, n_head as i32, n_kv as i32, hd as i32);
+            (pos.ptr(), n_head as i32, n_kv as i32, hd as i32);
         let mut a_theta = theta;
         let mut args = [
             Self::arg_ptr(&mut a_q),
             Self::arg_ptr(&mut a_k),
-            Self::arg_i32(&mut a_pos),
+            Self::arg_ptr(&mut a_pos),
             Self::arg_i32(&mut a_nh),
             Self::arg_i32(&mut a_nkv),
             Self::arg_i32(&mut a_hd),
@@ -1320,18 +1499,18 @@ impl Cuda {
         v: &DevBuf,
         kc: &DevBuf,
         vc: &DevBuf,
-        pos: usize,
+        pos: &DevBuf,
         n_kv: usize,
         hd: usize,
     ) -> bool {
         let (mut a_k, mut a_v, mut a_kc, mut a_vc) = (k.ptr(), v.ptr(), kc.ptr(), vc.ptr());
-        let (mut a_pos, mut a_nkv, mut a_hd) = (pos as i32, n_kv as i32, hd as i32);
+        let (mut a_pos, mut a_nkv, mut a_hd) = (pos.ptr(), n_kv as i32, hd as i32);
         let mut args = [
             Self::arg_ptr(&mut a_k),
             Self::arg_ptr(&mut a_v),
             Self::arg_ptr(&mut a_kc),
             Self::arg_ptr(&mut a_vc),
-            Self::arg_i32(&mut a_pos),
+            Self::arg_ptr(&mut a_pos),
             Self::arg_i32(&mut a_nkv),
             Self::arg_i32(&mut a_hd),
         ];
@@ -1347,7 +1526,7 @@ impl Cuda {
         vc: &DevBuf,
         out: &DevBuf,
         scores: &DevBuf,
-        pos: usize,
+        pos: &DevBuf,
         n_head: usize,
         n_kv: usize,
         hd: usize,
@@ -1357,7 +1536,7 @@ impl Cuda {
         let (mut a_q, mut a_kc, mut a_vc, mut a_o, mut a_s) =
             (q.ptr(), kc.ptr(), vc.ptr(), out.ptr(), scores.ptr());
         let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
-            (pos as i32, n_head as i32, n_kv as i32, hd as i32);
+            (pos.ptr(), n_head as i32, n_kv as i32, hd as i32);
         let mut a_scale = scale;
         let mut a_ss = scores_stride as i32;
         let mut args = [
@@ -1366,7 +1545,7 @@ impl Cuda {
             Self::arg_ptr(&mut a_vc),
             Self::arg_ptr(&mut a_o),
             Self::arg_ptr(&mut a_s),
-            Self::arg_i32(&mut a_pos),
+            Self::arg_ptr(&mut a_pos),
             Self::arg_i32(&mut a_nh),
             Self::arg_i32(&mut a_nkv),
             Self::arg_i32(&mut a_hd),
@@ -1386,13 +1565,13 @@ impl Cuda {
         v8: &DevBuf,
         ks: &DevBuf,
         vs: &DevBuf,
-        pos: usize,
+        pos: &DevBuf,
         n_kv: usize,
         hd: usize,
     ) -> bool {
         let (mut a_k, mut a_v, mut a_k8, mut a_v8, mut a_ks, mut a_vs) =
             (k.ptr(), v.ptr(), k8.ptr(), v8.ptr(), ks.ptr(), vs.ptr());
-        let (mut a_pos, mut a_nkv, mut a_hd) = (pos as i32, n_kv as i32, hd as i32);
+        let (mut a_pos, mut a_nkv, mut a_hd) = (pos.ptr(), n_kv as i32, hd as i32);
         let mut args = [
             Self::arg_ptr(&mut a_k),
             Self::arg_ptr(&mut a_v),
@@ -1400,7 +1579,7 @@ impl Cuda {
             Self::arg_ptr(&mut a_v8),
             Self::arg_ptr(&mut a_ks),
             Self::arg_ptr(&mut a_vs),
-            Self::arg_i32(&mut a_pos),
+            Self::arg_ptr(&mut a_pos),
             Self::arg_i32(&mut a_nkv),
             Self::arg_i32(&mut a_hd),
         ];
@@ -1418,7 +1597,7 @@ impl Cuda {
         vs: &DevBuf,
         out: &DevBuf,
         scores: &DevBuf,
-        pos: usize,
+        pos: &DevBuf,
         n_head: usize,
         n_kv: usize,
         hd: usize,
@@ -1428,7 +1607,7 @@ impl Cuda {
         let (mut a_q, mut a_k8, mut a_v8, mut a_ks, mut a_vs, mut a_o, mut a_s) =
             (q.ptr(), k8.ptr(), v8.ptr(), ks.ptr(), vs.ptr(), out.ptr(), scores.ptr());
         let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
-            (pos as i32, n_head as i32, n_kv as i32, hd as i32);
+            (pos.ptr(), n_head as i32, n_kv as i32, hd as i32);
         let mut a_scale = scale;
         let mut a_ss = scores_stride as i32;
         let mut args = [
@@ -1439,7 +1618,7 @@ impl Cuda {
             Self::arg_ptr(&mut a_vs),
             Self::arg_ptr(&mut a_o),
             Self::arg_ptr(&mut a_s),
-            Self::arg_i32(&mut a_pos),
+            Self::arg_ptr(&mut a_pos),
             Self::arg_i32(&mut a_nh),
             Self::arg_i32(&mut a_nkv),
             Self::arg_i32(&mut a_hd),
@@ -1637,7 +1816,7 @@ impl Cuda {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream,
                 qargs.as_mut_ptr(),
                 std::ptr::null_mut(),
             ) != 0
@@ -1680,7 +1859,7 @@ impl Cuda {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream,
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             ) == 0
@@ -1745,7 +1924,7 @@ impl Cuda {
         let grid = ((batch * cols + 255) / 256) as u32;
         unsafe {
             if launch(conv, grid, 1, 1, 256, 1, 1, 0,
-                std::ptr::null_mut(), cargs.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+                self.stream, cargs.as_mut_ptr(), std::ptr::null_mut()) != 0 {
                 return false;
             }
         }
@@ -1838,6 +2017,7 @@ impl Cuda {
         }
         let w = DevTensor { ptr, rows, cols, kind: want, row_bytes, nblocks };
         cache.insert(name.to_string(), w);
+        self.weight_gen.fetch_add(1, Ordering::Relaxed);
         Some(w)
     }
 
@@ -1906,7 +2086,7 @@ impl Cuda {
         unsafe {
             if cu_launch(
                 qf, qgrid, 1, 1, 128, 1, 1, 0,
-                std::ptr::null_mut(), qargs.as_mut_ptr(), std::ptr::null_mut(),
+                self.stream, qargs.as_mut_ptr(), std::ptr::null_mut(),
             ) != 0 {
                 return false;
             }
@@ -1962,7 +2142,7 @@ impl Cuda {
         unsafe {
             cu_launch(
                 func, rows.max(1) as u32, 1, 1, 128, 1, 1, shared as u32,
-                std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut(),
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
             ) == 0
         }
     }
@@ -2038,7 +2218,7 @@ impl Cuda {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.stream,
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             ) == 0
@@ -2095,6 +2275,11 @@ unsafe impl Sync for DevBuf {}
 
 impl Drop for Cuda {
     fn drop(&mut self) {
+        if let (Ok(mut g), Some(destroy)) = (self.graph_execs.lock(), self.graph_exec_destroy) {
+            for e in g.drain(..) {
+                unsafe { destroy(e) };
+            }
+        }
         if let Ok(mut cache) = self.tensors.lock() {
             for (_, t) in cache.drain() {
                 unsafe { (self.free)(t.ptr) };
@@ -2129,6 +2314,13 @@ impl StatusExt for i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Device-side position buffer for the kernels that read it.
+    fn pos_buf(cu: &Cuda, pos: usize) -> DevBuf {
+        let b = cu.alloc_buf(4).unwrap();
+        assert!(cu.upload_bytes(&b, &(pos as i32).to_le_bytes()));
+        b
+    }
 
     #[test]
     fn constants_match_cuda_abi() {
@@ -2173,7 +2365,7 @@ mod tests {
         let dev_k = cu.alloc_buf(q.len() * 4).unwrap();
         assert!(cu.upload(&dev_q, &q));
         assert!(cu.upload(&dev_k, &q));
-        assert!(cu.rope_dev(&dev_q, &dev_k, 3, 1, 1, hd, 10000.0));
+        assert!(cu.rope_dev(&dev_q, &dev_k, &pos_buf(&cu, 3), 1, 1, hd, 10000.0));
         assert!(cu.sync_dev());
         let mut got_q = vec![0f32; hd];
         assert!(cu.download(&dev_q, &mut got_q));
@@ -2202,9 +2394,9 @@ mod tests {
         assert!(cu.upload(&d_q, &q_host));
         assert!(cu.upload(&d_kn, &k_new));
         assert!(cu.upload(&d_vn, &v_new));
-        assert!(cu.kv_store_dev(&d_kn, &d_vn, &d_kc, &d_vc, pos, nkv, hd));
+        assert!(cu.kv_store_dev(&d_kn, &d_vn, &d_kc, &d_vc, &pos_buf(&cu, pos), nkv, hd));
         let scale = 1.0 / (hd as f32).sqrt();
-        assert!(cu.attn_dev(&d_q, &d_kc, &d_vc, &d_out, &d_scores, pos, nh, nkv, hd, scale, ctx));
+        assert!(cu.attn_dev(&d_q, &d_kc, &d_vc, &d_out, &d_scores, &pos_buf(&cu, pos), nh, nkv, hd, scale, ctx));
         assert!(cu.sync_dev());
         let mut out = vec![0f32; nh * hd];
         assert!(cu.download(&d_out, &mut out));
@@ -2293,11 +2485,11 @@ mod tests {
         assert!(cu.upload(&d_ks, &vec![0f32; ctx * nkv]));
         assert!(cu.upload(&d_vs, &vec![0f32; ctx * nkv]));
         assert!(cu.kv_store_int8_dev(
-            &d_kn, &d_vn, &d_k8, &d_v8, &d_ks, &d_vs, pos, nkv, hd
+            &d_kn, &d_vn, &d_k8, &d_v8, &d_ks, &d_vs, &pos_buf(&cu, pos), nkv, hd
         ));
         let scale = 1.0 / (hd as f32).sqrt();
         assert!(cu.attn_int8_dev(
-            &d_q, &d_k8, &d_v8, &d_ks, &d_vs, &d_out, &d_scores, pos, nh, nkv, hd, scale, ctx
+            &d_q, &d_k8, &d_v8, &d_ks, &d_vs, &d_out, &d_scores, &pos_buf(&cu, pos), nh, nkv, hd, scale, ctx
         ));
         assert!(cu.sync_dev());
         let mut out = vec![0f32; nh * hd];
@@ -2672,7 +2864,7 @@ mod tests {
         assert!(cu.upload(&d_k, &kc));
         assert!(cu.upload(&d_v, &vc));
         assert!(cu.upload(&d_q, &q));
-        assert!(cu.attn_dev(&d_q, &d_k, &d_v, &d_o1, &d_s1, pos, nh, nkv, hd, scale, ctx));
+        assert!(cu.attn_dev(&d_q, &d_k, &d_v, &d_o1, &d_s1, &pos_buf(&cu, pos), nh, nkv, hd, scale, ctx));
         assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o2, &d_s2, pos, nh, nkv, hd, scale, 1, ctx));
         assert!(cu.sync_dev());
         let mut o1 = vec![0f32; q.len()];

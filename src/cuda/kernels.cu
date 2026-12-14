@@ -1043,8 +1043,11 @@ extern "C" __global__ void rmsnorm_add(float *__restrict__ x,
 
 // In-place RoPE for q (n_head) and k (n_kv), llama/GPT-J half-split layout.
 extern "C" __global__ void rope(float *__restrict__ q, float *__restrict__ k,
-                               int pos, int n_head, int n_kv, int hd,
-                               float theta) {
+                               const int *__restrict__ pos_ptr, int n_head, int n_kv,
+                               int hd, float theta) {
+    // The position lives in device memory so one captured CUDA graph can be
+    // replayed for every token.
+    const int pos = *pos_ptr;
     const int half = hd >> 1;
     const int total = (n_head + n_kv) * half;
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
@@ -1067,8 +1070,10 @@ extern "C" __global__ void rope(float *__restrict__ q, float *__restrict__ k,
 extern "C" __global__ void kv_store(const float *__restrict__ k,
                                     const float *__restrict__ v,
                                     float *__restrict__ kc,
-                                    float *__restrict__ vc, int pos, int n_kv,
+                                    float *__restrict__ vc,
+                                    const int *__restrict__ pos_ptr, int n_kv,
                                     int hd) {
+    const int pos = *pos_ptr;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int n = n_kv * hd;
     if (i < n) {
@@ -1108,7 +1113,9 @@ extern "C" __global__ void kv_store_int8(const float *__restrict__ k,
                                         signed char *__restrict__ v8,
                                         float *__restrict__ ks,
                                         float *__restrict__ vs,
-                                        int pos, int n_kv, int hd) {
+                                        const int *__restrict__ pos_ptr, int n_kv,
+                                        int hd) {
+    const int pos = *pos_ptr;
     __shared__ float red[32];
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
@@ -1123,8 +1130,9 @@ extern "C" __global__ void attn(const float *__restrict__ q,
                                const float *__restrict__ kc,
                                const float *__restrict__ vc,
                                float *__restrict__ out, float *__restrict__ scores,
-                               int pos, int n_head, int n_kv, int hd,
-                               float scale, int scores_stride) {
+                               const int *__restrict__ pos_ptr, int n_head, int n_kv,
+                               int hd, float scale, int scores_stride) {
+    const int pos = *pos_ptr;
     __shared__ float red[32];
     const int h = blockIdx.x;
     const int kvh = h / (n_head / n_kv);
@@ -1185,8 +1193,11 @@ extern "C" __global__ void attn_int8(const float *__restrict__ q,
                                     const float *__restrict__ ks,
                                     const float *__restrict__ vs,
                                     float *__restrict__ out,
-                                    float *__restrict__ scores, int pos,
-                                    int n_head, int n_kv, int hd, float scale, int scores_stride) {
+                                    float *__restrict__ scores,
+                                    const int *__restrict__ pos_ptr,
+                                    int n_head, int n_kv, int hd, float scale,
+                                    int scores_stride) {
+    const int pos = *pos_ptr;
     const int h = blockIdx.x;
     const int kvh = h / (n_head / n_kv);
     const int tid = threadIdx.x;

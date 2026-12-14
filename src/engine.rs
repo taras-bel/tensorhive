@@ -46,6 +46,17 @@ struct FwdState {
     v_bias: Vec<Option<DevBuf>>,
     out_norm: DevBuf,
     kv_bytes: usize,
+    /// One int in device memory: the current position. Kernels read it so a
+    /// captured CUDA graph stays valid for every token.
+    pos: DevBuf,
+    /// Executable CUDA graph of one decode step, once captured.
+    graph: Option<usize>,
+    /// Weight-cache generation the graph was captured against.
+    graph_gen: u64,
+    /// Capture failed: never try again for this state.
+    graph_failed: bool,
+    /// Decode steps run so far; capture waits until the caches settle.
+    decode_steps: usize,
 }
 
 impl FwdState {
@@ -170,6 +181,11 @@ impl FwdState {
             v_bias,
             out_norm,
             kv_bytes,
+            pos: alloc(1)?,
+            graph: None,
+            graph_gen: 0,
+            graph_failed: false,
+            decode_steps: 0,
         })
     }
 }
@@ -389,6 +405,8 @@ pub struct Engine {
     kv: Vec<KvLayer>,
     tier: ExpertTier,
     int8_kv: bool,
+    /// Capture the decode step into a CUDA graph (dense models only).
+    cuda_graph: bool,
     prefetch_layers: usize,
     weight_prefetch_bytes: u64,
 }
@@ -429,6 +447,7 @@ impl Engine {
                 kv,
                 tier,
                 int8_kv,
+                cuda_graph: true,
                 prefetch_layers: 0,
                 weight_prefetch_bytes: 0,
             };
@@ -465,7 +484,19 @@ impl Engine {
             .unwrap_or(false)
     }
 
+    /// Enable or disable CUDA-graph capture of the decode step.
+    pub fn set_cuda_graph(&mut self, on: bool) {
+        self.cuda_graph = on;
+        if let Some(f) = self.fwd.as_mut() {
+            f.graph = None;
+        }
+    }
+
     pub fn reset(&mut self) {
+        // A captured graph points at the old KV buffers.
+        if let Some(f) = self.fwd.as_mut() {
+            f.graph = None;
+        }
         let hd = self.model.cfg.head_dim();
         let n_kv = self.model.cfg.n_head_kv;
         for l in &mut self.kv {
@@ -724,16 +755,61 @@ impl Engine {
         }
         let hd = cfg.head_dim();
         let scale = 1.0 / (hd as f32).sqrt();
-        let f = match self.fwd.take() {
+        let mut f = match self.fwd.take() {
             Some(f) => f,
             None => bail!("device forward without state"),
         };
+        // Graph mode needs a dense model (the MoE path does host-side expert
+        // work between kernels) and an explicit opt-in.
+        // Dense models can capture the whole decode step; the MoE path does
+        // host-side expert work between kernels and stays out for now.
+        let graph_mode = self.cuda_graph
+            && !cfg.is_moe()
+            && std::env::var("TENSORHIVE_NO_CUDA_GRAPH").is_err()
+            && cu.graphs_available();
         let res = (|| -> Result<Vec<f32>> {
             let t_fwd = std::time::Instant::now();
+            if !cu.upload_bytes(&f.pos, &(self.pos as i32).to_le_bytes()) {
+                bail!("pos upload failed");
+            }
             let emb = model.embedding(token)?;
             if !cu.upload(&f.x, &emb) {
                 bail!("GPU upload of the token embedding failed");
             }
+            f.decode_steps += 1;
+            if f.graph.is_some() && cu.weight_generation() != f.graph_gen {
+                // A weight buffer moved: the captured pointers are stale.
+                f.graph = None;
+            }
+            if let Some(exec) = f.graph {
+                if !cu.launch_graph(exec) {
+                    f.graph = None;
+                    f.graph_failed = true;
+                } else {
+                    if !cu.sync_dev() {
+                        bail!("GPU sync failed");
+                    }
+                    let mut logits = vec![0f32; cfg.vocab];
+                    if !cu.download(&f.logits, &mut logits) {
+                        bail!("GPU logits download failed");
+                    }
+                    return Ok(logits);
+                }
+            }
+            // First run with graph mode on: capture the step, instantiate it
+            // and replay it. Any failure falls back to plain execution.
+            loop {
+            // The first decode step after prefill is the one that converts
+            // weights back from f16, so wait until step two.
+            let mut guard = None;
+            let capturing = graph_mode && f.graph.is_none() && !f.graph_failed && f.decode_steps > 1;
+            if capturing {
+                guard = Some(cu.capture_lock());
+                if !cu.begin_capture() {
+                    f.graph_failed = true;
+                }
+            }
+            let capturing = graph_mode && f.graph.is_none() && !f.graph_failed && f.decode_steps > 1;
             for l in 0..cfg.n_layer {
                 if !cu.rmsnorm_dev(&f.x, &f.attn_norm[l], &f.norm, cfg.n_embd, cfg.eps) {
                     bail!("rmsnorm kernel failed at layer {l}");
@@ -768,31 +844,31 @@ impl Engine {
                         bail!("qk-norm kernel failed at layer {l}");
                     }
                 }
-                if !cu.rope_dev(&f.q, &f.k, self.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta)
+                if !cu.rope_dev(&f.q, &f.k, &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta)
                 {
                     bail!("rope kernel failed at layer {l}");
                 }
                 if f.int8_kv {
                     if !cu.kv_store_int8_dev(
                         &f.k, &f.v, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0,
-                        &f.kv_scale[l].1, self.pos, cfg.n_head_kv, hd,
+                        &f.kv_scale[l].1, &f.pos, cfg.n_head_kv, hd,
                     ) {
                         bail!("kv_store_int8 kernel failed at layer {l}");
                     }
                     if !cu.attn_int8_dev(
                         &f.q, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
-                        &f.attn, &f.scores, self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, self.ctx,
+                        &f.attn, &f.scores, &f.pos, cfg.n_head, cfg.n_head_kv, hd, scale, self.ctx,
                     ) {
                         bail!("attention(int8) kernel failed at layer {l}");
                     }
                 } else {
                     if !cu.kv_store_dev(
-                        &f.k, &f.v, &f.kv[l].0, &f.kv[l].1, self.pos, cfg.n_head_kv, hd,
+                        &f.k, &f.v, &f.kv[l].0, &f.kv[l].1, &f.pos, cfg.n_head_kv, hd,
                     ) {
                         bail!("kv_store kernel failed at layer {l}");
                     }
                     if !cu.attn_dev(
-                        &f.q, &f.kv[l].0, &f.kv[l].1, &f.attn, &f.scores, self.pos, cfg.n_head,
+                        &f.q, &f.kv[l].0, &f.kv[l].1, &f.attn, &f.scores, &f.pos, cfg.n_head,
                         cfg.n_head_kv, hd, scale, self.ctx,
                     ) {
                         bail!("attention kernel failed at layer {l}");
@@ -839,6 +915,28 @@ impl Engine {
                 "token_embd.weight"
             };
             self.dev_gemv(cu, head, &f.norm, &f.logits)?;
+            if capturing {
+                let cap_result = cu.end_capture_instantiate();
+                match cap_result {
+                    Some(exec) => {
+                        f.graph = Some(exec);
+                        f.graph_gen = cu.weight_generation();
+                        // Captured launches are not executed: replay them.
+                        if !cu.launch_graph(exec) {
+                            f.graph = None;
+                            f.graph_failed = true;
+                        }
+                    }
+                    None => f.graph_failed = true,
+                }
+                if f.graph.is_none() {
+                    // Re-run the step without capture.
+                    continue;
+                }
+            }
+            drop(guard);
+            break;
+            }
             let enq = t_fwd.elapsed();
             if !cu.sync_dev() {
                 bail!("GPU sync failed");
@@ -1191,19 +1289,20 @@ impl Engine {
                 if f.int8_kv {
                     for t in 0..batch {
                         let pos = self.pos + t;
+                        cu.upload_bytes(&f.pos, &(pos as i32).to_le_bytes());
                         cu.rope_dev(
                             &FwdBatch::at(&b.q, t, nhd), &FwdBatch::at(&b.k, t, nkd),
-                            pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta,
+                            &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta,
                         );
                         cu.kv_store_int8_dev(
                             &FwdBatch::at(&b.k, t, nkd), &FwdBatch::at(&b.v, t, nkd),
                             &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
-                            pos, cfg.n_head_kv, hd,
+                            &f.pos, cfg.n_head_kv, hd,
                         );
                         cu.attn_int8_dev(
                             &FwdBatch::at(&b.q, t, nhd), &f.kv8[l].0, &f.kv8[l].1,
                             &f.kv_scale[l].0, &f.kv_scale[l].1, &FwdBatch::at(&b.attn, t, nhd),
-                            &f.scores, pos, cfg.n_head, cfg.n_head_kv, hd, scale, self.ctx,
+                            &f.scores, &f.pos, cfg.n_head, cfg.n_head_kv, hd, scale, self.ctx,
                         );
                     }
                 } else {
@@ -1215,18 +1314,21 @@ impl Engine {
                     }
                     for t in 0..batch {
                         let pos = self.pos + t;
+                        if !batch_kv || !batch_scores {
+                            cu.upload_bytes(&f.pos, &(pos as i32).to_le_bytes());
+                        }
                         if !batch_kv {
                             cu.rope_dev(&FwdBatch::at(&b.q, t, nhd), &FwdBatch::at(&b.k, t, nkd),
-                                        pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta);
+                                        &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta);
                             cu.kv_store_dev(&FwdBatch::at(&b.k, t, nkd), &FwdBatch::at(&b.v, t, nkd),
-                                            &f.kv[l].0, &f.kv[l].1, pos, cfg.n_head_kv, hd);
+                                            &f.kv[l].0, &f.kv[l].1, &f.pos, cfg.n_head_kv, hd);
                         }
                         if batch_scores {
                             // handled below in one launch
                         } else {
                             cu.attn_dev(&FwdBatch::at(&b.q, t, nhd), &f.kv[l].0, &f.kv[l].1,
                                         &FwdBatch::at(&b.attn, t, nhd), &f.scores,
-                                        pos, cfg.n_head, cfg.n_head_kv, hd, scale, self.ctx);
+                                        &f.pos, cfg.n_head, cfg.n_head_kv, hd, scale, self.ctx);
                         }
                     }
                     if batch_scores {
@@ -1742,6 +1844,10 @@ mod tests {
         let toks: Vec<u32> = m1.tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(12));
         let mut seq = Engine::new(m1, 256, false, 0).unwrap();
         let mut bat = Engine::new(m2, 256, false, 0).unwrap();
+        // Two 7B models in one process: graph capture adds nothing here and
+        // the VRAM budget is shared.
+        seq.set_cuda_graph(false);
+        bat.set_cuda_graph(false);
         let a = {
             let mut l = Vec::new();
             for &t in &toks {
@@ -1788,6 +1894,7 @@ mod tests {
             Err(_) => return,
         };
         let mut eng = Engine::new(m, 128, false, 0).unwrap();
+        eng.set_cuda_graph(false);
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut params = GenParams {
             max_tokens: 50,
