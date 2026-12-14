@@ -218,12 +218,24 @@ impl Model {
         let data = self.gguf.tensor_bytes(t)?;
         let bs = quant::block_size(t.dtype).unwrap_or(1).max(1);
         let dtype = t.dtype;
+        // Quantize the activation once for every integer-capable tensor; the
+        // rows then share it instead of dequantizing each weight block.
+        let int_act = if quant::has_int_path(dtype) && x.len() % 32 == 0 {
+            Some(quant::quantize_act(x))
+        } else {
+            None
+        };
         let cpu_rows = |start: usize, end: usize| -> Vec<f32> {
             (start..end)
                 .into_par_iter()
                 .map_init(
                     || vec![0f32; bs],
-                    |buf, r| quant::dot_buf(dtype, &data[r * rb..(r + 1) * rb], x, buf).unwrap_or(0.0),
+                    |buf, r| match &int_act {
+                        Some(act) => quant::dot_q8(dtype, &data[r * rb..(r + 1) * rb], act)
+                            .unwrap_or(0.0),
+                        None => quant::dot_buf(dtype, &data[r * rb..(r + 1) * rb], x, buf)
+                            .unwrap_or(0.0),
+                    },
                 )
                 .collect()
         };

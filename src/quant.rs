@@ -369,6 +369,203 @@ pub fn dequant(t: u32, bytes: &[u8], out: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
+/// Quantized activation vector for the integer dot path.
+///
+/// The activation is quantized once per matvec and reused for every row, which
+/// is where the CPU win comes from: the old path dequantized each weight block
+/// to f32 and then did a float dot.
+pub struct Q8Act {
+    /// Per-32-block scale.
+    pub d: Vec<f32>,
+    /// Quantized values, 32 per block.
+    pub qs: Vec<i8>,
+    /// Sum of `qs` per block (needed for the min/zero-point terms).
+    pub sum: Vec<i32>,
+}
+
+/// Quantize an f32 activation vector into 32-value Q8 blocks.
+pub fn quantize_act(x: &[f32]) -> Q8Act {
+    let nblocks = x.len() / 32;
+    let mut d = Vec::with_capacity(nblocks);
+    let mut qs = vec![0i8; nblocks * 32];
+    let mut sum = Vec::with_capacity(nblocks);
+    for b in 0..nblocks {
+        let src = &x[b * 32..(b + 1) * 32];
+        let mx = src.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let scale = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+        let mut acc = 0i32;
+        for i in 0..32 {
+            let q = (src[i] / scale).round().clamp(-127.0, 127.0) as i8;
+            qs[b * 32 + i] = q;
+            acc += q as i32;
+        }
+        d.push(scale);
+        sum.push(acc);
+    }
+    Q8Act { d, qs, sum }
+}
+
+/// Whether an integer dot path exists for this tensor type.
+pub fn has_int_path(t: u32) -> bool {
+    matches!(
+        t,
+        GGML_TYPE_Q4_0 | GGML_TYPE_Q8_0 | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn hsum_epi32(p32: std::arch::x86_64::__m256i) -> i32 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_castsi256_si128(p32);
+    let hi = _mm256_extracti128_si256(p32, 1);
+    let s = _mm_add_epi32(lo, hi);
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b00_01_00_01));
+    _mm_cvtsi128_si32(s)
+}
+
+/// Sum of 32 products of unsigned weight bytes and signed activation values.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn dot32_u8_i8(w: &[u8], q8: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+    let wv = _mm256_loadu_si256(w.as_ptr() as *const __m256i);
+    let qv = _mm256_loadu_si256(q8.as_ptr() as *const __m256i);
+    let p16 = _mm256_maddubs_epi16(wv, qv);
+    hsum_epi32(_mm256_madd_epi16(p16, _mm256_set1_epi16(1)))
+}
+
+/// Signed variant for Q8_0 weights.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn dot32_i8_i8(w: &[i8], q8: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+    let wv = _mm256_loadu_si256(w.as_ptr() as *const __m256i);
+    let qv = _mm256_loadu_si256(q8.as_ptr() as *const __m256i);
+    let aw = _mm256_sign_epi8(wv, wv);
+    let sq = _mm256_sign_epi8(qv, wv);
+    let p16 = _mm256_maddubs_epi16(aw, sq);
+    hsum_epi32(_mm256_madd_epi16(p16, _mm256_set1_epi16(1)))
+}
+
+/// Expand 32 packed nibble bytes, taking the low or high nibble of each.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn unpack32(qs: &[u8], high: bool) -> [u8; 32] {
+    use std::arch::x86_64::*;
+    let a = _mm256_loadu_si256(qs.as_ptr() as *const __m256i);
+    let mask = _mm256_set1_epi8(0x0F);
+    let v = if high {
+        _mm256_and_si256(_mm256_srli_epi16(a, 4), mask)
+    } else {
+        _mm256_and_si256(a, mask)
+    };
+    let mut out = [0u8; 32];
+    _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, v);
+    out
+}
+
+/// Integer dot product of one quantized row with the Q8 activation.
+///
+/// Mirrors the dequantization in `dot_buf`; only the arithmetic differs
+/// (integer multiply-accumulate instead of f32 conversion).
+pub fn dot_q8(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: the AVX2 feature was just detected.
+            return unsafe { dot_q8_avx2(t, bytes, act) };
+        }
+    }
+    dot_q8_scalar(t, bytes, act)
+}
+
+fn dot_q8_scalar(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
+    let bs = block_size(t).ok_or_else(|| anyhow::anyhow!("unsupported tensor type {t}"))?;
+    let ts = type_size(t).unwrap();
+    let mut block = vec![0f32; bs];
+    let mut sum = 0f64;
+    for (bi, chunk) in act.qs.chunks(bs).enumerate() {
+        let src = &bytes[bi * ts..(bi + 1) * ts];
+        dequant_block(t, src, &mut block[..bs]);
+        let d = act.d[bi];
+        for i in 0..bs {
+            sum += block[i] as f64 * chunk[i] as f64 * d as f64;
+        }
+    }
+    Ok(sum as f32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_q8_avx2(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
+    let mut acc = 0f64;
+    match t {
+        GGML_TYPE_Q4_0 => {
+            if act.qs.len() < (bytes.len() / 18) * 32 {
+                return dot_q8_scalar(t, bytes, act);
+            }
+            for (bi, blk) in bytes.chunks_exact(18).enumerate() {
+                let d = f16_at(blk, 0);
+                let lo = unpack32(&blk[2..18], false);
+                let hi = unpack32(&blk[2..18], true);
+                let q8 = &act.qs[bi * 32..bi * 32 + 32];
+                // Values 0..16 are the low nibbles, 16..32 the high nibbles.
+                let mut w = [0u8; 32];
+                w[..16].copy_from_slice(&lo[..16]);
+                w[16..].copy_from_slice(&hi[..16]);
+                let ip = dot32_u8_i8(&w, q8);
+                acc += d as f64 * act.d[bi] as f64 * (ip - 8 * act.sum[bi]) as f64;
+            }
+        }
+        GGML_TYPE_Q8_0 => {
+            if act.qs.len() < (bytes.len() / 34) * 32 {
+                return dot_q8_scalar(t, bytes, act);
+            }
+            for (bi, blk) in bytes.chunks_exact(34).enumerate() {
+                let d = f16_at(blk, 0);
+                let w: &[i8] = std::slice::from_raw_parts(blk[2..34].as_ptr() as *const i8, 32);
+                let q8 = &act.qs[bi * 32..bi * 32 + 32];
+                acc += d as f64 * act.d[bi] as f64 * dot32_i8_i8(w, q8) as f64;
+            }
+        }
+        GGML_TYPE_Q4_K | GGML_TYPE_Q5_K => {
+            let ts = if t == GGML_TYPE_Q4_K { 144 } else { 176 };
+            if act.qs.len() < (bytes.len() / ts) * 256 {
+                return dot_q8_scalar(t, bytes, act);
+            }
+            for (bi, blk) in bytes.chunks_exact(ts).enumerate() {
+                let d = f16_at(blk, 0);
+                let mn = f16_at(blk, 2);
+                let scales = &blk[4..16];
+                let qh = if t == GGML_TYPE_Q5_K { Some(&blk[16..48]) } else { None };
+                let qs = if t == GGML_TYPE_Q5_K { &blk[48..176] } else { &blk[16..144] };
+                let dx = act.d[bi];
+                for s in 0..8 {
+                    let (sc, m) = scale_min_k4(s, scales);
+                    let mut w = unpack32(&qs[(s >> 1) * 32..(s >> 1) * 32 + 32], s & 1 == 1);
+                    if let Some(qh) = qh {
+                        let bit = 1u8 << s;
+                        for (l, wv) in w.iter_mut().enumerate() {
+                            if qh[l] & bit != 0 {
+                                *wv += 16;
+                            }
+                        }
+                    }
+                    let q8 = &act.qs[bi * 256 + s * 32..bi * 256 + s * 32 + 32];
+                    let sx = act.sum[bi * 256 / 32 + s];
+                    let ip = dot32_u8_i8(&w, q8);
+                    acc += (d as f64 * sc as f64 * dx as f64) * ip as f64
+                        - (mn as f64 * m as f64 * dx as f64) * sx as f64;
+                }
+            }
+        }
+        _ => return dot_q8_scalar(t, bytes, act),
+    }
+    Ok(acc as f32)
+}
+
 /// Dot product of a quantized row and an f32 vector.
 pub fn dot(t: u32, bytes: &[u8], x: &[f32]) -> Result<f32> {
     let mut block = vec![0f32; block_size(t).unwrap_or(1)];
@@ -502,5 +699,45 @@ mod tests {
     fn rejects_unknown_types() {
         assert!(nbytes(999, 32).is_err());
         assert!(dequant(999, &[], &mut [0f32; 32]).is_err());
+    }
+
+    #[test]
+    fn int_path_matches_float_path() {
+        let types = [
+            GGML_TYPE_Q4_0,
+            GGML_TYPE_Q8_0,
+            GGML_TYPE_Q4_K,
+            GGML_TYPE_Q5_K,
+        ];
+        let x: Vec<f32> = (0..512).map(|i| (i as f32 * 0.05).sin()).collect();
+        let act = quantize_act(&x);
+        let mut seed = 99u32;
+        for t in types {
+            let per = nbytes(t, 512).unwrap();
+            let mut data = vec![0u8; per];
+            for b in data.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = seed as u8;
+            }
+            // Random bytes make NaN f16 scales; use small finite ones.
+            let ts = type_size(t).unwrap();
+            let one = f16::from_f32(0.02).to_le_bytes();
+            for blk in data.chunks_mut(ts) {
+                blk[..2].copy_from_slice(&one);
+                if t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K {
+                    blk[2..4].copy_from_slice(&one);
+                }
+            }
+            let mut buf = vec![0f32; block_size(t).unwrap()];
+            let want = dot_buf(t, &data, &x, &mut buf).unwrap();
+            let got = dot_q8(t, &data, &act).unwrap();
+            assert!(
+                // The only difference is the Q8 activation itself (~0.4% per
+                // value), and dot sums can cancel, so allow 5% relative.
+                (got - want).abs() < want.abs().max(1.0) * 5e-2,
+                "{}: int {got} vs float {want}",
+                type_name(t)
+            );
+        }
     }
 }
