@@ -6,7 +6,7 @@
 // single mixed batch, so the weight matrices are read once per step and a
 // long prompt no longer freezes the requests already generating.
 
-use crate::engine::{BatchRow, Engine, SeqKv};
+use crate::engine::{BatchRow, Engine, SeqKv, KV_BLOCK};
 use crate::sample::{apply_util_cap, GenParams, Sampler, StopFilter};
 use anyhow::Result;
 use std::collections::VecDeque;
@@ -38,6 +38,20 @@ impl ContRequest {
     }
 }
 
+/// FNV-1a chain hash over 16-token prompt blocks. Including the previous
+/// chain hash means a block hit also proves the whole prefix hash chain.
+fn block_hash(prev: u64, tokens: &[u32]) -> u64 {
+    let mut h = prev ^ 0x9e37_79b9_7f4a_7c15u64;
+    h = h.wrapping_mul(0x1000_0000_01b3);
+    for &t in tokens {
+        h ^= t as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h ^= tokens.len() as u64;
+    h.wrapping_mul(0x1000_0000_01b3)
+}
+const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
 struct Active {
     kv: SeqKv,
     params: GenParams,
@@ -48,8 +62,13 @@ struct Active {
     generated: usize,
     last_id: u32,
     eos: Option<u32>,
-    /// Tokens of the prompt already forwarded into KV.
+    /// Tokens of the prompt already forwarded into KV (including a matched
+    /// cached prefix).
     prompt_cursor: usize,
+    /// Number of complete prompt blocks already registered in the prefix cache.
+    cached_blocks: usize,
+    /// Prefix chain hash up to `cached_blocks` blocks.
+    prefix_hash: u64,
     /// Token to forward for the next decode step.
     feed: Option<u32>,
     sink: Box<dyn FnMut(ContEvent) + Send>,
@@ -86,6 +105,9 @@ impl ContEngine {
         // the f16 weight replica fits together with KV and workspace.
         let f16 = engine.prefer_f16_fits();
         engine.set_prefer_f16(f16);
+        if std::env::var("TENSORHIVE_NO_PREFIX_CACHE").is_ok() {
+            engine.set_prefix_cache(false);
+        }
         let prefill_chunk = std::env::var("TENSORHIVE_CONT_PREFILL_CHUNK")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(256usize).max(1);
         Self {
@@ -186,9 +208,25 @@ impl ContEngine {
         }
         let eos = self.engine.model.tok.eos;
         let last = *ids.last().unwrap_or(&0);
+        // Match complete cached prompt blocks in chain order.
+        let mut table: Vec<u32> = Vec::new();
+        let mut prefix_hash = HASH_SEED;
+        while (table.len() + 1) * KV_BLOCK <= pt {
+            let b = table.len();
+            let toks = &ids[b * KV_BLOCK..(b + 1) * KV_BLOCK];
+            let h = block_hash(prefix_hash, toks);
+            match self.engine.lookup_prefix_block(h, toks) {
+                Some(phys) => {
+                    table.push(phys);
+                    prefix_hash = h;
+                }
+                None => break,
+            }
+        }
+        let matched = table.len();
         self.stats.prompts += 1;
         self.active.push(Active {
-            kv: self.engine.alloc_seq(),
+            kv: SeqKv { table, len: matched * KV_BLOCK },
             sampler: Sampler::new(params.seed),
             stopf: StopFilter::new(&params.stop),
             params,
@@ -197,10 +235,35 @@ impl ContEngine {
             generated: 0,
             last_id: last,
             eos,
-            prompt_cursor: 0,
+            prompt_cursor: matched * KV_BLOCK,
+            cached_blocks: matched,
+            prefix_hash,
             feed: None,
             sink,
         });
+    }
+
+    /// Register prompt blocks that became complete (all 16 tokens forwarded
+    /// into KV) in the engine's prefix cache.
+    fn cache_completed_prompt_blocks(&mut self, idx: usize) {
+        loop {
+            let (hash, phys, toks, new_hash, next_done) = {
+                let a = &self.active[idx];
+                let b = a.cached_blocks;
+                let end = (b + 1) * KV_BLOCK;
+                if end > a.prompt_tokens || end > a.kv.len || b >= a.kv.table.len() {
+                    break;
+                }
+                let toks = a.history[b * KV_BLOCK..end].to_vec();
+                let h = block_hash(a.prefix_hash, &toks);
+                (a.prefix_hash, a.kv.table[b], toks, h, b + 1)
+            };
+            let _ = hash;
+            self.engine.register_prefix_block(new_hash, &toks, phys);
+            let a = &mut self.active[idx];
+            a.prefix_hash = new_hash;
+            a.cached_blocks = next_done;
+        }
     }
 
     /// One step: every active decoding sequence forwards its pending token,
@@ -377,6 +440,7 @@ impl ContEngine {
                     a.feed = Some(next);
                 }
             }
+            self.cache_completed_prompt_blocks(pidx);
         }
 
         if !finished.is_empty() {
@@ -439,6 +503,11 @@ mod tests {
     use crate::model::Model;
     use std::sync::{Arc, Mutex};
 
+    /// Serialize GPU tests inside this module: several 7B contexts in
+    /// parallel exceed the 24 GB card and turn into budget errors unrelated
+    /// to the code under test.
+    static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn model_path() -> Option<&'static str> {
         let p = r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf";
         if std::path::Path::new(p).exists() {
@@ -476,6 +545,7 @@ mod tests {
     /// running both sequentially, and must actually batch them.
     #[test]
     fn continuous_batch_matches_sequential() {
+        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
@@ -567,6 +637,7 @@ mod tests {
     /// another request is decoding, and must match sequential generation.
     #[test]
     fn chunked_prefill_matches_sequential() {
+        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
@@ -618,7 +689,10 @@ mod tests {
         cont.run_until_idle().unwrap();
         assert!(cont.stats.prefill_steps >= 2, "prompt was not chunked: {:?}", cont.stats);
         assert!(cont.stats.max_batch >= 2, "no mixed decode+prefill step: {:?}", cont.stats);
-        assert_eq!(cont.engine().free_kv_blocks(), total_blocks);
+        assert_eq!(
+            cont.engine().free_kv_blocks() + cont.engine().cached_prefix_blocks(),
+            total_blocks
+        );
         for (i, out) in outs.iter().enumerate() {
             let g = out.lock().unwrap();
             let (_, gen_, err) = g.1.clone().expect("request never finished");
@@ -628,9 +702,47 @@ mod tests {
         }
     }
 
+    /// A repeated prompt must reuse its cached complete KV blocks instead of
+    /// recomputing them, and produce identical output.
+    #[test]
+    fn prefix_cache_reuses_blocks_and_keeps_output() {
+        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = model_path() else { return; };
+        let Ok(dev) = Device::parse("cuda") else { return; };
+        let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
+        let model = Arc::new(model);
+        let prompt = "The quick brown fox jumps over the lazy dog. ".repeat(8);
+        let params = GenParams { max_tokens: 2, temperature: 0.0, seed: 5, ..Default::default() };
+        let engine = Engine::new_batched(model.clone(), 512, 1, false, 0).unwrap();
+        let total_blocks = engine.total_kv_blocks();
+        let mut cont = ContEngine::new(engine);
+        cont.engine_mut().set_prefer_f16(false);
+        let ids = encode(&model, &prompt);
+        assert!(ids.len() >= 2 * KV_BLOCK, "prompt must span cache blocks");
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let (sink, out) = collect();
+            cont.submit(ContRequest::new(ids.clone(), params.clone(), sink));
+            cont.run_until_idle().unwrap();
+            let g = out.lock().unwrap();
+            let (_, gen_, err) = g.1.clone().expect("request never finished");
+            assert!(err.is_none(), "request failed: {err:?}");
+            assert_eq!(gen_, 2);
+            texts.push(g.0.clone());
+        }
+        assert_eq!(texts[0], texts[1], "cached-prefix output differs");
+        assert!(cont.engine().prefix_hits >= (ids.len() / KV_BLOCK) as u64,
+            "prefix blocks were not reused: hits={}", cont.engine().prefix_hits);
+        assert_eq!(
+            cont.engine().free_kv_blocks() + cont.engine().cached_prefix_blocks(),
+            total_blocks
+        );
+    }
+
     /// A sequence that fills the context stops cleanly and frees its blocks.
     #[test]
     fn context_limit_finishes_and_frees_blocks() {
+        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
@@ -658,6 +770,7 @@ mod tests {
     /// A cancelled request ends without generating and returns its blocks.
     #[test]
     fn cancelled_request_frees_blocks() {
+        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };

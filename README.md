@@ -129,7 +129,10 @@ sequence, its own position and block table), so each weight matrix is read once
 per step regardless of how many requests are decoding. A new request is
 prefilled in 256-token chunks (`TENSORHIVE_CONT_PREFILL_CHUNK`) interleaved with
 the decode rows in the same mixed forward, so a long prompt no longer freezes
-already-generating requests; it starts sampling after its final chunk. Prefill attention gathers the sequence's
+already-generating requests; it starts sampling after its final chunk.
+Complete 16-token prompt blocks are cached by a chained token hash with
+refcounts and LRU eviction, so a later request with the same prompt prefix
+reuses those KV blocks directly (`TENSORHIVE_NO_PREFIX_CACHE` disables it). Prefill attention gathers the sequence's
 blocks into a contiguous scratch copy for the tiled kernels; batched decode
 runs one paged-attention launch over the block tables. `--parallel N` now sets
 the number of KV pool slots (N sequences of up to `--ctx` tokens). Measured on

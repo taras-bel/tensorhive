@@ -781,6 +781,11 @@ OOM между слоями, а цифры скорости считаются �
 - Эксперимент warp-per-row GEMV не дал ускорения на 7B (16.5 ms p50 в обеих
   схемах) и откатан.
 
-Следующее по плану памяти: lazy physical KV (VMM/fallback), workspace cap
-lifecycle (prefill vs decode), один owner для weight replicas (Q4/f16/Q8),
-zero-copy expert slices и byte-cost residency.
+Добавлено следующим шагом: prefix caching полных 16-токенных KV-блоков
+(chain hash + token verification + refcount + LRU-вытеснение, автоматически в
+`ContEngine`, отключается `TENSORHIVE_NO_PREFIX_CACHE`); тест
+`prefix_cache_reuses_blocks_and_keeps_output` проверяет повторное
+использование и совпадение текста; `cargo test --release` — 53 passed.
+
+Следующее по плану памяти: lazy physical KV (VMM/fallback), один owner для
+weight replicas (Q4/f16/Q8), zero-copy expert slices и byte-cost residency.

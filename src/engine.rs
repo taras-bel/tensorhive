@@ -481,6 +481,14 @@ pub struct GenStats {
     pub prefetch_wasted: u64,
 }
 
+/// One cached complete KV block (16 tokens) addressed by the hash of the
+/// token chain up to and including it.
+#[derive(Clone, Copy)]
+struct CachedPrefix {
+    phys: u32,
+    tokens: [u32; KV_BLOCK],
+}
+
 /// Environment-driven kernel choices snapshotted once per engine. Reading
 /// the process environment inside every GEMM was a measurable host cost on
 /// the mixed-batch path (hundreds of lookups per decode step).
@@ -577,6 +585,17 @@ pub struct Engine {
     table: Vec<u32>,
     /// Free physical blocks of the KV pool shared by all sequences.
     free_blocks: Vec<u32>,
+    /// Number of sequence tables referencing each physical block.
+    block_refs: Vec<u32>,
+    /// Prefix cache: chain hash -> complete block kept alive between requests.
+    prefix_map: std::collections::HashMap<u64, CachedPrefix>,
+    prefix_lru: std::collections::VecDeque<u64>,
+    /// Physical blocks currently present in `prefix_map` (kept out of the
+    /// free list until evicted and unreferenced).
+    cached_phys: std::collections::HashSet<u32>,
+    prefix_enabled: bool,
+    /// Count of prefix block hits (blocks reused instead of recomputed).
+    pub prefix_hits: u64,
     kv: Vec<KvLayer>,
     tier: ExpertTier,
     int8_kv: bool,
@@ -671,6 +690,12 @@ impl Engine {
                 n_blocks,
                 table,
                 free_blocks,
+                block_refs: vec![0; n_blocks],
+                prefix_map: std::collections::HashMap::new(),
+                prefix_lru: std::collections::VecDeque::new(),
+                cached_phys: std::collections::HashSet::new(),
+                prefix_enabled: true,
+                prefix_hits: 0,
                 kv: Vec::new(),
                 tier,
                 int8_kv,
@@ -807,6 +832,12 @@ impl Engine {
         // identity table again. Host KV arrays keep their allocation: future
         // positions are overwritten before any attention reads them.
         self.free_blocks = (0..self.n_blocks as u32).rev().collect();
+        for r in self.block_refs.iter_mut() {
+            *r = 0;
+        }
+        self.prefix_map.clear();
+        self.prefix_lru.clear();
+        self.cached_phys.clear();
         self.table = (0..self.max_blocks as u32).collect();
         self.pos = 0;
     }
@@ -1521,23 +1552,111 @@ impl Engine {
     pub fn grow_seq(&mut self, seq: &mut SeqKv, upto: usize) -> Result<()> {
         let need = (upto + KV_BLOCK - 1) / KV_BLOCK;
         while seq.table.len() < need {
-            match self.free_blocks.pop() {
-                Some(b) => seq.table.push(b),
-                None => bail!(
-                    "KV cache pool exhausted: {} blocks of {} tokens are in use",
-                    self.n_blocks, KV_BLOCK
-                ),
-            }
+            let b = match self.free_blocks.pop() {
+                Some(b) => b,
+                None => {
+                    // Reclaim an unreferenced cached prefix block before
+                    // giving up on the pool.
+                    if self.evict_prefix_block() {
+                        match self.free_blocks.pop() {
+                            Some(b) => b,
+                            None => continue,
+                        }
+                    } else {
+                        bail!(
+                            "KV cache pool exhausted: {} blocks of {} tokens are in use",
+                            self.n_blocks, KV_BLOCK
+                        );
+                    }
+                }
+            };
+            self.block_refs[b as usize] = 1;
+            seq.table.push(b);
         }
         Ok(())
     }
 
-    /// Return a finished sequence's blocks to the pool.
+    /// Return a finished sequence's blocks to the pool (or keep them alive as
+    /// cached prefixes if they are registered in the prefix cache).
     pub fn free_seq(&mut self, seq: &mut SeqKv) {
         for b in seq.table.drain(..) {
-            self.free_blocks.push(b);
+            let r = &mut self.block_refs[b as usize];
+            *r = r.saturating_sub(1);
+            if *r == 0 && !self.cached_phys.contains(&b) {
+                self.free_blocks.push(b);
+            }
         }
         seq.len = 0;
+    }
+
+    pub fn cached_prefix_blocks(&self) -> usize {
+        self.prefix_map.len()
+    }
+
+    pub fn set_prefix_cache(&mut self, on: bool) {
+        self.prefix_enabled = on;
+    }
+
+    /// Evict the least-recently-used cached prefix entry. Returns true when a
+    /// physical block was returned to the free list.
+    fn evict_prefix_block(&mut self) -> bool {
+        while let Some(h) = self.prefix_lru.pop_front() {
+            if let Some(e) = self.prefix_map.remove(&h) {
+                self.cached_phys.remove(&e.phys);
+                if self.block_refs[e.phys as usize] == 0 {
+                    self.free_blocks.push(e.phys);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Try to reuse a complete cached prompt block. Verifies the stored token
+    /// tuple, bumps the physical block refcount and marks it recently used.
+    pub fn lookup_prefix_block(&mut self, hash: u64, tokens: &[u32]) -> Option<u32> {
+        if !self.prefix_enabled || tokens.len() != KV_BLOCK {
+            return None;
+        }
+        let phys = {
+            let e = self.prefix_map.get(&hash)?;
+            if e.tokens[..] != *tokens {
+                return None;
+            }
+            e.phys
+        };
+        self.block_refs[phys as usize] = self.block_refs[phys as usize].saturating_add(1);
+        if let Some(pos) = self.prefix_lru.iter().position(|h| *h == hash) {
+            self.prefix_lru.remove(pos);
+        }
+        self.prefix_lru.push_back(hash);
+        self.prefix_hits += 1;
+        Some(phys)
+    }
+
+    /// Register a complete prompt block in the prefix cache. The block stays
+    /// owned by the active sequence and is only reclaimed after every
+    /// reference drops and it is evicted.
+    pub fn register_prefix_block(&mut self, hash: u64, tokens: &[u32], phys: u32) {
+        if !self.prefix_enabled || tokens.len() != KV_BLOCK {
+            return;
+        }
+        if self.prefix_map.contains_key(&hash) {
+            return;
+        }
+        // Bound cached blocks by one context worth (or the whole pool if it
+        // is smaller); eviction can also happen lazily in grow_seq.
+        let max_cached = self.max_blocks.max(1);
+        while self.prefix_map.len() >= max_cached {
+            if !self.evict_prefix_block() {
+                break;
+            }
+        }
+        let mut arr = [0u32; KV_BLOCK];
+        arr.copy_from_slice(tokens);
+        self.prefix_map.insert(hash, CachedPrefix { phys, tokens: arr });
+        self.prefix_lru.push_back(hash);
+        self.cached_phys.insert(phys);
     }
 
     pub fn free_kv_blocks(&self) -> usize {
