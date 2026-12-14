@@ -443,6 +443,7 @@ extern "C" __global__ void attn(const float *__restrict__ q,
                                float *__restrict__ out, float *__restrict__ scores,
                                int pos, int n_head, int n_kv, int hd,
                                float scale) {
+    __shared__ float red[32];
     const int h = blockIdx.x;
     const int kvh = h / (n_head / n_kv);
     const int tid = threadIdx.x;
@@ -454,18 +455,38 @@ extern "C" __global__ void attn(const float *__restrict__ q,
         scores[p] = s * scale;
     }
     __syncthreads();
-    if (tid == 0) {
-        float mx = -INFINITY;
-        for (int p = 0; p <= pos; ++p) mx = fmaxf(mx, scores[p]);
-        float sum = 0.0f;
-        for (int p = 0; p <= pos; ++p) {
-            const float e = expf(scores[p] - mx);
-            scores[p] = e;
-            sum += e;
-        }
-        const float inv = 1.0f / sum;
-        for (int p = 0; p <= pos; ++p) scores[p] *= inv;
+    // Parallel softmax: the serial version was O(pos) on one thread and
+    // dominated long-context decode.
+    float lmax = -INFINITY;
+    for (int p = tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, scores[p]);
+    lmax = warp_max(lmax);
+    if ((tid & 31) == 0) red[tid >> 5] = lmax;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : -INFINITY;
+        v = warp_max(v);
+        if (tid == 0) red[0] = v;
     }
+    __syncthreads();
+    const float mx = red[0];
+    float lsum = 0.0f;
+    for (int p = tid; p <= pos; p += blockDim.x) {
+        const float e = expf(scores[p] - mx);
+        scores[p] = e;
+        lsum += e;
+    }
+    lsum = warp_reduce(lsum);
+    __syncthreads();
+    if ((tid & 31) == 0) red[tid >> 5] = lsum;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = 1.0f / v;
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int p = tid; p <= pos; p += blockDim.x) scores[p] *= inv;
     __syncthreads();
     for (int d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
@@ -494,18 +515,37 @@ extern "C" __global__ void attn_int8(const float *__restrict__ q,
         scores[p] = s * ks[p * n_kv + kvh] * scale;
     }
     __syncthreads();
-    if (tid == 0) {
-        float mx = -INFINITY;
-        for (int p = 0; p <= pos; ++p) mx = fmaxf(mx, scores[p]);
-        float sum = 0.0f;
-        for (int p = 0; p <= pos; ++p) {
-            const float e = expf(scores[p] - mx);
-            scores[p] = e;
-            sum += e;
-        }
-        const float inv = 1.0f / sum;
-        for (int p = 0; p <= pos; ++p) scores[p] *= inv;
+    __shared__ float red[32];
+    float lmax = -INFINITY;
+    for (int p = tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, scores[p]);
+    lmax = warp_max(lmax);
+    if ((tid & 31) == 0) red[tid >> 5] = lmax;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : -INFINITY;
+        v = warp_max(v);
+        if (tid == 0) red[0] = v;
     }
+    __syncthreads();
+    const float mx = red[0];
+    float lsum = 0.0f;
+    for (int p = tid; p <= pos; p += blockDim.x) {
+        const float e = expf(scores[p] - mx);
+        scores[p] = e;
+        lsum += e;
+    }
+    lsum = warp_reduce(lsum);
+    __syncthreads();
+    if ((tid & 31) == 0) red[tid >> 5] = lsum;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = 1.0f / v;
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int p = tid; p <= pos; p += blockDim.x) scores[p] *= inv;
     __syncthreads();
     for (int d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
