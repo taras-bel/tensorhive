@@ -978,7 +978,7 @@ impl Engine {
         // Dequantizing the weights to f16 costs a few seconds once per
         // process, so only pay it when the batch is long enough to earn it back.
         let min_batch: usize = std::env::var("TENSORHIVE_F16_MIN_BATCH")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         if !self.model.cfg.is_moe()
             && (batch >= min_batch || cu.f16_cached())
             && std::env::var("TENSORHIVE_NO_PREFILL_F16").is_err()

@@ -502,6 +502,51 @@ extern "C" __global__ void gemv_q8_0_q8(const unsigned char *__restrict__ w,
 }
 
 
+// Dequantize one ggml block per CTA straight into f16 on the device. Doing
+// this on the GPU turns the one-time f16 weight preparation from a multi-second
+// CPU job into milliseconds, and the math mirrors the CPU dequant exactly.
+extern "C" __global__ void dequant_q4_k_f16(const unsigned char *__restrict__ src,
+                                            __half *__restrict__ dst) {
+    const int v = threadIdx.x; // 0..255
+    const unsigned char *b = src + (long)blockIdx.x * 144;
+    const int s = v >> 5;
+    const int qb = b[16 + (s >> 1) * 32 + (v & 31)];
+    const int q = (s & 1) ? (qb >> 4) : (qb & 0x0F);
+    int sc, m;
+    scale_min_k4(s, b + 4, sc, m);
+    dst[(long)blockIdx.x * 256 + v] =
+        __float2half(h2f(b) * (float)sc * (float)q - h2f(b + 2) * (float)m);
+}
+
+extern "C" __global__ void dequant_q6_k_f16(const unsigned char *__restrict__ src,
+                                            __half *__restrict__ dst) {
+    const int v = threadIdx.x; // 0..255
+    const unsigned char *b = src + (long)blockIdx.x * 210;
+    const int n = (v >> 7) * 128;
+    const int j = v & 127;
+    const int g = j >> 5;
+    const int l = j & 31;
+    const unsigned char *ql = b + n / 2;
+    const unsigned char *qh = b + 128 + n / 4;
+    const signed char *sc = reinterpret_cast<const signed char *>(b + 192 + n / 16);
+    int q;
+    if (g == 0) q = (ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4);
+    else if (g == 1) q = (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4);
+    else if (g == 2) q = (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
+    else q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
+    q -= 32;
+    dst[(long)blockIdx.x * 256 + v] =
+        __float2half(h2f(b + 208) * (float)sc[l / 16 + 2 * g] * (float)q);
+}
+
+extern "C" __global__ void dequant_q8_0_f16(const unsigned char *__restrict__ src,
+                                            __half *__restrict__ dst) {
+    const int v = threadIdx.x; // 0..31
+    const unsigned char *b = src + (long)blockIdx.x * 34;
+    dst[(long)blockIdx.x * 32 + v] =
+        __float2half(h2f(b) * (float)((signed char)b[2 + v]));
+}
+
 // Convert a device f32 vector to f16 on the GPU, so batched GEMM never has to
 // round-trip activations through the host (that copy is a full sync).
 extern "C" __global__ void f32_to_f16(const float *__restrict__ x,

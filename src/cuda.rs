@@ -435,6 +435,9 @@ impl Cuda {
                             "gemv_q4_k_q8",
                             "gemv_q6_k_q8",
                             "f32_to_f16",
+                            "dequant_q4_k_f16",
+                            "dequant_q6_k_f16",
+                            "dequant_q8_0_f16",
                             "quantize_q8_batch",
                             "gemv_q8_0_batch",
                             "gemv_q4_k_batch",
@@ -578,7 +581,76 @@ impl Cuda {
         Some(ptr)
     }
 
+    /// Dequantize weights into an f16 VRAM buffer on the GPU. Falls back to
+    /// the CPU path (None) for types without a dequant kernel.
+    fn upload_f16_gpu(&self, bytes: &[u8], dtype: u32, n: usize) -> Option<*mut c_void> {
+        use quant::*;
+        let (kname, block, threads) = match dtype {
+            GGML_TYPE_Q4_K => ("dequant_q4_k_f16", 144usize, 256u32),
+            GGML_TYPE_Q6_K => ("dequant_q6_k_f16", 210, 256),
+            GGML_TYPE_Q8_0 => ("dequant_q8_0_f16", 34, 32),
+            _ => return None,
+        };
+        let func = *self.kernels.get(kname)?;
+        let cu_launch = self.cu_launch?;
+        let bs = quant::block_size(dtype)?;
+        if n % bs != 0 || bytes.len() < n / bs * block {
+            return None;
+        }
+        let nblocks = n / bs;
+        let need = n.checked_mul(2)?;
+        if !self.reserve(need) {
+            return None;
+        }
+        let dst = match self.alloc(need) {
+            Some(p) => p,
+            None => {
+                self.used.fetch_sub(need, Ordering::Relaxed);
+                return None;
+            }
+        };
+        // Transient source copy: the quantized bytes must be on the device.
+        if !self.reserve(bytes.len()) {
+            unsafe { (self.free)(dst) };
+            self.used.fetch_sub(need, Ordering::Relaxed);
+            return None;
+        }
+        let src = match self.alloc(bytes.len()) {
+            Some(p) => p,
+            None => {
+                self.used.fetch_sub(bytes.len(), Ordering::Relaxed);
+                unsafe { (self.free)(dst) };
+                self.used.fetch_sub(need, Ordering::Relaxed);
+                return None;
+            }
+        };
+        let rc = unsafe {
+            (self.memcpy)(src, bytes.as_ptr() as *const c_void, bytes.len(),
+                CUDA_MEMCPY_HOST_TO_DEVICE)
+        };
+        let ok = rc == 0 && {
+            let mut a_src = src;
+            let mut a_dst = dst;
+            let mut args = [Self::arg_ptr(&mut a_src), Self::arg_ptr(&mut a_dst)];
+            unsafe {
+                cu_launch(func, nblocks as u32, 1, 1, threads, 1, 1, 0,
+                    std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut()) == 0
+            }
+        };
+        unsafe { (self.free)(src) };
+        self.used.fetch_sub(bytes.len(), Ordering::Relaxed);
+        if !ok {
+            unsafe { (self.free)(dst) };
+            self.used.fetch_sub(need, Ordering::Relaxed);
+            return None;
+        }
+        Some(dst)
+    }
+
     fn upload_f16(&self, bytes: &[u8], dtype: u32, n: usize) -> Option<*mut c_void> {
+        if let Some(p) = self.upload_f16_gpu(bytes, dtype, n) {
+            return Some(p);
+        }
         let need = n.checked_mul(2)?;
         if !self.reserve(need) {
             return None;
@@ -2380,6 +2452,59 @@ mod tests {
                 eprintln!("DBG batch t{t} r{r}: gpu={v} cpu_int={want} rel={rel}");
                 assert!(rel < 1e-3, "batch token {t} row {r} mismatch");
             }
+        }
+    }
+
+    /// The on-device f16 dequant must match the CPU dequant bit for bit.
+    #[test]
+    fn gpu_f16_dequant_matches_cpu() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        for dtype in [quant::GGML_TYPE_Q4_K, quant::GGML_TYPE_Q6_K, quant::GGML_TYPE_Q8_0] {
+            let n = 2048usize;
+            let ts = quant::type_size(dtype).unwrap();
+            let bs = quant::block_size(dtype).unwrap();
+            let mut data = vec![0u8; n / bs * ts];
+            let mut seed = 31u32;
+            for b in data.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = seed as u8;
+            }
+            let one = half::f16::from_f32(0.02).to_le_bytes();
+            for blk in data.chunks_mut(ts) {
+                match dtype {
+                    quant::GGML_TYPE_Q6_K => blk[208..210].copy_from_slice(&one),
+                    quant::GGML_TYPE_Q8_0 => blk[..2].copy_from_slice(&one),
+                    _ => {
+                        blk[..2].copy_from_slice(&one);
+                        blk[2..4].copy_from_slice(&one);
+                    }
+                }
+            }
+            let mut want = vec![half::f16::ZERO; n];
+            quant::dequant_to_f16_par(dtype, &data, &mut want).unwrap();
+            let ptr = match cu.upload_f16_gpu(&data, dtype, n) {
+                Some(p) => p,
+                None => panic!("no GPU dequant kernel for {}", quant::type_name(dtype)),
+            };
+            let mut got = vec![0u8; n * 2];
+            assert!(cu.download_ptr(ptr, &mut got));
+            let mut worst = 0u16;
+            for i in 0..n {
+                let g = u16::from_le_bytes([got[2 * i], got[2 * i + 1]]);
+                let w = want[i].to_bits();
+                if g != w {
+                    let d = (half::f16::from_bits(g).to_f32() - half::f16::from_bits(w).to_f32()).abs();
+                    if d > half::f16::from_bits(worst).to_f32() { worst = g; }
+                }
+            }
+            let mut ndiff = 0;
+            for i in 0..n {
+                let g = u16::from_le_bytes([got[2 * i], got[2 * i + 1]]);
+                if g != want[i].to_bits() { ndiff += 1; }
+            }
+            eprintln!("DBG gpu-dequant {} ndiff={ndiff}/{n}", quant::type_name(dtype));
+            assert_eq!(ndiff, 0, "{} GPU dequant differs from CPU", quant::type_name(dtype));
         }
     }
 
