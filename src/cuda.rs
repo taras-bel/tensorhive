@@ -109,6 +109,7 @@ enum Kind {
     F16,
 }
 
+#[derive(Clone, Copy)]
 struct DevTensor {
     ptr: *mut c_void,
     rows: usize,
@@ -823,32 +824,11 @@ impl Cuda {
         if count == 0 || start.checked_add(count)? > rows {
             return None;
         }
-        let mut cache = self.tensors.lock().ok()?;
-        if !cache.contains_key(name) {
-            let n = rows.checked_mul(cols)?;
-            let ptr = self.upload_f16(bytes, dtype, n)?;
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
-                eprintln!(
-                    "[gpu] resident f16 {name} ({rows}x{cols}, {} MB)",
-                    n * 2 / 1048576
-                );
-            }
-            cache.insert(
-                name.to_string(),
-                DevTensor {
-                    ptr,
-                    rows,
-                    cols,
-                    kind: Kind::F16,
-                    row_bytes: cols * 2,
-                    nblocks: 0,
-                },
-            );
-        }
-        let w = cache.get(name)?;
-        if w.rows != rows || w.cols != cols || w.kind != Kind::F16 {
-            return None;
-        }
+                let w = match self.weight_ref(name, rows, cols, dtype, bytes, Kind::F16) {
+            Some(w) => w,
+            None => return None,
+        };
+
         let mut s = self.scratch.lock().ok()?;
         if !self.ensure_scratch(&mut s, cols, rows) {
             return None;
@@ -1484,7 +1464,7 @@ impl Cuda {
             Some(f) => f,
             None => return false,
         };
-        let nblocks = match quant::nbytes(dtype, cols) {
+        let _nblocks = match quant::nbytes(dtype, cols) {
             Ok(n) => n / block_bytes,
             Err(_) => return false,
         };
@@ -1529,31 +1509,11 @@ impl Cuda {
             }
         }
         // 2. integer GEMV
-        let mut cache = match self.tensors.lock() {
-            Ok(c) => c,
-            Err(_) => return false,
+                let w = match self.weight_ref(name, rows, cols, dtype, bytes, Kind::Quant) {
+            Some(w) => w,
+            None => return false,
         };
-        if !cache.contains_key(name) {
-            let ptr = match self.upload_raw(bytes) {
-                Some(p) => p,
-                None => return false,
-            };
-            cache.insert(
-                name.to_string(),
-                DevTensor {
-                    ptr,
-                    rows,
-                    cols,
-                    kind: Kind::Quant,
-                    row_bytes: bytes.len() / rows.max(1),
-                    nblocks,
-                },
-            );
-        }
-        let w = match cache.get(name) {
-            Some(w) if w.rows == rows && w.cols == cols => w,
-            _ => return false,
-        };
+
         let warps = 4u32;
         let mut a_w = w.ptr;
         let mut a_q8 = s.q8;
@@ -1588,6 +1548,112 @@ impl Cuda {
                 std::ptr::null_mut(),
             ) == 0
         }
+    }
+
+    /// Batched GEMM through cuBLAS f16 (tensor cores). Weights are
+    /// dequantized to f16 once and cached; the batch of activations is
+    /// converted on the host. Returns false on unsupported weights.
+    pub fn gemm_dev_batch(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+        x: &DevBuf,
+        y: &DevBuf,
+        batch: usize,
+    ) -> bool {
+        if batch == 0 {
+            return false;
+        }
+                let w_ptr = match self.weight_ref(name, rows, cols, dtype, bytes, Kind::F16) {
+            Some(w) => w.ptr,
+            None => return false,
+        };
+
+        // Download the batch of activations, convert to f16 on the host.
+        let mut xv = vec![0f32; batch * cols];
+        if !self.download(x, &mut xv) {
+            return false;
+        }
+        let x16: Vec<f16> = xv.into_iter().map(f16::from_f32).collect();
+        let dx = match self.alloc_buf(x16.len() * 2) {
+            Some(b) => b,
+            None => return false,
+        };
+        if !self.upload_bytes(&dx, unsafe {
+            std::slice::from_raw_parts(x16.as_ptr() as *const u8, x16.len() * 2)
+        }) {
+            return false;
+        }
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        // Y row-major [batch, rows] == column-major [rows, batch].
+        // A = W row-major [rows, cols] used as column-major [cols, rows],
+        // transposed -> [rows, cols]; B = X row-major [batch, cols] as
+        // column-major [cols, batch].
+        let rc = unsafe {
+            (self.gemm)(
+                self.handle,
+                CUBLAS_OP_T,
+                CUBLAS_OP_N,
+                rows as i32,
+                batch as i32,
+                cols as i32,
+                &alpha as *const f32 as *const c_void,
+                w_ptr,
+                CUDA_R_16F,
+                cols as i32,
+                dx.ptr(),
+                CUDA_R_16F,
+                cols as i32,
+                &beta as *const f32 as *const c_void,
+                y.ptr(),
+                CUDA_R_32F,
+                rows as i32,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        rc == 0
+    }
+
+    /// Return a device weight in the requested representation, replacing a
+    /// cached entry of the other kind. Mixing f16 and quantized buffers under
+    /// the same tensor name would make a later GEMV read f16 bytes as quants.
+    fn weight_ref(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+        want: Kind,
+    ) -> Option<DevTensor> {
+        let mut cache = self.tensors.lock().ok()?;
+        if let Some(w) = cache.get(name) {
+            if w.kind == want && w.rows == rows && w.cols == cols {
+                return Some(*w);
+            }
+        }
+        let (ptr, row_bytes, nblocks) = match want {
+            Kind::F16 => {
+                let n = rows.checked_mul(cols)?;
+                (self.upload_f16(bytes, dtype, n)?, cols * 2, 0)
+            }
+            Kind::Quant => {
+                let rb = bytes.len() / rows.max(1);
+                let nb = quant::nbytes(dtype, cols).ok()? / quant::type_size(dtype)?;
+                (self.upload_raw(bytes)?, rb, nb)
+            }
+        };
+        if let Some(old) = cache.remove(name) {
+            unsafe { (self.free)(old.ptr) };
+        }
+        let w = DevTensor { ptr, rows, cols, kind: want, row_bytes, nblocks };
+        cache.insert(name.to_string(), w);
+        Some(w)
     }
 
     /// Y[batch, rows] = X[batch, cols] * W^T for a quantized weight matrix.
@@ -1740,41 +1806,18 @@ impl Cuda {
             Some(f) => f,
             None => return false,
         };
-        let nblocks = match quant::nbytes(dtype, cols) {
+        let _nblocks = match quant::nbytes(dtype, cols) {
             Ok(n) => n / block_bytes,
             Err(_) => return false,
         };
         if dbg_flag("TENSORHIVE_GPU_DEBUG") {
             eprintln!("[gpu-gemv] {name} begin");
         }
-        let mut cache = match self.tensors.lock() {
-            Ok(c) => c,
-            Err(_) => return false,
+                let w = match self.weight_ref(name, rows, cols, dtype, bytes, Kind::Quant) {
+            Some(w) => w,
+            None => return false,
         };
-        if !cache.contains_key(name) {
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
-                eprintln!("[gpu-gemv] {name} upload {} bytes", bytes.len());
-            }
-            let ptr = match self.upload_raw(bytes) {
-                Some(p) => p,
-                None => return false,
-            };
-            cache.insert(
-                name.to_string(),
-                DevTensor {
-                    ptr,
-                    rows,
-                    cols,
-                    kind: Kind::Quant,
-                    row_bytes: bytes.len() / rows.max(1),
-                    nblocks,
-                },
-            );
-        }
-        let w = match cache.get(name) {
-            Some(w) if w.rows == rows && w.cols == cols && w.kind == Kind::Quant => w,
-            _ => return false,
-        };
+
         let warps = 4u32;
         let grid = if is_splitk(kname) {
             rows as u32
@@ -2257,6 +2300,39 @@ mod tests {
                 assert!(rel < 1e-3, "batch token {t} row {r} mismatch");
             }
         }
+    }
+
+    /// cuBLAS f16 batched GEMM must reproduce the quantized batched GEMV.
+    #[test]
+    fn gemm_batch_matches_gemv() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        let (cols, rows, batch) = (512usize, 256usize, 4usize);
+        let dtype = quant::GGML_TYPE_Q4_K;
+        let per_row = quant::nbytes(dtype, cols).unwrap();
+        let mut seed = 77u32;
+        let mut data = vec![0u8; per_row * rows];
+        for b in data.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = seed as u8;
+        }
+        let one = half::f16::from_f32(0.02).to_le_bytes();
+        for blk in data.chunks_mut(144) { blk[..2].copy_from_slice(&one); blk[2..4].copy_from_slice(&one); }
+        let x: Vec<f32> = (0..batch*cols).map(|i| (i as f32 * 0.017).sin()).collect();
+        let dx = cu.alloc_buf(batch*cols*4).unwrap();
+        let dy1 = cu.alloc_buf(batch*rows*4).unwrap();
+        let dy2 = cu.alloc_buf(batch*rows*4).unwrap();
+        assert!(cu.upload(&dx, &x));
+        assert!(cu.gemm_dev_batch("gemmtest", rows, cols, dtype, &data, &dx, &dy1, batch));
+        assert!(cu.gemv_dev_batch("gemvtest", rows, cols, dtype, &data, &dx, &dy2, batch));
+        assert!(cu.sync_dev());
+        let (mut a, mut b) = (vec![0f32; batch*rows], vec![0f32; batch*rows]);
+        assert!(cu.download(&dy1, &mut a));
+        assert!(cu.download(&dy2, &mut b));
+        let mut worst = 0.0f32;
+        for i in 0..a.len() { worst = worst.max((a[i]-b[i]).abs() / b[i].abs().max(1.0)); }
+        eprintln!("DBG gemm vs gemv worst rel={worst} a0={} b0={} a1={} b1={}", a[0], b[0], a[1], b[1]);
+        assert!(worst < 5e-2, "batched GEMM mismatch {worst}");
     }
 
     /// attn_batch must reproduce attn_dev with identical inputs (batch=1).

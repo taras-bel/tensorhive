@@ -734,6 +734,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dequant_f16_matches_f32() {
+        for dtype in [GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0] {
+            let n = 4096usize;
+            let ts = type_size(dtype).unwrap();
+            let bs = block_size(dtype).unwrap();
+            let mut data = vec![0u8; n / bs * ts];
+            let mut seed = 1234u32;
+            for b in data.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = seed as u8;
+            }
+            let one = half::f16::from_f32(0.02).to_le_bytes();
+            for blk in data.chunks_mut(ts) {
+                if dtype == GGML_TYPE_Q6_K {
+                    blk[208..210].copy_from_slice(&one);
+                } else if dtype == GGML_TYPE_Q8_0 {
+                    blk[..2].copy_from_slice(&one);
+                } else {
+                    blk[..2].copy_from_slice(&one);
+                    blk[2..4].copy_from_slice(&one);
+                }
+            }
+            let mut a = vec![0f32; n];
+            let mut b = vec![half::f16::ZERO; n];
+            dequant(dtype, &data, &mut a).unwrap();
+            dequant_to_f16_par(dtype, &data, &mut b).unwrap();
+            let mut worst = 0.0f32;
+            for i in 0..n {
+                worst = worst.max((a[i] - b[i].to_f32()).abs() / a[i].abs().max(0.01));
+            }
+            eprintln!("DBG f16 {} worst rel={worst}", type_name(dtype));
+            assert!(worst < 2e-3, "f16 dequant mismatch for {}", type_name(dtype));
+        }
+    }
+
+    #[test]
     fn q4_0_roundtrip_values() {
         // d=0.5, nibbles: element0=0, element16=15, others 8 => 0
         let mut b = vec![0u8; 18];
