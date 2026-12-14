@@ -60,9 +60,9 @@ Vulkan backend, same GGUF files, greedy settings:
 
 | Model | Device | llama.cpp | TensorHive | Ratio |
 |---|---|---|---|---|
-| Qwen2.5-0.5B Q4_K_M | GPU | 523 | ~120 | 4.4x slower |
+| Qwen2.5-0.5B Q4_K_M | GPU | 523 | ~209 | 2.5x slower |
 | Qwen2.5-0.5B Q4_K_M | CPU (24 threads) | 34.2 | 15.5 | 2.2x slower |
-| Qwen2.5-Coder-7B Q4_K_M | GPU | 68.1 | ~65 tok/s (p50 ~15 ms) | 4.2 GB resident in VRAM |
+| Qwen2.5-Coder-7B Q4_K_M | GPU | 68.1-97 | ~65-100 tok/s (p50 10-16 ms) | 4.2 GB resident in VRAM |
 | Qwen2.5-Coder-7B Q4_K_M | CPU (24 threads) | 10.8 | 2.6 | 4.2x slower |
 | Devstral-Small-2 24B Q4_K_M | GPU | 13.6 | ~7 | 1.9x slower |
 
