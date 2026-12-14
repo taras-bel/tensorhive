@@ -1,11 +1,10 @@
 // cont.rs — continuous batching scheduler on top of the paged KV engine.
 //
 // Many requests share one engine and one block pool. Each request keeps its
-// own block table, sampler and stop filter. Every decode step forwards one
-// token per active request as a single mixed batch, so the weight matrices
-// are read once per step regardless of how many requests are active. A new
-// request is prefilled (chunked internally) when a slot is free and joins the
-// decode batch from the next step on.
+// own block table, sampler and stop filter. Every step forwards one token per
+// decoding request plus one bounded prefill chunk of a pending prompt as a
+// single mixed batch, so the weight matrices are read once per step and a
+// long prompt no longer freezes the requests already generating.
 
 use crate::engine::{BatchRow, Engine, SeqKv};
 use crate::sample::{apply_util_cap, GenParams, Sampler, StopFilter};
@@ -15,7 +14,7 @@ use std::time::Instant;
 
 /// Events a request's sink receives. `Done` is always the last event.
 pub enum ContEvent {
-    /// (token id, decoded byte piece)
+    /// (token id, decoded piece)
     Token(u32, Vec<u8>),
     Done {
         prompt_tokens: usize,
@@ -49,7 +48,9 @@ struct Active {
     generated: usize,
     last_id: u32,
     eos: Option<u32>,
-    /// Token to forward at the next decode step.
+    /// Tokens of the prompt already forwarded into KV.
+    prompt_cursor: usize,
+    /// Token to forward for the next decode step.
     feed: Option<u32>,
     sink: Box<dyn FnMut(ContEvent) + Send>,
 }
@@ -58,16 +59,23 @@ struct Active {
 pub struct ContStats {
     pub prompts: u64,
     pub decode_steps: u64,
-    /// Token rows forwarded in decode steps (sum of batch sizes).
+    /// Token rows forwarded in steps (decode + prefill chunk rows).
     pub batch_tokens: u64,
+    /// Rows forwarded in decode-only steps count; kept as the maximum row
+    /// count of any single step.
     pub max_batch: usize,
     pub completed: u64,
+    /// Number of steps that carried a prompt chunk.
+    pub prefill_steps: u64,
+    pub prefill_tokens: u64,
 }
 
 pub struct ContEngine {
     engine: Engine,
     active: Vec<Active>,
     pending: VecDeque<ContRequest>,
+    /// Max prompt tokens forwarded per step (chunked prefill).
+    prefill_chunk: usize,
     pub stats: ContStats,
 }
 
@@ -75,15 +83,16 @@ impl ContEngine {
     pub fn new(mut engine: Engine) -> Self {
         // A decode step is one GEMM over all active sequences; cuBLAS f16 is
         // much faster per weight byte than the dp4a batch GEMV, but only if
-        // the f16 weight replica fits together with KV and workspace. For
-        // large models (e.g. 24B) keep the native quantized path instead of
-        // accumulating a partial f16 cache.
+        // the f16 weight replica fits together with KV and workspace.
         let f16 = engine.prefer_f16_fits();
         engine.set_prefer_f16(f16);
+        let prefill_chunk = std::env::var("TENSORHIVE_CONT_PREFILL_CHUNK")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(256usize).max(1);
         Self {
             engine,
             active: Vec::new(),
             pending: VecDeque::new(),
+            prefill_chunk,
             stats: ContStats::default(),
         }
     }
@@ -94,6 +103,12 @@ impl ContEngine {
 
     pub fn engine_mut(&mut self) -> &mut Engine {
         &mut self.engine
+    }
+
+    /// Override the per-step prompt chunk (default 256, also settable through
+    /// TENSORHIVE_CONT_PREFILL_CHUNK before construction).
+    pub fn set_prefill_chunk(&mut self, tokens: usize) {
+        self.prefill_chunk = tokens.max(1);
     }
 
     pub fn submit(&mut self, req: ContRequest) {
@@ -145,8 +160,8 @@ impl ContEngine {
         self.stats.completed += 1;
     }
 
-    /// Admit one pending request: prefill its prompt and sample the first
-    /// token. Finished or failed requests are reported and their blocks freed.
+    /// Admit one pending request as a prefilling sequence. The prompt is
+    /// forwarded in chunks by subsequent steps.
     fn admit(&mut self, req: ContRequest) {
         let ContRequest { ids, params, mut sink } = req;
         let pt = ids.len();
@@ -170,75 +185,63 @@ impl ContEngine {
             return;
         }
         let eos = self.engine.model.tok.eos;
-        let mut kv = self.engine.alloc_seq();
-        let logits = match self.engine.prefill_seq(&mut kv, &ids) {
-            Ok(l) => l,
-            Err(e) => {
-                self.engine.free_seq(&mut kv);
-                fail(&mut sink, pt, format!("prefill failed: {e}"));
-                return;
-            }
-        };
+        let last = *ids.last().unwrap_or(&0);
         self.stats.prompts += 1;
-        let mut a = Active {
-            kv,
+        self.active.push(Active {
+            kv: self.engine.alloc_seq(),
             sampler: Sampler::new(params.seed),
             stopf: StopFilter::new(&params.stop),
             params,
-            history: ids.clone(),
+            history: ids,
             prompt_tokens: pt,
             generated: 0,
-            last_id: *ids.last().unwrap_or(&0),
+            last_id: last,
             eos,
+            prompt_cursor: 0,
             feed: None,
             sink,
-        };
-        if Self::cancelled(&a.params) {
-            self.finish(&mut a);
-            return;
-        }
-        let next = a.sampler.sample(&logits, &a.params, &a.history);
-        a.history.push(next);
-        a.generated += 1;
-        a.last_id = next;
-        let piece = self.engine.model.tok.decode_bytes(&[next]);
-        let out = a.stopf.push(&piece);
-        if !out.is_empty() {
-            (a.sink)(ContEvent::Token(next, out));
-        }
-        let stop = Some(next) == a.eos
-            || a.stopf.hit()
-            || self.engine.model.tok.is_control(next)
-            || a.generated >= a.params.max_tokens
-            || a.kv.len >= self.engine.ctx;
-        if stop {
-            self.finish(&mut a);
-        } else {
-            a.feed = Some(next);
-            self.active.push(a);
-        }
+        });
     }
 
-    /// One batched decode step over every active sequence.
-    fn decode_step(&mut self) -> Result<()> {
+    /// One step: every active decoding sequence forwards its pending token,
+    /// and at most one prefilling sequence advances by one prompt chunk. All
+    /// of it is a single mixed `forward_mixed` batch.
+    fn run_step(&mut self) -> Result<()> {
         let t0 = Instant::now();
-        // Pre-pass: grow block tables (or note cancellations / full contexts)
-        // before any immutable row borrow is taken.
+        // Pre-pass: cancellations, full contexts, and growing block tables
+        // before any row borrows a table.
         let n_active = self.active.len();
         let mut done_idx: Vec<usize> = Vec::new();
         let mut fail_idx: Vec<(usize, String)> = Vec::new();
+        let mut prefill_idx: Option<usize> = None;
+        let mut chunk_len = 0usize;
         for i in 0..n_active {
-            let a = &mut self.active[i];
-            if a.feed.is_none() {
-                continue;
-            }
-            if Self::cancelled(&a.params) || a.kv.len >= self.engine.ctx {
+            let prefilling = self.active[i].prompt_cursor < self.active[i].prompt_tokens;
+            if Self::cancelled(&self.active[i].params) {
                 done_idx.push(i);
                 continue;
             }
-            let need = a.kv.len + 1;
-            if let Err(e) = self.engine.grow_seq(&mut a.kv, need) {
-                fail_idx.push((i, format!("{e}")));
+            if prefilling {
+                let a = &mut self.active[i];
+                let remaining = a.prompt_tokens - a.prompt_cursor;
+                let take = remaining.min(self.prefill_chunk);
+                let need = a.prompt_cursor + take;
+                if let Err(e) = self.engine.grow_seq(&mut a.kv, need) {
+                    fail_idx.push((i, format!("{e}")));
+                } else if prefill_idx.is_none() {
+                    prefill_idx = Some(i);
+                    chunk_len = take;
+                }
+            } else if self.active[i].feed.is_some() {
+                let a = &mut self.active[i];
+                if a.kv.len >= self.engine.ctx {
+                    done_idx.push(i);
+                    continue;
+                }
+                let need = a.kv.len + 1;
+                if let Err(e) = self.engine.grow_seq(&mut a.kv, need) {
+                    fail_idx.push((i, format!("{e}")));
+                }
             }
         }
         if !done_idx.is_empty() || !fail_idx.is_empty() {
@@ -252,35 +255,70 @@ impl ContEngine {
                     self.active.push(a);
                 }
             }
+            // Indices shifted after filtering; recompute the prefilling pick.
+            prefill_idx = None;
+            chunk_len = 0;
+            if let Some((i, a)) = self.active.iter().enumerate().find(|(_, a)| {
+                a.prompt_cursor < a.prompt_tokens
+            }) {
+                prefill_idx = Some(i);
+                chunk_len = (a.prompt_tokens - a.prompt_cursor).min(self.prefill_chunk);
+            }
         }
         if self.active.is_empty() {
             return Ok(());
         }
-        // Build the mixed batch: one row per active sequence. The rows only
-        // borrow the block tables for the duration of the engine call.
-        let (row_seq, logits) = {
-            let mut rows: Vec<BatchRow> = Vec::with_capacity(self.active.len());
-            let mut row_seq: Vec<usize> = Vec::with_capacity(self.active.len());
+        // Build the mixed row list: decode rows first, then the prefill chunk.
+        let (decode_owners, prefill_meta, logits) = {
+            let mut rows: Vec<BatchRow> = Vec::new();
+            let mut decode_owners: Vec<usize> = Vec::new();
             for (i, a) in self.active.iter().enumerate() {
-                let tok = match a.feed {
-                    Some(t) => t,
-                    None => continue,
-                };
-                rows.push(BatchRow { token: tok, pos: a.kv.len, table: &a.kv.table });
-                row_seq.push(i);
+                if let Some(tok) = a.feed {
+                    if a.prompt_cursor >= a.prompt_tokens {
+                        rows.push(BatchRow { token: tok, pos: a.kv.len, table: &a.kv.table });
+                        decode_owners.push(i);
+                    }
+                }
             }
+            let decode_rows = rows.len();
+            let prefill_meta = match (prefill_idx, chunk_len) {
+                (Some(pidx), n) if n > 0 => {
+                    let a = &self.active[pidx];
+                    let start = a.prompt_cursor;
+                    for k in 0..n {
+                        rows.push(BatchRow {
+                            token: a.history[start + k],
+                            pos: start + k,
+                            table: &a.kv.table,
+                        });
+                    }
+                    Some((pidx, decode_rows, start, n))
+                }
+                _ => None,
+            };
             if rows.is_empty() {
                 return Ok(());
             }
-            let logit_rows: Vec<usize> = (0..rows.len()).collect();
-            let l = self.engine.forward_mixed(&rows, &logit_rows)?;
-            (row_seq, l)
+            let mut logit_rows: Vec<usize> = (0..decode_rows).collect();
+            if let Some((pidx, _, _, n)) = prefill_meta {
+                let last_chunk = self.active[pidx].prompt_cursor + n >= self.active[pidx].prompt_tokens;
+                if last_chunk {
+                    logit_rows.push(decode_rows + n - 1);
+                }
+            }
+            let out = self.engine.forward_mixed(&rows, &logit_rows)?;
+            (decode_owners, prefill_meta, out)
         };
         self.stats.decode_steps += 1;
-        self.stats.batch_tokens += row_seq.len() as u64;
-        self.stats.max_batch = self.stats.max_batch.max(row_seq.len());
+        self.stats.batch_tokens += (decode_owners.len() + prefill_meta.map(|m| m.3).unwrap_or(0)) as u64;
+        self.stats.max_batch = self
+            .stats
+            .max_batch
+            .max(decode_owners.len() + prefill_meta.map(|m| m.3).unwrap_or(0));
         let mut finished: Vec<usize> = Vec::new();
-        for (ri, &si) in row_seq.iter().enumerate() {
+
+        // Decode rows: kv already stored the token, sample the next token.
+        for (ri, &si) in decode_owners.iter().enumerate() {
             let a = &mut self.active[si];
             a.kv.len += 1;
             let next = a.sampler.sample(&logits[ri], &a.params, &a.history);
@@ -303,6 +341,44 @@ impl ContEngine {
                 a.feed = Some(next);
             }
         }
+
+        // Prefill chunk: advance the cursor; on the final chunk sample the
+        // first generated token from the logits of the last prompt token.
+        if let Some((pidx, _row_start, start, n)) = prefill_meta {
+            self.stats.prefill_steps += 1;
+            self.stats.prefill_tokens += n as u64;
+            let last_chunk = self.active[pidx].prompt_cursor + n >= self.active[pidx].prompt_tokens;
+            let first_logit = if last_chunk {
+                Some(&logits[logits.len() - 1])
+            } else {
+                None
+            };
+            let a = &mut self.active[pidx];
+            a.kv.len = start + n;
+            a.prompt_cursor = start + n;
+            if let Some(lg) = first_logit {
+                let next = a.sampler.sample(lg, &a.params, &a.history);
+                a.history.push(next);
+                a.generated += 1;
+                a.last_id = next;
+                let piece = self.engine.model.tok.decode_bytes(&[next]);
+                let out = a.stopf.push(&piece);
+                if !out.is_empty() {
+                    (a.sink)(ContEvent::Token(next, out));
+                }
+                let stop = Some(next) == a.eos
+                    || a.stopf.hit()
+                    || self.engine.model.tok.is_control(next)
+                    || a.generated >= a.params.max_tokens
+                    || a.kv.len >= self.engine.ctx;
+                if stop {
+                    finished.push(pidx);
+                } else {
+                    a.feed = Some(next);
+                }
+            }
+        }
+
         if !finished.is_empty() {
             finished.sort_unstable();
             let old = std::mem::take(&mut self.active);
@@ -324,7 +400,7 @@ impl ContEngine {
     }
 
     /// One scheduling iteration: admit at most one pending request, then run
-    /// one batched decode step. Returns false when there is nothing to do.
+    /// one mixed decode + prefill-chunk step. Returns false when idle.
     pub fn step(&mut self) -> Result<bool> {
         let mut worked = false;
         if self.active.len() < self.engine.slots {
@@ -335,7 +411,7 @@ impl ContEngine {
         }
         if !self.active.is_empty() {
             worked = true;
-            self.decode_step()?;
+            self.run_step()?;
         }
         Ok(worked)
     }
@@ -355,7 +431,6 @@ impl ContEngine {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -430,7 +505,8 @@ mod tests {
             outs.push(out);
         }
         cont.run_until_idle().unwrap();
-        assert!(cont.stats.max_batch == 2, "requests were not batched: {:?}", cont.stats);
+        assert!(cont.stats.max_batch >= 2, "requests were not batched: {:?}", cont.stats);
+        assert!(cont.stats.prefill_steps > 0 && cont.stats.prefill_tokens > 0, "prompt was not chunked-prefilled: {:?}", cont.stats);
         assert_eq!(cont.active(), 0);
         assert_eq!(cont.pending(), 0);
         assert_eq!(cont.engine().free_kv_blocks(), total_blocks, "KV blocks leaked");
@@ -475,7 +551,8 @@ mod tests {
             outs.push(out);
         }
         cont.run_until_idle().unwrap();
-        assert_eq!(cont.stats.max_batch, 2);
+        assert!(cont.stats.max_batch >= 2);
+        assert!(cont.stats.prefill_steps > 0);
         assert_eq!(cont.engine().free_kv_blocks(), total_blocks);
         for (i, out) in outs.iter().enumerate() {
             let g = out.lock().unwrap();
@@ -483,6 +560,71 @@ mod tests {
             assert!(err.is_none(), "request failed: {err:?}");
             assert_eq!(gen_, 3);
             assert_eq!(g.0, reference[i]);
+        }
+    }
+
+    /// A prompt longer than the chunk size prefills over several steps while
+    /// another request is decoding, and must match sequential generation.
+    #[test]
+    fn chunked_prefill_matches_sequential() {
+        let Some(path) = model_path() else { return; };
+        let Ok(dev) = Device::parse("cuda") else { return; };
+        let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
+        let model = Arc::new(model);
+        let long_prompt = "The quick brown fox jumps over the lazy dog. ".repeat(12);
+        let prompts = [long_prompt.as_str(), "The capital of France is"];
+        let params = GenParams { max_tokens: 2, temperature: 0.0, seed: 11, ..Default::default() };
+        // Sequential reference with the native quantized path (token-by-token
+        // forward) so this test does not build the 15 GB f16 replica while
+        // other GPU tests run in parallel.
+        let mut eng = Engine::new_shared(model.clone(), 512, false, 0).unwrap();
+        eng.set_cuda_graph(false);
+        let mut reference = Vec::new();
+        for p in prompts {
+            eng.reset();
+            let ids = encode(&model, p);
+            let mut logits = Vec::new();
+            for &t in &ids {
+                logits = eng.forward(t).unwrap();
+            }
+            let mut history = ids.clone();
+            let mut bytes = Vec::new();
+            for step in 0..2 {
+                let next = crate::sample::greedy(&logits, &params, &history);
+                history.push(next);
+                bytes.extend_from_slice(&model.tok.decode_bytes(&[next]));
+                if step + 1 < 2 {
+                    logits = eng.forward(next).unwrap();
+                }
+            }
+            reference.push(String::from_utf8_lossy(&bytes).to_string());
+        }
+        drop(eng);
+        let engine = Engine::new_batched(model.clone(), 512, 2, false, 0).unwrap();
+        let total_blocks = engine.total_kv_blocks();
+        let mut cont = ContEngine::new(engine);
+        cont.engine_mut().set_prefer_f16(false);
+        cont.set_prefill_chunk(64);
+        let mut outs = Vec::new();
+        for (pi, p) in prompts.iter().enumerate() {
+            let ids = encode(&model, p);
+            if pi == 0 {
+                assert!(ids.len() > 64, "prompt must span multiple chunks");
+            }
+            let (sink, out) = collect();
+            cont.submit(ContRequest::new(ids, params.clone(), sink));
+            outs.push(out);
+        }
+        cont.run_until_idle().unwrap();
+        assert!(cont.stats.prefill_steps >= 2, "prompt was not chunked: {:?}", cont.stats);
+        assert!(cont.stats.max_batch >= 2, "no mixed decode+prefill step: {:?}", cont.stats);
+        assert_eq!(cont.engine().free_kv_blocks(), total_blocks);
+        for (i, out) in outs.iter().enumerate() {
+            let g = out.lock().unwrap();
+            let (_, gen_, err) = g.1.clone().expect("request never finished");
+            assert!(err.is_none(), "request failed: {err:?}");
+            assert_eq!(gen_, 2);
+            assert_eq!(g.0, reference[i], "request {i} text differs from sequential");
         }
     }
 
@@ -496,6 +638,7 @@ mod tests {
         let engine = Engine::new_batched(model.clone(), 32, 1, false, 0).unwrap();
         let total_blocks = engine.total_kv_blocks();
         let mut cont = ContEngine::new(engine);
+        cont.engine_mut().set_prefer_f16(false);
         let ids = encode(&model, "The capital of France is");
         let pt = ids.len();
         let params = GenParams { max_tokens: 64, temperature: 0.0, ..Default::default() };
@@ -522,6 +665,7 @@ mod tests {
         let engine = Engine::new_batched(model.clone(), 64, 2, false, 0).unwrap();
         let total_blocks = engine.total_kv_blocks();
         let mut cont = ContEngine::new(engine);
+        cont.engine_mut().set_prefer_f16(false);
         let ids = encode(&model, "Hello");
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let params = GenParams {

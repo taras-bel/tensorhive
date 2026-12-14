@@ -127,8 +127,9 @@ requests. Every active request holds a block table and a length; each decode
 step forwards one token per active request as a single mixed batch (one row per
 sequence, its own position and block table), so each weight matrix is read once
 per step regardless of how many requests are decoding. A new request is
-prefilled in 512-token chunks into its blocks when a slot is free and joins the
-decode batch from the next step. Prefill attention gathers the sequence's
+prefilled in 256-token chunks (`TENSORHIVE_CONT_PREFILL_CHUNK`) interleaved with
+the decode rows in the same mixed forward, so a long prompt no longer freezes
+already-generating requests; it starts sampling after its final chunk. Prefill attention gathers the sequence's
 blocks into a contiguous scratch copy for the tiled kernels; batched decode
 runs one paged-attention launch over the block tables. `--parallel N` now sets
 the number of KV pool slots (N sequences of up to `--ctx` tokens). Measured on
@@ -285,10 +286,10 @@ stories15M (falling back to a DoH-resolved address when UDP DNS is blocked).
   MoE layer), and the OpenCL backend offloads only the matrix-vector products.
 - Speculative decoding is prompt-lookup n-gram only (no trained MTP head); it is
   exact and helps repetitive output, but can be slower on creative text.
-- Continuous batching prefills a new request to completion (in 512-token
-  chunks) before it joins the decode batch; prefill is not yet interleaved
-  chunk-by-chunk with decode, and the mixed decode step is not CUDA-graph
-  captured (the single-sequence CLI path is).
+- Continuous batching interleaves one prompt chunk per step with decode rows;
+  the mixed decode+prefill step is not CUDA-graph captured yet (the
+  single-sequence CLI path is), and prefill attention for the chunk falls back
+  to per-row paged attention for singleton rows in the mixed batch.
 - IQ-quants beyond IQ4_NL are not implemented; K-quants and classic quants are.
 - Tokenizer pretokenization for GPT-2 is an approximation (Rust regex has no
   lookahead); SentencePiece mode is score-based like llama.cpp.
