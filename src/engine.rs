@@ -575,9 +575,9 @@ impl Engine {
                 if !cu.rmsnorm_dev(&f.x, &f.attn_norm[l], &f.norm, cfg.n_embd, cfg.eps) {
                     bail!("rmsnorm kernel failed at layer {l}");
                 }
-                if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() { eprintln!("[fwd] l{l} q gemv"); }
+                if crate::cuda::debug_enabled() { eprintln!("[fwd] l{l} q gemv"); }
                 self.dev_gemv(cu, &format!("blk.{l}.attn_q.weight"), &f.norm, &f.q)?;
-                if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() { eprintln!("[fwd] l{l} q done"); }
+                if crate::cuda::debug_enabled() { eprintln!("[fwd] l{l} q done"); }
                 self.dev_gemv(cu, &format!("blk.{l}.attn_k.weight"), &f.norm, &f.k)?;
                 self.dev_gemv(cu, &format!("blk.{l}.attn_v.weight"), &f.norm, &f.v)?;
                 if let Some(b) = &f.q_bias[l] {
@@ -682,7 +682,7 @@ impl Engine {
         let cols = t.dims[0] as usize;
         let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
         let data = self.model.gguf.tensor_bytes(t)?;
-        let dbg = std::env::var("TENSORHIVE_GPU_DEBUG").is_ok();
+        let dbg = crate::cuda::debug_enabled();
         if dbg { eprintln!("[dev_gemv] {name} {rows}x{cols} dtype {} -> calling gemv_dev", t.dtype); }
         let ok = cu.gemv_dev(name, rows, cols, t.dtype, data, x, y);
         if dbg { eprintln!("[dev_gemv] {name} gemv_dev returned {ok}"); }

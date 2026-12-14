@@ -84,6 +84,25 @@ const MIN_ELEMS: usize = 1 << 20;
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 
+/// Debug switches are read once: std::env::var takes a lock and scans the
+/// process environment, which is far too expensive on every kernel launch.
+fn dbg_flag(name: &str) -> bool {
+    use std::sync::OnceLock;
+    static DEBUG: OnceLock<bool> = OnceLock::new();
+    static TIME: OnceLock<bool> = OnceLock::new();
+    static CHECK: OnceLock<bool> = OnceLock::new();
+    match name {
+        "TENSORHIVE_GPU_DEBUG" => *DEBUG.get_or_init(|| std::env::var(name).is_ok()),
+        "TENSORHIVE_GPU_TIME" => *TIME.get_or_init(|| std::env::var(name).is_ok()),
+        _ => *CHECK.get_or_init(|| std::env::var(name).is_ok()),
+    }
+}
+
+/// Whether TENSORHIVE_GPU_DEBUG is set (cached).
+pub fn debug_enabled() -> bool {
+    dbg_flag("TENSORHIVE_GPU_DEBUG")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Quant,
@@ -301,7 +320,7 @@ impl Cuda {
                         ptx.push(0);
                         let rc = load(&mut module, ptx.as_ptr() as *const c_void);
                         if rc.failed() || module.is_null() {
-                            if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+                            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
                                 eprintln!("[gpu] cuModuleLoadData failed: CUresult={rc}");
                             }
                             module = std::ptr::null_mut();
@@ -566,13 +585,13 @@ impl Cuda {
             let ptr = match self.upload_raw(bytes) {
                 Some(p) => p,
                 None => {
-                    if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+                    if dbg_flag("TENSORHIVE_GPU_DEBUG") {
                         eprintln!("[gpu] raw upload {name} failed");
                     }
                     return None;
                 }
             };
-            if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
                 eprintln!(
                     "[gpu] resident quant {name} ({rows}x{cols} {}, {} MB)",
                     quant::type_name(dtype),
@@ -646,7 +665,7 @@ impl Cuda {
             )
         };
         if rc != 0 {
-            if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
                 eprintln!("[gpu] cuLaunchKernel {kname} failed: CUresult={rc}");
             }
             return None;
@@ -655,7 +674,7 @@ impl Cuda {
         if unsafe { (self.sync)() } != 0 {
             return None;
         }
-        if std::env::var("TENSORHIVE_GPU_TIME").is_ok() {
+        if dbg_flag("TENSORHIVE_GPU_TIME") {
             let ms = t_sync.elapsed().as_secs_f64() * 1000.0;
             if ms > 1.0 {
                 eprintln!("[gpu-time] {name} {kname} {rows}x{cols} {ms:.2} ms");
@@ -696,7 +715,7 @@ impl Cuda {
         if !cache.contains_key(name) {
             let n = rows.checked_mul(cols)?;
             let ptr = self.upload_f16(bytes, dtype, n)?;
-            if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
                 eprintln!(
                     "[gpu] resident f16 {name} ({rows}x{cols}, {} MB)",
                     n * 2 / 1048576
@@ -946,7 +965,7 @@ impl Cuda {
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
-            if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
                 eprintln!("[gpu-launch] {kname} grid={grid} block={block} rc={rc}");
             }
             rc == 0
@@ -1130,7 +1149,7 @@ impl Cuda {
             Ok(n) => n / block_bytes,
             Err(_) => return false,
         };
-        if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+        if dbg_flag("TENSORHIVE_GPU_DEBUG") {
             eprintln!("[gpu-gemv] {name} begin");
         }
         let mut cache = match self.tensors.lock() {
@@ -1138,7 +1157,7 @@ impl Cuda {
             Err(_) => return false,
         };
         if !cache.contains_key(name) {
-            if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
                 eprintln!("[gpu-gemv] {name} upload {} bytes", bytes.len());
             }
             let ptr = match self.upload_raw(bytes) {
@@ -1179,7 +1198,7 @@ impl Cuda {
             Self::arg_i32(&mut a_rb),
             Self::arg_i32(&mut a_nb),
         ];
-        if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+        if dbg_flag("TENSORHIVE_GPU_DEBUG") {
             eprintln!("[gpu-gemv] {name} {rows}x{cols}");
         }
         unsafe {
