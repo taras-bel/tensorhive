@@ -456,6 +456,15 @@ impl Engine {
     }
 
     /// Reset position and KV cache for a new request (server mode).
+    /// True when another thread asked to stop (e.g. the HTTP client left).
+    fn cancelled(params: &GenParams) -> bool {
+        params
+            .cancel
+            .as_ref()
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
     pub fn reset(&mut self) {
         let hd = self.model.cfg.head_dim();
         let n_kv = self.model.cfg.n_head_kv;
@@ -1318,6 +1327,9 @@ impl Engine {
         let mut stopf = crate::sample::StopFilter::new(&params.stop);
         let mut last_id = *prompt.last().unwrap_or(&0);
         for _ in 0..params.max_tokens {
+            if Self::cancelled(&params) {
+                break;
+            }
             let token_start = Instant::now();
             let next = sampler.sample(&logits, params, &history);
             history.push(next);
@@ -1391,6 +1403,9 @@ impl Engine {
         let mut stopf = crate::sample::StopFilter::new(&params.stop);
         let mut last_id = *prompt.last().unwrap_or(&0);
         while stats.generated < params.max_tokens {
+            if Self::cancelled(&params) {
+                break;
+            }
             let token_start = Instant::now();
             let drafts = find_drafts(&history, draft_n.max(1), draft_k.max(1));
             if drafts.is_empty() {
@@ -1611,6 +1626,45 @@ mod tests {
         }
         eprintln!("DBG worst logit diff={worst} rel={rel} maxabs={maxabs} top seq={:?} top batch={:?}", top(&a), top(&b));
         assert!(worst < 0.05, "batched logits differ from sequential: {worst}");
+    }
+
+    /// Setting the cancel flag from the token callback must stop generation.
+    #[test]
+    fn cancel_flag_stops_generation() {
+        let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
+        if !path.exists() {
+            return;
+        }
+        let dev = match crate::gpu::Device::parse("cuda") {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let m = match crate::model::Model::open_device_shares(path, dev, 1.0, 0.82) {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let mut eng = Engine::new(m, 128, false, 0).unwrap();
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut params = GenParams {
+            max_tokens: 50,
+            temperature: 0.0,
+            cancel: Some(flag.clone()),
+            ..Default::default()
+        };
+        params.stop.clear();
+        let ids = eng.model.tok.encode("Hello");
+        let f2 = flag.clone();
+        let mut seen = 0usize;
+        let stats = eng
+            .generate(&ids, &params, |_, _| {
+                seen += 1;
+                if seen == 3 {
+                    f2.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+            .unwrap();
+        eprintln!("DBG cancelled after {} tokens (max 50)", stats.generated);
+        assert!(stats.generated < 50, "generation ignored the cancel flag");
     }
 
     #[test]

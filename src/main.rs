@@ -291,6 +291,7 @@ fn main() -> Result<()> {
                     speculative,
                     draft_n,
                     draft_k,
+                    cancel: None,
                     stop,
                     util_cap,
                 },
@@ -548,6 +549,7 @@ fn bench(
         speculative,
         draft_n,
         draft_k,
+        cancel: None,
         util_cap,
         ..Default::default()
     };
@@ -1015,6 +1017,7 @@ fn params_from(body: &serde_json::Value, util_cap: f32) -> GenParams {
             .and_then(|v| v.as_f64())
             .map(|v| v as f32)
             .unwrap_or(util_cap),
+        cancel: None,
     }
 }
 
@@ -1150,9 +1153,18 @@ fn stream_completion(
         tokio::task::spawn_blocking(move || {
             let mut pending: Vec<u8> = Vec::new();
             let tx2 = tx.clone();
+            // If the client disconnects the receiver is dropped, the send
+            // below fails, and the flag stops the engine at the next token
+            // instead of generating the whole answer into the void.
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cancel2 = cancel.clone();
+            let mut params = params;
+            params.cancel = Some(cancel);
             let res = run_pool(&p3, idx, &prompt, &params, |bytes| {
                 pending.extend_from_slice(bytes);
-                emit_stream_utf8(&mut pending, &tx2);
+                if !emit_stream_utf8(&mut pending, &tx2) {
+                    cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             });
             if let Err(e) = res {
                 let _ = tx.blocking_send(format!("\n[error: {e}]"));
@@ -1186,12 +1198,13 @@ fn stream_completion(
 
 const SENTINEL_DONE: &str = "\u{0}TENSORHIVE_DONE";
 
-fn emit_stream_utf8(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<String>) {
+/// Returns false when the receiver is gone (client disconnected).
+fn emit_stream_utf8(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<String>) -> bool {
     loop {
         match std::str::from_utf8(pending) {
             Ok(s) => {
-                if !s.is_empty() {
-                    let _ = tx.blocking_send(s.to_string());
+                if !s.is_empty() && tx.blocking_send(s.to_string()).is_err() {
+                    return false;
                 }
                 pending.clear();
                 break;
@@ -1200,19 +1213,24 @@ fn emit_stream_utf8(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<String
                 let valid = e.valid_up_to();
                 if valid > 0 {
                     if let Ok(s) = std::str::from_utf8(&pending[..valid]) {
-                        let _ = tx.blocking_send(s.to_string());
+                        if tx.blocking_send(s.to_string()).is_err() {
+                            return false;
+                        }
                     }
                     pending.drain(..valid);
                 }
                 match e.error_len() {
                     Some(n) => {
                         pending.drain(..n);
-                        let _ = tx.blocking_send("\u{FFFD}".to_string());
+                        if tx.blocking_send("\u{FFFD}".to_string()).is_err() {
+                            return false;
+                        }
                     }
                     None => break,
                 }
             }
         }
     }
+    true
 }
 

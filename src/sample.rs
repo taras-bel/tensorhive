@@ -21,6 +21,8 @@ pub struct GenParams {
     /// Duty-cycle cap (0..1): generation sleeps between tokens so the average
     /// device load stays at or below this fraction. 1.0 = no throttle.
     pub util_cap: f32,
+    /// Set from another thread to stop generation early (client disconnect).
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for GenParams {
@@ -38,6 +40,7 @@ impl Default for GenParams {
             draft_k: 4,
             stop: Vec::new(),
             util_cap: 1.0,
+            cancel: None,
         }
     }
 }
