@@ -243,6 +243,22 @@ fn load_driver() -> Option<Library> {
     }
 }
 
+/// Kernels that use the split-K block mapping (one block per row).
+fn is_splitk(kname: &str) -> bool {
+    matches!(
+        kname,
+        "gemv_q4_0"
+            | "gemv_q4_1"
+            | "gemv_q5_0"
+            | "gemv_q5_1"
+            | "gemv_q8_0"
+            | "gemv_q8_k"
+            | "gemv_q4_k"
+            | "gemv_q5_k"
+            | "gemv_q6_k"
+    )
+}
+
 fn kernel_name(dtype: u32) -> Option<(&'static str, usize)> {
     use quant::*;
     Some(match dtype {
@@ -649,7 +665,13 @@ impl Cuda {
         args[5] = &mut a_rb as *mut i32 as *mut c_void;
         args[6] = &mut a_nb as *mut i32 as *mut c_void;
         let warps = 4u32;
-        let grid = ((count as u32) + warps - 1) / warps;
+        // Split-K kernels take one block per row; the others pack 4 rows per
+        // block (one warp each).
+        let grid = if is_splitk(kname) {
+            count as u32
+        } else {
+            ((count as u32) + warps - 1) / warps
+        };
         // SAFETY: argument array matches the kernel signature in kernels.cu.
         let rc = unsafe {
             cu_launch(
@@ -1253,7 +1275,11 @@ impl Cuda {
             _ => return false,
         };
         let warps = 4u32;
-        let grid = ((rows as u32) + warps - 1) / warps;
+        let grid = if is_splitk(kname) {
+            rows as u32
+        } else {
+            ((rows as u32) + warps - 1) / warps
+        };
         let mut a_w = w.ptr;
         let mut a_x = x.ptr();
         let mut a_y = y.ptr();
