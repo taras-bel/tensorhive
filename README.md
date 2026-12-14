@@ -106,12 +106,14 @@ layer instead of being copied into RAM as f32.
   is verified end-to-end on CPU; loading GGUF files directly on the NPU is
   blocked by the OpenVINO GGUF frontend's dynamic shapes, which the NPU plugin
   rejects (use an IR export with static shapes).
-- **Expert tiering**: dequantized expert FFNs are kept in an LRU cache up to
+- **Expert tiering**: experts are cached in their **packed GGML form** (a Q4
+  expert is ~8x smaller than its f32 copy) in an LRU cache up to
   `--expert-cache-mb`; misses advise the OS (`madvise(WILLNEED)` /
   `PrefetchVirtualMemory`) before reading the expert slice from the mmap.
   All routed experts are prefetched before a layer computes, then their FFNs
-  run in parallel (one rayon task per expert). Hit/miss/eviction/prefetch
-  counters are printed after generation.
+  run in parallel (one rayon task per expert), dequantizing on the fly with
+  the Q8 integer path where available. Hit/miss/eviction/prefetch counters are
+  printed after generation.
   Dense layers can be read ahead with `--prefetch N` (default 0; useful when
   weights live on SSD, counterproductive once they are in the page cache).
 - **Speculative decoding**: `--speculative` (greedy only) drafts tokens from
