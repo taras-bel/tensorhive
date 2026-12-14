@@ -1066,7 +1066,7 @@ impl Engine {
     /// the whole prompt; only the per-launch batch size is bounded.
     fn prefill_batched(&mut self, prompt: &[u32]) -> Result<Vec<f32>> {
         let chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(256usize).max(1);
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(128usize).max(1);
         let mut logits = Vec::new();
         let dbg = std::env::var("TENSORHIVE_PHASE").is_ok();
         for part in prompt.chunks(chunk) {
