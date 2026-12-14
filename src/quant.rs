@@ -409,7 +409,7 @@ pub fn quantize_act(x: &[f32]) -> Q8Act {
 pub fn has_int_path(t: u32) -> bool {
     matches!(
         t,
-        GGML_TYPE_Q4_0 | GGML_TYPE_Q8_0 | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K
+        GGML_TYPE_Q4_0 | GGML_TYPE_Q8_0 | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K | GGML_TYPE_Q6_K
     )
 }
 
@@ -449,6 +449,33 @@ unsafe fn dot32_i8_i8(w: &[i8], q8: &[i8]) -> i32 {
     hsum_epi32(_mm256_madd_epi16(p16, _mm256_set1_epi16(1)))
 }
 
+/// Sum of 16 products of unsigned weight bytes and signed activation values.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn dot16_u8_i8(w: &[u8], q8: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+    let wv = _mm_loadu_si128(w.as_ptr() as *const __m128i);
+    let qv = _mm_loadu_si128(q8.as_ptr() as *const __m128i);
+    let p16 = _mm_maddubs_epi16(wv, qv);
+    let p32 = _mm_madd_epi16(p16, _mm_set1_epi16(1));
+    let s = _mm_add_epi32(p32, _mm_shuffle_epi32(p32, 0b01_00_11_10));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b00_01_00_01));
+    _mm_cvtsi128_si32(s)
+}
+
+/// Sum of 16 signed activation values.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn sum16_i8(q8: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+    let qv = _mm_loadu_si128(q8.as_ptr() as *const __m128i);
+    let p16 = _mm_maddubs_epi16(_mm_set1_epi8(1), qv);
+    let p32 = _mm_madd_epi16(p16, _mm_set1_epi16(1));
+    let s = _mm_add_epi32(p32, _mm_shuffle_epi32(p32, 0b01_00_11_10));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b00_01_00_01));
+    _mm_cvtsi128_si32(s)
+}
+
 /// Expand 32 packed nibble bytes, taking the low or high nibble of each.
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -486,11 +513,13 @@ fn dot_q8_scalar(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
     let ts = type_size(t).unwrap();
     let mut block = vec![0f32; bs];
     let mut sum = 0f64;
+    let per_block = (bs / 32).max(1);
     for (bi, chunk) in act.qs.chunks(bs).enumerate() {
         let src = &bytes[bi * ts..(bi + 1) * ts];
         dequant_block(t, src, &mut block[..bs]);
-        let d = act.d[bi];
         for i in 0..bs {
+            // Q8 activation scales are per 32 values, even inside 256-value K blocks.
+            let d = act.d[bi * per_block + i / 32];
             sum += block[i] as f64 * chunk[i] as f64 * d as f64;
         }
     }
@@ -541,8 +570,8 @@ unsafe fn dot_q8_avx2(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
                 let scales = &blk[4..16];
                 let qh = if t == GGML_TYPE_Q5_K { Some(&blk[16..48]) } else { None };
                 let qs = if t == GGML_TYPE_Q5_K { &blk[48..176] } else { &blk[16..144] };
-                let dx = act.d[bi];
                 for s in 0..8 {
+                    let dx = act.d[bi * 8 + s];
                     let (sc, m) = scale_min_k4(s, scales);
                     let mut w = unpack32(&qs[(s >> 1) * 32..(s >> 1) * 32 + 32], s & 1 == 1);
                     if let Some(qh) = qh {
@@ -558,6 +587,48 @@ unsafe fn dot_q8_avx2(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
                     let ip = dot32_u8_i8(&w, q8);
                     acc += (d as f64 * sc as f64 * dx as f64) * ip as f64
                         - (mn as f64 * m as f64 * dx as f64) * sx as f64;
+                }
+            }
+        }
+        GGML_TYPE_Q6_K => {
+            if act.qs.len() < (bytes.len() / 210) * 256 {
+                return dot_q8_scalar(t, bytes, act);
+            }
+            use std::arch::x86_64::*;
+            let m4 = _mm256_set1_epi8(0x0F);
+            let m3 = _mm256_set1_epi8(0x03);
+            for (bi, blk) in bytes.chunks_exact(210).enumerate() {
+                let d = f16_at(blk, 208);
+                let ql = &blk[0..128];
+                let qh = &blk[128..192];
+                let sc: &[i8] =
+                    std::slice::from_raw_parts(blk[192..208].as_ptr() as *const i8, 16);
+                let q8 = &act.qs[bi * 256..bi * 256 + 256];
+                for n in (0..256).step_by(128) {
+                    let mut wv = [0u8; 4 * 32];
+                    for g in 0..4usize {
+                        for l in 0..32usize {
+                            wv[g * 32 + l] = match g {
+                                0 => (ql[n / 2 + l] & 0xF) | (((qh[n / 4 + l] >> 0) & 3) << 4),
+                                1 => (ql[n / 2 + l + 32] & 0xF) | (((qh[n / 4 + l] >> 2) & 3) << 4),
+                                2 => (ql[n / 2 + l] >> 4) | (((qh[n / 4 + l] >> 4) & 3) << 4),
+                                _ => (ql[n / 2 + l + 32] >> 4) | (((qh[n / 4 + l] >> 6) & 3) << 4),
+                            };
+                        }
+                    }
+                    let _ = (&m4, &m3);
+                    for g in 0..4usize {
+                        let w = &wv[g * 32..g * 32 + 32];
+                        let base = n + g * 32;
+                        let q8g = &q8[base..base + 32];
+                        let s0 = sc[n / 16 + 2 * g] as i32;
+                        let s1 = sc[n / 16 + 2 * g + 1] as i32;
+                        let dxg = act.d[bi * 8 + n / 32 + g];
+                        let part = s0 * (dot16_u8_i8(&w[..16], &q8g[..16]) - 32 * sum16_i8(&q8g[..16]))
+                            + s1 * (dot16_u8_i8(&w[16..], &q8g[16..])
+                                - 32 * sum16_i8(&q8g[16..]));
+                        acc += d as f64 * dxg as f64 * part as f64;
+                    }
                 }
             }
         }
@@ -708,6 +779,7 @@ mod tests {
             GGML_TYPE_Q8_0,
             GGML_TYPE_Q4_K,
             GGML_TYPE_Q5_K,
+            GGML_TYPE_Q6_K,
         ];
         let x: Vec<f32> = (0..512).map(|i| (i as f32 * 0.05).sin()).collect();
         let act = quantize_act(&x);
