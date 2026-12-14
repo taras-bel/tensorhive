@@ -385,7 +385,53 @@ extern "C" __global__ void quantize_q8(const float *__restrict__ x,
     }
 }
 
+// Q6_K GEMV over Q8 activations. Lane l of a 4-value group: the scale is
+// constant inside a 4-value group (it changes every 16 values), so each lane
+// applies its own scale to the dp4a result. The -32 zero point becomes a
+// second dp4a against 0x01010101 (same trick as ggml's mmvq).
+extern "C" __global__ void gemv_q6_k_q8(const unsigned char *__restrict__ w,
+                                        const signed char *__restrict__ q8,
+                                        const float *__restrict__ q8d,
+                                        float *__restrict__ y, int rows, int cols,
+                                        int row_bytes, int nblocks) {
+    ROW_SPLITK_INIT
+    const int lane_b = (lane & 7) * 4;
+    const int lane_s = lane >> 3;
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
+        const unsigned char *blk = rp + (long)b * 210;
+        const float d = h2f(blk + 208);
+        const unsigned char *ql = blk;
+        const signed char *sc = reinterpret_cast<const signed char *>(blk + 192);
+#pragma unroll
+        for (int n = 0; n < 256; n += 128) {
+            const unsigned char *ql0 = ql + n / 2 + lane_b;
+            const unsigned char *ql1 = ql0 + 32;
+            const unsigned char *qh0 = blk + 128 + n / 4 + lane_b;
+            const int ql0v = load_i32(reinterpret_cast<const signed char *>(ql0));
+            const int ql1v = load_i32(reinterpret_cast<const signed char *>(ql1));
+            const int qhv = load_i32(reinterpret_cast<const signed char *>(qh0));
+            const int w0 = (ql0v & 0x0F0F0F0F) | ((qhv & 0x03030303) << 4);
+            const int w1 = (ql1v & 0x0F0F0F0F) | (((qhv >> 2) & 0x03030303) << 4);
+            const int w2 = ((ql0v >> 4) & 0x0F0F0F0F) | (((qhv >> 4) & 0x03030303) << 4);
+            const int w3 = ((ql1v >> 4) & 0x0F0F0F0F) | (((qhv >> 6) & 0x03030303) << 4);
+            // Each of the four lane groups handles one of the four 32-value
+            // groups; 8 lanes x 4 values cover it exactly once.
+            const int g = lane_s;
+            const int wg = (g == 0) ? w0 : (g == 1) ? w1 : (g == 2) ? w2 : w3;
+            const signed char *q4 = q8 + (long)b * 256 + n + g * 32 + lane_b;
+            const int qv = load_i32(q4);
+            const int ip = __dp4a(wg, qv, 0);
+            const int qsum = __dp4a(0x01010101, qv, 0);
+            const int sc_idx = n / 16 + 2 * g + (lane_b >= 16 ? 1 : 0);
+            acc += d * q8d[b * 8 + (n + g * 32) / 32] * (float)sc[sc_idx] *
+                   (float)(ip - 32 * qsum);
+        }
+    }
+    ROW_SPLITK_DONE
+}
+
 // Q4_K GEMV over Q8 activations: 8 lanes per sub-block (4 values each),
+
 // two passes cover the 8 sub-blocks of a block.
 extern "C" __global__ void gemv_q4_k_q8(const unsigned char *__restrict__ w,
                                         const signed char *__restrict__ q8,

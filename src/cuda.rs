@@ -268,6 +268,7 @@ fn kernel_name_q8(dtype: u32) -> Option<(&'static str, usize)> {
     Some(match dtype {
         GGML_TYPE_Q8_0 => ("gemv_q8_0_q8", 34),
         GGML_TYPE_Q4_K => ("gemv_q4_k_q8", 144),
+        GGML_TYPE_Q6_K => ("gemv_q6_k_q8", 210),
         _ => return None,
     })
 }
@@ -406,6 +407,7 @@ impl Cuda {
                             "quantize_q8",
                             "gemv_q8_0_q8",
                             "gemv_q4_k_q8",
+                            "gemv_q6_k_q8",
                             "add_inplace",
                             "silu_mul",
                         ] {
@@ -1864,28 +1866,43 @@ mod tests {
 
         // Q4_K: same activation, compared against the CPU integer path (which
         // the float-parity test already validates).
-        let dtype = quant::GGML_TYPE_Q4_K;
-        let per_row = quant::nbytes(dtype, cols).unwrap();
-        let mut data = vec![0u8; per_row * rows];
-        for b in data.iter_mut() {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            *b = seed as u8;
-        }
-        for blk in data.chunks_mut(144) {
-            blk[..2].copy_from_slice(&one);
-            blk[2..4].copy_from_slice(&one);
-        }
-        let d_y2 = cu.alloc_buf(rows * 4).unwrap();
-        assert!(cu.gemv_dev_dp4a("dp4a.q4_k", rows, cols, dtype, &data, &d_x, &d_y2));
-        assert!(cu.sync_dev());
-        let mut got = vec![0f32; rows];
-        assert!(cu.download(&d_y2, &mut got));
-        for r in 0..4 {
-            let want = quant::dot_q8(dtype, &data[r * per_row..(r + 1) * per_row], &act)
-                .unwrap();
-            let rel = (got[r] - want).abs() / want.abs().max(1.0);
-            eprintln!("DBG q4_k row {r}: gpu={} cpu_int={want} rel={rel}", got[r]);
-            assert!(rel < 1e-3, "Q4_K row {r} differs from the CPU int path");
+        for dtype in [quant::GGML_TYPE_Q4_K, quant::GGML_TYPE_Q6_K] {
+            let per_row = quant::nbytes(dtype, cols).unwrap();
+            let ts = quant::type_size(dtype).unwrap();
+            let mut data = vec![0u8; per_row * rows];
+            for b in data.iter_mut() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = seed as u8;
+            }
+            for blk in data.chunks_mut(ts) {
+                if dtype == quant::GGML_TYPE_Q6_K {
+                    blk[208..210].copy_from_slice(&one);
+                } else {
+                    blk[..2].copy_from_slice(&one);
+                    blk[2..4].copy_from_slice(&one);
+                }
+            }
+            let d_y2 = cu.alloc_buf(rows * 4).unwrap();
+            let name = format!("dp4a.{}", quant::type_name(dtype));
+            assert!(cu.gemv_dev_dp4a(&name, rows, cols, dtype, &data, &d_x, &d_y2));
+            assert!(cu.sync_dev());
+            let mut got = vec![0f32; rows];
+            assert!(cu.download(&d_y2, &mut got));
+            for r in 0..4 {
+                let want =
+                    quant::dot_q8(dtype, &data[r * per_row..(r + 1) * per_row], &act).unwrap();
+                let rel = (got[r] - want).abs() / want.abs().max(1.0);
+                eprintln!(
+                    "DBG {} row {r}: gpu={} cpu_int={want} rel={rel}",
+                    quant::type_name(dtype),
+                    got[r]
+                );
+                assert!(
+                    rel < 1e-3,
+                    "{} row {r} differs from the CPU int path",
+                    quant::type_name(dtype)
+                );
+            }
         }
     }
 
