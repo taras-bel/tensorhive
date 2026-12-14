@@ -1271,16 +1271,15 @@ impl Engine {
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_k.weight"), &b.norm, &b.k, batch)?;
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_v.weight"), &b.norm, &b.v, batch)?;
                 if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 qkv {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
-                if f.q_bias[l].is_some() || f.k_bias[l].is_some() || f.v_bias[l].is_some()
-                    || f.q_norm[l].is_some() || f.k_norm[l].is_some()
-                {
+                // Biases are added for the whole batch in one launch each; the
+                // per-head norms (Qwen3 QK-norm) still loop over tokens.
+                if let Some(bias) = &f.q_bias[l] { cu.add_bias_batch(&b.q, bias, nhd, batch); }
+                if let Some(bias) = &f.k_bias[l] { cu.add_bias_batch(&b.k, bias, nkd, batch); }
+                if let Some(bias) = &f.v_bias[l] { cu.add_bias_batch(&b.v, bias, nkd, batch); }
+                if f.q_norm[l].is_some() || f.k_norm[l].is_some() {
                     for t in 0..batch {
                         let qv = FwdBatch::at(&b.q, t, nhd);
                         let kv = FwdBatch::at(&b.k, t, nkd);
-                        let vv = FwdBatch::at(&b.v, t, nkd);
-                        if let Some(bias) = &f.q_bias[l] { cu.add_dev(&qv, bias, nhd); }
-                        if let Some(bias) = &f.k_bias[l] { cu.add_dev(&kv, bias, nkd); }
-                        if let Some(bias) = &f.v_bias[l] { cu.add_dev(&vv, bias, nkd); }
                         if let Some(qn) = &f.q_norm[l] {
                             cu.rmsnorm_heads_dev(&qv, qn, cfg.n_head, hd, cfg.eps);
                         }

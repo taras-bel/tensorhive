@@ -82,8 +82,9 @@ attention (strided-batched cuBLAS f16 GEMMs for QK^T and PV with a causal
 softmax in between) once the context is long enough. `TENSORHIVE_ATTN`
 forces `batch` / `flash` / `cublas` for testing. The f16 path needs a one-time dequantization of
 the weights (done on the GPU, ~2 s on the 7B), so it is used only for prompts
-of 64+ tokens (`TENSORHIVE_F16_MIN_BATCH`); on a 961-token prompt it runs at
-~471 tok/s (2.0 s warm, 4.3 s cold) versus ~31 tok/s for dp4a. Greedy output was verified identical
+of 64+ tokens (`TENSORHIVE_F16_MIN_BATCH`); with tensor-core attention and
+batched Q/K/V bias adds, 961 tokens prefill at ~1,700-1,800 tok/s (0.55-0.65 s)
+and a 121-token prompt at ~3,700 tok/s, versus ~31 tok/s for dp4a. Greedy output was verified identical
 to the per-token path on five prompts (f16 rounding shifts logits by ~0.1 but
 not the chosen token). `TENSORHIVE_NO_PREFILL_F16` forces the exact integer
 path and `TENSORHIVE_NO_BATCH_PREFILL` the old sequential one.

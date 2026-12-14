@@ -536,6 +536,7 @@ impl Cuda {
                             "gemv_q6_k_batch",
                             "rmsnorm_batch",
                             "add_batch_inplace",
+                            "add_bias_batch",
                             "silu_mul_batch",
                             "rope_batch",
                             "kv_store_batch",
@@ -1734,6 +1735,15 @@ impl Cuda {
         let r = self.launch_2d("rmsnorm_batch", 1, batch as u32, 256, &mut args);
         ELEM_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         r
+    }
+
+    /// x[t] += bias for every token in the batch (one launch for all tokens).
+    pub fn add_bias_batch(&self, x: &DevBuf, bias: &DevBuf, n: usize, batch: usize) -> bool {
+        let (mut a_x, mut a_b, mut a_n) = (x.ptr(), bias.ptr(), n as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_x), Self::arg_ptr(&mut a_b), Self::arg_i32(&mut a_n),
+        ];
+        self.launch_2d("add_bias_batch", ((n + 255) / 256) as u32, batch as u32, 256, &mut args)
     }
 
     pub fn add_batch(&self, x: &DevBuf, y: &DevBuf, n: usize, batch: usize) -> bool {

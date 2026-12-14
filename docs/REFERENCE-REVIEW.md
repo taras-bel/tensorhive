@@ -576,7 +576,7 @@ BERT-подобной моделью, обученной дистилляцие�
 | | llama.cpp (Vulkan) | TensorHive (CUDA) |
 |---|---:|---:|
 | decode, tok/s | 85-97 | ~65-100 (p50 10-16 мс, с CUDA graph) |
-| prefill, tok/s | ≈ 3240 (512 токенов) | 782-945 (121-961 токен) |
+| prefill, tok/s | ≈ 3240 (512 токенов) | 1700-3700 (121-961 токен) |
 
 Разрывы по причинам, от большей к меньшей:
 
@@ -604,7 +604,8 @@ GPU-де-квантизация в f16, раздельные кэши f16/ква
 загрузки Q8-активаций** (decode p50 24.5 -> 19.8 мс), **CUDA graph декода** (p50 19.3 -> 15.4 мс),
 **tensor-core attention** (strided-batched cuBLAS f16 GEMMs для QK^T и PV +
 одно causal-softmax ядро; ctx=2048/batch=512 1.04 мс против 5.18 мс у flash)
-с выбором пути по объёму работы (`TENSORHIVE_ATTN`), **flash-attention
+с выбором пути по объёму работы (`TENSORHIVE_ATTN`), **батченное добавление
+Q/K/V bias** (было 3×batch запусков `add_dev` на слой), **flash-attention
 prefill-ядро** (`attn_flash`) и **исправленный баг softmax в `attn_batch`**
 (двойная редукция суммы занижала выход при pos >= 32).
 

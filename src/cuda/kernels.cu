@@ -911,6 +911,13 @@ extern "C" __global__ void rmsnorm_batch(const float *__restrict__ x,
     for (int i = tid; i < n; i += blockDim.x) ot[i] = xt[i] * scale * w[i];
 }
 
+extern "C" __global__ void add_bias_batch(float *__restrict__ x,
+                                             const float *__restrict__ bias, int n) {
+    const long base = (long)blockIdx.y * n;
+    const long i = base + (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < base + n) x[i] += bias[i - base];
+}
+
 extern "C" __global__ void add_batch_inplace(float *__restrict__ x,
                                              const float *__restrict__ y, int n) {
     const long i = (long)blockIdx.y * n + (long)blockIdx.x * blockDim.x + threadIdx.x;
