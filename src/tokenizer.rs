@@ -231,8 +231,16 @@ impl Tokenizer {
         ids
     }
 
-    pub fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {
-        let mut bytes = Vec::new();
+    /// True for chat/control tokens such as `<|im_end|>`: they decode to no
+    /// text, so generation must treat them as an end-of-turn marker.
+    pub fn is_control(&self, id: u32) -> bool {
+        match self.tokens.get(id as usize) {
+            Some(t) => t.starts_with('<') && t.ends_with('>'),
+            None => false,
+        }
+    }
+
+    pub fn decode_bytes(&self, ids: &[u32]) -> Vec<u8> {        let mut bytes = Vec::new();
         for &id in ids {
             if Some(id) == self.bos || Some(id) == self.eos {
                 continue;

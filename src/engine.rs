@@ -846,7 +846,7 @@ impl Engine {
                 on_token(next, &out);
             }
             stats.generated += 1;
-            if Some(next) == eos || stopf.hit() {
+            if Some(next) == eos || stopf.hit() || self.model.tok.is_control(next) {
                 break;
             }
             logits = self.forward(next)?;
@@ -913,7 +913,11 @@ impl Engine {
                 if !out.is_empty() {
                     on_token(t, &out);
                 }
-                if Some(t) == eos || stopf.hit() || stats.generated >= params.max_tokens {
+                if Some(t) == eos
+                    || stopf.hit()
+                    || self.model.tok.is_control(t)
+                    || stats.generated >= params.max_tokens
+                {
                     break;
                 }
                 logits = self.forward(t)?;
@@ -965,7 +969,11 @@ impl Engine {
                 if !out.is_empty() {
                     on_token(t, &out);
                 }
-                if Some(t) == eos || stopf.hit() || stats.generated >= params.max_tokens {
+                if Some(t) == eos
+                    || stopf.hit()
+                    || self.model.tok.is_control(t)
+                    || stats.generated >= params.max_tokens
+                {
                     break;
                 }
                 logits = self.forward(t)?;

@@ -195,6 +195,17 @@ impl Model {
         self.tensors.contains_key(name)
     }
 
+    /// BOS to prepend, if any. Qwen-style models set BOS == EOS ==
+    /// `<|endoftext|>`; prepending that marker changes the prompt, so it is
+    /// treated as "no BOS" (llama.cpp does the same via add_bos_token).
+    pub fn bos_token(&self) -> Option<u32> {
+        match (self.tok.bos, self.tok.eos) {
+            (Some(b), Some(e)) if b == e => None,
+            (Some(b), _) => Some(b),
+            _ => None,
+        }
+    }
+
     pub fn small(&self, name: &str) -> Option<&[f32]> {
         self.small.get(name).map(|v| v.as_slice())
     }

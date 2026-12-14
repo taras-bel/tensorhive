@@ -69,6 +69,9 @@ enum Cmd {
         /// Do not prepend the tokenizer BOS token
         #[arg(long = "no-bos")]
         no_bos: bool,
+        /// Chat template: plain, chatml/qwen, llama2
+        #[arg(long = "chat-template", default_value = "plain")]
+        chat_template: String,
         /// Print only the completion (no prompt echo)
         #[arg(long)]
         quiet: bool,
@@ -109,6 +112,9 @@ enum Cmd {
         /// Greedy prompt-lookup speculative decoding
         #[arg(long)]
         speculative: bool,
+        /// Chat template: plain, chatml/qwen, llama2
+        #[arg(long = "chat-template", default_value = "plain")]
+        chat_template: String,
         #[arg(long = "draft-n", default_value_t = 3)]
         draft_n: usize,
         #[arg(long = "draft-k", default_value_t = 4)]
@@ -197,6 +203,17 @@ enum Cmd {
     },
 }
 
+/// Wrap a single user message in a chat template. `plain` leaves it untouched.
+fn wrap_prompt(prompt: &str, template: &str) -> String {
+    match template.to_lowercase().as_str() {
+        "chatml" | "qwen" => format!(
+            "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+        ),
+        "llama2" => format!("[INST] {prompt} [/INST]"),
+        _ => prompt.to_string(),
+    }
+}
+
 fn init_threads(threads: usize) {
     let n = if threads == 0 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
@@ -234,6 +251,7 @@ fn main() -> Result<()> {
             gpu_share,
             vram_share,
             util_cap,
+            chat_template,
         } => {
             init_threads(threads);
             generate(
@@ -262,11 +280,12 @@ fn main() -> Result<()> {
                 &device,
                 gpu_share,
                 vram_share,
+                &chat_template,
             )
         }
-        Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, prefetch, kv_int8, speculative, draft_n, draft_k, device, gpu_share, vram_share, util_cap, json, no_warmup } => {
+        Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, prefetch, kv_int8, speculative, draft_n, draft_k, device, gpu_share, vram_share, util_cap, json, no_warmup, chat_template } => {
             init_threads(threads);
-            bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative, draft_n, draft_k, &device, gpu_share, vram_share, util_cap, json, !no_warmup)
+            bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative, draft_n, draft_k, &device, gpu_share, vram_share, util_cap, json, !no_warmup, &chat_template)
         }
         Cmd::Tokens { model, text } => tokens(&model, &text),
         Cmd::Devices => devices(),
@@ -400,13 +419,15 @@ fn generate(
     device: &str,
     gpu_share: f32,
     vram_share: f32,
+    chat_template: &str,
 ) -> Result<()> {
     let dev = tensorhive::gpu::Device::parse(device)?;
     let model = Model::open_device_shares(path, dev, gpu_share, vram_share)
         .context("loading model")?;
+    let prompt = &wrap_prompt(prompt, chat_template);
     let mut ids = model.tok.encode(prompt);
     if bos {
-        if let Some(b) = model.tok.bos {
+        if let Some(b) = model.bos_token() {
             ids.insert(0, b);
         }
     }
@@ -484,9 +505,11 @@ fn bench(
     util_cap: f32,
     json: bool,
     warmup: bool,
+    chat_template: &str,
 ) -> Result<()> {
     let dev = tensorhive::gpu::Device::parse(device)?;
     let model = Model::open_device_shares(path, dev, gpu_share, vram_share)?;
+    let prompt = &wrap_prompt(prompt, chat_template);
     let mut ids = model.tok.encode(prompt);
     if let Some(b) = model.tok.bos {
         ids.insert(0, b);
