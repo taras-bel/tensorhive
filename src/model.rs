@@ -281,6 +281,7 @@ impl Model {
     }
 
     /// One expert matrix from a 3-D tensor [cols, rows, experts].
+    #[allow(dead_code)]
     pub fn expert_matrix(&self, name: &str, expert: usize) -> Result<Vec<f32>> {
         let t = self.tensor(name)?;
         if t.dims.len() != 3 {
@@ -309,6 +310,33 @@ impl Model {
         let per = t.dims[0] as usize * t.dims[1] as usize;
         let bytes = quant::nbytes(t.dtype, per)? as u64;
         Ok((expert as u64 * bytes, bytes))
+    }
+
+    /// Raw quantized expert slice: (dtype, cols, rows, packed bytes).
+    pub fn expert_matrix_raw(
+        &self,
+        name: &str,
+        expert: usize,
+    ) -> Result<(u32, usize, usize, &[u8])> {
+        let t = self.tensor(name)?;
+        if t.dims.len() != 3 {
+            bail!("{name}: expected 3-D tensor");
+        }
+        let cols = t.dims[0] as usize;
+        let rows = t.dims[1] as usize;
+        let experts = t.dims[2] as usize;
+        if expert >= experts {
+            bail!("{name}: expert {expert} out of range");
+        }
+        let per = cols * rows;
+        let bytes = quant::nbytes(t.dtype, per)?;
+        let data = self.gguf.tensor_bytes(t)?;
+        Ok((
+            t.dtype,
+            cols,
+            rows,
+            &data[expert * bytes..(expert + 1) * bytes],
+        ))
     }
 
     /// Advise the OS to read a whole transformer layer ahead of use.

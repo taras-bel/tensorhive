@@ -5,14 +5,58 @@
 // and asks the OS to read ahead (madvise WILLNEED) before a miss.
 
 use crate::model::Model;
+use crate::quant;
 use anyhow::Result;
+use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+/// One expert projection kept in its packed GGML form.
+///
+/// A Q4 expert is ~0.5 bytes/value; dequantizing it to f32 before caching made
+/// the RAM tier 8x larger than the weights it holds, so the hot set was much
+/// smaller than the budget suggested. The dot product dequantizes on the fly
+/// (integer path where available).
+pub struct QuantMatrix {
+    pub dtype: u32,
+    pub rows: usize,
+    pub cols: usize,
+    pub data: Vec<u8>,
+}
+
+impl QuantMatrix {
+    /// y = M x, using the Q8 activation path when the type supports it.
+    pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
+        let bs = quant::block_size(self.dtype).unwrap_or(1).max(1);
+        let int_act = if quant::has_int_path(self.dtype) && x.len() % 32 == 0 {
+            Some(quant::quantize_act(x))
+        } else {
+            None
+        };
+        let rb = match quant::nbytes(self.dtype, self.cols) {
+            Ok(n) => n,
+            Err(_) => return vec![0f32; self.rows],
+        };
+        (0..self.rows)
+            .into_par_iter()
+            .map_init(
+                || vec![0f32; bs],
+                |buf, r| {
+                    let row = &self.data[r * rb..(r + 1) * rb];
+                    match &int_act {
+                        Some(act) => quant::dot_q8(self.dtype, row, act).unwrap_or(0.0),
+                        None => quant::dot_buf(self.dtype, row, x, buf).unwrap_or(0.0),
+                    }
+                },
+            )
+            .collect()
+    }
+}
+
 pub struct ExpertWeights {
-    pub gate: Vec<f32>, // [expert_ff x n_embd]
-    pub up: Vec<f32>,   // [expert_ff x n_embd]
-    pub down: Vec<f32>, // [n_embd x expert_ff]
+    pub gate: QuantMatrix, // [expert_ff x n_embd]
+    pub up: QuantMatrix,   // [expert_ff x n_embd]
+    pub down: QuantMatrix, // [n_embd x expert_ff]
     pub bytes: usize,
 }
 
@@ -113,10 +157,13 @@ impl ExpertTier {
                 self.stats.prefetched_bytes += len;
             }
         }
-        let gate = model.expert_matrix(&gate_t, expert)?;
-        let up = model.expert_matrix(&up_t, expert)?;
-        let down = model.expert_matrix(&down_t, expert)?;
-        let bytes = (gate.len() + up.len() + down.len()) * 4;
+        let (gd, gc, gr, gb) = model.expert_matrix_raw(&gate_t, expert)?;
+        let (ud, uc, ur, ub) = model.expert_matrix_raw(&up_t, expert)?;
+        let (dd, dc, dr, db) = model.expert_matrix_raw(&down_t, expert)?;
+        let gate = QuantMatrix { dtype: gd, rows: gr, cols: gc, data: gb.to_vec() };
+        let up = QuantMatrix { dtype: ud, rows: ur, cols: uc, data: ub.to_vec() };
+        let down = QuantMatrix { dtype: dd, rows: dr, cols: dc, data: db.to_vec() };
+        let bytes = gate.data.len() + up.data.len() + down.data.len();
         let w = Arc::new(ExpertWeights { gate, up, down, bytes });
         if self.budget == 0 || w.bytes > self.effective_budget() {
             return Ok(w);

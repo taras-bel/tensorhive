@@ -95,7 +95,7 @@ impl FwdState {
                 }
             }
         }
-        let mut upload_opt = |name: String, v: &mut Vec<Option<DevBuf>>| -> Option<()> {
+        let upload_opt = |name: String, v: &mut Vec<Option<DevBuf>>| -> Option<()> {
             match model.small(&name) {
                 Some(w) => {
                     let b = cu.alloc_buf(w.len() * 4)?;
@@ -460,7 +460,14 @@ impl Engine {
         // independent FFN, so one rayon task per expert beats parallelizing
         // inside each of the many small matvecs. The batch is announced to the
         // tier so eviction does not count memory that the live Arcs still hold.
-        let est = 3 * cfg.expert_ff * cfg.n_embd * std::mem::size_of::<f32>();
+        let est = {
+            let dt = self
+                .model
+                .tensor(&format!("blk.{l}.ffn_gate_exps.weight"))?
+                .dtype;
+            let per = cfg.expert_ff * cfg.n_embd;
+            3 * crate::quant::nbytes(dt, per).unwrap_or(per * 4)
+        };
         self.tier.begin_batch(order.len(), est);
         let loaded: Result<Vec<(f32, std::sync::Arc<crate::tier::ExpertWeights>)>> = order
             .iter()
@@ -472,13 +479,13 @@ impl Engine {
         let parts: Vec<(f32, Vec<f32>)> = loaded
             .par_iter()
             .map(|(weight, w)| {
-                let gate = matvec_dense(&w.gate, cfg.expert_ff, cfg.n_embd, x);
-                let up = matvec_dense(&w.up, cfg.expert_ff, cfg.n_embd, x);
+                let gate = w.gate.matvec(x);
+                let up = w.up.matvec(x);
                 let mut act = vec![0f32; cfg.expert_ff];
                 for i in 0..cfg.expert_ff {
                     act[i] = silu(gate[i]) * up[i];
                 }
-                let down = matvec_dense(&w.down, cfg.n_embd, cfg.expert_ff, &act);
+                let down = w.down.matvec(&act);
                 (*weight, down)
             })
             .collect();
@@ -623,7 +630,7 @@ impl Engine {
         }
         let hd = cfg.head_dim();
         let scale = 1.0 / (hd as f32).sqrt();
-        let mut f = match self.fwd.take() {
+        let f = match self.fwd.take() {
             Some(f) => f,
             None => bail!("device forward without state"),
         };
@@ -955,6 +962,7 @@ impl Engine {
     }
 }
 
+#[allow(dead_code)]
 fn matvec_dense(m: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
     use rayon::prelude::*;
     (0..rows)
