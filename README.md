@@ -79,6 +79,12 @@ The remaining gap to llama.cpp (~3,870 tok/s) is that attention is still
 O(ctx) per token rather than flash-attention, and weights are dequantized to
 f16 rather than using native 4-bit MMA.
 
+For MoE models the attention/dense projections are batched on the GPU while
+the routed experts stay in the RAM/SSD tier and are still evaluated per token;
+f16 GEMM is disabled for MoE because its rounding can flip a discrete top-k
+routing decision. On Qwen1.5-MoE-A2.7B Q4_K_M an 86-token prefill takes ~14 s
+instead of ~27 s, with token-identical greedy output.
+
 What TensorHive does do differently: weights are streamed from mmap/VRAM per
 layer instead of being copied into RAM as f32, so a 24B model runs inside
 24 GB of VRAM and MoE models larger than RAM are supported by design.

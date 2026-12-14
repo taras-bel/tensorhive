@@ -876,7 +876,10 @@ impl Engine {
         let cols = t.dims[0] as usize;
         let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
         let data = self.model.gguf.tensor_bytes(t)?;
-        if std::env::var("TENSORHIVE_NO_PREFILL_F16").is_err()
+        // MoE routing is a discrete top-k: f16 rounding can flip which
+        // experts are selected, so keep the exact integer path there.
+        if !self.model.cfg.is_moe()
+            && std::env::var("TENSORHIVE_NO_PREFILL_F16").is_err()
             && cu.gemm_dev_batch(name, rows, cols, t.dtype, data, x, y, batch)
         {
             return Ok(());
@@ -891,9 +894,6 @@ impl Engine {
     /// any state is touched, so a failure falls back cleanly to token-by-token.
     fn batch_supported(&self) -> bool {
         let cfg = &self.model.cfg;
-        if cfg.is_moe() {
-            return false;
-        }
         let supported = |t: &crate::gguf::TensorInfo| {
             t.dims.len() >= 2
                 && matches!(
@@ -903,16 +903,29 @@ impl Engine {
                         | crate::quant::GGML_TYPE_Q8_0
                 )
         };
+        // MoE layers have no dense ffn_gate/up/down matrices: their experts
+        // stay on the CPU tier and are handled per token in forward_batch.
+        let moe_ffn = cfg.is_moe()
+            && self.model.has(&format!("blk.0.ffn_gate_exps.weight"));
         for l in 0..cfg.n_layer {
+            let dense_ffn = if moe_ffn { &[][..] } else {
+                &[
+                    format!("blk.{l}.ffn_gate.weight"),
+                    format!("blk.{l}.ffn_up.weight"),
+                    format!("blk.{l}.ffn_down.weight"),
+                ][..]
+            };
             for name in [
                 format!("blk.{l}.attn_q.weight"),
                 format!("blk.{l}.attn_k.weight"),
                 format!("blk.{l}.attn_v.weight"),
                 format!("blk.{l}.attn_output.weight"),
-                format!("blk.{l}.ffn_gate.weight"),
-                format!("blk.{l}.ffn_up.weight"),
-                format!("blk.{l}.ffn_down.weight"),
-            ] {
+            ]
+            .iter()
+            .chain(dense_ffn.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            {
                 match self.model.tensor(&name) {
                     Ok(t) if supported(t) => {}
                     _ => return false,
@@ -957,6 +970,7 @@ impl Engine {
         let nhd = cfg.n_head * hd;
         let nkd = cfg.n_head_kv * hd;
         let scale = 1.0 / (hd as f32).sqrt();
+        let moe_ffn = cfg.is_moe() && model.has(&format!("blk.0.ffn_gate_exps.weight"));
         let f = match self.fwd.take() {
             Some(f) => f,
             None => bail!("device state missing"),
@@ -1051,10 +1065,22 @@ impl Engine {
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_output.weight"), &b.attn, &b.o, batch)?;
                 cu.add_batch(&b.x, &b.o, es, batch);
                 cu.rmsnorm_batch(&b.x, &f.ffn_norm[l], &b.norm, es, batch, cfg.eps);
-                self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_gate.weight"), &b.norm, &b.gate, batch)?;
-                self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_up.weight"), &b.norm, &b.up, batch)?;
-                cu.silu_mul_batch(&b.gate, &b.up, &b.act, cfg.n_ff, batch);
-                self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_down.weight"), &b.act, &b.ff, batch)?;
+                if moe_ffn {
+                    // Experts still live in the CPU tier. Pull each token's
+                    // normalized activation out once, run the routed experts,
+                    // and upload the results as one contiguous batch.
+                    for t in 0..batch {
+                        let mut h = vec![0f32; es];
+                        cu.download(&FwdBatch::at(&b.norm, t, es), &mut h);
+                        let ff = self.moe_ffn(l, &h)?;
+                        cu.upload(&FwdBatch::at(&b.ff, t, es), &ff);
+                    }
+                } else {
+                    self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_gate.weight"), &b.norm, &b.gate, batch)?;
+                    self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_up.weight"), &b.norm, &b.up, batch)?;
+                    cu.silu_mul_batch(&b.gate, &b.up, &b.act, cfg.n_ff, batch);
+                    self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_down.weight"), &b.act, &b.ff, batch)?;
+                }
                 cu.add_batch(&b.x, &b.ff, es, batch);
             }
             // Only the final token's logits matter for sampling.
