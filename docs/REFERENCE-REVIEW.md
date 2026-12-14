@@ -576,7 +576,7 @@ BERT-подобной моделью, обученной дистилляцие�
 | | llama.cpp (Vulkan) | TensorHive (CUDA) |
 |---|---:|---:|
 | decode, tok/s | 85-97 | ~65-100 (p50 10-16 мс, с CUDA graph) |
-| prefill, tok/s | ≈ 3240 (512 токенов) | 1700-3700 (121-961 токен) |
+| prefill, tok/s | ≈ 3240 (512 токенов) | 2280-2740 (481-961 токен, Q8 MMA) |
 
 Разрывы по причинам, от большей к меньшей:
 
@@ -584,11 +584,15 @@ BERT-подобной моделью, обученной дистилляцие�
    реплей убрали зазоры между ~196 запусками: 7B p50 19.3 -> 15.4 мс.
    Осталось распространить это на MoE-путь (там host-side работа с экспертами
    между ядрами).
-1. **Prefill: нет flash-attention** (у нас attention O(ctx) на токен) и нет
-   нативных 4-битных MMA (у нас f16 GEMM после де-квантизации).
-   llama.cpp считает тот же 4-битный вес сразу на tensor cores.
-2. **Декод: нет CUDA graphs и слияния ядер** - ~196 запусков на токен и один
-   sync против одного графа.
+1. **Prefill: Q8 int8 MMA вместо нативного 4-битного.** `gemm_q8_batch`
+   (`mma.sync.m16n8k32.s8`, тайл 128x256, двойная буферизация `cp.async`)
+   даёт ~104 TOPS против 91-95 TFLOPS у cuBLAS f16 на одном GEMM
+   18944x3584/batch 512; 961 токен prefill 421 мс против 485 мс у f16
+   (interleaved-прогоны). Но веса хранятся в Q8 (1 байт/вес), а llama.cpp
+   (mmq) читает 4-битные блоки и де-квантизирует их прямо в MMA-ядре — это
+   вдвое меньше трафика весов и главный оставшийся резерв prefill.
+2. **Декод: нет слияния ядер** - CUDA graph убрал launch-зазоры, но ~196
+   ядер на токен остаются; llama.cpp/ExLlamaV2 сливают Norm/RoPE/Add.
 3. **MoE: routing и FFN экспертов на CPU**, тогда как TensorRT-LLM/TokenSpeed/
    mistral.rs держат это warp-ядром + grouped GEMM.
 4. **Нет continuous batching** между запросами, нет paged KV и prefix caching
@@ -601,21 +605,28 @@ prefill с переиспользованием весов (30x), cuBLAS f16 GEM
 GPU-де-квантизация в f16, раздельные кэши f16/квант, батчизация экспертов MoE
 в пределах промпта (~3.8x на Qwen1.5-MoE), dp4a-ядра Q4_K/Q6_K/Q8_0,
 выровненные загрузки весов, **fused residual add + RMSNorm**, **32-битные
-загрузки Q8-активаций** (decode p50 24.5 -> 19.8 мс), **CUDA graph декода** (p50 19.3 -> 15.4 мс),
-**tensor-core attention** (strided-batched cuBLAS f16 GEMMs для QK^T и PV +
-одно causal-softmax ядро; ctx=2048/batch=512 1.04 мс против 5.18 мс у flash)
-с выбором пути по объёму работы (`TENSORHIVE_ATTN`), **батченное добавление
-Q/K/V bias** (было 3×batch запусков `add_dev` на слой), **flash-attention
-prefill-ядро** (`attn_flash`) и **исправленный баг softmax в `attn_batch`**
-(двойная редукция суммы занижала выход при pos >= 32).
+загрузки Q8-активаций** (decode p50 24.5 -> 19.8 мс), **CUDA graph декода**
+(p50 19.3 -> 15.4 мс), **tensor-core attention** (strided-batched cuBLAS f16
+GEMMs для QK^T и PV + одно causal-softmax ядро; ctx=2048/batch=512 1.04 мс
+против 5.18 мс у flash) с выбором пути по объёму работы (`TENSORHIVE_ATTN`),
+**батченное добавление Q/K/V bias** (было 3×batch запусков `add_dev` на слой),
+**flash-attention prefill-ядро** (`attn_flash`), **исправленный баг softmax в
+`attn_batch`** (двойная редукция суммы занижала выход при pos >= 32) и
+**int8 tensor-core GEMM для prefill** (`gemm_q8_batch` на `mma.sync
+m16n8k32.s8` + fused ядра Q4_K/Q6_K/Q8_0 -> Q8; RMS-ошибка 0.46% против f16;
+961 токен 421 мс против 485 мс у f16, 481 токен 176 против 182 мс;
+greedy-выход совпал с f16 на проверенных промптах; `TENSORHIVE_NO_Q8_GEMM`,
+`TENSORHIVE_Q8_MIN_BATCH`). Первая версия ядра (64x32, без конвейера) давала
+всего 31 TOPS и вдвое проигрывала f16; тайл 128x256 + двойная буферизация
+`cp.async` подняли до 104 TOPS.
 
 Приоритет переноса идей (по ожидаемому выигрышу):
-1. Flash-attention для prefill (llama.cpp `fattn-mma-f16`, TensorRT-LLM FMHA).
-2. CUDA graph на шаг декода (llama.cpp `ggml-cuda.cu`, mistral.rs `cuda_graph`).
-3. Fused MoE routing на GPU (llama.cpp `topk-moe.cu`,
-   TensorRT-LLM `customMoeRoutingKernels.cu`).
-4. Continuous batching + paged KV (SGLang radix, mistral.rs block_hash,
+1. Continuous batching + paged KV (SGLang radix, mistral.rs block_hash,
    TokenSpeed FSM).
-5. Pinned memory и GDS для SSD-тира (AirLLM `load_layer_to_cpu`, TokenSpeed
+2. Fused MoE routing на GPU (llama.cpp `topk-moe.cu`,
+   TensorRT-LLM `customMoeRoutingKernels.cu`).
+3. Нативные 4-битные MMA: де-квантизация Q4_K/Q6_K блоков прямо в
+   регистрах MMA-ядра (llama.cpp `mmq-vec-dot.cuh`, `mmq-load-tiles.cuh`).
+4. Pinned memory и GDS для SSD-тира (AirLLM `load_layer_to_cpu`, TokenSpeed
    `gds_*`).
-6. Сжатие промпта как опциональная предобработка (LLMLingua).
+5. Сжатие промпта как опциональная предобработка (LLMLingua).

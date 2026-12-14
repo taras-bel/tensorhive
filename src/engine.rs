@@ -1098,10 +1098,27 @@ impl Engine {
         // process, so only pay it when the batch is long enough to earn it back.
         let min_batch: usize = std::env::var("TENSORHIVE_F16_MIN_BATCH")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-        if !self.model.cfg.is_moe()
+        let dense = !self.model.cfg.is_moe()
             && (batch >= min_batch || cu.f16_cached())
-            && std::env::var("TENSORHIVE_NO_PREFILL_F16").is_err()
+            && std::env::var("TENSORHIVE_NO_PREFILL_F16").is_err();
+        let q8_batch: usize = std::env::var("TENSORHIVE_Q8_MIN_BATCH")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(384);
+        // Int8 tensor cores win only on large batches (their tile is 128x256);
+        // below that cuBLAS f16 is faster. Try the selected path, then the
+        // other one in case it does not fit in VRAM.
+        if dense
+            && batch >= q8_batch
+            && std::env::var("TENSORHIVE_NO_Q8_GEMM").is_err()
         {
+            let ok = cu.gemm_dev_q8_batch(name, rows, cols, t.dtype, data, x, y, batch);
+            if crate::cuda::debug_enabled() {
+                eprintln!("[gemm-q8] {name} {rows}x{cols} b{batch} ok={ok}");
+            }
+            if ok {
+                return Ok(());
+            }
+        }
+        if dense {
             // cuBLAS falls off a performance cliff for N above ~128 on these
             // tall-skinny shapes, so feed it chunks that stay in the fast
             // regime. Chunks are independent rows of the same GEMM.
@@ -1126,6 +1143,14 @@ impl Engine {
             if all {
                 return Ok(());
             }
+        }
+        // The f16 cache did not fit (or failed): the int8 replica is half the
+        // size and can still serve the batch.
+        if dense
+            && std::env::var("TENSORHIVE_NO_Q8_GEMM").is_err()
+            && cu.gemm_dev_q8_batch(name, rows, cols, t.dtype, data, x, y, batch)
+        {
+            return Ok(());
         }
         if cu.gemv_dev_batch(name, rows, cols, t.dtype, data, x, y, batch) {
             return Ok(());

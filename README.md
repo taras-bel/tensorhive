@@ -73,24 +73,34 @@ does host-side expert work between kernels.
 
 Prompt processing (prefill) uses a layer-major batched path: norm/RoPE/KV/
 attention/silu/residual are launched once per layer instead of once per token,
-and each weight matrix is applied to the whole batch. Two matmul paths are
-available: the exact integer dp4a batch GEMV, and cuBLAS f16 GEMM on tensor
-cores with fp32 accumulation. Attention picks the cheapest kernel for the
-context so far: a scalar batched kernel for tiny batches, the shared-memory
+and each weight matrix is applied to the whole batch. Three matmul paths are
+available: the exact integer dp4a batch GEMV, cuBLAS f16 GEMM on tensor cores
+with fp32 accumulation, and an int8 tensor-core GEMM (`gemm_q8_batch`,
+`mma.sync.m16n8k32.s8`, 128x256 tile, `cp.async` double-buffered shared tiles).
+The int8 path uses Q8 weight replicas built once on the GPU by fused
+dequant kernels (Q4_K/Q6_K/Q8_0 blocks straight to int8 + per-32 scales, one
+byte per weight instead of two), so weight syncs stop at 64+ tokens
+(`TENSORHIVE_F16_MIN_BATCH`) and it is selected for batches of 384+ tokens
+(`TENSORHIVE_Q8_MIN_BATCH`); it also serves as a fallback when the f16 replica
+does not fit in VRAM. Attention picks the cheapest kernel for the context so
+far: a scalar batched kernel for tiny batches, the shared-memory
 flash-attention kernel (`attn_flash`) for medium ones, and tensor-core
 attention (strided-batched cuBLAS f16 GEMMs for QK^T and PV with a causal
 softmax in between) once the context is long enough. `TENSORHIVE_ATTN`
-forces `batch` / `flash` / `cublas` for testing. The f16 path needs a one-time dequantization of
-the weights (done on the GPU, ~2 s on the 7B), so it is used only for prompts
-of 64+ tokens (`TENSORHIVE_F16_MIN_BATCH`); with tensor-core attention and
-batched Q/K/V bias adds, 961 tokens prefill at ~1,700-1,800 tok/s (0.55-0.65 s)
-and a 121-token prompt at ~3,700 tok/s, versus ~31 tok/s for dp4a. Greedy output was verified identical
-to the per-token path on five prompts (f16 rounding shifts logits by ~0.1 but
-not the chosen token). `TENSORHIVE_NO_PREFILL_F16` forces the exact integer
-path and `TENSORHIVE_NO_BATCH_PREFILL` the old sequential one.
-The remaining gap to llama.cpp (~3,870 tok/s) is that attention is still
-O(ctx) per token rather than flash-attention, and weights are dequantized to
-f16 rather than using native 4-bit MMA.
+forces `batch` / `flash` / `cublas` for testing. With tensor-core attention,
+batched Q/K/V bias adds and the int8 GEMM, 961 tokens prefill at ~2,280 tok/s
+(0.42 s median, 0.42-0.49 s across runs) and 481 tokens at ~2,740 tok/s
+(0.18 s), versus ~31 tok/s for dp4a. On one 18944x3584 GEMM at batch 512 the
+int8 kernel reaches ~104 TOPS against 91-95 TFLOPS for a single cuBLAS f16
+call; at model level 961 tokens took 421 ms against 485 ms for f16 (interleaved
+runs) and 481 tokens 176 ms against 182 ms. Greedy output was verified
+identical to the per-token path on prompts with both f16 and int8 prefill; the
+Q8 weight replica is lossy (0.46% RMS error against f16), so rare token
+divergences remain possible, like with the f16 rounding (~0.1 logit shift).
+`TENSORHIVE_NO_Q8_GEMM`, `TENSORHIVE_NO_PREFILL_F16` and
+`TENSORHIVE_NO_BATCH_PREFILL` force the alternatives. The remaining gap to
+llama.cpp (~3,240 tok/s at 512 tokens) is that we carry one byte per weight
+(Q8) instead of native 4-bit blocks dequantized inside the MMA kernel.
 
 For MoE models the attention/dense projections are batched on the GPU and each
 routed expert is loaded once per layer and reused by every token that selected

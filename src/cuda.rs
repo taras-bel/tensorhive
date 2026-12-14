@@ -160,6 +160,14 @@ struct DevTensor {
     nblocks: usize,
 }
 
+#[derive(Clone, Copy)]
+struct Q8Tensor {
+    w: *mut c_void,
+    s: *mut c_void,
+    rows: usize,
+    cols: usize,
+}
+
 struct Scratch {
     x: *mut c_void,
     y: *mut c_void,
@@ -218,6 +226,8 @@ pub struct Cuda {
     /// f16 copies for tensor-core prefill, kept apart from the quantized
     /// cache so a prefill does not evict the weights decode needs.
     tensors_f16: Mutex<HashMap<String, DevTensor>>,
+    /// Int8 weights (one f32 scale per 32 values) for tensor-core prefill.
+    tensors_q8: Mutex<HashMap<String, Q8Tensor>>,
     scratch: Mutex<Scratch>,
     pub device_count: i32,
     pub ptx_ready: bool,
@@ -523,6 +533,10 @@ impl Cuda {
                             "kv_store_int8",
                             "attn_int8",
                             "quantize_q8",
+                            "dequant_q4_k_to_q8",
+                            "dequant_q6_k_to_q8",
+                            "dequant_q8_0_to_q8",
+                            "gemm_q8_batch",
                             "gemv_q8_0_q8",
                             "gemv_q4_k_q8",
                             "gemv_q6_k_q8",
@@ -589,6 +603,7 @@ impl Cuda {
                 used: std::sync::Arc::new(AtomicUsize::new(0)),
                 tensors: Mutex::new(HashMap::new()),
                 tensors_f16: Mutex::new(HashMap::new()),
+                tensors_q8: Mutex::new(HashMap::new()),
                 scratch: Mutex::new(Scratch {
                     x: std::ptr::null_mut(),
                     y: std::ptr::null_mut(),
@@ -2085,7 +2100,6 @@ impl Cuda {
         }
         let timing = std::env::var("T_AC_TIME").is_ok();
         if timing { unsafe { (self.sync)() }; }
-        let t_stage = std::time::Instant::now();
         // S = K^T Q: C[P, B] = K^T[P, hd] x Q[hd, B]. Query heads that share a
         // KV head reuse the same K matrix, so one strided call per KV group.
         let heads_per_kv = n_head / n_kv;
@@ -2137,6 +2151,189 @@ impl Cuda {
                 );
         }
         ok
+    }
+
+    /// Return (and memoize) the int8 weight replica of a quantized tensor:
+    /// symmetric per-32-block Q8 written straight from the quantized blocks.
+    fn weight_q8(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+    ) -> Option<Q8Tensor> {
+        use quant::*;
+        let mut cache = self.tensors_q8.lock().ok()?;
+        if let Some(t) = cache.get(name) {
+            if t.rows == rows && t.cols == cols {
+                return Some(*t);
+            }
+        }
+        if cols % 32 != 0 {
+            return None;
+        }
+        let (kname, block, threads) = match dtype {
+            GGML_TYPE_Q4_K => ("dequant_q4_k_to_q8", 144usize, 256u32),
+            GGML_TYPE_Q6_K => ("dequant_q6_k_to_q8", 210, 256),
+            GGML_TYPE_Q8_0 => ("dequant_q8_0_to_q8", 34, 32),
+            _ => return None,
+        };
+        let bs = quant::block_size(dtype)?;
+        let n = rows.checked_mul(cols)?;
+        if n % bs != 0 || bytes.len() < n / bs * block {
+            return None;
+        }
+        let nb = n / 32;
+        let w_need = n;
+        let s_need = nb.checked_mul(4)?;
+        let qf = *self.kernels.get(kname)?;
+        let launch = self.cu_launch?;
+        if !self.reserve(w_need + s_need) {
+            return None;
+        }
+        let wptr = match self.alloc(w_need) {
+            Some(p) => p,
+            None => {
+                self.used.fetch_sub(w_need + s_need, Ordering::Relaxed);
+                return None;
+            }
+        };
+        let sptr = match self.alloc(s_need) {
+            Some(p) => p,
+            None => {
+                unsafe { (self.free)(wptr) };
+                self.used.fetch_sub(w_need + s_need, Ordering::Relaxed);
+                return None;
+            }
+        };
+        // Transient device copy of the quantized source bytes.
+        let src_len = n / bs * block;
+        let src = match self.upload_raw(&bytes[..src_len]) {
+            Some(p) => p,
+            None => {
+                unsafe { (self.free)(wptr) };
+                unsafe { (self.free)(sptr) };
+                self.used.fetch_sub(w_need + s_need, Ordering::Relaxed);
+                return None;
+            }
+        };
+        let mut a_src = src;
+        let mut a_dst = wptr;
+        let mut a_sc = sptr;
+        let mut args = [
+            Self::arg_ptr(&mut a_src),
+            Self::arg_ptr(&mut a_dst),
+            Self::arg_ptr(&mut a_sc),
+        ];
+        let nblocks = n / bs;
+        let rc = unsafe {
+            launch(qf, nblocks as u32, 1, 1, threads, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut())
+        };
+        unsafe { (self.free)(src) };
+        self.used.fetch_sub(src_len, Ordering::Relaxed);
+        if rc != 0 {
+            unsafe { (self.free)(wptr) };
+            unsafe { (self.free)(sptr) };
+            self.used.fetch_sub(w_need + s_need, Ordering::Relaxed);
+            return None;
+        }
+        let q = Q8Tensor { w: wptr, s: sptr, rows, cols };
+        cache.insert(name.to_string(), q);
+        Some(q)
+    }
+
+    /// Int8 tensor-core batched GEMM: Y[batch, rows] = X[batch, cols] * W^T
+    /// with per-32-block f32 scales on both operands. Returns false when the
+    /// dtype has no dequant kernel or the batch is unsuitable.
+    pub fn gemm_dev_q8_batch(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+        x: &DevBuf,
+        y: &DevBuf,
+        batch: usize,
+    ) -> bool {
+        if batch == 0 || cols % 32 != 0 {
+            return false;
+        }
+        let t = match self.weight_q8(name, rows, cols, dtype, bytes) {
+            Some(t) => t,
+            None => return false,
+        };
+        let nb = cols / 32;
+        let qf = match self.kernels.get("quantize_q8_batch") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let gf = match self.kernels.get("gemm_q8_batch") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if !self.ensure_batch_scratch(&mut s, batch * cols, batch * nb) {
+            return false;
+        }
+        // Quantize the activation batch to Q8 (already in the scratch buffers).
+        let mut a_x = x.ptr();
+        let mut a_q = s.bq8;
+        let mut a_d = s.bq8d;
+        let mut a_n = cols as i32;
+        let mut a_nv = batch as i32;
+        let mut qargs = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_d),
+            Self::arg_i32(&mut a_n),
+            Self::arg_i32(&mut a_nv),
+        ];
+        let qblocks = (batch * nb) as u32;
+        let qgrid = ((qblocks + 3) / 4).max(1);
+        unsafe {
+            if launch(qf, qgrid, 1, 1, 128, 1, 1, 0,
+                self.stream, qargs.as_mut_ptr(), std::ptr::null_mut()) != 0
+            {
+                return false;
+            }
+        }
+        // Int8 tensor-core GEMM.
+        let mut a_w = t.w;
+        let mut a_ws = t.s;
+        let mut a_xq = s.bq8;
+        let mut a_xs = s.bq8d;
+        let mut a_y = y.ptr();
+        let mut a_rows = rows as i32;
+        let mut a_cols = cols as i32;
+        let mut a_nbk = nb as i32;
+        let mut a_batch = batch as i32;
+        let mut gargs = [
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_ws),
+            Self::arg_ptr(&mut a_xq),
+            Self::arg_ptr(&mut a_xs),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rows),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_nbk),
+            Self::arg_i32(&mut a_batch),
+        ];
+        let grid_x = ((rows + 127) / 128) as u32;
+        let grid_y = ((batch + 255) / 256) as u32;
+        unsafe {
+            launch(gf, grid_x, grid_y, 1, 512, 1, 1, 0,
+                self.stream, gargs.as_mut_ptr(), std::ptr::null_mut()) == 0
+        }
     }
 
     /// Batched GEMM through cuBLAS f16 (tensor cores). Weights are
@@ -2561,6 +2758,12 @@ impl Drop for Cuda {
         if let Ok(mut cache) = self.tensors_f16.lock() {
             for (_, t) in cache.drain() {
                 unsafe { (self.free)(t.ptr) };
+            }
+        }
+        if let Ok(mut cache) = self.tensors_q8.lock() {
+            for (_, t) in cache.drain() {
+                unsafe { (self.free)(t.w) };
+                unsafe { (self.free)(t.s) };
             }
         }
         if let Ok(s) = self.scratch.lock() {
@@ -3190,6 +3393,98 @@ mod tests {
         }
         eprintln!("DBG attn_cublas worst={worst} batch={t_ref:.3} ms flash={t_flash:.3} ms cublas={t_new:.3} ms");
         assert!(worst < 5e-3, "cublas attention mismatch {worst}");
+    }
+
+    /// Timing probe for one prefill-sized GEMM: f16 cuBLAS vs int8 MMA.
+    /// Run with `cargo test --release --lib gemm_q8_batch_timing_probe -- --ignored --nocapture`
+    /// (`T_Q8_B` selects the batch size, default 512).
+    #[test]
+    #[ignore]
+    fn gemm_q8_batch_timing_probe() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        let cols = 3584usize;
+        let rows = 18944usize;
+        let batch: usize = std::env::var("T_Q8_B").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+        let dtype = quant::GGML_TYPE_Q4_K;
+        let per_row = quant::nbytes(dtype, cols).unwrap();
+        let mut data = vec![0u8; per_row * rows];
+        let one = half::f16::from_f32(0.02).to_le_bytes();
+        for blk in data.chunks_mut(144) {
+            blk[..2].copy_from_slice(&one);
+            blk[2..4].copy_from_slice(&one);
+        }
+        let x: Vec<f32> = (0..batch * cols).map(|i| (i as f32 * 0.011).sin()).collect();
+        let dx = cu.alloc_buf(batch * cols * 4).unwrap();
+        let dy = cu.alloc_buf(batch * rows * 4).unwrap();
+        assert!(cu.upload(&dx, &x));
+        let reps = 4usize;
+        assert!(cu.gemm_dev_batch("probe.f16", rows, cols, dtype, &data, &dx, &dy, batch));
+        assert!(cu.sync_dev());
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            assert!(cu.gemm_dev_batch("probe.f16", rows, cols, dtype, &data, &dx, &dy, batch));
+        }
+        assert!(cu.sync_dev());
+        let f16_ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        assert!(cu.gemm_dev_q8_batch("probe.q8", rows, cols, dtype, &data, &dx, &dy, batch));
+        assert!(cu.sync_dev());
+        let t1 = std::time::Instant::now();
+        for _ in 0..reps {
+            assert!(cu.gemm_dev_q8_batch("probe.q8", rows, cols, dtype, &data, &dx, &dy, batch));
+        }
+        assert!(cu.sync_dev());
+        let q8_ms = t1.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let flops = 2.0 * rows as f64 * cols as f64 * batch as f64;
+        eprintln!("DBG gemm probe: f16 {f16_ms:.2} ms ({:.1} TFLOPS), q8 {q8_ms:.2} ms ({:.1} TOPS)",
+            flops / (f16_ms * 1e9), flops / (q8_ms * 1e9));
+    }
+
+    /// Int8 tensor-core batched GEMM must match the f16 cuBLAS path.
+    #[test]
+    fn gemm_q8_batch_matches_f16() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        let (cols, rows, batch) = (512usize, 256usize, 40usize);
+        let dtype = quant::GGML_TYPE_Q4_K;
+        let per_row = quant::nbytes(dtype, cols).unwrap();
+        let mut seed = 99u32;
+        let mut data = vec![0u8; per_row * rows];
+        for b in data.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = seed as u8;
+        }
+        let one = half::f16::from_f32(0.02).to_le_bytes();
+        for blk in data.chunks_mut(144) {
+            blk[..2].copy_from_slice(&one);
+            blk[2..4].copy_from_slice(&one);
+        }
+        let x: Vec<f32> = (0..batch * cols).map(|i| (i as f32 * 0.011).sin()).collect();
+        let dx = cu.alloc_buf(batch * cols * 4).unwrap();
+        let dy1 = cu.alloc_buf(batch * rows * 4).unwrap();
+        let dy2 = cu.alloc_buf(batch * rows * 4).unwrap();
+        assert!(cu.upload(&dx, &x));
+        assert!(cu.gemm_dev_batch("f16ref", rows, cols, dtype, &data, &dx, &dy1, batch));
+        assert!(cu.gemm_dev_q8_batch("q8ref", rows, cols, dtype, &data, &dx, &dy2, batch));
+        assert!(cu.sync_dev());
+        let (mut a, mut b) = (vec![0f32; batch * rows], vec![0f32; batch * rows]);
+        assert!(cu.download(&dy1, &mut a));
+        assert!(cu.download(&dy2, &mut b));
+        let mut maxabs = 0f32;
+        let mut worst_abs = 0f32;
+        let mut sum_sq_a = 0f64;
+        let mut sum_sq_e = 0f64;
+        for i in 0..a.len() {
+            maxabs = maxabs.max(a[i].abs());
+            worst_abs = worst_abs.max((a[i] - b[i]).abs());
+            sum_sq_a += (a[i] as f64) * (a[i] as f64);
+            sum_sq_e += ((a[i] - b[i]) as f64) * ((a[i] - b[i]) as f64);
+        }
+        let rms_rel = (sum_sq_e / sum_sq_a).sqrt();
+        // Per-32-block symmetric Q8 is the only approximation here; its
+        // expected RMS error is well under one percent of the signal.
+        assert!(worst_abs <= 0.01 * maxabs.max(1e-6));
+        assert!(rms_rel < 0.01, "q8 gemm mismatch rms_rel={rms_rel}");
     }
 
     /// cuBLAS f16 batched GEMM must reproduce the quantized batched GEMV.

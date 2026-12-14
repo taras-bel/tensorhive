@@ -1399,3 +1399,218 @@ extern "C" __global__ void rmsnorm_heads(float *__restrict__ x,
     const float scale = red[0];
     for (int i = tid; i < hd; i += blockDim.x) xh[i] = xh[i] * scale * w[i];
 }
+
+// ---------------------------------------------------------------------------
+// Int8 tensor-core GEMM for prefill: random-access Q8 weights (one f32 scale
+// per 32 values) times Q8 activations through mma.sync.m16n8k32 s8. This is
+// the integer analogue of ggml's mmq: 1 byte per weight instead of 2 (f16)
+// and int8 tensor cores instead of f16 ones.
+
+// cp.async helpers: the GEMM below double-buffers its shared tiles so the
+// next k-block's global loads overlap the current block's MMA work. Without
+// that overlap every 32-value step paid a barrier plus a full load latency
+// on the critical path, which capped the kernel at roughly half of the
+// int8 tensor-core peak.
+__device__ __forceinline__ unsigned q8_smem_addr(const void *p) {
+    return (unsigned)__cvta_generic_to_shared(p);
+}
+__device__ __forceinline__ void q8_cp_async_8(void *dst, const void *src) {
+    const unsigned s = q8_smem_addr(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(s), "l"(src));
+}
+__device__ __forceinline__ void q8_cp_async_16(void *dst, const void *src) {
+    const unsigned s = q8_smem_addr(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(src));
+}
+__device__ __forceinline__ void q8_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+__device__ __forceinline__ void q8_cp_async_wait() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+
+// Block: 128 rows x 256 tokens, sixteen warps: eight 16-row groups, each
+// split into two token halves of 128 tokens. Each warp handles 16 m16n8k32
+// panels per k-block of 32 values. A and B tiles are staged in shared memory
+// and reused across 128 rows / 256 tokens, so the weight matrix is read
+// batch/256 times and the activation rows rows/128 times.
+#define Q8_BM 128
+#define Q8_BN 256
+extern "C" __global__ void gemm_q8_batch(const signed char *__restrict__ w,
+                                         const float *__restrict__ ws,
+                                         const signed char *__restrict__ x,
+                                         const float *__restrict__ xs,
+                                         float *__restrict__ y,
+                                         int rows, int cols, int nbk, int batch) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int rowbase = blockIdx.x * Q8_BM;
+    const int tbase = blockIdx.y * Q8_BN;
+    __shared__ signed char sa[2][Q8_BM][32];
+    __shared__ signed char sb[2][Q8_BN][32];
+    __shared__ float sws[2][Q8_BM];
+    __shared__ float sxs[2][Q8_BN];
+
+    const int rgroup = warp & 7;
+    const int thalf = warp >> 3;
+    float acc[16][4];
+#pragma unroll
+    for (int j = 0; j < 16; ++j)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) acc[j][k] = 0.f;
+    const int group = lane >> 2;
+    const int tg = lane & 3;
+    const int r0 = rgroup * 16 + group;
+    const int r1 = r0 + 8;
+
+    const int a_r = tid >> 2;          // 0..127: A row, 4 threads per row
+    const int a_part = tid & 3;        // 8-byte segment within the k-block
+    const int b_tk = tid >> 1;         // 0..255: B token, 2 threads per row
+    const int b_half = tid & 1;        // 16-byte half of the k-block
+    const int a_row = rowbase + a_r;
+    const int b_tok = tbase + b_tk;
+    const int a_row_c = a_row < rows ? a_row : rows - 1;
+    const int b_tok_c = b_tok < batch ? b_tok : batch - 1;
+
+    // Stage `kb` into shared buffer `st`: zero scales for out-of-range
+    // rows/tokens drop their contribution regardless of the staged bytes.
+    auto stage = [&](int st, int kb) {
+        const int k0 = kb * 32;
+        q8_cp_async_8(&sa[st][a_r][a_part * 8],
+                      w + (long)a_row_c * cols + k0 + a_part * 8);
+        q8_cp_async_16(&sb[st][b_tk][b_half * 16],
+                       x + (long)b_tok_c * cols + k0 + b_half * 16);
+        if (tid < Q8_BM) {
+            const int row = rowbase + tid;
+            sws[st][tid] = row < rows ? ws[(long)row * nbk + kb] : 0.f;
+        }
+        if (tid < Q8_BN) {
+            const int token = tbase + tid;
+            sxs[st][tid] = token < batch ? xs[(long)token * nbk + kb] : 0.f;
+        }
+        q8_cp_async_commit();
+    };
+
+    if (nbk <= 0) return;
+    stage(0, 0);
+    for (int kb = 0; kb < nbk; ++kb) {
+        const int cur = kb & 1;
+        q8_cp_async_wait();
+        __syncthreads();
+        if (kb + 1 < nbk) stage(cur ^ 1, kb + 1);
+        const int a0 = *reinterpret_cast<const int *>(&sa[cur][r0][4 * tg]);
+        const int a1 = *reinterpret_cast<const int *>(&sa[cur][r1][4 * tg]);
+        const int a2 = *reinterpret_cast<const int *>(&sa[cur][r0][16 + 4 * tg]);
+        const int a3 = *reinterpret_cast<const int *>(&sa[cur][r1][16 + 4 * tg]);
+        const float w0 = sws[cur][r0];
+        const float w1 = sws[cur][r1];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const int col = thalf * 128 + j * 8 + group;
+            const int b0 = *reinterpret_cast<const int *>(&sb[cur][col][4 * tg]);
+            const int b1 = *reinterpret_cast<const int *>(&sb[cur][col][16 + 4 * tg]);
+            int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            asm volatile(
+                "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            const int t0 = thalf * 128 + j * 8 + 2 * tg;
+            const float x0 = sxs[cur][t0];
+            const float x1 = sxs[cur][t0 + 1];
+            acc[j][0] += (float)d0 * w0 * x0;
+            acc[j][1] += (float)d1 * w0 * x1;
+            acc[j][2] += (float)d2 * w1 * x0;
+            acc[j][3] += (float)d3 * w1 * x1;
+        }
+    }
+
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int t0 = tbase + thalf * 128 + j * 8 + 2 * tg;
+        const int row0 = rowbase + r0;
+        const int row1 = rowbase + r1;
+        if (t0 < batch) {
+            if (row0 < rows) y[(long)t0 * rows + row0] = acc[j][0];
+            if (row1 < rows) y[(long)t0 * rows + row1] = acc[j][2];
+        }
+        if (t0 + 1 < batch) {
+            if (row0 < rows) y[(long)(t0 + 1) * rows + row0] = acc[j][1];
+            if (row1 < rows) y[(long)(t0 + 1) * rows + row1] = acc[j][3];
+        }
+    }
+}
+
+
+// Fused ggml block -> Q8 (symmetric int8, one f32 scale per 32 values).
+// The int8 weight replica used to be built by dequantizing to a transient
+// f16 matrix and re-quantizing it; that wrote and read 2 bytes per weight
+// and churned a multi-hundred-MB allocation per tensor. These kernels read
+// each quantized block once and write the Q8 bytes and scales directly.
+
+extern "C" __global__ void dequant_q4_k_to_q8(const unsigned char *__restrict__ src,
+                                              signed char *__restrict__ dst,
+                                              float *__restrict__ scales) {
+    const int v = threadIdx.x; // 0..255, eight warps of 32 values
+    const long blk = blockIdx.x;
+    const unsigned char *b = src + blk * 144;
+    const int s = v >> 5;
+    const int qb = b[16 + (s >> 1) * 32 + (v & 31)];
+    const int q = (s & 1) ? (qb >> 4) : (qb & 0x0F);
+    int sc, m;
+    scale_min_k4(s, b + 4, sc, m);
+    const float val = h2f(b) * (float)sc * (float)q - h2f(b + 2) * (float)m;
+    const float mx = __shfl_sync(0xffffffffu, warp_max_f32(fabsf(val)), 0);
+    const float scale = mx > 0.f ? mx / 127.f : 1.f;
+    int qi = __float2int_rn(val / scale);
+    qi = max(-127, min(127, qi));
+    const long g = blk * 256 + v;
+    dst[g] = (signed char)qi;
+    if ((v & 31) == 0) scales[g >> 5] = scale;
+}
+
+extern "C" __global__ void dequant_q6_k_to_q8(const unsigned char *__restrict__ src,
+                                              signed char *__restrict__ dst,
+                                              float *__restrict__ scales) {
+    const int v = threadIdx.x; // 0..255
+    const long blk = blockIdx.x;
+    const unsigned char *b = src + blk * 210;
+    const int n = (v >> 7) * 128;
+    const int j = v & 127;
+    const int g = j >> 5;
+    const int l = j & 31;
+    const unsigned char *ql = b + n / 2;
+    const unsigned char *qh = b + 128 + n / 4;
+    const signed char *sc = reinterpret_cast<const signed char *>(b + 192 + n / 16);
+    int q;
+    if (g == 0) q = (ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4);
+    else if (g == 1) q = (ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4);
+    else if (g == 2) q = (ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
+    else q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
+    q -= 32;
+    const float val = h2f(b + 208) * (float)sc[l / 16 + 2 * g] * (float)q;
+    const float mx = __shfl_sync(0xffffffffu, warp_max_f32(fabsf(val)), 0);
+    const float scale = mx > 0.f ? mx / 127.f : 1.f;
+    int qi = __float2int_rn(val / scale);
+    qi = max(-127, min(127, qi));
+    const long idx = blk * 256 + v;
+    dst[idx] = (signed char)qi;
+    if ((v & 31) == 0) scales[idx >> 5] = scale;
+}
+
+extern "C" __global__ void dequant_q8_0_to_q8(const unsigned char *__restrict__ src,
+                                              signed char *__restrict__ dst,
+                                              float *__restrict__ scales) {
+    const int v = threadIdx.x; // 0..31
+    const long blk = blockIdx.x;
+    const unsigned char *b = src + blk * 34;
+    const float val = h2f(b) * (float)((signed char)b[2 + v]);
+    const float mx = __shfl_sync(0xffffffffu, warp_max_f32(fabsf(val)), 0);
+    const float scale = mx > 0.f ? mx / 127.f : 1.f;
+    int qi = __float2int_rn(val / scale);
+    qi = max(-127, min(127, qi));
+    const long idx = blk * 32 + v;
+    dst[idx] = (signed char)qi;
+    if (v == 0) scales[idx >> 5] = scale;
+}
