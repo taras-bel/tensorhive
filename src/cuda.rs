@@ -2550,7 +2550,7 @@ mod tests {
     fn attn_flash_matches_batch() {
         let Some(cu) = Cuda::load() else { return; };
         if !cu.device_ready() { return; }
-        let (nh, nkv, hd, ctx, batch, pos0) = (8usize, 2usize, 128usize, 64usize, 8usize, 7usize);
+        let (nh, nkv, hd, ctx, batch, pos0) = (28usize, 4usize, 128usize, 512usize, 128usize, 300usize);
         let scale = 1.0 / (hd as f32).sqrt();
         let kc: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.013).sin()).collect();
         let vc: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.017).cos()).collect();
@@ -2564,9 +2564,20 @@ mod tests {
         assert!(cu.upload(&d_k, &kc));
         assert!(cu.upload(&d_v, &vc));
         assert!(cu.upload(&d_q, &q));
-        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx));
-        assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch));
+        let reps = 20;
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx));
+        }
         assert!(cu.sync_dev());
+        let t_batch = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let t1 = std::time::Instant::now();
+        for _ in 0..reps {
+            assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch));
+        }
+        assert!(cu.sync_dev());
+        let t_flash = t1.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        eprintln!("DBG attn kernel ms: batch={t_batch:.3} flash={t_flash:.3} (nh={nh} batch={batch} pos={pos0})");
         let mut o1 = vec![0f32; q.len()];
         let mut o2 = vec![0f32; q.len()];
         assert!(cu.download(&d_o1, &mut o1));
@@ -2575,6 +2586,34 @@ mod tests {
         for i in 0..o1.len() {
             worst = worst.max((o1[i] - o2[i]).abs());
         }
+        // CPU reference for the first few (token, head) pairs.
+        let mut worst_cpu = (0f32, 0f32);
+        for t in 0..batch {
+            let pos = pos0 + t;
+            for h in 0..nh {
+                let kvh = h / (nh / nkv);
+                let mut sc = vec![0f32; pos + 1];
+                for pp in 0..=pos {
+                    let mut s = 0f32;
+                    for i in 0..hd {
+                        s += q[(t * nh + h) * hd + i] * kc[(pp * nkv + kvh) * hd + i];
+                    }
+                    sc[pp] = s * scale;
+                }
+                let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                for v in sc.iter_mut() { *v = (*v - mx).exp(); }
+                let sum: f32 = sc.iter().sum();
+                for i in 0..hd {
+                    let mut a = 0f32;
+                    for pp in 0..=pos { a += sc[pp] * vc[(pp * nkv + kvh) * hd + i]; }
+                    let want = a / sum;
+                    let idx = (t * nh + h) * hd + i;
+                    worst_cpu.0 = worst_cpu.0.max((o1[idx] - want).abs());
+                    worst_cpu.1 = worst_cpu.1.max((o2[idx] - want).abs());
+                }
+            }
+        }
+        eprintln!("DBG vs cpu: batch={:.6} flash={:.6}", worst_cpu.0, worst_cpu.1);
         eprintln!("DBG flash vs batch worst={worst} o1[0]={} o2[0]={}", o1[0], o2[0]);
         assert!(worst < 1e-3, "flash attention mismatch {worst}");
     }

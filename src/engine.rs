@@ -1204,8 +1204,13 @@ impl Engine {
                         // tile); the simple batched kernel is the fallback.
                         // Below ~64 queries the simple kernel has more blocks
                         // and wins; above that staging K/V pays off.
-                        let flash = batch >= 64
-                            && std::env::var("TENSORHIVE_NO_FLASH_ATTN").is_err()
+                        // Opt-in: the kernel matches the reference kernel in
+                        // isolation, but in the engine its layer-0 output still
+                        // differs, so it is not enabled by default.
+                        let flash_min: usize = std::env::var("TENSORHIVE_FLASH_MIN_BATCH")
+                            .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+                        let flash = batch >= flash_min
+                            && std::env::var("TENSORHIVE_FLASH_ATTN").is_ok()
                             && cu.attn_flash(
                                 &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn,
                                 self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, batch,
@@ -1249,8 +1254,6 @@ impl Engine {
                 if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 down {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
             }
             if std::env::var("TENSORHIVE_TIME_FWD").is_ok() {
-                let ns = crate::cuda::GEMM_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
-                let calls = crate::cuda::GEMM_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed);
                 let an = crate::cuda::ATTN_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
                 let en = crate::cuda::ELEM_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
                 let cn = crate::cuda::CONV_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -1576,9 +1579,10 @@ mod tests {
             Ok(m) => m,
             Err(_) => return,
         };
-        let toks: Vec<u32> = m1.tok.encode("The capital of France is");
-        let mut seq = Engine::new(m1, 64, false, 0).unwrap();
-        let mut bat = Engine::new(m2, 64, false, 0).unwrap();
+        // A long prompt exercises multi-warp softmax and multi-tile KV loops.
+        let toks: Vec<u32> = m1.tok.encode(&"The quick brown fox jumps over the lazy dog. ".repeat(12));
+        let mut seq = Engine::new(m1, 256, false, 0).unwrap();
+        let mut bat = Engine::new(m2, 256, false, 0).unwrap();
         let a = {
             let mut l = Vec::new();
             for &t in &toks {
@@ -1600,7 +1604,12 @@ mod tests {
             idx.sort_by(|&i, &j| v[j].partial_cmp(&v[i]).unwrap());
             idx[..3].to_vec()
         };
-        eprintln!("DBG worst logit diff={worst} top seq={:?} top batch={:?}", top(&a), top(&b));
+        let maxabs = a.iter().chain(b.iter()).fold(0f32, |m, v| m.max(v.abs()));
+        let mut rel = 0f32;
+        for i in 0..a.len() {
+            rel = rel.max((a[i] - b[i]).abs() / a[i].abs().max(1.0));
+        }
+        eprintln!("DBG worst logit diff={worst} rel={rel} maxabs={maxabs} top seq={:?} top batch={:?}", top(&a), top(&b));
         assert!(worst < 0.05, "batched logits differ from sequential: {worst}");
     }
 

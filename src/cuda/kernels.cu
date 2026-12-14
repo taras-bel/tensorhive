@@ -603,16 +603,29 @@ extern "C" __global__ void attn_flash(const float *__restrict__ q,
     }
     for (int p0 = 0; p0 <= pos_max; p0 += FA_KT) {
         __syncthreads();
-        for (int i = threadIdx.x; i < FA_KT * hd; i += blockDim.x) {
-            const int pp = p0 + i / hd;
-            const int d = i % hd;
-            if (pp <= pos_max) {
-                const long off = ((long)pp * n_kv + kvh) * hd + d;
-                kt[d][i / hd] = kc[off];
-                vt[i / hd][d] = vc[off];
+        // hd == blockDim.x: thread d owns dimension d for every position. This
+        // keeps the global reads coalesced (128 consecutive floats per row)
+        // and avoids the integer div/mod that the flat-index form needed.
+        {
+            const int d = threadIdx.x;
+            if (p0 + FA_KT - 1 <= pos_max) {
+                #pragma unroll
+                for (int pp = 0; pp < FA_KT; ++pp) {
+                    const long off = ((long)(p0 + pp) * n_kv + kvh) * hd + d;
+                    kt[d][pp] = kc[off];
+                    vt[pp][d] = vc[off];
+                }
             } else {
-                kt[d][i / hd] = 0.f;
-                vt[i / hd][d] = 0.f;
+                for (int pp = 0; pp < FA_KT; ++pp) {
+                    if (p0 + pp <= pos_max) {
+                        const long off = ((long)(p0 + pp) * n_kv + kvh) * hd + d;
+                        kt[d][pp] = kc[off];
+                        vt[pp][d] = vc[off];
+                    } else {
+                        kt[d][pp] = 0.f;
+                        vt[pp][d] = 0.f;
+                    }
+                }
             }
         }
         __syncthreads();
@@ -961,14 +974,9 @@ extern "C" __global__ void attn_batch(const float *__restrict__ q,
         if (tid == 0) red[0] = v;
     }
     __syncthreads();
-    float inv = red[0];
-    if (tid < 32) {
-        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
-        v = warp_reduce(v);
-        if (tid == 0) red[0] = 1.0f / v;
-    }
-    __syncthreads();
-    inv = red[0];
+    // red[0] already holds the full sum: reducing red[] again would add the
+    // stale per-warp partials and under-scale the output.
+    const float inv = 1.0f / red[0];
     for (int p = tid; p <= pos; p += blockDim.x) sp[p] *= inv;
     __syncthreads();
     float *oh = out + ((long)t * n_head + h) * hd;
