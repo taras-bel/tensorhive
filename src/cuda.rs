@@ -940,6 +940,21 @@ impl Cuda {
         }
     }
 
+    /// Raw byte upload (e.g. zeroing an int8 buffer before first use).
+    pub fn upload_bytes(&self, dst: &DevBuf, src: &[u8]) -> bool {
+        if src.len() > dst.bytes {
+            return false;
+        }
+        unsafe {
+            (self.memcpy)(
+                dst.ptr,
+                src.as_ptr() as *const c_void,
+                src.len(),
+                CUDA_MEMCPY_HOST_TO_DEVICE,
+            ) == 0
+        }
+    }
+
     pub fn download(&self, src: &DevBuf, dst: &mut [f32]) -> bool {
         if dst.len() * 4 > src.bytes {
             return false;
@@ -1516,6 +1531,67 @@ mod tests {
             crate::quant::dequant(dtype, &data[r * per_row..(r + 1) * per_row], &mut w).unwrap();
             let want = crate::simd::dot(&w, &x);
             assert!((got[r] - want).abs() < want.abs().max(1.0) * 5e-3, "gemv row {r}");
+        }
+
+        // int8 KV store + attention against a reference with the same rounding.
+        let (nh, nkv, hd, ctx, pos) = (2usize, 1usize, 8usize, 16usize, 3usize);
+        let k_new: Vec<f32> = (0..nkv * hd).map(|i| (i as f32 * 0.21).sin() * 3.0).collect();
+        let v_new: Vec<f32> = (0..nkv * hd).map(|i| (i as f32 * 0.17).cos() * 2.0).collect();
+        let q_host: Vec<f32> = (0..nh * hd).map(|i| (i as f32 * 0.07).sin()).collect();
+        let d_k8 = cu.alloc_buf(ctx * nkv * hd).unwrap();
+        let d_v8 = cu.alloc_buf(ctx * nkv * hd).unwrap();
+        let d_ks = cu.alloc_buf(ctx * nkv * 4).unwrap();
+        let d_vs = cu.alloc_buf(ctx * nkv * 4).unwrap();
+        let d_kn = cu.alloc_buf(k_new.len() * 4).unwrap();
+        let d_vn = cu.alloc_buf(v_new.len() * 4).unwrap();
+        let d_q = cu.alloc_buf(q_host.len() * 4).unwrap();
+        let d_out = cu.alloc_buf(nh * hd * 4).unwrap();
+        let d_scores = cu.alloc_buf(ctx * 4).unwrap();
+        assert!(cu.upload(&d_kn, &k_new));
+        assert!(cu.upload(&d_vn, &v_new));
+        assert!(cu.upload(&d_q, &q_host));
+        // The cache starts zeroed; earlier positions are 0 in the reference.
+        assert!(cu.upload_bytes(&d_k8, &vec![0u8; ctx * nkv * hd]));
+        assert!(cu.upload_bytes(&d_v8, &vec![0u8; ctx * nkv * hd]));
+        assert!(cu.upload(&d_ks, &vec![0f32; ctx * nkv]));
+        assert!(cu.upload(&d_vs, &vec![0f32; ctx * nkv]));
+        assert!(cu.kv_store_int8_dev(
+            &d_kn, &d_vn, &d_k8, &d_v8, &d_ks, &d_vs, pos, nkv, hd
+        ));
+        let scale = 1.0 / (hd as f32).sqrt();
+        assert!(cu.attn_int8_dev(
+            &d_q, &d_k8, &d_v8, &d_ks, &d_vs, &d_out, &d_scores, pos, nh, nkv, hd, scale
+        ));
+        assert!(cu.sync_dev());
+        let mut out = vec![0f32; nh * hd];
+        assert!(cu.download(&d_out, &mut out));
+        // Reference: same per-head symmetric quantization (round half to even,
+        // matching __float2int_rn), zero-filled history.
+        let quant = |src: &[f32]| -> (Vec<i8>, f32) {
+            let mx = src.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+            (
+                src.iter()
+                    .map(|v| (v / s).clamp(-127.0, 127.0).round_ties_even() as i8)
+                    .collect(),
+                s,
+            )
+        };
+        let (kq, ks) = quant(&k_new);
+        let (vq, vs) = quant(&v_new);
+        for h in 0..nh {
+            let mut scores = vec![0f32; pos + 1];
+            for i in 0..hd {
+                scores[pos] += q_host[h * hd + i] * kq[i] as f32;
+            }
+            scores[pos] *= ks * scale;
+            let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = scores.iter().map(|s| (s - mx).exp()).sum();
+            let wgt = (scores[pos] - mx).exp() / sum;
+            for i in 0..hd {
+                let want = wgt * vs * vq[i] as f32;
+                assert!((out[h * hd + i] - want).abs() < 2e-3, "attn_int8 h{h} d{i}: got {} want {want}", out[h * hd + i]);
+            }
         }
     }
 

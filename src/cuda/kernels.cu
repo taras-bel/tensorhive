@@ -31,6 +31,14 @@ __device__ __forceinline__ float warp_reduce(float v) {
     return v;
 }
 
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    }
+    return v;
+}
+
 #define ROW_WARP_INIT_OLD                                                          \
     const int warp = threadIdx.x >> 5;                                         \
     const int lane = threadIdx.x & 31;                                         \
@@ -394,12 +402,12 @@ __device__ __forceinline__ void quant_head(const float *src, signed char *dst,
                                           float *red, int tid) {
     float mx = 0.0f;
     for (int i = tid; i < hd; i += blockDim.x) mx = fmaxf(mx, fabsf(src[i]));
-    mx = warp_reduce(mx);
+    mx = warp_max(mx);
     if ((tid & 31) == 0) red[tid >> 5] = mx;
     __syncthreads();
     if (tid < 32) {
         float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
-        v = warp_reduce(v);
+        v = warp_max(v);
         if (tid == 0) red[0] = v > 0.0f ? v / 127.0f : 1.0f;
     }
     __syncthreads();
