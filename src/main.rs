@@ -501,6 +501,7 @@ fn bench(
         eng.generate(&ids, &params, |_, _| {})?
     };
     let wall = t0.elapsed().as_secs_f64();
+    let (p50, p95) = latency_percentiles(&stats.token_ms);
     println!(
         "tokens={} prompt={} wall={:.2}s gen={:.2} tok/s total={:.2} tok/s kv={:.1}MB hits={} misses={} draft={}/{} device={}",
         stats.generated,
@@ -515,7 +516,25 @@ fn bench(
         stats.draft_proposed,
         eng.model.device_description()
     );
+    println!(
+        "latency p50={p50:.1}ms p95={p95:.1}ms first={:.1}ms",
+        stats.token_ms.first().copied().unwrap_or(0.0)
+    );
     Ok(())
+}
+
+/// p50/p95 of per-token wall times (empty input yields zeros).
+fn latency_percentiles(v: &[f32]) -> (f32, f32) {
+    if v.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let at = |q: f32| {
+        let i = ((s.len() - 1) as f32 * q).round() as usize;
+        s[i]
+    };
+    (at(0.5), at(0.95))
 }
 
 fn tokens(path: &PathBuf, text: &str) -> Result<()> {

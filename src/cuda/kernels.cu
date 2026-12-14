@@ -364,6 +364,46 @@ extern "C" __global__ void kv_store(const float *__restrict__ k,
     }
 }
 
+// Per-head int8 quantization of one K/V position (one block per kv head).
+__device__ __forceinline__ void quant_head(const float *src, signed char *dst,
+                                          float *scale_slot, int hd,
+                                          float *red, int tid) {
+    float mx = 0.0f;
+    for (int i = tid; i < hd; i += blockDim.x) mx = fmaxf(mx, fabsf(src[i]));
+    mx = warp_reduce(mx);
+    if ((tid & 31) == 0) red[tid >> 5] = mx;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = v > 0.0f ? v / 127.0f : 1.0f;
+    }
+    __syncthreads();
+    const float s = red[0];
+    for (int i = tid; i < hd; i += blockDim.x) {
+        const float q = fminf(fmaxf(src[i] / s, -127.0f), 127.0f);
+        dst[i] = (signed char)__float2int_rn(q);
+    }
+    if (tid == 0) *scale_slot = s;
+}
+
+// append_pos with int8 storage: k8/v8 hold the codes, ks/vs one scale per head.
+extern "C" __global__ void kv_store_int8(const float *__restrict__ k,
+                                        const float *__restrict__ v,
+                                        signed char *__restrict__ k8,
+                                        signed char *__restrict__ v8,
+                                        float *__restrict__ ks,
+                                        float *__restrict__ vs,
+                                        int pos, int n_kv, int hd) {
+    __shared__ float red[32];
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    const long off = (long)pos * n_kv * hd + (long)h * hd;
+    quant_head(k + h * hd, k8 + off, ks + pos * n_kv + h, hd, red, tid);
+    __syncthreads();
+    quant_head(v + h * hd, v8 + off, vs + pos * n_kv + h, hd, red, tid);
+}
+
 // Causal GQA attention for one token; one block per query head.
 extern "C" __global__ void attn(const float *__restrict__ q,
                                const float *__restrict__ kc,
@@ -398,6 +438,47 @@ extern "C" __global__ void attn(const float *__restrict__ q,
     for (int d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
         for (int p = 0; p <= pos; ++p) acc += scores[p] * vc[((long)p * n_kv + kvh) * hd + d];
+        out[h * hd + d] = acc;
+    }
+}
+
+// The same attention over int8 K/V codes with per-head-per-position scales.
+extern "C" __global__ void attn_int8(const float *__restrict__ q,
+                                    const signed char *__restrict__ k8,
+                                    const signed char *__restrict__ v8,
+                                    const float *__restrict__ ks,
+                                    const float *__restrict__ vs,
+                                    float *__restrict__ out,
+                                    float *__restrict__ scores, int pos,
+                                    int n_head, int n_kv, int hd, float scale) {
+    const int h = blockIdx.x;
+    const int kvh = h / (n_head / n_kv);
+    const int tid = threadIdx.x;
+    const float *qh = q + h * hd;
+    for (int p = tid; p <= pos; p += blockDim.x) {
+        const signed char *kp = k8 + ((long)p * n_kv + kvh) * hd;
+        float s = 0.0f;
+        for (int i = 0; i < hd; ++i) s += (float)kp[i] * qh[i];
+        scores[p] = s * ks[p * n_kv + kvh] * scale;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float mx = -INFINITY;
+        for (int p = 0; p <= pos; ++p) mx = fmaxf(mx, scores[p]);
+        float sum = 0.0f;
+        for (int p = 0; p <= pos; ++p) {
+            const float e = expf(scores[p] - mx);
+            scores[p] = e;
+            sum += e;
+        }
+        const float inv = 1.0f / sum;
+        for (int p = 0; p <= pos; ++p) scores[p] *= inv;
+    }
+    __syncthreads();
+    for (int d = tid; d < hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int p = 0; p <= pos; ++p)
+            acc += scores[p] * vs[p * n_kv + kvh] * (float)v8[((long)p * n_kv + kvh) * hd + d];
         out[h * hd + d] = acc;
     }
 }

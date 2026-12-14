@@ -34,6 +34,9 @@ struct FwdState {
     logits: DevBuf,
     scores: DevBuf,
     kv: Vec<(DevBuf, DevBuf)>,
+    kv8: Vec<(DevBuf, DevBuf)>,
+    kv_scale: Vec<(DevBuf, DevBuf)>,
+    int8_kv: bool,
     attn_norm: Vec<DevBuf>,
     ffn_norm: Vec<DevBuf>,
     q_norm: Vec<Option<DevBuf>>,
@@ -46,16 +49,23 @@ struct FwdState {
 }
 
 impl FwdState {
-    fn new(cu: &Cuda, model: &Model, ctx: usize) -> Option<Self> {
+    fn new(cu: &Cuda, model: &Model, ctx: usize, int8_kv: bool) -> Option<Self> {
         let cfg = &model.cfg;
         let hd = cfg.head_dim();
         let alloc = |n: usize| cu.alloc_buf(n * 4);
-        let mut kv = Vec::with_capacity(cfg.n_layer);
+        let mut kv = Vec::new();
+        let mut kv8 = Vec::new();
+        let mut kv_scale = Vec::new();
         for _ in 0..cfg.n_layer {
-            kv.push((
-                alloc(ctx * cfg.n_head_kv * hd)?,
-                alloc(ctx * cfg.n_head_kv * hd)?,
-            ));
+            if int8_kv {
+                kv8.push((
+                    cu.alloc_buf(ctx * cfg.n_head_kv * hd)?,
+                    cu.alloc_buf(ctx * cfg.n_head_kv * hd)?,
+                ));
+                kv_scale.push((alloc(ctx * cfg.n_head_kv)?, alloc(ctx * cfg.n_head_kv)?));
+            } else {
+                kv.push((alloc(ctx * cfg.n_head_kv * hd)?, alloc(ctx * cfg.n_head_kv * hd)?));
+            }
         }
         let mut attn_norm = Vec::with_capacity(cfg.n_layer);
         let mut ffn_norm = Vec::with_capacity(cfg.n_layer);
@@ -115,7 +125,11 @@ impl FwdState {
         let on = model.small("output_norm.weight")?;
         let out_norm = cu.alloc_buf(on.len() * 4)?;
         cu.upload(&out_norm, on).then_some(())?;
-        let kv_bytes = cfg.n_layer * ctx * cfg.n_head_kv * hd * 4 * 2;
+        let kv_bytes = if int8_kv {
+            cfg.n_layer * (ctx * cfg.n_head_kv * hd * 2 + ctx * cfg.n_head_kv * 4 * 2)
+        } else {
+            cfg.n_layer * ctx * cfg.n_head_kv * hd * 4 * 2
+        };
         Some(Self {
             x: alloc(cfg.n_embd)?,
             norm: alloc(cfg.n_embd)?,
@@ -131,6 +145,9 @@ impl FwdState {
             logits: alloc(cfg.vocab)?,
             scores: alloc(ctx)?,
             kv,
+            kv8,
+            kv_scale,
+            int8_kv,
             attn_norm,
             ffn_norm,
             q_norm,
@@ -279,6 +296,8 @@ pub struct GenStats {
     pub draft_proposed: u64,
     pub draft_accepted: u64,
     pub kv_bytes: usize,
+    /// Wall time per generated token, for p50/p95 latency reporting.
+    pub token_ms: Vec<f32>,
 }
 
 pub struct Engine {
@@ -331,12 +350,10 @@ impl Engine {
                 weight_prefetch_bytes: 0,
             };
             // Use the device-resident forward when the CUDA kernels are
-            // available. int8 KV needs the CPU path (the device KV is f32).
-            if !int8_kv {
-                if let Some(Gpu::Cuda(cu)) = eng.model.gpu.as_ref() {
-                    if cu.device_ready() {
-                        eng.fwd = FwdState::new(cu, &eng.model, ctx);
-                    }
+            // available (int8 KV included).
+            if let Some(Gpu::Cuda(cu)) = eng.model.gpu.as_ref() {
+                if cu.device_ready() {
+                    eng.fwd = FwdState::new(cu, &eng.model, ctx, int8_kv);
                 }
             }
             eng
@@ -410,19 +427,30 @@ impl Engine {
         // with the compute of the first one.
         self.tier.prefetch_experts(&self.model, l, &order);
         let norm: f32 = order.iter().map(|&e| probs[e]).sum::<f32>().max(1e-9);
+        // Load every routed expert first (the prefetch above already started
+        // the reads), then compute them in parallel: each expert is an
+        // independent FFN, so one rayon task per expert beats parallelizing
+        // inside each of the many small matvecs.
+        let mut loaded = Vec::with_capacity(order.len());
+        for &e in &order {
+            loaded.push((probs[e] / norm, self.tier.get_or_load(&self.model, l, e)?));
+        }
+        use rayon::prelude::*;
+        let parts: Vec<(f32, Vec<f32>)> = loaded
+            .par_iter()
+            .map(|(weight, w)| {
+                let gate = matvec_dense(&w.gate, cfg.expert_ff, cfg.n_embd, x);
+                let up = matvec_dense(&w.up, cfg.expert_ff, cfg.n_embd, x);
+                let mut act = vec![0f32; cfg.expert_ff];
+                for i in 0..cfg.expert_ff {
+                    act[i] = silu(gate[i]) * up[i];
+                }
+                let down = matvec_dense(&w.down, cfg.n_embd, cfg.expert_ff, &act);
+                (*weight, down)
+            })
+            .collect();
         let mut out = vec![0f32; cfg.n_embd];
-        for e in order {
-            let weight = probs[e] / norm;
-            let w = self.tier.get_or_load(&self.model, l, e)?;
-            let (gate, up) = rayon::join(
-                || matvec_dense(&w.gate, cfg.expert_ff, cfg.n_embd, x),
-                || matvec_dense(&w.up, cfg.expert_ff, cfg.n_embd, x),
-            );
-            let mut act = vec![0f32; cfg.expert_ff];
-            for i in 0..cfg.expert_ff {
-                act[i] = silu(gate[i]) * up[i];
-            }
-            let down = matvec_dense(&w.down, cfg.n_embd, cfg.expert_ff, &act);
+        for (weight, down) in parts {
             for i in 0..cfg.n_embd {
                 out[i] += weight * down[i];
             }
@@ -609,15 +637,31 @@ impl Engine {
                 {
                     bail!("rope kernel failed at layer {l}");
                 }
-                if !cu.kv_store_dev(&f.k, &f.v, &f.kv[l].0, &f.kv[l].1, self.pos, cfg.n_head_kv, hd)
-                {
-                    bail!("kv_store kernel failed at layer {l}");
-                }
-                if !cu.attn_dev(
-                    &f.q, &f.kv[l].0, &f.kv[l].1, &f.attn, &f.scores, self.pos, cfg.n_head,
-                    cfg.n_head_kv, hd, scale,
-                ) {
-                    bail!("attention kernel failed at layer {l}");
+                if f.int8_kv {
+                    if !cu.kv_store_int8_dev(
+                        &f.k, &f.v, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0,
+                        &f.kv_scale[l].1, self.pos, cfg.n_head_kv, hd,
+                    ) {
+                        bail!("kv_store_int8 kernel failed at layer {l}");
+                    }
+                    if !cu.attn_int8_dev(
+                        &f.q, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
+                        &f.attn, &f.scores, self.pos, cfg.n_head, cfg.n_head_kv, hd, scale,
+                    ) {
+                        bail!("attention(int8) kernel failed at layer {l}");
+                    }
+                } else {
+                    if !cu.kv_store_dev(
+                        &f.k, &f.v, &f.kv[l].0, &f.kv[l].1, self.pos, cfg.n_head_kv, hd,
+                    ) {
+                        bail!("kv_store kernel failed at layer {l}");
+                    }
+                    if !cu.attn_dev(
+                        &f.q, &f.kv[l].0, &f.kv[l].1, &f.attn, &f.scores, self.pos, cfg.n_head,
+                        cfg.n_head_kv, hd, scale,
+                    ) {
+                        bail!("attention kernel failed at layer {l}");
+                    }
                 }
                 self.dev_gemv(cu, &format!("blk.{l}.attn_output.weight"), &f.attn, &f.o)?;
                 if !cu.add_dev(&f.x, &f.o, cfg.n_embd) {
@@ -729,7 +773,9 @@ impl Engine {
                 break;
             }
             logits = self.forward(next)?;
-            crate::sample::apply_util_cap(params.util_cap, token_start.elapsed());
+            let busy = token_start.elapsed();
+            stats.token_ms.push(busy.as_secs_f32() * 1000.0);
+            crate::sample::apply_util_cap(params.util_cap, busy);
         }
         let tail = stopf.flush();
         if !tail.is_empty() {
@@ -844,7 +890,9 @@ impl Engine {
                 }
                 logits = self.forward(t)?;
             }
-            crate::sample::apply_util_cap(params.util_cap, token_start.elapsed());
+            let busy = token_start.elapsed();
+            stats.token_ms.push(busy.as_secs_f32() * 1000.0);
+            crate::sample::apply_util_cap(params.util_cap, busy);
         }
         let tail = stopf.flush();
         if !tail.is_empty() {

@@ -372,6 +372,8 @@ impl Cuda {
                             "rope",
                             "kv_store",
                             "attn",
+                            "kv_store_int8",
+                            "attn_int8",
                             "add_inplace",
                             "silu_mul",
                         ] {
@@ -1098,6 +1100,76 @@ impl Cuda {
             Self::arg_f32(&mut a_scale),
         ];
         self.launch("attn", n_head as u32, 128, 0, &mut args)
+    }
+
+    /// Append one position to the int8 K/V caches with per-head scales.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_store_int8_dev(
+        &self,
+        k: &DevBuf,
+        v: &DevBuf,
+        k8: &DevBuf,
+        v8: &DevBuf,
+        ks: &DevBuf,
+        vs: &DevBuf,
+        pos: usize,
+        n_kv: usize,
+        hd: usize,
+    ) -> bool {
+        let (mut a_k, mut a_v, mut a_k8, mut a_v8, mut a_ks, mut a_vs) =
+            (k.ptr(), v.ptr(), k8.ptr(), v8.ptr(), ks.ptr(), vs.ptr());
+        let (mut a_pos, mut a_nkv, mut a_hd) = (pos as i32, n_kv as i32, hd as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_k),
+            Self::arg_ptr(&mut a_v),
+            Self::arg_ptr(&mut a_k8),
+            Self::arg_ptr(&mut a_v8),
+            Self::arg_ptr(&mut a_ks),
+            Self::arg_ptr(&mut a_vs),
+            Self::arg_i32(&mut a_pos),
+            Self::arg_i32(&mut a_nkv),
+            Self::arg_i32(&mut a_hd),
+        ];
+        self.launch("kv_store_int8", n_kv as u32, 128, 0, &mut args)
+    }
+
+    /// Causal GQA attention over int8 K/V codes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_int8_dev(
+        &self,
+        q: &DevBuf,
+        k8: &DevBuf,
+        v8: &DevBuf,
+        ks: &DevBuf,
+        vs: &DevBuf,
+        out: &DevBuf,
+        scores: &DevBuf,
+        pos: usize,
+        n_head: usize,
+        n_kv: usize,
+        hd: usize,
+        scale: f32,
+    ) -> bool {
+        let (mut a_q, mut a_k8, mut a_v8, mut a_ks, mut a_vs, mut a_o, mut a_s) =
+            (q.ptr(), k8.ptr(), v8.ptr(), ks.ptr(), vs.ptr(), out.ptr(), scores.ptr());
+        let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
+            (pos as i32, n_head as i32, n_kv as i32, hd as i32);
+        let mut a_scale = scale;
+        let mut args = [
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_k8),
+            Self::arg_ptr(&mut a_v8),
+            Self::arg_ptr(&mut a_ks),
+            Self::arg_ptr(&mut a_vs),
+            Self::arg_ptr(&mut a_o),
+            Self::arg_ptr(&mut a_s),
+            Self::arg_i32(&mut a_pos),
+            Self::arg_i32(&mut a_nh),
+            Self::arg_i32(&mut a_nkv),
+            Self::arg_i32(&mut a_hd),
+            Self::arg_f32(&mut a_scale),
+        ];
+        self.launch("attn_int8", n_head as u32, 128, 0, &mut args)
     }
 
     pub fn add_dev(&self, x: &DevBuf, y: &DevBuf, n: usize) -> bool {

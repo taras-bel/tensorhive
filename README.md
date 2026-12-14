@@ -46,7 +46,9 @@ in competitor engines:
   token-for-token against the original Qwen4 tokenizer files.
 - **Sampling**: greedy, temperature, top-k, top-p, repetition penalty, seeded
   RNG.
-- **KV cache**: f32 or **int8** (per-head scale), configurable context.
+- **KV cache**: f32 or **int8** (per-head scale), configurable context, on both the
+  CPU path and the CUDA device path. int8 KV is lossy by nature, so CPU and GPU
+  outputs can diverge in text while staying coherent.
 - **CPU kernels**: hand-written AVX2+FMA (x86_64) and NEON (aarch64, i.e.
   phones) dot products with runtime dispatch; the quantized row kernel avoids
   per-row allocation and runs f32 lanes with f64 block accumulation.
@@ -94,7 +96,9 @@ layer instead of being copied into RAM as f32.
 - **Expert tiering**: dequantized expert FFNs are kept in an LRU cache up to
   `--expert-cache-mb`; misses advise the OS (`madvise(WILLNEED)` /
   `PrefetchVirtualMemory`) before reading the expert slice from the mmap.
-  Hit/miss/eviction/prefetch counters are printed after generation.
+  All routed experts are prefetched before a layer computes, then their FFNs
+  run in parallel (one rayon task per expert). Hit/miss/eviction/prefetch
+  counters are printed after generation.
   Dense layers can be read ahead with `--prefetch N` (default 0; useful when
   weights live on SSD, counterproductive once they are in the page cache).
 - **Speculative decoding**: `--speculative` (greedy only) drafts tokens from
@@ -128,7 +132,7 @@ layer instead of being copied into RAM as f32.
 .\tensorhive.exe generate --model qwen2.5-0.5b-q4_k_m.gguf --prompt "Once upon a time" `
   --device cuda --util-cap 0.85 --vram-share 0.85 --gpu-share 0.85
 
-# Throughput
+# Throughput (also prints p50/p95 inter-token latency)
 .\tensorhive.exe bench --model model.gguf --tokens 64 --ctx 512
 
 # OpenAI-compatible server
