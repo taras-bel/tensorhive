@@ -561,6 +561,51 @@ extern "C" __global__ void f32_to_f16(const float *__restrict__ x,
     if (i < n) y[i] = __float2half(x[i]);
 }
 
+// Causal softmax over a score row, written as f16 probabilities for the PV
+// GEMM. One block per (head, token); all heads run in one launch.
+extern "C" __global__ void attn_softmax_f16(const float *__restrict__ scores,
+                                            __half *__restrict__ probs,
+                                            int B, int P, int pos0,
+                                            int rows_stride, int p_stride,
+                                            float scale) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int pos = pos0 + t;
+    const float *sp = scores + (long)h * rows_stride * P + (long)t * P;
+    __half *pp = probs + ((long)h * B + t) * p_stride;
+    __shared__ float red[32];
+    const int tid = threadIdx.x;
+    float mx = -INFINITY;
+    for (int p = tid; p <= pos; p += blockDim.x) mx = fmaxf(mx, sp[p] * scale);
+    mx = warp_max(mx);
+    if ((tid & 31) == 0) red[tid >> 5] = mx;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : -INFINITY;
+        v = warp_max(v);
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float m = red[0];
+    float sum = 0.f;
+    for (int p = tid; p <= pos; p += blockDim.x) sum += expf(sp[p] * scale - m);
+    sum = warp_reduce(sum);
+    __syncthreads();
+    if ((tid & 31) == 0) red[tid >> 5] = sum;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = 1.f / v;
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int p = tid; p <= pos; p += blockDim.x) {
+        pp[p] = __float2half(expf(sp[p] * scale - m) * inv);
+    }
+    for (int p = pos + 1 + tid; p < P; p += blockDim.x) pp[p] = __float2half(0.f);
+}
+
 // Flash-attention style prefill kernel. One CTA per (head, tile of FA_QT
 // query tokens): K/V rows are staged in shared memory once per KV tile and
 // reused by every query of the tile, and the softmax runs online (running max

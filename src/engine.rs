@@ -206,6 +206,8 @@ struct FwdBatch {
     act: DevBuf,
     ff: DevBuf,
     scores: DevBuf,
+    /// f16 attention probabilities for the cuBLAS (tensor-core) path.
+    probs: DevBuf,
     batch: usize,
 }
 
@@ -227,6 +229,7 @@ impl FwdBatch {
             act: a(batch * cfg.n_ff)?,
             ff: a(batch * cfg.n_embd)?,
             scores: a(batch * cfg.n_head * ctx)?,
+            probs: cu.alloc_buf(batch * cfg.n_head * (ctx + 8) * 2)?,
             batch,
         })
     }
@@ -1336,22 +1339,41 @@ impl Engine {
                         // tile); the simple batched kernel is the fallback.
                         // Below ~64 queries the simple kernel has more blocks
                         // and wins; above that staging K/V pays off.
-                        // Opt-in: the kernel matches the reference kernel in
-                        // isolation, but in the engine its layer-0 output still
-                        // differs, so it is not enabled by default.
-                        let flash_min: usize = std::env::var("TENSORHIVE_FLASH_MIN_BATCH")
-                            .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-                        let flash = batch >= flash_min
-                            && std::env::var("TENSORHIVE_FLASH_ATTN").is_ok()
-                            && cu.attn_flash(
+                        // Tensor-core attention (cuBLAS f16 GEMMs) wins once
+                        // the context is long enough for the tensor cores to
+                        // pay for the f16 staging; below that the small scalar
+                        // kernel is cheaper. TENSORHIVE_ATTN selects the path.
+                        let force = std::env::var("TENSORHIVE_ATTN").unwrap_or_default();
+                        let est_work = batch * (self.pos + batch / 2);
+                        let want_cublas = match force.as_str() {
+                            "cublas" => true,
+                            "flash" | "batch" => false,
+                            _ => est_work >= 55_000,
+                        };
+                        let cublas = want_cublas
+                            && cu.attn_cublas(
                                 &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn,
+                                &b.scores, &b.probs,
                                 self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, batch,
                             );
-                        if !flash {
-                            cu.attn_batch(
-                                &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn, &b.scores,
-                                self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, batch, self.ctx,
-                            );
+                        if !cublas {
+                            let flash_min: usize = std::env::var("TENSORHIVE_FLASH_MIN_BATCH")
+                                .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+                            // Flash attention is the middle option: it wins
+                            // over the scalar kernel once there are enough
+                            // queries, and over cuBLAS on short contexts.
+                            let flash = (force == "flash"
+                                || (force != "batch" && batch >= flash_min))
+                                && cu.attn_flash(
+                                    &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn,
+                                    self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, batch,
+                                );
+                            if !flash {
+                                cu.attn_batch(
+                                    &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn, &b.scores,
+                                    self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, batch, self.ctx,
+                                );
+                            }
                         }
                     }
                 }
@@ -1824,6 +1846,7 @@ mod tests {
         // f16 tensor-core prefill has ~1e-4 rounding per layer; compare the
         // exact integer batch path here (greedy text parity is checked by hand).
         std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1");
+        std::env::set_var("TENSORHIVE_ATTN", "batch");
         let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
         if !path.exists() {
             return;

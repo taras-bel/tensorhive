@@ -75,7 +75,12 @@ Prompt processing (prefill) uses a layer-major batched path: norm/RoPE/KV/
 attention/silu/residual are launched once per layer instead of once per token,
 and each weight matrix is applied to the whole batch. Two matmul paths are
 available: the exact integer dp4a batch GEMV, and cuBLAS f16 GEMM on tensor
-cores with fp32 accumulation. The f16 path needs a one-time dequantization of
+cores with fp32 accumulation. Attention picks the cheapest kernel for the
+context so far: a scalar batched kernel for tiny batches, the shared-memory
+flash-attention kernel (`attn_flash`) for medium ones, and tensor-core
+attention (strided-batched cuBLAS f16 GEMMs for QK^T and PV with a causal
+softmax in between) once the context is long enough. `TENSORHIVE_ATTN`
+forces `batch` / `flash` / `cublas` for testing. The f16 path needs a one-time dequantization of
 the weights (done on the GPU, ~2 s on the 7B), so it is used only for prompts
 of 64+ tokens (`TENSORHIVE_F16_MIN_BATCH`); on a 961-token prompt it runs at
 ~471 tok/s (2.0 s warm, 4.3 s cold) versus ~31 tok/s for dp4a. Greedy output was verified identical

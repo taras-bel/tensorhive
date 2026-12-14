@@ -31,6 +31,31 @@ type CudaGetDeviceCount = unsafe extern "C" fn(*mut i32) -> i32;
 
 type CublasCreate = unsafe extern "C" fn(*mut *mut c_void) -> i32;
 type CublasSetStream = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+type CublasGemmStridedBatchedEx = unsafe extern "C" fn(
+    *mut c_void,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    *const c_void,
+    *const c_void,
+    i32,
+    i32,
+    i64,
+    *const c_void,
+    i32,
+    i32,
+    i64,
+    *const c_void,
+    *mut c_void,
+    i32,
+    i32,
+    i64,
+    i32,
+    i32,
+    i32,
+) -> i32;
 #[allow(clippy::too_many_arguments)]
 type CublasGemmEx = unsafe extern "C" fn(
     *mut c_void,
@@ -145,6 +170,10 @@ struct Scratch {
     bq8: *mut c_void,
     bf16: *mut c_void,
     cap_bf16: usize,
+    aq16: *mut c_void,
+    ak16: *mut c_void,
+    av16: *mut c_void,
+    cap_a16: usize,
     bq8d: *mut c_void,
     cap_bq: usize,
     cap_x: usize,
@@ -162,6 +191,7 @@ pub struct Cuda {
     mem_get_info: CudaMemGetInfo,
     sync: CudaDeviceSynchronize,
     gemm: CublasGemmEx,
+    gemm_batched: Option<CublasGemmStridedBatchedEx>,
     handle: *mut c_void,
     cu_launch: Option<CuLaunchKernel>,
     /// Every kernel goes to this stream so a decode step can be captured into
@@ -368,6 +398,10 @@ impl Cuda {
             let set_stream: Option<CublasSetStream> =
                 cublas_lib.get(b"cublasSetStream_v2\0").ok().map(|s| *s);
             let gemm: CublasGemmEx = *cublas_lib.get(b"cublasGemmEx\0").ok()?;
+            let gemm_batched: Option<CublasGemmStridedBatchedEx> = cublas_lib
+                .get::<CublasGemmStridedBatchedEx>(b"cublasGemmStridedBatchedEx\0")
+                .ok()
+                .map(|s| *s);
 
             let mut count = 0i32;
             if get_count(&mut count).failed() || count <= 0 {
@@ -507,6 +541,7 @@ impl Cuda {
                             "kv_store_batch",
                             "attn_batch",
                             "attn_flash",
+                            "attn_softmax_f16",
                             "add_inplace",
                             "silu_mul",
                         ] {
@@ -534,6 +569,7 @@ impl Cuda {
                 mem_get_info,
                 sync,
                 gemm,
+                gemm_batched,
                 handle,
                 cu_launch,
                 stream,
@@ -562,6 +598,10 @@ impl Cuda {
                     bq8: std::ptr::null_mut(),
                     bf16: std::ptr::null_mut(),
                     cap_bf16: 0,
+                    aq16: std::ptr::null_mut(),
+                    ak16: std::ptr::null_mut(),
+                    av16: std::ptr::null_mut(),
+                    cap_a16: 0,
                     bq8d: std::ptr::null_mut(),
                     cap_bq: 0,
                     cap_x: 0,
@@ -771,6 +811,33 @@ impl Cuda {
             None => return false,
         };
         s.cap_bq = batch_cols;
+        true
+    }
+
+    /// Staging buffers for the attention f16 operands: three buffers of at
+    /// least `bytes` each (q, k, v copies).
+    fn ensure_attn_scratch(&self, s: &mut Scratch, bytes: usize) -> bool {
+        if s.cap_a16 >= bytes {
+            return true;
+        }
+        for p in [s.aq16, s.ak16, s.av16] {
+            if !p.is_null() {
+                unsafe { (self.free)(p) };
+            }
+        }
+        s.aq16 = match self.alloc(bytes) {
+            Some(p) => p,
+            None => return false,
+        };
+        s.ak16 = match self.alloc(bytes) {
+            Some(p) => p,
+            None => return false,
+        };
+        s.av16 = match self.alloc(bytes) {
+            Some(p) => p,
+            None => return false,
+        };
+        s.cap_a16 = bytes;
         true
     }
 
@@ -1151,11 +1218,18 @@ impl Cuda {
         // Activation/KV buffers count against the same budget as weights,
         // otherwise --vram-share would only limit half of the VRAM use.
         if !self.reserve(bytes) {
+            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+                eprintln!("[alloc] reserve failed for {bytes} bytes, used {} MB, budget {} MB",
+                    self.used.load(Ordering::Relaxed) / 1048576, self.budget / 1048576);
+            }
             return None;
         }
         let ptr = match self.alloc(bytes) {
             Some(p) => p,
             None => {
+                if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+                    eprintln!("[alloc] cudaMalloc failed for {bytes} bytes");
+                }
                 self.used.fetch_sub(bytes, Ordering::Relaxed);
                 return None;
             }
@@ -1866,6 +1940,195 @@ impl Cuda {
         }
     }
 
+    /// Strided batched f16 GEMM: `count` matrices with the given byte
+    /// strides between consecutive A, B and C matrices.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_f16_batched(
+        &self,
+        a: *mut c_void,
+        b: *mut c_void,
+        c: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+        lda: usize,
+        ldb: usize,
+        ldc: usize,
+        stride_a: usize,
+        stride_b: usize,
+        stride_c: usize,
+        transpose_a: bool,
+        count: usize,
+    ) -> bool {
+        let f = match self.gemm_batched {
+            Some(f) => f,
+            None => return false,
+        };
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let op = if transpose_a { CUBLAS_OP_T } else { CUBLAS_OP_N };
+        let rc = unsafe {
+            f(
+                self.handle,
+                op,
+                CUBLAS_OP_N,
+                m as i32,
+                n as i32,
+                k as i32,
+                &alpha as *const f32 as *const c_void,
+                a,
+                CUDA_R_16F,
+                lda as i32,
+                stride_a as i64,
+                b,
+                CUDA_R_16F,
+                ldb as i32,
+                stride_b as i64,
+                &beta as *const f32 as *const c_void,
+                c,
+                CUDA_R_32F,
+                ldc as i32,
+                stride_c as i64,
+                count as i32,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        if rc != 0 {
+            eprintln!("[ac] strided gemm rc={rc} m={m} n={n} k={k} lda={lda} ldb={ldb} ldc={ldc} opT={transpose_a} cnt={count}");
+        }
+        rc == 0
+    }
+
+    /// Attention through tensor cores: S = Q K^T for every head and O = P V as
+    /// single batched cuBLAS f16 GEMMs, with one causal-softmax launch between
+    /// them. `scores` holds n_head * batch * ctx f32 and `probs` the same
+    /// count of f16.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_cublas(
+        &self,
+        q: &DevBuf,
+        kc: &DevBuf,
+        vc: &DevBuf,
+        out: &DevBuf,
+        scores: &DevBuf,
+        probs: &DevBuf,
+        pos0: usize,
+        n_head: usize,
+        n_kv: usize,
+        hd: usize,
+        scale: f32,
+        batch: usize,
+    ) -> bool {
+        let sm = match self.kernels.get("attn_softmax_f16") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        if !self.graphs_available() && self.gemm_batched.is_none() {
+            return false;
+        }
+        let nhd = n_head * hd;
+        let nkd = n_kv * hd;
+        let p_len = pos0 + batch;
+        // cuBLAS f16 GEMM needs the leading dimension to be a multiple of 8.
+        let p_pad = (p_len + 7) & !7;
+        let need = (batch * nhd).max(p_len * nkd) * 2;
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if !self.ensure_attn_scratch(&mut s, need) {
+            return false;
+        }
+        let q16 = DevBuf::view(s.aq16, batch * nhd * 2);
+        let k16 = DevBuf::view(s.ak16, p_len * nkd * 2);
+        let v16 = DevBuf::view(s.av16, p_len * nkd * 2);
+        // Convert the batch of queries and the live KV range to f16.
+        for (src, dst, n) in [
+            (q, &q16, batch * nhd),
+            (kc, &k16, p_len * nkd),
+            (vc, &v16, p_len * nkd),
+        ] {
+            let conv = match self.kernels.get("f32_to_f16") {
+                Some(f) => *f,
+                None => return false,
+            };
+            let mut a_src = src.ptr();
+            let mut a_dst = dst.ptr();
+            let mut a_n = n as i32;
+            let mut args = [
+                Self::arg_ptr(&mut a_src),
+                Self::arg_ptr(&mut a_dst),
+                Self::arg_i32(&mut a_n),
+            ];
+            unsafe {
+                if launch(conv, ((n + 255) / 256) as u32, 1, 1, 256, 1, 1, 0,
+                    std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut()) != 0
+                {
+                    return false;
+                }
+            }
+        }
+        let timing = std::env::var("T_AC_TIME").is_ok();
+        if timing { unsafe { (self.sync)() }; }
+        let t_stage = std::time::Instant::now();
+        // S = K^T Q: C[P, B] = K^T[P, hd] x Q[hd, B]. Query heads that share a
+        // KV head reuse the same K matrix, so one strided call per KV group.
+        let heads_per_kv = n_head / n_kv;
+        for g in 0..n_kv {
+            let a = (k16.ptr() as usize + g * hd * 2) as *mut c_void;
+            let b = (q16.ptr() as usize + g * heads_per_kv * hd * 2) as *mut c_void;
+            let c = (scores.ptr() as usize + g * heads_per_kv * batch * p_len * 4) as *mut c_void;
+            if !self.gemm_f16_batched(
+                a, b, c, p_len, batch, hd, nkd, nhd, p_len,
+                0, hd, batch * p_len, true, heads_per_kv,
+            ) {
+                return false;
+            }
+        }
+        // Causal softmax for every (head, token) in one launch.
+        let mut a_sc = scores.ptr();
+        let mut a_p = probs.ptr();
+        let (mut a_b, mut a_pl, mut a_pos, mut a_rs, mut a_ps) =
+            (batch as i32, p_len as i32, pos0 as i32, batch as i32, p_pad as i32);
+        let mut a_scale = scale;
+        let mut sargs = [
+            Self::arg_ptr(&mut a_sc),
+            Self::arg_ptr(&mut a_p),
+            Self::arg_i32(&mut a_b),
+            Self::arg_i32(&mut a_pl),
+            Self::arg_i32(&mut a_pos),
+            Self::arg_i32(&mut a_rs),
+            Self::arg_i32(&mut a_ps),
+            Self::arg_f32(&mut a_scale),
+        ];
+        unsafe {
+            if launch(sm, n_head as u32, batch as u32, 1, 128, 1, 1, 0,
+                std::ptr::null_mut(), sargs.as_mut_ptr(), std::ptr::null_mut()) != 0
+            {
+                return false;
+            }
+        }
+        // O = V^T P: C[hd, B] = V^T[hd, P] x P[P, B], again one call per KV
+        // group (V is shared, the probability and output blocks are strided).
+        let mut ok = true;
+        for g in 0..n_kv {
+            let a = (v16.ptr() as usize + g * hd * 2) as *mut c_void;
+            let b = (probs.ptr() as usize + g * heads_per_kv * batch * p_pad * 2) as *mut c_void;
+            let c = (out.ptr() as usize + g * heads_per_kv * hd * 4) as *mut c_void;
+            ok = ok
+                && self.gemm_f16_batched(
+                    a, b, c, hd, batch, p_len, nkd, p_pad, nhd,
+                    0, batch * p_pad, hd, false, heads_per_kv,
+                );
+        }
+        ok
+    }
+
     /// Batched GEMM through cuBLAS f16 (tensor cores). Weights are
     /// dequantized to f16 once and cached; the batch of activations is
     /// converted on the host. Returns false on unsupported weights.
@@ -2291,7 +2554,7 @@ impl Drop for Cuda {
             }
         }
         if let Ok(s) = self.scratch.lock() {
-            for p in [s.x, s.y, s.x16, s.q8, s.q8d, s.q8s, s.bq8, s.bq8d, s.bf16] {
+            for p in [s.x, s.y, s.x16, s.q8, s.q8d, s.q8s, s.bq8, s.bq8d, s.bf16, s.aq16, s.ak16, s.av16] {
                 if !p.is_null() {
                     unsafe { (self.free)(p) };
                 }
@@ -2808,6 +3071,115 @@ mod tests {
         eprintln!("DBG vs cpu: batch={:.6} flash={:.6}", worst_cpu.0, worst_cpu.1);
         eprintln!("DBG flash vs batch worst={worst} o1[0]={} o2[0]={}", o1[0], o2[0]);
         assert!(worst < 1e-3, "flash attention mismatch {worst}");
+    }
+
+    /// Minimal batched f16 GEMM check with small dims.
+    #[test]
+    fn gemm_batched_min_smoke() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        // C(m,n) = A(k,m)^T * B(k,n): m=8, n=4, k=16, 2 batches.
+        let (m, n, k, count) = (8usize, 4usize, 16usize, 2usize);
+        let mut av = vec![0f32; count * k * m];
+        let mut bv = vec![0f32; count * k * n];
+        for (i, v) in av.iter_mut().enumerate() { *v = ((i * 7) % 13) as f32 * 0.1; }
+        for (i, v) in bv.iter_mut().enumerate() { *v = ((i * 5) % 11) as f32 * 0.1; }
+        let a16: Vec<u16> = av.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+        let b16: Vec<u16> = bv.iter().map(|v| half::f16::from_f32(*v).to_bits()).collect();
+        let da = cu.alloc_buf(a16.len() * 2).unwrap();
+        let db = cu.alloc_buf(b16.len() * 2).unwrap();
+        let dc = cu.alloc_buf(count * m * n * 4).unwrap();
+        let ab: Vec<u8> = a16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bb: Vec<u8> = b16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert!(cu.upload_bytes(&da, &ab));
+        assert!(cu.upload_bytes(&db, &bb));
+        assert!(cu.gemm_f16_batched(
+            da.ptr(), db.ptr(), dc.ptr(), m, n, k,
+            k, k, m, k * m, k * n, m * n, true, count
+        ));
+        assert!(cu.sync_dev());
+        let mut got = vec![0f32; count * m * n];
+        assert!(cu.download(&dc, &mut got));
+        // CPU: C[p,t] = sum_d A[d,p] * B[d,t]
+        for b in 0..count {
+            for p in 0..m {
+                for t in 0..n {
+                    let mut want = 0f32;
+                    for d in 0..k {
+                        want += av[b * k * m + d + p * k] * bv[b * k * n + d + t * k];
+                    }
+                    let g = got[b * m * n + p + t * m];
+                    assert!((g - want).abs() < 0.05, "batch {b} ({p},{t}): got {g} want {want}");
+                }
+            }
+        }
+    }
+
+    /// Tensor-core attention must match the reference batched kernel.
+    #[test]
+    fn attn_cublas_matches_batch() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        let nh = 28usize;
+        let nkv = 4usize;
+        let hd = 128usize;
+        let ctx: usize = std::env::var("T_AC_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+        let batch: usize = std::env::var("T_AC_B").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+        let pos0: usize = std::env::var("T_AC_POS").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+        
+        let scale = 1.0 / (hd as f32).sqrt();
+        let kc: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.013).sin()).collect();
+        let vc: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.017).cos()).collect();
+        let q: Vec<f32> = (0..batch * nh * hd).map(|i| (i as f32 * 0.019).sin()).collect();
+        let d_k = cu.alloc_buf(kc.len() * 4).unwrap();
+        let d_v = cu.alloc_buf(vc.len() * 4).unwrap();
+        let d_q = cu.alloc_buf(q.len() * 4).unwrap();
+        let d_o1 = cu.alloc_buf(q.len() * 4).unwrap();
+        let d_o2 = cu.alloc_buf(q.len() * 4).unwrap();
+        let d_s = cu.alloc_buf(nh * batch * ctx * 4).unwrap();
+        let d_pr = cu.alloc_buf(nh * batch * (ctx + 8) * 2).unwrap();
+        assert!(cu.upload(&d_k, &kc));
+        assert!(cu.upload(&d_v, &vc));
+        assert!(cu.upload(&d_q, &q));
+        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx));
+        // Warm up every kernel (cuBLAS picks an algorithm on first call).
+        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx));
+        assert!(cu.attn_cublas(&d_q, &d_k, &d_v, &d_o2, &d_s, &d_pr, pos0, nh, nkv, hd, scale, batch));
+        assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch));
+        assert!(cu.sync_dev());
+        let reps = 10;
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx));
+        }
+        assert!(cu.sync_dev());
+        let t_ref = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let t1 = std::time::Instant::now();
+        for it in 0..reps {
+            let ok = cu.attn_cublas(&d_q, &d_k, &d_v, &d_o2, &d_s, &d_pr, pos0, nh, nkv, hd, scale, batch);
+            if !ok {
+                eprintln!("[ac] iteration {it} failed");
+                panic!("attn_cublas failed");
+            }
+        }
+        assert!(cu.sync_dev());
+        let t_new = t1.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let t2 = std::time::Instant::now();
+        for _ in 0..reps {
+            assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch));
+        }
+        assert!(cu.sync_dev());
+        let t_flash = t2.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let mut o1 = vec![0f32; q.len()];
+        let mut o2 = vec![0f32; q.len()];
+        assert!(cu.download(&d_o1, &mut o1));
+        assert!(cu.download(&d_o2, &mut o2));
+        let mut worst = 0f32;
+        for i in 0..o1.len() {
+            worst = worst.max((o1[i] - o2[i]).abs());
+        }
+        eprintln!("DBG attn_cublas worst={worst} batch={t_ref:.3} ms flash={t_flash:.3} ms cublas={t_new:.3} ms");
+        assert!(worst < 5e-3, "cublas attention mismatch {worst}");
     }
 
     /// cuBLAS f16 batched GEMM must reproduce the quantized batched GEMV.
