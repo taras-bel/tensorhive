@@ -368,6 +368,9 @@ impl Engine {
         let kv = (0..model.cfg.n_layer)
             .map(|_| KvLayer::new(n_kv, hd, ctx, int8_kv))
             .collect();
+        let mut tier = ExpertTier::new(cache_mb);
+        // Start the background expert loader so prefetch overlaps with compute.
+        tier.attach_model(model.clone());
         Ok({
             let mut eng = Self {
                 fwd: None,
@@ -375,7 +378,7 @@ impl Engine {
                 ctx,
                 pos: 0,
                 kv,
-                tier: ExpertTier::new(cache_mb),
+                tier,
                 int8_kv,
                 prefetch_layers: 0,
                 weight_prefetch_bytes: 0,
@@ -472,12 +475,9 @@ impl Engine {
         // inside each of the many small matvecs. The batch is announced to the
         // tier so eviction does not count memory that the live Arcs still hold.
         let est = {
-            let dt = self
-                .model
-                .tensor(&format!("blk.{l}.ffn_gate_exps.weight"))?
-                .dtype;
-            let per = cfg.expert_ff * cfg.n_embd;
-            3 * crate::quant::nbytes(dt, per).unwrap_or(per * 4)
+            let t = self.model.tensor(&format!("blk.{l}.ffn_gate_exps.weight"))?;
+            let per = t.dims[0] as usize * t.dims[1] as usize;
+            3 * crate::quant::nbytes(t.dtype, per).unwrap_or(per * 4)
         };
         self.tier.begin_batch(order.len(), est);
         let loaded: Result<Vec<(f32, std::sync::Arc<crate::tier::ExpertWeights>)>> = order
@@ -492,8 +492,10 @@ impl Engine {
             .map(|(weight, w)| {
                 let gate = w.gate.matvec(x)?;
                 let up = w.up.matvec(x)?;
-                let mut act = vec![0f32; cfg.expert_ff];
-                for i in 0..cfg.expert_ff {
+                // The routed expert width comes from the tensor, not from the
+                // metadata: qwen2moe reports the shared-expert width there.
+                let mut act = vec![0f32; gate.len()];
+                for i in 0..gate.len() {
                     act[i] = silu(gate[i]) * up[i];
                 }
                 let down = w.down.matvec(&act)?;
@@ -505,6 +507,26 @@ impl Engine {
         for (weight, down) in parts {
             for i in 0..cfg.n_embd {
                 out[i] += weight * down[i];
+            }
+        }
+        // Shared expert (Qwen2-MoE): always active, gated by
+        // sigmoid(ffn_gate_inp_shexp . x).
+        if let Some(gin) = self.model.small(&format!("blk.{l}.ffn_gate_inp_shexp.weight")) {
+            let g = crate::simd::dot(gin, x);
+            let sig = 1.0 / (1.0 + (-g).exp());
+            let gate = self
+                .model
+                .matvec(&format!("blk.{l}.ffn_gate_shexp.weight"), x)?;
+            let up = self.model.matvec(&format!("blk.{l}.ffn_up_shexp.weight"), x)?;
+            let mut act = vec![0f32; gate.len()];
+            for i in 0..gate.len() {
+                act[i] = silu(gate[i]) * up[i];
+            }
+            let down = self
+                .model
+                .matvec(&format!("blk.{l}.ffn_down_shexp.weight"), &act)?;
+            for i in 0..cfg.n_embd {
+                out[i] += sig * down[i];
             }
         }
         Ok(out)

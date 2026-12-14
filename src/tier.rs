@@ -13,8 +13,9 @@ use crate::model::Model;
 use crate::quant;
 use anyhow::Result;
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 /// CRF half-life in tokens: an expert unused for this many tokens of its layer
 /// loses half of its accumulated score.
@@ -79,6 +80,143 @@ pub struct ExpertWeights {
     pub bytes: usize,
 }
 
+/// Expert bytes copied out of the mmap by the prefetch worker, ready to be
+/// turned into `ExpertWeights` without touching the mapping again.
+pub struct RawExpert {
+    gate: (u32, usize, usize, Vec<u8>),
+    up: (u32, usize, usize, Vec<u8>),
+    down: (u32, usize, usize, Vec<u8>),
+}
+
+impl RawExpert {
+    fn into_weights(self) -> ExpertWeights {
+        let gate = QuantMatrix {
+            dtype: self.gate.0,
+            rows: self.gate.1,
+            cols: self.gate.2,
+            data: self.gate.3,
+        };
+        let up = QuantMatrix {
+            dtype: self.up.0,
+            rows: self.up.1,
+            cols: self.up.2,
+            data: self.up.3,
+        };
+        let down = QuantMatrix {
+            dtype: self.down.0,
+            rows: self.down.1,
+            cols: self.down.2,
+            data: self.down.3,
+        };
+        let bytes = gate.data.len() + up.data.len() + down.data.len();
+        ExpertWeights {
+            gate,
+            up,
+            down,
+            bytes,
+        }
+    }
+}
+
+fn load_raw(model: &Model, layer: usize, expert: usize) -> Result<RawExpert> {
+    let (gd, gc, gr, gb) =
+        model.expert_matrix_raw(&format!("blk.{layer}.ffn_gate_exps.weight"), expert)?;
+    let (ud, uc, ur, ub) =
+        model.expert_matrix_raw(&format!("blk.{layer}.ffn_up_exps.weight"), expert)?;
+    let (dd, dc, dr, db) =
+        model.expert_matrix_raw(&format!("blk.{layer}.ffn_down_exps.weight"), expert)?;
+    Ok(RawExpert {
+        gate: (gd, gr, gc, gb.to_vec()),
+        up: (ud, ur, uc, ub.to_vec()),
+        down: (dd, dr, dc, db.to_vec()),
+    })
+}
+
+/// Background loader: one thread copies expert slices out of the mmap while the
+/// current layer computes. This is the AirLLM prefetch pattern
+/// (`executor.submit(load_layer, next)`) ported to Rust; `madvise` alone only
+/// hints the OS and leaves the copy on the critical path.
+struct PrefetchWorker {
+    tx: mpsc::Sender<(usize, usize)>,
+    ready: Arc<Mutex<HashMap<(usize, usize), RawExpert>>>,
+    pending: Arc<Mutex<HashSet<(usize, usize)>>>,
+    loaded: Arc<AtomicU64>,
+}
+
+impl PrefetchWorker {
+    fn spawn(model: Arc<Model>) -> Self {
+        let (tx, rx) = mpsc::channel::<(usize, usize)>();
+        let ready: Arc<Mutex<HashMap<(usize, usize), RawExpert>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<Mutex<HashSet<(usize, usize)>>> = Arc::new(Mutex::new(HashSet::new()));
+        let loaded = Arc::new(AtomicU64::new(0));
+        let r2 = ready.clone();
+        let p2 = pending.clone();
+        let l2 = loaded.clone();
+        std::thread::Builder::new()
+            .name("tensorhive-expert-prefetch".into())
+            .spawn(move || {
+                while let Ok((layer, expert)) = rx.recv() {
+                    let key = (layer, expert);
+                    if let Ok(raw) = load_raw(&model, layer, expert) {
+                        let mut map = match r2.lock() {
+                            Ok(m) => m,
+                            Err(_) => break,
+                        };
+                        // Bound the speculative buffer: stale predictions must
+                        // not grow without limit.
+                        if map.len() >= 128 {
+                            if let Some(k) = map.keys().next().copied() {
+                                map.remove(&k);
+                            }
+                        }
+                        map.insert(key, raw);
+                        l2.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Ok(mut p) = p2.lock() {
+                        p.remove(&key);
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx,
+            ready,
+            pending,
+            loaded,
+        }
+    }
+
+    fn submit(&self, layer: usize, expert: usize) {
+        let key = (layer, expert);
+        {
+            let mut p = match self.pending.lock() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            if !p.insert(key) {
+                return; // already queued
+            }
+        }
+        if self.tx.send(key).is_err() {
+            if let Ok(mut p) = self.pending.lock() {
+                p.remove(&key);
+            }
+        }
+    }
+
+    fn take(&self, layer: usize, expert: usize) -> Option<RawExpert> {
+        self.ready
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&(layer, expert)))
+    }
+
+    fn loaded(&self) -> u64 {
+        self.loaded.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct TierStats {
     pub hits: u64,
@@ -110,6 +248,8 @@ pub struct ExpertTier {
     transitions: HashMap<(usize, usize), HashMap<(usize, usize), u64>>,
     /// Experts of the previous observed layer event.
     prev: Vec<(usize, usize)>,
+    /// Background expert loader (attached by the engine).
+    worker: Option<PrefetchWorker>,
     pub stats: TierStats,
 }
 
@@ -126,8 +266,24 @@ impl ExpertTier {
             clock: Vec::new(),
             transitions: HashMap::new(),
             prev: Vec::new(),
+            worker: None,
             stats: TierStats::default(),
         }
+    }
+
+    /// Attach the model and start the background expert loader.
+    ///
+    /// Without it, prefetching is only an OS read-ahead hint; with it, the
+    /// copy out of the mmap happens on another thread while the current layer
+    /// computes.
+    pub fn attach_model(&mut self, model: Arc<Model>) {
+        if self.worker.is_none() {
+            self.worker = Some(PrefetchWorker::spawn(model));
+        }
+    }
+
+    pub fn async_loaded(&self) -> u64 {
+        self.worker.as_ref().map(|w| w.loaded()).unwrap_or(0)
     }
 
     pub fn cached_bytes(&self) -> usize {
@@ -197,11 +353,16 @@ impl ExpertTier {
             if self.cache.contains_key(&(layer, expert)) {
                 continue;
             }
+            // Ask the OS first (cheap), then hand the copy to the worker so it
+            // overlaps with the compute of the current layer.
             for name in [Self::gate_name(layer), Self::up_name(layer), Self::down_name(layer)] {
                 if let (Ok((off, len)), Ok(t)) = (model.expert_byte_range(&name, expert), model.tensor(&name)) {
                     model.gguf.advise_range(t, off, len);
                     self.stats.advised_bytes += len;
                 }
+            }
+            if let Some(w) = &self.worker {
+                w.submit(layer, expert);
             }
         }
     }
@@ -275,21 +436,25 @@ impl ExpertTier {
         let gate_t = Self::gate_name(layer);
         let up_t = Self::up_name(layer);
         let down_t = Self::down_name(layer);
-        // Read-ahead from SSD/page cache before dequantizing.
-        for name in [&gate_t, &up_t, &down_t] {
-            if let Ok((off, len)) = model.expert_byte_range(name, expert) {
-                model.gguf.advise_range(model.tensor(name)?, off, len);
-                self.stats.advised_bytes += len;
+        // A background load may already hold the packed bytes; consume it
+        // instead of copying out of the mmap on this thread.
+        let preloaded = self.worker.as_ref().and_then(|w| w.take(layer, expert));
+        let w = match preloaded {
+            Some(raw) => {
+                self.stats.prefetch_useful += 1;
+                Arc::new(raw.into_weights())
             }
-        }
-        let (gd, gc, gr, gb) = model.expert_matrix_raw(&gate_t, expert)?;
-        let (ud, uc, ur, ub) = model.expert_matrix_raw(&up_t, expert)?;
-        let (dd, dc, dr, db) = model.expert_matrix_raw(&down_t, expert)?;
-        let gate = QuantMatrix { dtype: gd, rows: gr, cols: gc, data: gb.to_vec() };
-        let up = QuantMatrix { dtype: ud, rows: ur, cols: uc, data: ub.to_vec() };
-        let down = QuantMatrix { dtype: dd, rows: dr, cols: dc, data: db.to_vec() };
-        let bytes = gate.data.len() + up.data.len() + down.data.len();
-        let w = Arc::new(ExpertWeights { gate, up, down, bytes });
+            None => {
+                // Read-ahead from SSD/page cache before copying.
+                for name in [&gate_t, &up_t, &down_t] {
+                    if let Ok((off, len)) = model.expert_byte_range(name, expert) {
+                        model.gguf.advise_range(model.tensor(name)?, off, len);
+                        self.stats.advised_bytes += len;
+                    }
+                }
+                Arc::new(load_raw(model, layer, expert)?.into_weights())
+            }
+        };
         if self.budget == 0 || w.bytes > self.effective_budget() {
             return Ok(w);
         }
