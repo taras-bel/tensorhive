@@ -246,6 +246,9 @@ struct FwdBatch {
     scores: DevBuf,
     /// f16 attention probabilities for the cuBLAS (tensor-core) path.
     probs: DevBuf,
+    /// Single backing allocation for every buffer above, so dropping the
+    /// workspace is one free and shrinking it is one malloc.
+    _arena: DevBuf,
     /// Row capacity; a call may use any prefix of it.
     cap: usize,
 }
@@ -254,21 +257,55 @@ impl FwdBatch {
     fn new(cu: &Cuda, model: &Model, cap: usize, ctx: usize) -> Option<Self> {
         let cfg = &model.cfg;
         let hd = cfg.head_dim();
-        let a = |n: usize| cu.alloc_buf(n * 4);
+        // All buffers are 4-byte elements except probs (f16). Align every
+        // slice to 256 bytes for coalescing and to keep all bindings happy.
+        let es = cfg.n_embd;
+        let nhd = cfg.n_head * hd;
+        let nkd = cfg.n_head_kv * hd;
+        let nff = cfg.n_ff;
+        let sizes = [
+            cap * es * 4,
+            cap * es * 4,
+            cap * nhd * 4,
+            cap * nkd * 4,
+            cap * nkd * 4,
+            cap * nhd * 4,
+            cap * es * 4,
+            cap * nff * 4,
+            cap * nff * 4,
+            cap * nff * 4,
+            cap * es * 4,
+            cap * cfg.n_head * ctx * 4,
+            cap * cfg.n_head * (ctx + 8) * 2,
+        ];
+        let mut total = 0usize;
+        for s in sizes {
+            total = total.checked_add((s + 255) & !255)?;
+        }
+        let arena = cu.alloc_buf(total)?;
+        let base = arena.ptr() as usize;
+        let mut off = 0usize;
+        let mut next = |bytes: usize| -> DevBuf {
+            let p = (base + off) as *mut std::ffi::c_void;
+            off += (bytes + 255) & !255;
+            DevBuf::view(p, bytes)
+        };
+        let x = next(sizes[0]);
+        let norm = next(sizes[1]);
+        let q = next(sizes[2]);
+        let k = next(sizes[3]);
+        let v = next(sizes[4]);
+        let attn = next(sizes[5]);
+        let o = next(sizes[6]);
+        let gate = next(sizes[7]);
+        let up = next(sizes[8]);
+        let act = next(sizes[9]);
+        let ff = next(sizes[10]);
+        let scores = next(sizes[11]);
+        let probs = next(sizes[12]);
         Some(Self {
-            x: a(cap * cfg.n_embd)?,
-            norm: a(cap * cfg.n_embd)?,
-            q: a(cap * cfg.n_head * hd)?,
-            k: a(cap * cfg.n_head_kv * hd)?,
-            v: a(cap * cfg.n_head_kv * hd)?,
-            attn: a(cap * cfg.n_head * hd)?,
-            o: a(cap * cfg.n_embd)?,
-            gate: a(cap * cfg.n_ff)?,
-            up: a(cap * cfg.n_ff)?,
-            act: a(cap * cfg.n_ff)?,
-            ff: a(cap * cfg.n_embd)?,
-            scores: a(cap * cfg.n_head * ctx)?,
-            probs: cu.alloc_buf(cap * cfg.n_head * (ctx + 8) * 2)?,
+            x, norm, q, k, v, attn, o, gate, up, act, ff, scores, probs,
+            _arena: arena,
             cap,
         })
     }
@@ -444,6 +481,86 @@ pub struct GenStats {
     pub prefetch_wasted: u64,
 }
 
+/// Environment-driven kernel choices snapshotted once per engine. Reading
+/// the process environment inside every GEMM was a measurable host cost on
+/// the mixed-batch path (hundreds of lookups per decode step).
+#[derive(Clone, Debug)]
+struct KernelTuning {
+    min_batch_f16: usize,
+    q8_min_batch: usize,
+    no_q8: bool,
+    no_prefill_f16: bool,
+    no_dp4a: bool,
+    no_batch_prefill: bool,
+    no_cuda_graph: bool,
+    attn_force: String,
+    flash_min_batch: usize,
+    phase: bool,
+    time_fwd: bool,
+    keep_batch_workspace: bool,
+}
+
+impl KernelTuning {
+    fn from_env() -> Self {
+        let num = |k: &str, d: usize| {
+            std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+        };
+        Self {
+            min_batch_f16: num("TENSORHIVE_F16_MIN_BATCH", 64),
+            q8_min_batch: num("TENSORHIVE_Q8_MIN_BATCH", 384),
+            no_q8: std::env::var("TENSORHIVE_NO_Q8_GEMM").is_ok(),
+            no_prefill_f16: std::env::var("TENSORHIVE_NO_PREFILL_F16").is_ok(),
+            no_dp4a: std::env::var("TENSORHIVE_NO_DP4A").is_ok(),
+            no_batch_prefill: std::env::var("TENSORHIVE_NO_BATCH_PREFILL").is_ok(),
+            no_cuda_graph: std::env::var("TENSORHIVE_NO_CUDA_GRAPH").is_ok(),
+            attn_force: std::env::var("TENSORHIVE_ATTN").unwrap_or_default(),
+            flash_min_batch: num("TENSORHIVE_FLASH_MIN_BATCH", 64),
+            phase: std::env::var("TENSORHIVE_PHASE").is_ok(),
+            time_fwd: std::env::var("TENSORHIVE_TIME_FWD").is_ok(),
+            keep_batch_workspace: std::env::var("TENSORHIVE_KEEP_BATCH_WORKSPACE").is_ok(),
+        }
+    }
+}
+
+/// True when every matrix of a dense forward has a batch kernel. Computed
+/// once per model instead of rebuilding tensor names on every decode step.
+fn batch_supported_model(model: &Model) -> bool {
+    let cfg = &model.cfg;
+    let supported = |t: &crate::gguf::TensorInfo| {
+        t.dims.len() >= 2
+            && matches!(
+                t.dtype,
+                crate::quant::GGML_TYPE_Q4_K
+                    | crate::quant::GGML_TYPE_Q6_K
+                    | crate::quant::GGML_TYPE_Q8_0
+            )
+    };
+    let moe_ffn = cfg.is_moe() && model.has("blk.0.ffn_gate_exps.weight");
+    for l in 0..cfg.n_layer {
+        let mut names = vec![
+            format!("blk.{l}.attn_q.weight"),
+            format!("blk.{l}.attn_k.weight"),
+            format!("blk.{l}.attn_v.weight"),
+            format!("blk.{l}.attn_output.weight"),
+        ];
+        if !moe_ffn {
+            names.push(format!("blk.{l}.ffn_gate.weight"));
+            names.push(format!("blk.{l}.ffn_up.weight"));
+            names.push(format!("blk.{l}.ffn_down.weight"));
+        }
+        for name in names {
+            match model.tensor(&name) {
+                Ok(t) if supported(t) => {}
+                _ => return false,
+            }
+        }
+    }
+    match model.tensor("output.weight").or_else(|_| model.tensor("token_embd.weight")) {
+        Ok(t) => supported(t),
+        Err(_) => false,
+    }
+}
+
 pub struct Engine {
     /// Device buffers must drop before the model that owns the CUDA library,
     /// so this field is declared first (Rust drops fields in order).
@@ -465,11 +582,23 @@ pub struct Engine {
     int8_kv: bool,
     /// Capture the decode step into a CUDA graph (dense models only).
     cuda_graph: bool,
+    /// Snapshot of kernel-selection env flags (read once at construction).
+    tuning: KernelTuning,
+    /// Whether every matrix has a batch kernel (computed once per model).
+    batch_ok: bool,
     /// Prefer cuBLAS f16 GEMM over the dp4a batch GEMV for small batches too
     /// (continuous batching: one weight read serves every active sequence).
     prefer_f16: bool,
     prefetch_layers: usize,
     weight_prefetch_bytes: u64,
+}
+
+/// True when an existing prefill-sized workspace should be replaced by a
+/// decode-sized one: the call is decode-sized and the old capacity is more
+/// than 2x the needed one (and at least 64 rows).
+fn should_trim_workspace(existing_cap: Option<usize>, batch: usize, slots: usize, cap: usize) -> bool {
+    batch <= slots.max(4)
+        && matches!(existing_cap, Some(old) if old > cap.saturating_mul(2).max(64))
 }
 
 /// One row of a mixed batch: the token to embed, its logical position in its
@@ -528,6 +657,8 @@ impl Engine {
         let mut tier = ExpertTier::new(cache_mb);
         // Start the background expert loader so prefetch overlaps with compute.
         tier.attach_model(model.clone());
+        let tuning = KernelTuning::from_env();
+        let batch_ok = batch_supported_model(&model);
         Ok({
             let mut eng = Self {
                 fwd: None,
@@ -544,6 +675,8 @@ impl Engine {
                 tier,
                 int8_kv,
                 cuda_graph: true,
+                tuning,
+                batch_ok,
                 prefer_f16: false,
                 prefetch_layers: 0,
                 weight_prefetch_bytes: 0,
@@ -910,7 +1043,7 @@ impl Engine {
         // host-side expert work between kernels and stays out for now.
         let graph_mode = self.cuda_graph
             && !cfg.is_moe()
-            && std::env::var("TENSORHIVE_NO_CUDA_GRAPH").is_err()
+            && !self.tuning.no_cuda_graph
             && cu.graphs_available();
         let res = (|| -> Result<Vec<f32>> {
             let t_fwd = std::time::Instant::now();
@@ -1090,7 +1223,7 @@ impl Engine {
             if !cu.sync_dev() {
                 bail!("GPU sync failed");
             }
-            if std::env::var("TENSORHIVE_TIME_FWD").is_ok() {
+            if self.tuning.time_fwd {
                 eprintln!("[fwd] enqueue {:.2} ms total {:.2} ms", enq.as_secs_f64()*1000.0, t_fwd.elapsed().as_secs_f64()*1000.0);
             }
             let mut logits = vec![0f32; cfg.vocab];
@@ -1112,7 +1245,7 @@ impl Engine {
         let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
         let data = self.model.gguf.tensor_bytes(t)?;
         // dp4a path (Q8 activations) first, then the float GEMV.
-        let use_dp4a = std::env::var("TENSORHIVE_NO_DP4A").is_err();
+        let use_dp4a = !self.tuning.no_dp4a;
         if use_dp4a && cu.gemv_dev_dp4a(name, rows, cols, t.dtype, data, x, y) {
             return Ok(());
         }
@@ -1242,19 +1375,16 @@ impl Engine {
         // experts are selected, so keep the exact integer path there.
         // Dequantizing the weights to f16 costs a few seconds once per
         // process, so only pay it when the batch is long enough to earn it back.
-        let min_batch: usize = std::env::var("TENSORHIVE_F16_MIN_BATCH")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let dense = !self.model.cfg.is_moe()
-            && (batch >= min_batch || cu.f16_cached() || self.prefer_f16)
-            && std::env::var("TENSORHIVE_NO_PREFILL_F16").is_err();
-        let q8_batch: usize = std::env::var("TENSORHIVE_Q8_MIN_BATCH")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(384);
+            && (batch >= self.tuning.min_batch_f16 || cu.f16_cached() || self.prefer_f16)
+            && !self.tuning.no_prefill_f16;
+        let q8_batch = self.tuning.q8_min_batch;
         // Int8 tensor cores win only on large batches (their tile is 128x256);
         // below that cuBLAS f16 is faster. Try the selected path, then the
         // other one in case it does not fit in VRAM.
         if dense
             && batch >= q8_batch
-            && std::env::var("TENSORHIVE_NO_Q8_GEMM").is_err()
+            && !self.tuning.no_q8
         {
             let ok = cu.gemm_dev_q8_batch(name, rows, cols, t.dtype, data, x, y, batch);
             if crate::cuda::debug_enabled() {
@@ -1295,7 +1425,7 @@ impl Engine {
         // tiny decode batches, so only use it for prefill-sized work.
         if dense
             && batch >= 16
-            && std::env::var("TENSORHIVE_NO_Q8_GEMM").is_err()
+            && !self.tuning.no_q8
             && cu.gemm_dev_q8_batch(name, rows, cols, t.dtype, data, x, y, batch)
         {
             return Ok(());
@@ -1306,52 +1436,10 @@ impl Engine {
         bail!("batched GEMV unsupported for {name} (dtype {})", t.dtype);
     }
 
-    /// True when every GEMV of a dense layer has a batch kernel. Checked before
-    /// any state is touched, so a failure falls back cleanly to token-by-token.
+    /// True when every GEMV of a dense layer has a batch kernel. Cached at
+    /// construction: rebuilding tensor names per forward was pure host cost.
     fn batch_supported(&self) -> bool {
-        let cfg = &self.model.cfg;
-        let supported = |t: &crate::gguf::TensorInfo| {
-            t.dims.len() >= 2
-                && matches!(
-                    t.dtype,
-                    crate::quant::GGML_TYPE_Q4_K
-                        | crate::quant::GGML_TYPE_Q6_K
-                        | crate::quant::GGML_TYPE_Q8_0
-                )
-        };
-        // MoE layers have no dense ffn_gate/up/down matrices: their experts
-        // stay on the CPU tier and are handled per token in forward_batch.
-        let moe_ffn = cfg.is_moe()
-            && self.model.has(&format!("blk.0.ffn_gate_exps.weight"));
-        for l in 0..cfg.n_layer {
-            let dense_ffn = if moe_ffn { &[][..] } else {
-                &[
-                    format!("blk.{l}.ffn_gate.weight"),
-                    format!("blk.{l}.ffn_up.weight"),
-                    format!("blk.{l}.ffn_down.weight"),
-                ][..]
-            };
-            for name in [
-                format!("blk.{l}.attn_q.weight"),
-                format!("blk.{l}.attn_k.weight"),
-                format!("blk.{l}.attn_v.weight"),
-                format!("blk.{l}.attn_output.weight"),
-            ]
-            .iter()
-            .chain(dense_ffn.iter())
-            .cloned()
-            .collect::<Vec<_>>()
-            {
-                match self.model.tensor(&name) {
-                    Ok(t) if supported(t) => {}
-                    _ => return false,
-                }
-            }
-        }
-        match self.model.tensor("output.weight").or_else(|_| self.model.tensor("token_embd.weight")) {
-            Ok(t) => supported(t),
-            Err(_) => false,
-        }
+        self.batch_ok
     }
 
     /// Prefill the prompt in chunks that stay in the fast cuBLAS regime.
@@ -1510,8 +1598,19 @@ impl Engine {
             None => bail!("device state missing"),
         };
         let cap = batch.max(self.slots);
+        // A large prefill capacity (hundreds of rows, hundreds of MiB of
+        // scores/probs) must not stay resident for a small decode batch.
+        // Shrink it once a mixed forward is clearly decode-sized; prefill
+        // chunks of the same request keep the larger arena.
+        let keep = !self.tuning.keep_batch_workspace
+            && should_trim_workspace(
+                self.fwd_batch.as_ref().map(|b| b.cap),
+                batch,
+                self.slots,
+                cap,
+            );
         let b = match self.fwd_batch.take() {
-            Some(b) if b.cap >= batch => b,
+            Some(b) if b.cap >= batch && !keep => b,
             old => {
                 drop(old);
                 match FwdBatch::new(cu, &model, cap, ctx) {
@@ -1591,7 +1690,7 @@ impl Engine {
                     )
                 }
             };
-            let phase = std::env::var("TENSORHIVE_PHASE").is_ok();
+            let phase = self.tuning.phase;
             for l in 0..cfg.n_layer {
                 let tl = std::time::Instant::now();
                 if !cu.rmsnorm_batch(&b.x, &f.attn_norm[l], &b.norm, es, batch, cfg.eps) {
@@ -1646,7 +1745,7 @@ impl Engine {
                     ) {
                         bail!("kv_store_paged failed at layer {l}");
                     }
-                    let force = std::env::var("TENSORHIVE_ATTN").unwrap_or_default();
+                    let force = self.tuning.attn_force.as_str();
                     let all_single = groups.iter().all(|&(_, gl)| gl == 1);
                     if all_single {
                         // Decode batch: every row has its own position and
@@ -1692,7 +1791,7 @@ impl Engine {
                                 gl * cfg.n_head * (ctx + 8) * 2,
                             );
                             let est_work = gl * (pos0 + gl / 2);
-                            let want_cublas = match force.as_str() {
+                            let want_cublas = match force {
                                 "cublas" => true,
                                 "flash" | "batch" => false,
                                 _ => est_work >= 55_000,
@@ -1703,10 +1802,8 @@ impl Engine {
                                     pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl,
                                 );
                             if !cublas {
-                                let flash_min: usize = std::env::var("TENSORHIVE_FLASH_MIN_BATCH")
-                                    .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
                                 let flash = (force == "flash"
-                                    || (force != "batch" && gl >= flash_min))
+                                    || (force != "batch" && gl >= self.tuning.flash_min_batch))
                                     && cu.attn_flash(
                                         &qv, &f.kscr, &f.vscr, &ov,
                                         pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl,
@@ -1756,7 +1853,7 @@ impl Engine {
                 if !cu.add_batch(&b.x, &b.ff, es, batch) { bail!("add_batch failed at layer {l}"); }
                 if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 down {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
             }
-            if std::env::var("TENSORHIVE_TIME_FWD").is_ok() {
+            if self.tuning.time_fwd {
                 let an = crate::cuda::ATTN_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
                 let en = crate::cuda::ELEM_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
                 let cn = crate::cuda::CONV_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -1819,7 +1916,7 @@ impl Engine {
         if self.pos + batch > self.ctx {
             bail!("context exhausted ({} + {} tokens)", self.pos, batch);
         }
-        if std::env::var("TENSORHIVE_NO_BATCH_PREFILL").is_ok() {
+        if self.tuning.no_batch_prefill {
             bail!("batched prefill disabled");
         }
         if !self.batch_supported() {
@@ -2335,6 +2432,19 @@ mod tests {
         let n0: f32 = (1..=8).map(|i| (i as f32) * (i as f32)).sum();
         let n1: f32 = v.iter().map(|x| x * x).sum();
         assert!((n0 - n1).abs() < 1e-3);
+    }
+
+    #[test]
+    fn workspace_trims_after_prefill_shape() {
+        // prefill chunk of 512 rows followed by a 4-row decode batch
+        assert!(should_trim_workspace(Some(512), 4, 4, 4));
+        assert!(should_trim_workspace(Some(512), 1, 1, 1));
+        // chunks of the same prefill keep the larger arena
+        assert!(!should_trim_workspace(Some(512), 449, 4, 449));
+        assert!(!should_trim_workspace(Some(512), 300, 4, 300));
+        // a decode-sized call reuses small capacity
+        assert!(!should_trim_workspace(Some(4), 4, 4, 4));
+        assert!(!should_trim_workspace(None, 4, 4, 4));
     }
 
     #[test]

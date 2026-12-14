@@ -140,6 +140,10 @@ pub struct RawExpert {
 }
 
 impl RawExpert {
+    fn byte_len(&self) -> usize {
+        self.gate.3.len() + self.up.3.len() + self.down.3.len()
+    }
+
     fn into_weights(self) -> ExpertWeights {
         let gate = QuantMatrix {
             dtype: self.gate.0,
@@ -192,37 +196,56 @@ struct PrefetchWorker {
     ready: Arc<Mutex<HashMap<(usize, usize), RawExpert>>>,
     pending: Arc<Mutex<HashSet<(usize, usize)>>>,
     loaded: Arc<AtomicU64>,
+    /// Bytes currently held in `ready`, tracked under the same mutex.
+    ready_bytes: Arc<AtomicU64>,
 }
 
 impl PrefetchWorker {
-    fn spawn(model: Arc<Model>) -> Self {
+    fn spawn(model: Arc<Model>, max_ready_bytes: usize) -> Self {
         let (tx, rx) = mpsc::channel::<(usize, usize)>();
         let ready: Arc<Mutex<HashMap<(usize, usize), RawExpert>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let pending: Arc<Mutex<HashSet<(usize, usize)>>> = Arc::new(Mutex::new(HashSet::new()));
         let loaded = Arc::new(AtomicU64::new(0));
+        let ready_bytes = Arc::new(AtomicU64::new(0));
         let r2 = ready.clone();
         let p2 = pending.clone();
         let l2 = loaded.clone();
+        let b2 = ready_bytes.clone();
         std::thread::Builder::new()
             .name("tensorhive-expert-prefetch".into())
             .spawn(move || {
                 while let Ok((layer, expert)) = rx.recv() {
                     let key = (layer, expert);
                     if let Ok(raw) = load_raw(&model, layer, expert) {
+                        let raw_bytes = raw.byte_len();
                         let mut map = match r2.lock() {
                             Ok(m) => m,
                             Err(_) => break,
                         };
-                        // Bound the speculative buffer: stale predictions must
-                        // not grow without limit.
-                        if map.len() >= 128 {
-                            if let Some(k) = map.keys().next().copied() {
-                                map.remove(&k);
-                            }
+                        // Bound the speculative buffer by BYTES: an expert is
+                        // 5..170 MiB depending on the model, so a fixed entry
+                        // count (was 128) could hold tens of GiB of stale reads.
+                        if let Some(old) = map.remove(&key) {
+                            b2.fetch_sub(old.byte_len() as u64, Ordering::Relaxed);
                         }
-                        map.insert(key, raw);
-                        l2.fetch_add(1, Ordering::Relaxed);
+                        // An expert larger than the whole ready budget is not
+                        // cached speculatively; demand load will read it.
+                        if raw_bytes <= max_ready_bytes {
+                            while b2.load(Ordering::Relaxed) + raw_bytes as u64
+                                > max_ready_bytes as u64
+                                && !map.is_empty()
+                            {
+                                if let Some(k) = map.keys().next().copied() {
+                                    if let Some(old) = map.remove(&k) {
+                                        b2.fetch_sub(old.byte_len() as u64, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            b2.fetch_add(raw_bytes as u64, Ordering::Relaxed);
+                            map.insert(key, raw);
+                            l2.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     if let Ok(mut p) = p2.lock() {
                         p.remove(&key);
@@ -235,7 +258,12 @@ impl PrefetchWorker {
             ready,
             pending,
             loaded,
+            ready_bytes,
         }
+    }
+
+    fn ready_bytes(&self) -> u64 {
+        self.ready_bytes.load(Ordering::Relaxed)
     }
 
     fn submit(&self, layer: usize, expert: usize) {
@@ -257,10 +285,14 @@ impl PrefetchWorker {
     }
 
     fn take(&self, layer: usize, expert: usize) -> Option<RawExpert> {
-        self.ready
+        let raw = self
+            .ready
             .lock()
             .ok()
-            .and_then(|mut m| m.remove(&(layer, expert)))
+            .and_then(|mut m| m.remove(&(layer, expert)))?;
+        self.ready_bytes
+            .fetch_sub(raw.byte_len() as u64, Ordering::Relaxed);
+        Some(raw)
     }
 
     fn loaded(&self) -> u64 {
@@ -329,8 +361,15 @@ impl ExpertTier {
     /// computes.
     pub fn attach_model(&mut self, model: Arc<Model>) {
         if self.worker.is_none() {
-            self.worker = Some(PrefetchWorker::spawn(model));
+            // Speculative ready copies are bounded separately from the CRF
+            // hot cache; never let the prediction queue hold gigabytes.
+            let max_ready = self.budget.clamp(64 << 20, 2 << 30);
+            self.worker = Some(PrefetchWorker::spawn(model, max_ready));
         }
+    }
+
+    pub fn prefetch_ready_bytes(&self) -> u64 {
+        self.worker.as_ref().map(|w| w.ready_bytes()).unwrap_or(0)
     }
 
     pub fn async_loaded(&self) -> u64 {

@@ -48,9 +48,20 @@ in competitor engines:
   RNG.
 - **KV cache**: f32 or **int8** (per-head scale), configurable context, on both the
   CPU path and the CUDA device path. KV lives in 16-token blocks mapped by
-  per-sequence block tables over a shared pool, so concurrent requests take
-  blocks on demand instead of each reserving a full context. int8 KV is lossy
-  by nature, so CPU and GPU outputs can diverge in text while staying coherent.
+  per-sequence block tables over a shared pool; the pool's physical pages are
+  currently reserved for `slots * ctx` at startup (lazy physical commit is a
+  planned improvement). int8 KV is lossy by nature, so CPU and GPU outputs can
+  diverge in text while staying coherent.
+- **Memory preflight**: `tensorhive memory-plan --model m.gguf --ctx 4096
+  --parallel 2` reads only GGUF headers and prints exact packed-weight bytes by
+  component, KV bytes per slot, batch workspace (activations, scores, probs,
+  logits stage, attention f16 scratch) and a verdict (`fits-resident`,
+  `fits-tiered`, needs smaller slots/context, etc.), with `--json` for scripts.
+  The device ledger now counts scratch/attention staging under the same
+  `--vram-share` budget and tracks its high-water mark; transient driver peaks
+  are still estimated in the report rather than measured automatically. The
+  batch workspace uses one backing arena and shrinks back to decode size after a
+  large prefill chunk finishes (`TENSORHIVE_KEEP_BATCH_WORKSPACE` keeps it).
 - **CPU kernels**: hand-written AVX2+FMA (x86_64) and NEON (aarch64, i.e.
   phones) dot products with runtime dispatch; the quantized row kernel avoids
   per-row allocation and runs f32 lanes with f64 block accumulation.
@@ -198,6 +209,9 @@ layer instead of being copied into RAM as f32.
 # Inspect a model
 .\tensorhive.exe info --model stories15M-q4_0.gguf --json
 
+# Preflight memory plan (headers only, no weights loaded)
+.\tensorhive.exe memory-plan --model qwen2.5-coder-7b-q4_k_m.gguf --ctx 4096 --parallel 2
+
 # Generate on the GPU (falls back to CPU automatically)
 .\tensorhive.exe generate --model qwen2.5-0.5b-q4_k_m.gguf --prompt "Once upon a time" `
   --max-tokens 128 --ctx 512 --temp 0.8 --top-k 40 --top-p 0.95 --kv-int8 `
@@ -254,13 +268,14 @@ empty and the engine uses cuBLAS or the CPU. Cross-compiles for
 .\verify.ps1
 ```
 
-Runs the unit tests (quant formats, SIMD kernels, speculative drafts), the
+Runs the unit tests (quant formats, SIMD kernels, speculative drafts, memory
+plan formulas, continuous batching), the
 synthetic MoE integration test (router, expert cache hit/miss/eviction,
 prefetch counters, int8 KV, generation) and, on a machine with a GPU, the CUDA
 kernel-vs-CPU parity test. Then, when a model is present: info/JSON, tokenizer
 round-trip, greedy generation, int8-KV generation, bench, the OpenAI endpoints,
-K-quant models, speculative parity, streaming, `--parallel 2`, and
-CUDA/OpenCL output parity with the CPU. If no model is available it downloads
+K-quant models, speculative parity, streaming, `--parallel 2`, memory-plan
+text/JSON, and CUDA/OpenCL output parity with the CPU. If no model is available it downloads
 stories15M (falling back to a DoH-resolved address when UDP DNS is blocked).
 
 ## Limitations

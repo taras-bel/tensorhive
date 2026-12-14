@@ -183,6 +183,8 @@ struct Scratch {
     av16: *mut c_void,
     cap_a16: usize,
     bq8d: *mut c_void,
+    /// Byte capacity of `bq8d` (the number of scales grows with batch*cols).
+    cap_bq_d: usize,
     cap_bq: usize,
     cap_x: usize,
     cap_y: usize,
@@ -222,6 +224,9 @@ pub struct Cuda {
     total_vram: usize,
     budget: usize,
     used: std::sync::Arc<AtomicUsize>,
+    /// Highest value `used` ever reached; transient allocations (dequant
+    /// source + destination, scratch growth) only show up here.
+    highwater: std::sync::Arc<AtomicUsize>,
     tensors: Mutex<HashMap<String, DevTensor>>,
     /// f16 copies for tensor-core prefill, kept apart from the quantized
     /// cache so a prefill does not evict the weights decode needs.
@@ -607,6 +612,7 @@ impl Cuda {
                 total_vram: total,
                 budget,
                 used: std::sync::Arc::new(AtomicUsize::new(0)),
+                highwater: std::sync::Arc::new(AtomicUsize::new(0)),
                 tensors: Mutex::new(HashMap::new()),
                 tensors_f16: Mutex::new(HashMap::new()),
                 tensors_q8: Mutex::new(HashMap::new()),
@@ -625,6 +631,7 @@ impl Cuda {
                     av16: std::ptr::null_mut(),
                     cap_a16: 0,
                     bq8d: std::ptr::null_mut(),
+                    cap_bq_d: 0,
                     cap_bq: 0,
                     cap_x: 0,
                     cap_y: 0,
@@ -662,13 +669,67 @@ impl Cuda {
         self.total_vram / 1048576
     }
 
+    pub fn budget_mb(&self) -> usize {
+        self.budget / 1048576
+    }
+
+    /// Highest accounted device bytes since startup (MB).
+    pub fn highwater_mb(&self) -> usize {
+        self.highwater.load(Ordering::Relaxed) / 1048576
+    }
+
+    /// Accounted device bytes right now.
+    pub fn used_bytes(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn highwater_bytes(&self) -> usize {
+        self.highwater.load(Ordering::Relaxed)
+    }
+
     fn reserve(&self, bytes: usize) -> bool {
-        let cur = self.used.load(Ordering::Relaxed);
-        if cur + bytes > self.budget {
-            return false;
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            let next = match cur.checked_add(bytes) {
+                Some(v) if v <= self.budget => v,
+                _ => return false,
+            };
+            match self.used.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.highwater.fetch_max(next, Ordering::Relaxed);
+                    return true;
+                }
+                Err(now) => cur = now,
+            }
         }
-        self.used.fetch_add(bytes, Ordering::Relaxed);
-        true
+    }
+
+    /// Reserve budget and allocate; rolls the accounting back on malloc
+    /// failure. Every scratch buffer goes through here so `used`/`highwater`
+    /// see the real footprint.
+    fn cached_alloc(&self, bytes: usize) -> Option<*mut c_void> {
+        if !self.reserve(bytes) {
+            return None;
+        }
+        match self.alloc(bytes) {
+            Some(p) => Some(p),
+            None => {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    fn cached_free(&self, ptr: *mut c_void, bytes: usize) {
+        if !ptr.is_null() {
+            unsafe { (self.free)(ptr) };
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
     }
 
     fn alloc(&self, bytes: usize) -> Option<*mut c_void> {
@@ -815,24 +876,27 @@ impl Cuda {
 
     /// Scratch for [batch, cols] Q8 activations during prefill.
     fn ensure_batch_scratch(&self, s: &mut Scratch, batch_cols: usize, batch_nb: usize) -> bool {
-        if s.cap_bq >= batch_cols {
+        let need_d = batch_nb * 4;
+        if s.cap_bq >= batch_cols && s.cap_bq_d >= need_d {
             return true;
         }
-        if !s.bq8.is_null() {
-            unsafe { (self.free)(s.bq8) };
-        }
-        if !s.bq8d.is_null() {
-            unsafe { (self.free)(s.bq8d) };
-        }
-        s.bq8 = match self.alloc(batch_cols) {
-            Some(p) => p,
-            None => return false,
-        };
-        s.bq8d = match self.alloc(batch_nb * 4) {
-            Some(p) => p,
-            None => return false,
-        };
+        self.cached_free(s.bq8, s.cap_bq);
+        self.cached_free(s.bq8d, s.cap_bq_d);
+        s.bq8 = std::ptr::null_mut();
+        s.bq8d = std::ptr::null_mut();
+        s.cap_bq = 0;
+        s.cap_bq_d = 0;
+        let Some(q) = self.cached_alloc(batch_cols) else { return false; };
+        s.bq8 = q;
         s.cap_bq = batch_cols;
+        let Some(d) = self.cached_alloc(need_d) else {
+            self.cached_free(s.bq8, s.cap_bq);
+            s.bq8 = std::ptr::null_mut();
+            s.cap_bq = 0;
+            return false;
+        };
+        s.bq8d = d;
+        s.cap_bq_d = need_d;
         true
     }
 
@@ -843,74 +907,83 @@ impl Cuda {
             return true;
         }
         for p in [s.aq16, s.ak16, s.av16] {
-            if !p.is_null() {
-                unsafe { (self.free)(p) };
+            self.cached_free(p, s.cap_a16);
+        }
+        s.aq16 = std::ptr::null_mut();
+        s.ak16 = std::ptr::null_mut();
+        s.av16 = std::ptr::null_mut();
+        s.cap_a16 = 0;
+        let a = self.cached_alloc(bytes);
+        let b = if a.is_some() { self.cached_alloc(bytes) } else { None };
+        let c = if b.is_some() { self.cached_alloc(bytes) } else { None };
+        match (a, b, c) {
+            (Some(a), Some(b), Some(c)) => {
+                s.aq16 = a;
+                s.ak16 = b;
+                s.av16 = c;
+                s.cap_a16 = bytes;
+                true
+            }
+            (a, b, c) => {
+                for q in [a, b, c] {
+                    if let Some(p) = q {
+                        self.cached_free(p, bytes);
+                    }
+                }
+                false
             }
         }
-        s.aq16 = match self.alloc(bytes) {
-            Some(p) => p,
-            None => return false,
-        };
-        s.ak16 = match self.alloc(bytes) {
-            Some(p) => p,
-            None => return false,
-        };
-        s.av16 = match self.alloc(bytes) {
-            Some(p) => p,
-            None => return false,
-        };
-        s.cap_a16 = bytes;
-        true
+    }
+
+    /// Free the single-vector scratch group so it can be reallocated in one
+    /// piece under the budget.
+    fn reset_scratch_x(&self, s: &mut Scratch) {
+        let nb = s.cap_x / 32 + 1;
+        self.cached_free(s.x, s.cap_x * 4);
+        self.cached_free(s.x16, s.cap_x * 2);
+        self.cached_free(s.q8, s.cap_x);
+        self.cached_free(s.q8d, nb * 4);
+        self.cached_free(s.q8s, nb * 4);
+        s.x = std::ptr::null_mut();
+        s.x16 = std::ptr::null_mut();
+        s.q8 = std::ptr::null_mut();
+        s.q8d = std::ptr::null_mut();
+        s.q8s = std::ptr::null_mut();
+        s.cap_x = 0;
     }
 
     fn ensure_scratch(&self, s: &mut Scratch, cols: usize, rows: usize) -> bool {
         if s.cap_x < cols {
-            if !s.x.is_null() {
-                unsafe { (self.free)(s.x) };
-            }
-            if !s.x16.is_null() {
-                unsafe { (self.free)(s.x16) };
-            }
-            s.x = match self.alloc(cols * 4) {
-                Some(p) => p,
-                None => {
-                    s.cap_x = 0;
-                    return false;
-                }
-            };
-            s.x16 = match self.alloc(cols * 2) {
-                Some(p) => p,
-                None => {
-                    s.cap_x = 0;
-                    return false;
-                }
-            };
+            self.reset_scratch_x(s);
             let nb = cols / 32 + 1;
-            s.q8 = match self.alloc(cols) {
-                Some(p) => p,
-                None => return false,
-            };
-            s.q8d = match self.alloc(nb * 4) {
-                Some(p) => p,
-                None => return false,
-            };
-            s.q8s = match self.alloc(nb * 4) {
-                Some(p) => p,
-                None => return false,
-            };
+            let allocs = [cols * 4, cols * 2, cols, nb * 4, nb * 4];
+            let mut ptrs = [std::ptr::null_mut::<c_void>(); 5];
+            for (i, &bytes) in allocs.iter().enumerate() {
+                match self.cached_alloc(bytes) {
+                    Some(p) => ptrs[i] = p,
+                    None => {
+                        for (j, &b) in allocs[..i].iter().enumerate() {
+                            self.cached_free(ptrs[j], b);
+                        }
+                        return false;
+                    }
+                }
+            }
+            s.x = ptrs[0];
+            s.x16 = ptrs[1];
+            s.q8 = ptrs[2];
+            s.q8d = ptrs[3];
+            s.q8s = ptrs[4];
             s.cap_x = cols;
         }
         if s.cap_y < rows {
-            if !s.y.is_null() {
-                unsafe { (self.free)(s.y) };
+            self.cached_free(s.y, s.cap_y * 4);
+            s.y = std::ptr::null_mut();
+            s.cap_y = 0;
+            match self.cached_alloc(rows * 4) {
+                Some(p) => s.y = p,
+                None => return false,
             }
-            s.y = match self.alloc(rows * 4) {
-                Some(p) => p,
-                None => {
-                    s.cap_y = 0;
-                    return false;
-                }
-            };
             s.cap_y = rows;
         }
         true
@@ -2070,6 +2143,9 @@ impl Cuda {
         };
 
         let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let launch_func = func;
+        let grid = rows.max(1) as u32;
+        let block = warps * 32;
         let mut a_w = w.ptr;
         let mut a_q8 = s.q8;
         let mut a_q8d = s.q8d;
@@ -2090,11 +2166,11 @@ impl Cuda {
         ];
         unsafe {
             cu_launch(
-                func,
-                rows.max(1) as u32,
+                launch_func,
+                grid,
                 1,
                 1,
-                warps * 32,
+                block,
                 1,
                 1,
                 0,
@@ -2513,10 +2589,10 @@ impl Cuda {
             Err(_) => return false,
         };
         if s.cap_bf16 < batch * cols {
-            if !s.bf16.is_null() {
-                unsafe { (self.free)(s.bf16) };
-            }
-            s.bf16 = match self.alloc(batch * cols * 2) {
+            self.cached_free(s.bf16, s.cap_bf16 * 2);
+            s.bf16 = std::ptr::null_mut();
+            s.cap_bf16 = 0;
+            s.bf16 = match self.cached_alloc(batch * cols * 2) {
                 Some(p) => p,
                 None => return false,
             };
@@ -3695,6 +3771,37 @@ mod tests {
             assert!(kp2[phys * nkd..(phys + 1) * nkd] == knew[row * nkd..(row + 1) * nkd]);
             assert!(vp2[phys * nkd..(phys + 1) * nkd] == vnew[row * nkd..(row + 1) * nkd]);
         }
+    }
+
+    /// Scratch staging must be counted under the same budget as weights and
+    /// roll back cleanly when grown.
+    #[test]
+    fn scratch_ledger_counts_staging() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        let before = cu.used_bytes();
+        {
+            let mut s = cu.scratch.lock().unwrap();
+            assert!(cu.ensure_batch_scratch(&mut s, 1024, 32));
+            assert!(cu.ensure_attn_scratch(&mut s, 4096));
+        }
+        let grown = cu.used_bytes();
+        assert!(grown >= before + 1024 + 32 * 4 + 3 * 4096);
+        assert!(cu.highwater_bytes() >= grown);
+        // Growing a second time accounts the difference (old freed first).
+        {
+            let mut s = cu.scratch.lock().unwrap();
+            assert!(cu.ensure_batch_scratch(&mut s, 2048, 64));
+        }
+        let grown2 = cu.used_bytes();
+        assert!(grown2 >= grown + (2048 - 1024) + (64 - 32) * 4);
+        assert!(cu.highwater_bytes() >= grown2);
+        // Shrinking request must not allocate or free anything.
+        {
+            let mut s = cu.scratch.lock().unwrap();
+            assert!(cu.ensure_batch_scratch(&mut s, 512, 16));
+        }
+        assert_eq!(cu.used_bytes(), grown2);
     }
 
     /// Int8 tensor-core batched GEMM must match the f16 cuBLAS path.

@@ -3,6 +3,7 @@ pub mod cont;
 pub mod engine;
 pub mod gguf;
 pub mod gpu;
+pub mod memplan;
 pub mod model;
 pub mod npu;
 pub mod opencl;

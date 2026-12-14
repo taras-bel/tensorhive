@@ -180,6 +180,34 @@ enum Cmd {
         #[arg(long = "util-cap", default_value_t = 1.0)]
         util_cap: f32,
     },
+    /// Read-only memory preflight: weights, KV pool and workspace estimates
+    /// from GGUF metadata (no tensor payload is read, nothing is allocated)
+    MemoryPlan {
+        #[arg(short, long)]
+        model: PathBuf,
+        #[arg(long, default_value_t = 4096)]
+        ctx: usize,
+        /// KV slots / concurrent sequences
+        #[arg(long, default_value_t = 1)]
+        parallel: usize,
+        #[arg(long)]
+        kv_int8: bool,
+        #[arg(long = "prefill-chunk", default_value_t = 512)]
+        prefill_chunk: usize,
+        #[arg(long = "expert-cache-mb", default_value_t = 512)]
+        expert_cache_mb: usize,
+        /// Host memory ceiling in MB (0 = unknown/not checked)
+        #[arg(long = "host-memory-mb", default_value_t = 0)]
+        host_memory_mb: usize,
+        /// Compute device: auto, cpu, cuda
+        #[arg(long, default_value = "auto")]
+        device: String,
+        /// Fraction of free VRAM the runtime may reserve
+        #[arg(long = "vram-share", default_value_t = 0.82)]
+        vram_share: f32,
+        #[arg(long)]
+        json: bool,
+    },
     /// List available compute backends (CPU, CUDA, OpenCL, NPU)
     Devices,
     /// Sweep expert-cache sizes and recommend the best one (Rust port of
@@ -315,6 +343,21 @@ fn main() -> Result<()> {
         Cmd::Tune { model, prompt, tokens, ctx, device, sizes, chat_template, json } => {
             tune(&model, &prompt, tokens, ctx, &device, &sizes, &chat_template, json)
         }
+        Cmd::MemoryPlan {
+            model,
+            ctx,
+            parallel,
+            kv_int8,
+            prefill_chunk,
+            expert_cache_mb,
+            host_memory_mb,
+            device,
+            vram_share,
+            json,
+        } => memory_plan(
+            &model, ctx, parallel, kv_int8, prefill_chunk, expert_cache_mb,
+            host_memory_mb, &device, vram_share, json,
+        ),
         Cmd::Devices => devices(),
         Cmd::Npu {
             model,
@@ -372,6 +415,87 @@ fn main() -> Result<()> {
             ))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn memory_plan(
+    path: &PathBuf,
+    ctx: usize,
+    parallel: usize,
+    kv_int8: bool,
+    prefill_chunk: usize,
+    expert_cache_mb: usize,
+    host_memory_mb: usize,
+    device: &str,
+    vram_share: f32,
+    json: bool,
+) -> Result<()> {
+    use tensorhive::gpu::Gpu;
+    let dev = tensorhive::gpu::Device::parse(device)?;
+    // Header/mmap only: no tensor payload is uploaded and no weight cache is built.
+    let model = Model::open_device_shares(path, dev, 1.0, vram_share)?;
+    let inv = tensorhive::memplan::inventory_from_model(&model)?;
+    let vram_budget_bytes = match model.gpu.as_ref() {
+        Some(Gpu::Cuda(cu)) => Some(cu.budget_mb() as u64 * 1048576),
+        _ => None,
+    };
+    let opts = tensorhive::memplan::MemoryOptions {
+        ctx,
+        slots: parallel.max(1),
+        prefill_chunk,
+        kv_int8,
+        expert_cache_mb,
+        vram_budget_bytes,
+        host_budget_bytes: if host_memory_mb > 0 {
+            Some(host_memory_mb as u64 * 1048576)
+        } else {
+            None
+        },
+    };
+    let p = tensorhive::memplan::plan(inv, opts);
+    if json {
+        println!("{}", serde_json::json!({
+            "model": path.display().to_string(),
+            "arch": p.inventory.arch,
+            "layers": p.inventory.layers,
+            "embedding": p.inventory.n_embd,
+            "heads": p.inventory.n_head,
+            "heads_kv": p.inventory.n_head_kv,
+            "head_dim": p.inventory.head_dim,
+            "ffn": p.inventory.n_ff,
+            "expert_ff": p.inventory.expert_ff,
+            "experts": p.inventory.n_expert,
+            "experts_used": p.inventory.n_expert_used,
+            "vocab": p.inventory.vocab,
+            "file_bytes": p.inventory.file_bytes,
+            "raw_total_bytes": p.inventory.raw_total_bytes,
+            "routed_expert_bytes": p.inventory.routed_expert_bytes,
+            "per_expert_bytes": p.inventory.per_expert_bytes,
+            "max_tensor_bytes": p.inventory.max_tensor_bytes,
+            "ctx": p.options.ctx,
+            "slots": p.options.slots,
+            "kv_int8": p.options.kv_int8,
+            "kv_per_slot_bytes": p.kv_per_slot_bytes,
+            "kv_pool_bytes": p.kv_pool_bytes,
+            "batch_rows": p.workspace.batch_rows,
+            "workspace_activation_bytes": p.workspace.activation_bytes,
+            "workspace_scores_bytes": p.workspace.scores_bytes,
+            "workspace_probs_bytes": p.workspace.probs_bytes,
+            "workspace_logits_bytes": p.workspace.logits_stage_bytes,
+            "workspace_attn_f16_bytes": p.workspace.attention_f16_scratch_bytes,
+            "workspace_total_bytes": p.workspace.total_bytes,
+            "expert_hot_bytes": p.expert_hot_bytes,
+            "vram_budget_bytes": p.options.vram_budget_bytes,
+            "host_budget_bytes": p.options.host_budget_bytes,
+            "device_resident_estimate": p.device_resident_estimate,
+            "host_estimate": p.host_estimate,
+            "verdict": p.verdict.name(),
+            "notes": p.notes,
+        }));
+    } else {
+        print!("{}", tensorhive::memplan::render_text(&p));
+    }
+    Ok(())
 }
 
 fn info(path: &PathBuf, as_json: bool) -> Result<()> {
