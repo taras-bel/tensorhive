@@ -555,6 +555,102 @@ extern "C" __global__ void f32_to_f16(const float *__restrict__ x,
     if (i < n) y[i] = __float2half(x[i]);
 }
 
+// Flash-attention style prefill kernel. One CTA per (head, tile of FA_QT
+// query tokens): K/V rows are staged in shared memory once per KV tile and
+// reused by every query of the tile, and the softmax runs online (running max
+// and sum), so no O(ctx) buffer is materialized per query.
+// K is staged transposed: at a fixed head dim, the 32 lanes read 32
+// consecutive positions, which is bank-conflict free.
+// The KV loop runs to the tile's maximum position so that every warp executes
+// the same __syncthreads(); each query masks its own causal range.
+#define FA_QT 8
+#define FA_KT 32
+extern "C" __global__ void attn_flash(const float *__restrict__ q,
+                                      const float *__restrict__ kc,
+                                      const float *__restrict__ vc,
+                                      float *__restrict__ out, int pos0,
+                                      int n_head, int n_kv, int hd,
+                                      float scale, int batch) {
+    __shared__ float qall[FA_QT][128];
+    __shared__ float kt[128][FA_KT + 1];
+    __shared__ float vt[FA_KT][128];
+    const int h = blockIdx.x;
+    const int t0 = blockIdx.y * FA_QT;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int kvh = h / (n_head / n_kv);
+    const int nq = min(FA_QT, batch - t0);
+    for (int i = threadIdx.x; i < FA_QT * hd; i += blockDim.x) {
+        const int t = t0 + i / hd;
+        qall[i / hd][i % hd] = t < t0 + nq ? q[((long)t * n_head + h) * hd + (i % hd)] : 0.f;
+    }
+    __syncthreads();
+    const int pos_max = pos0 + t0 + nq - 1;
+    // warp w owns queries 2w and 2w+1 (nq may be smaller).
+    float o[2][4];
+    float m[2] = {-INFINITY, -INFINITY};
+    float l[2] = {0.f, 0.f};
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        #pragma unroll
+        for (int d = 0; d < 4; ++d) o[j][d] = 0.f;
+    }
+    for (int p0 = 0; p0 <= pos_max; p0 += FA_KT) {
+        __syncthreads();
+        for (int i = threadIdx.x; i < FA_KT * hd; i += blockDim.x) {
+            const int pp = p0 + i / hd;
+            const int d = i % hd;
+            if (pp <= pos_max) {
+                const long off = ((long)pp * n_kv + kvh) * hd + d;
+                kt[d][i / hd] = kc[off];
+                vt[i / hd][d] = vc[off];
+            } else {
+                kt[d][i / hd] = 0.f;
+                vt[i / hd][d] = 0.f;
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int qi = warp * 2 + j;
+            if (qi >= nq) continue;
+            const int pos = pos0 + t0 + qi;
+            if (p0 > pos) continue;
+            const int nvalid = min(FA_KT, pos + 1 - p0);
+            float s = 0.f;
+            #pragma unroll 4
+            for (int d = 0; d < 128; ++d) s = fmaf(qall[qi][d], kt[d][lane], s);
+            s *= scale;
+            if (lane >= nvalid) s = -INFINITY;
+            const float mx = __shfl_sync(0xffffffffu, warp_max(s), 0);
+            const float m_new = fmaxf(m[j], mx);
+            const float alpha = expf(m[j] - m_new);
+            const float pv = expf(s - m_new);
+            const float sum = __shfl_sync(0xffffffffu, warp_reduce(pv), 0);
+            l[j] = l[j] * alpha + sum;
+            #pragma unroll 4
+            for (int d = 0; d < 4; ++d) o[j][d] *= alpha;
+            #pragma unroll
+            for (int pp = 0; pp < FA_KT; ++pp) {
+                const float p = __shfl_sync(0xffffffffu, pv, pp);
+                #pragma unroll
+                for (int d = 0; d < 4; ++d) o[j][d] = fmaf(p, vt[pp][lane * 4 + d], o[j][d]);
+            }
+            m[j] = m_new;
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int qi = warp * 2 + j;
+        if (qi >= nq) continue;
+        const int t = t0 + qi;
+        const float inv = 1.f / l[j];
+        float *oh = out + ((long)t * n_head + h) * hd;
+        #pragma unroll
+        for (int d = 0; d < 4; ++d) oh[lane * 4 + d] = o[j][d] * inv;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Batched GEMV for prompt prefill. The per-token kernels above read the whole
 // weight matrix from VRAM for every token. During prefill we have many tokens

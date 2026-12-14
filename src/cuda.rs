@@ -448,6 +448,7 @@ impl Cuda {
                             "rope_batch",
                             "kv_store_batch",
                             "attn_batch",
+                            "attn_flash",
                             "add_inplace",
                             "silu_mul",
                         ] {
@@ -1536,6 +1537,29 @@ impl Cuda {
         r
     }
 
+    /// Flash-attention prefill: queries are tiled FA_QT per CTA and K/V tiles
+    /// are staged in shared memory once per tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_flash(&self, q: &DevBuf, kc: &DevBuf, vc: &DevBuf, out: &DevBuf,
+                      pos0: usize, n_head: usize, n_kv: usize, hd: usize,
+                      scale: f32, batch: usize) -> bool {
+        if hd != 128 {
+            return false;
+        }
+        let (mut a_q, mut a_kc, mut a_vc, mut a_o) = (q.ptr(), kc.ptr(), vc.ptr(), out.ptr());
+        let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd, mut a_b) =
+            (pos0 as i32, n_head as i32, n_kv as i32, hd as i32, batch as i32);
+        let mut a_scale = scale;
+        let mut args = [
+            Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_kc), Self::arg_ptr(&mut a_vc),
+            Self::arg_ptr(&mut a_o), Self::arg_i32(&mut a_pos), Self::arg_i32(&mut a_nh),
+            Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd), Self::arg_f32(&mut a_scale),
+            Self::arg_i32(&mut a_b),
+        ];
+        let grid_y = ((batch + 7) / 8) as u32;
+        self.launch_2d("attn_flash", n_head as u32, grid_y, 128, &mut args)
+    }
+
     /// y = W x through the dp4a path: quantize the activation to Q8 once, then
     /// run the integer GEMV. Returns false if the type has no dp4a kernel.
     pub fn gemv_dev_dp4a(
@@ -2506,6 +2530,40 @@ mod tests {
             eprintln!("DBG gpu-dequant {} ndiff={ndiff}/{n}", quant::type_name(dtype));
             assert_eq!(ndiff, 0, "{} GPU dequant differs from CPU", quant::type_name(dtype));
         }
+    }
+
+    /// Flash-attention prefill must match the reference batched kernel.
+    #[test]
+    fn attn_flash_matches_batch() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        let (nh, nkv, hd, ctx, batch, pos0) = (8usize, 2usize, 128usize, 64usize, 8usize, 7usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let kc: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.013).sin()).collect();
+        let vc: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.017).cos()).collect();
+        let q: Vec<f32> = (0..batch * nh * hd).map(|i| (i as f32 * 0.019).sin()).collect();
+        let d_k = cu.alloc_buf(kc.len() * 4).unwrap();
+        let d_v = cu.alloc_buf(vc.len() * 4).unwrap();
+        let d_q = cu.alloc_buf(q.len() * 4).unwrap();
+        let d_o1 = cu.alloc_buf(q.len() * 4).unwrap();
+        let d_o2 = cu.alloc_buf(q.len() * 4).unwrap();
+        let d_s = cu.alloc_buf(nh * batch * ctx * 4).unwrap();
+        assert!(cu.upload(&d_k, &kc));
+        assert!(cu.upload(&d_v, &vc));
+        assert!(cu.upload(&d_q, &q));
+        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx));
+        assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch));
+        assert!(cu.sync_dev());
+        let mut o1 = vec![0f32; q.len()];
+        let mut o2 = vec![0f32; q.len()];
+        assert!(cu.download(&d_o1, &mut o1));
+        assert!(cu.download(&d_o2, &mut o2));
+        let mut worst = 0f32;
+        for i in 0..o1.len() {
+            worst = worst.max((o1[i] - o2[i]).abs());
+        }
+        eprintln!("DBG flash vs batch worst={worst} o1[0]={} o2[0]={}", o1[0], o2[0]);
+        assert!(worst < 1e-3, "flash attention mismatch {worst}");
     }
 
     /// cuBLAS f16 batched GEMM must reproduce the quantized batched GEMV.

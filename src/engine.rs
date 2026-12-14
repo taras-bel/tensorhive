@@ -1201,10 +1201,22 @@ impl Engine {
                         }
                     }
                     if batch_scores {
-                        cu.attn_batch(
-                            &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn, &b.scores,
-                            self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, batch, self.ctx,
-                        );
+                        // Flash-style kernel first (it stages K/V once per
+                        // tile); the simple batched kernel is the fallback.
+                        // Below ~64 queries the simple kernel has more blocks
+                        // and wins; above that staging K/V pays off.
+                        let flash = batch >= 64
+                            && std::env::var("TENSORHIVE_NO_FLASH_ATTN").is_err()
+                            && cu.attn_flash(
+                                &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn,
+                                self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, batch,
+                            );
+                        if !flash {
+                            cu.attn_batch(
+                                &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn, &b.scores,
+                                self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, batch, self.ctx,
+                            );
+                        }
                     }
                 }
                 if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 attn {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
