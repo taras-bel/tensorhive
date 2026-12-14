@@ -150,6 +150,12 @@ layer instead of being copied into RAM as f32.
 # Throughput (also prints p50/p95 inter-token latency)
 .\tensorhive.exe bench --model model.gguf --tokens 64 --ctx 512
 
+# Sweep expert-cache sizes and get a recommendation (MoE models)
+.\tensorhive.exe tune --model moe.gguf --tokens 32 --sizes 0,512,2048,4096
+
+# Multi-shard GGUF sets open as one model: point at any shard
+.\tensorhive.exe info --model "model.Q4_K_M-00001-of-00002.gguf"
+
 # OpenAI-compatible server
 .\tensorhive.exe serve --model model.gguf --host 127.0.0.1 --port 8080 --ctx 1024 --parallel 2
 

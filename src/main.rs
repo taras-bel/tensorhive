@@ -182,6 +182,29 @@ enum Cmd {
     },
     /// List available compute backends (CPU, CUDA, OpenCL, NPU)
     Devices,
+    /// Sweep expert-cache sizes and recommend the best one (Rust port of
+    /// llama.cpp's moe-cache-tune.py)
+    Tune {
+        #[arg(short, long)]
+        model: PathBuf,
+        #[arg(short, long, default_value = "The capital of France is")]
+        prompt: String,
+        #[arg(short = 'n', long, default_value_t = 32)]
+        tokens: usize,
+        #[arg(long, default_value_t = 512)]
+        ctx: usize,
+        /// Compute device: auto, cpu, cuda, opencl
+        #[arg(long, default_value = "auto")]
+        device: String,
+        /// Cache sizes to try, in MB (default: 0,256,512,1024,2048,4096)
+        #[arg(long = "sizes", value_delimiter = ',')]
+        sizes: Vec<usize>,
+        /// Chat template: plain, chatml/qwen, llama2
+        #[arg(long = "chat-template", default_value = "plain")]
+        chat_template: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run an OpenVINO IR model on the Intel NPU (or CPU/GPU fallback)
     Npu {
         /// OpenVINO model directory (IR .xml + .bin)
@@ -288,6 +311,9 @@ fn main() -> Result<()> {
             bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative, draft_n, draft_k, &device, gpu_share, vram_share, util_cap, json, !no_warmup, &chat_template)
         }
         Cmd::Tokens { model, text } => tokens(&model, &text),
+        Cmd::Tune { model, prompt, tokens, ctx, device, sizes, chat_template, json } => {
+            tune(&model, &prompt, tokens, ctx, &device, &sizes, &chat_template, json)
+        }
         Cmd::Devices => devices(),
         Cmd::Npu {
             model,
@@ -619,6 +645,95 @@ fn latency_percentiles(v: &[f32]) -> (f32, f32) {
         s[i]
     };
     (at(0.5), at(0.95))
+}
+
+/// Sweep expert-cache sizes and recommend a configuration.
+///
+/// Port of llama.cpp's `scripts/moe-cache-tune.py`: measure a few cache sizes,
+/// then pick the smallest one that stays within 5% of the fastest, so the user
+/// does not spend RAM for nothing.
+fn tune(
+    path: &PathBuf,
+    prompt: &str,
+    tokens: usize,
+    ctx: usize,
+    device: &str,
+    sizes: &[usize],
+    chat_template: &str,
+    json: bool,
+) -> Result<()> {
+    let dev = tensorhive::gpu::Device::parse(device)?;
+    let sizes: Vec<usize> = if sizes.is_empty() {
+        vec![0, 256, 512, 1024, 2048, 4096]
+    } else {
+        sizes.to_vec()
+    };
+    let prompt = wrap_prompt(prompt, chat_template);
+    let mut rows: Vec<(usize, f64, u64, u64, u64)> = Vec::new();
+    for &mb in &sizes {
+        let model = Model::open_device_shares(path, dev, 1.0, 0.82)?;
+        let mut ids = model.tok.encode(&prompt);
+        if let Some(b) = model.bos_token() {
+            ids.insert(0, b);
+        }
+        let mut eng = Engine::new(model, ctx, false, mb)?;
+        let params = GenParams {
+            max_tokens: tokens,
+            temperature: 0.0,
+            ..Default::default()
+        };
+        // Warm the CUDA weight cache so the sweep measures the tier, not the upload.
+        let warm = GenParams { max_tokens: 1, ..params.clone() };
+        eng.generate(&ids, &warm, |_, _| {})?;
+        eng.reset();
+        let stats = eng.generate(&ids, &params, |_, _| {})?;
+        let secs = (stats.elapsed_ms as f64 / 1000.0).max(1e-6);
+        let tps = stats.generated as f64 / secs;
+        rows.push((mb, tps, stats.tier_hits, stats.tier_misses, stats.tier_evictions));
+        if !json {
+            println!(
+                "cache {:>5} MB  {:>7.2} tok/s  hits {:>6}  misses {:>6}  evict {:>6}",
+                mb, tps, stats.tier_hits, stats.tier_misses, stats.tier_evictions
+            );
+        }
+    }
+    let best = rows
+        .iter()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .copied()
+        .unwrap_or((0, 0.0, 0, 0, 0));
+    let recommended = rows
+        .iter()
+        .filter(|r| r.1 >= best.1 * 0.95)
+        .min_by_key(|r| r.0)
+        .copied()
+        .unwrap_or(best);
+    if json {
+        let arr: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|(mb, tps, h, m, e)| {
+                serde_json::json!({
+                    "cache_mb": mb, "decode_tps": tps,
+                    "hits": h, "misses": m, "evictions": e
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "model": path.display().to_string(),
+                "rows": arr,
+                "best_cache_mb": best.0,
+                "recommended_cache_mb": recommended.0,
+            })
+        );
+    } else {
+        println!(
+            "\nbest: {} MB ({:.2} tok/s) | recommended: {} MB (within 5% of best, least RAM)",
+            best.0, best.1, recommended.0
+        );
+    }
+    Ok(())
 }
 
 fn tokens(path: &PathBuf, text: &str) -> Result<()> {
