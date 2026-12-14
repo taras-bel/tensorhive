@@ -1103,6 +1103,17 @@ impl Engine {
     /// at a time because it is causal over the KV cache. Only the last token's
     /// logits are needed to sample the next token.
     pub fn forward_batch(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let all = self.forward_batch_inner(tokens, false)?;
+        Ok(all.into_iter().last().unwrap_or_default())
+    }
+
+    /// Like `forward_batch`, but returns the logits after every token of the
+    /// batch (used to verify a whole draft chain in one pass).
+    pub fn forward_batch_logits(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        self.forward_batch_inner(tokens, true)
+    }
+
+    fn forward_batch_inner(&mut self, tokens: &[u32], all_logits: bool) -> Result<Vec<Vec<f32>>> {
         let batch = tokens.len();
         if batch == 0 {
             bail!("empty batch");
@@ -1145,7 +1156,7 @@ impl Engine {
                 }
             },
         };
-        let result = (|| -> Result<Vec<f32>> {
+        let result = (|| -> Result<Vec<Vec<f32>>> {
             // Embeddings -> x[batch, n_embd].
             for (t, tok) in tokens.iter().enumerate() {
                 let emb = model.embedding(*tok)?;
@@ -1282,27 +1293,58 @@ impl Engine {
                 eprintln!("[prefill] gemm {:.1} ms in {gc} calls, convert {:.1} ms in {cc} calls, attn {:.1} ms, rmsnorm {:.1} ms",
                     gn as f64 / 1e6, cn as f64 / 1e6, an as f64 / 1e6, en as f64 / 1e6);
             }
-            // Only the final token's logits matter for sampling.
-            let last = batch - 1;
-            cu.rmsnorm_dev(
-                &FwdBatch::at(&b.x, last, es), &f.out_norm, &f.norm, es, cfg.eps,
-            );
             let head = if model.has("output.weight") { "output.weight" } else { "token_embd.weight" };
-            self.dev_gemv(cu, head, &f.norm, &f.logits)?;
+            if !all_logits {
+                // Only the final token's logits matter for sampling.
+                let last = batch - 1;
+                cu.rmsnorm_dev(
+                    &FwdBatch::at(&b.x, last, es), &f.out_norm, &f.norm, es, cfg.eps,
+                );
+                self.dev_gemv(cu, head, &f.norm, &f.logits)?;
+                if !cu.sync_dev() {
+                    bail!("GPU sync failed");
+                }
+                let mut logits = vec![0f32; cfg.vocab];
+                if !cu.download(&f.logits, &mut logits) {
+                    bail!("GPU logits download failed");
+                }
+                return Ok(vec![logits]);
+            }
+            // Every position: normalize the whole batch, project all of them in
+            // one batched GEMV, then a single download.
+            cu.rmsnorm_batch(&b.x, &f.out_norm, &b.norm, es, batch, cfg.eps);
+            let tt = self.model.tensor(head)?;
+            let cols = tt.dims[0] as usize;
+            let rows: usize = tt.dims[1..].iter().product::<u64>() as usize;
+            let data = self.model.gguf.tensor_bytes(tt)?;
+            let all_buf = match cu.alloc_buf(batch * cfg.vocab * 4) {
+                Some(v) => v,
+                None => bail!("logits buffer allocation failed"),
+            };
+            for c in 0..batch {
+                let xv = DevBuf::view(
+                    (b.norm.ptr() as usize + c * es * 4) as *mut std::ffi::c_void, es * 4);
+                let yv = DevBuf::view(
+                    (all_buf.ptr() as usize + c * cfg.vocab * 4) as *mut std::ffi::c_void,
+                    cfg.vocab * 4);
+                if !cu.gemv_dev_batch(head, rows, cols, tt.dtype, data, &xv, &yv, 1) {
+                    bail!("head GEMV failed");
+                }
+            }
             if !cu.sync_dev() {
                 bail!("GPU sync failed");
             }
-            let mut logits = vec![0f32; cfg.vocab];
-            if !cu.download(&f.logits, &mut logits) {
+            let mut flat = vec![0f32; batch * cfg.vocab];
+            if !cu.download(&all_buf, &mut flat) {
                 bail!("GPU logits download failed");
             }
-            Ok(logits)
+            Ok(flat.chunks(cfg.vocab).map(|c| c.to_vec()).collect())
         })();
         self.fwd = Some(f);
         self.fwd_batch = Some(b);
-        let logits = result?;
+        let all = result?;
         self.pos += batch;
-        Ok(logits)
+        Ok(all)
     }
 
     /// Prefill + sample. `on_token` receives (id, decoded_piece).
@@ -1440,6 +1482,89 @@ impl Engine {
                 }
                 logits = self.forward(t)?;
                 break 'iter;
+            }
+            // Batched verification: forward the whole draft chain once and
+            // get the logits after every draft, then accept the longest
+            // matching prefix. The KV cache is rolled back by `pos`.
+            if self.batch_supported() {
+                let k = drafts.len();
+                let blogits = match self.forward_batch_logits(&drafts) {
+                    Ok(v) => v,
+                    Err(_) => Vec::new(),
+                };
+                if blogits.len() == k {
+                    let mut prev = logits.clone();
+                    let mut emitted = 0usize;
+                    let mut stop = false;
+                    let mut rejected = false;
+                    for i in 0..k {
+                        if stats.generated >= params.max_tokens {
+                            break;
+                        }
+                        stats.draft_proposed += 1;
+                        let target = greedy(&prev, params, &history);
+                        let ok = target == drafts[i];
+                        let chosen = if ok {
+                            stats.draft_accepted += 1;
+                            drafts[i]
+                        } else {
+                            target
+                        };
+                        history.push(chosen);
+                        stats.generated += 1;
+                        last_id = chosen;
+                        let piece = self.model.tok.decode_bytes(&[chosen]);
+                        let out = stopf.push(&piece);
+                        if !out.is_empty() {
+                            on_token(chosen, &out);
+                        }
+                        if Some(chosen) == eos
+                            || stopf.hit()
+                            || self.model.tok.is_control(chosen)
+                        {
+                            emitted = if ok { i + 1 } else { i };
+                            stop = true;
+                            break;
+                        }
+                        if !ok {
+                            rejected = true;
+                            break;
+                        }
+                        emitted = i + 1;
+                        prev = blogits[i].clone();
+                    }
+                    // Anything past `emitted` holds K/V of a rejected draft.
+                    self.pos -= k - emitted;
+                    if stop {
+                        stop_iter = true;
+                        break 'iter;
+                    }
+                    if rejected {
+                        // The correction token was emitted but never forwarded.
+                        logits = self.forward(history[history.len() - 1])?;
+                        break 'iter;
+                    }
+                    // Whole chain accepted: one bonus token, then forward it.
+                    logits = prev;
+                    if stats.generated >= params.max_tokens {
+                        break 'iter;
+                    }
+                    let t = greedy(&logits, params, &history);
+                    history.push(t);
+                    stats.generated += 1;
+                    last_id = t;
+                    let piece = self.model.tok.decode_bytes(&[t]);
+                    let out = stopf.push(&piece);
+                    if !out.is_empty() {
+                        on_token(t, &out);
+                    }
+                    if Some(t) == eos || stopf.hit() || self.model.tok.is_control(t) {
+                        stop_iter = true;
+                        break 'iter;
+                    }
+                    logits = self.forward(t)?;
+                    break 'iter;
+                }
             }
             let mut all_accepted = true;
             let mut stop = false;
