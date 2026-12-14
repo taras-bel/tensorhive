@@ -20,6 +20,7 @@ export default function App() {
   const [kvInt8, setKvInt8] = createSignal(false);
   const [speculative, setSpeculative] = createSignal(false);
   const [prefetch, setPrefetch] = createSignal(1);
+  const [device, setDevice] = createSignal("auto");
   const [noBos, setNoBos] = createSignal(false);
 
   const [running, setRunning] = createSignal(false);
@@ -60,6 +61,7 @@ export default function App() {
           kvInt8: kvInt8(),
           speculative: speculative(),
           prefetch: prefetch(),
+          device: device(),
           noBos: noBos(),
         },
       });
@@ -141,6 +143,14 @@ export default function App() {
           <label>Threads (0 = auto)
             <input type="number" min="0" value={threads()}
               onInput={(e) => setThreads(+e.currentTarget.value || 0)} />
+          </label>
+          <label>Device
+            <select value={device()} onChange={(e) => setDevice(e.currentTarget.value)}>
+              <option value="auto">auto</option>
+              <option value="cpu">cpu</option>
+              <option value="cuda">cuda</option>
+              <option value="opencl">opencl</option>
+            </select>
           </label>
         </div>
         <div class="row checks">

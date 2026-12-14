@@ -24,6 +24,8 @@ pub struct JobConfig {
     pub no_bos: bool,
     pub speculative: bool,
     pub prefetch: usize,
+    #[serde(default)]
+    pub device: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -92,6 +94,10 @@ fn build_args(cfg: &JobConfig) -> Vec<String> {
             }
             a.push("--prefetch".into());
             a.push(cfg.prefetch.to_string());
+            if !cfg.device.is_empty() {
+                a.push("--device".into());
+                a.push(cfg.device.clone());
+            }
         }
         "bench" => {
             a.push("--prompt".into());
@@ -106,6 +112,10 @@ fn build_args(cfg: &JobConfig) -> Vec<String> {
             a.push(cfg.cache_mb.to_string());
             if cfg.kv_int8 {
                 a.push("--kv-int8".into());
+            }
+            if !cfg.device.is_empty() {
+                a.push("--device".into());
+                a.push(cfg.device.clone());
             }
         }
         _ => {}
@@ -251,6 +261,7 @@ mod tests {
             no_bos: true,
             speculative: false,
             prefetch: 1,
+            device: "auto".into(),
         }
     }
 
@@ -258,7 +269,7 @@ mod tests {
     fn generate_args() {
         assert_eq!(
             build_args(&base()).join(" "),
-            "generate --model /models/stories15M-q4_0.gguf --prompt Once upon a time --max-tokens 32 --temp 0.7 --top-k 40 --top-p 0.9 --ctx 256 --expert-cache-mb 128 --threads 4 --kv-int8 --no-bos --prefetch 1"
+            "generate --model /models/stories15M-q4_0.gguf --prompt Once upon a time --max-tokens 32 --temp 0.7 --top-k 40 --top-p 0.9 --ctx 256 --expert-cache-mb 128 --threads 4 --kv-int8 --no-bos --prefetch 1 --device auto"
         );
     }
 

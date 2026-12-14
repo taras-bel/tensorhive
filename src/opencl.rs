@@ -161,14 +161,15 @@ fn load_ocl() -> Option<Library> {
     let names: &[&str] = if cfg!(windows) {
         &["OpenCL.dll"]
     } else if cfg!(target_os = "android") {
-        // Vendor blobs; the public NDK does not ship an OpenCL loader.
+        // Vendor blobs: absolute paths first, the NDK ships no OpenCL loader.
         &[
-            "libOpenCL.so",
             "/vendor/lib64/libOpenCL.so",
             "/vendor/lib/libOpenCL.so",
-            "/system/lib64/libOpenCL.so",
             "/system/vendor/lib64/libOpenCL.so",
             "/system/lib64/libOpenCL.so",
+            "/system/vendor/lib/libOpenCL.so",
+            "/system/lib/libOpenCL.so",
+            "libOpenCL.so",
         ]
     } else if cfg!(target_os = "macos") || cfg!(target_os = "ios") {
         &["/System/Library/Frameworks/OpenCL.framework/OpenCL"]
