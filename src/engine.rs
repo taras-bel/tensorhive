@@ -720,6 +720,7 @@ impl Engine {
             None => bail!("device forward without state"),
         };
         let res = (|| -> Result<Vec<f32>> {
+            let t_fwd = std::time::Instant::now();
             let emb = model.embedding(token)?;
             if !cu.upload(&f.x, &emb) {
                 bail!("GPU upload of the token embedding failed");
@@ -830,8 +831,12 @@ impl Engine {
                 "token_embd.weight"
             };
             self.dev_gemv(cu, head, &f.norm, &f.logits)?;
+            let enq = t_fwd.elapsed();
             if !cu.sync_dev() {
                 bail!("GPU sync failed");
+            }
+            if std::env::var("TENSORHIVE_TIME_FWD").is_ok() {
+                eprintln!("[fwd] enqueue {:.2} ms total {:.2} ms", enq.as_secs_f64()*1000.0, t_fwd.elapsed().as_secs_f64()*1000.0);
             }
             let mut logits = vec![0f32; cfg.vocab];
             if !cu.download(&f.logits, &mut logits) {

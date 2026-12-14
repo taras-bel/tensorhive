@@ -753,7 +753,7 @@ impl Cuda {
         args[4] = &mut a_cols as *mut i32 as *mut c_void;
         args[5] = &mut a_rb as *mut i32 as *mut c_void;
         args[6] = &mut a_nb as *mut i32 as *mut c_void;
-        let warps = 4u32;
+        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         // Split-K kernels take one block per row; the others pack 4 rows per
         // block (one warp each).
         let grid = if is_splitk(kname) {
@@ -1514,7 +1514,7 @@ impl Cuda {
             None => return false,
         };
 
-        let warps = 4u32;
+        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         let mut a_w = w.ptr;
         let mut a_q8 = s.q8;
         let mut a_q8d = s.q8d;
@@ -1650,6 +1650,13 @@ impl Cuda {
         };
         if let Some(old) = cache.remove(name) {
             unsafe { (self.free)(old.ptr) };
+            // Reclaim the budget reserved for the replaced buffer; otherwise
+            // switching a tensor between f16 and quantized leaks VRAM credit.
+            let old_bytes = match old.kind {
+                Kind::F16 => old.rows * old.cols * 2,
+                Kind::Quant => old.row_bytes * old.rows,
+            };
+            self.used.fetch_sub(old_bytes, Ordering::Relaxed);
         }
         let w = DevTensor { ptr, rows, cols, kind: want, row_bytes, nblocks };
         cache.insert(name.to_string(), w);
@@ -1818,7 +1825,7 @@ impl Cuda {
             None => return false,
         };
 
-        let warps = 4u32;
+        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         let grid = if is_splitk(kname) {
             rows as u32
         } else {
