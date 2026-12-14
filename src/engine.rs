@@ -863,6 +863,98 @@ impl Engine {
         Ok(())
     }
 
+    /// Like `moe_ffn`, but for a whole prompt batch: every routed expert is
+    /// loaded once per layer and reused by all tokens that selected it. This
+    /// cuts expert I/O from batch*top_k reads per layer to at most n_expert.
+    fn moe_ffn_batch(&mut self, l: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+        let cfg = self.model.cfg.clone();
+        let k = cfg.n_expert_used.min(cfg.n_expert);
+        let mut routes: Vec<Vec<(usize, f32)>> = Vec::with_capacity(xs.len());
+        let mut all_experts = Vec::new();
+        for x in xs {
+            let router = self.model.matvec(&format!("blk.{l}.ffn_gate_inp.weight"), x)?;
+            let mut probs = router;
+            softmax(&mut probs);
+            let mut order: Vec<usize> = (0..probs.len()).collect();
+            order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
+            order.truncate(k);
+            let picked: Vec<(usize, f32)> = order.iter().map(|&e| (e, probs[e])).collect();
+            for (e, _) in &picked {
+                if !all_experts.contains(e) {
+                    all_experts.push(*e);
+                }
+            }
+            routes.push(picked);
+        }
+        let predicted = self.tier.predict(l, 8, 0.3);
+        if !predicted.is_empty() {
+            self.tier.prefetch_experts(&self.model, l, &predicted);
+        }
+        self.tier.prefetch_experts(&self.model, l, &all_experts);
+        self.tier.note_prefetch_result(&predicted, &all_experts);
+        self.tier.observe(l, &all_experts);
+        let est = {
+            let t = self.model.tensor(&format!("blk.{l}.ffn_gate_exps.weight"))?;
+            let per = t.dims[0] as usize * t.dims[1] as usize;
+            3 * crate::quant::nbytes(t.dtype, per).unwrap_or(per * 4)
+        };
+        self.tier.begin_batch(all_experts.len(), est);
+        let mut loaded = Vec::new();
+        for e in all_experts {
+            let w = self.tier.get_or_load(&self.model, l, e)?;
+            loaded.push((e, w));
+        }
+        self.tier.end_batch();
+        use rayon::prelude::*;
+        let mut parts: Vec<(usize, f32, std::sync::Arc<crate::tier::ExpertWeights>)> = Vec::new();
+        for (t, picked) in routes.iter().enumerate() {
+            for (e, weight) in picked {
+                let w = loaded.iter().find(|(id, _)| id == e).map(|(_, w)| w.clone())
+                    .ok_or_else(|| anyhow::anyhow!("expert {e} missing after load"))?;
+                parts.push((t, *weight, w));
+            }
+        }
+        // Each part is (token, weight, expert); compute in parallel then sum.
+        let computed: Result<Vec<(usize, f32, Vec<f32>)>> = parts
+            .into_par_iter()
+            .map(|(t, weight, w)| {
+                let gate = w.gate.matvec(&xs[t])?;
+                let up = w.up.matvec(&xs[t])?;
+                let mut act = vec![0f32; gate.len()];
+                for i in 0..gate.len() {
+                    act[i] = silu(gate[i]) * up[i];
+                }
+                Ok((t, weight, w.down.matvec(&act)?))
+            })
+            .collect();
+        let mut out: Vec<Vec<f32>> = xs.iter().map(|_| vec![0f32; cfg.n_embd]).collect();
+        for (t, weight, down) in computed? {
+            let o = &mut out[t];
+            for i in 0..cfg.n_embd {
+                o[i] += weight * down[i];
+            }
+        }
+        // Shared expert: always active, sigmoid-gated.
+        if let Some(gin) = self.model.small(&format!("blk.{l}.ffn_gate_inp_shexp.weight")) {
+            for (t, x) in xs.iter().enumerate() {
+                let g = crate::simd::dot(gin, x);
+                let sig = 1.0 / (1.0 + (-g).exp());
+                let gate = self.model.matvec(&format!("blk.{l}.ffn_gate_shexp.weight"), x)?;
+                let up = self.model.matvec(&format!("blk.{l}.ffn_up_shexp.weight"), x)?;
+                let mut act = vec![0f32; gate.len()];
+                for i in 0..gate.len() {
+                    act[i] = silu(gate[i]) * up[i];
+                }
+                let shared = self.model.matvec(&format!("blk.{l}.ffn_down_shexp.weight"), &act)?;
+                let o = &mut out[t];
+                for i in 0..cfg.n_embd {
+                    o[i] += sig * shared[i];
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Batched GEMV for one weight matrix; fails up front on unsupported dtypes.
     fn dev_gemv_batch(
         &self,
@@ -1066,14 +1158,18 @@ impl Engine {
                 cu.add_batch(&b.x, &b.o, es, batch);
                 cu.rmsnorm_batch(&b.x, &f.ffn_norm[l], &b.norm, es, batch, cfg.eps);
                 if moe_ffn {
-                    // Experts still live in the CPU tier. Pull each token's
-                    // normalized activation out once, run the routed experts,
-                    // and upload the results as one contiguous batch.
-                    for t in 0..batch {
-                        let mut h = vec![0f32; es];
-                        cu.download(&FwdBatch::at(&b.norm, t, es), &mut h);
-                        let ff = self.moe_ffn(l, &h)?;
-                        cu.upload(&FwdBatch::at(&b.ff, t, es), &ff);
+                    // Experts still live in the CPU tier: pull the whole batch
+                    // of normalized activations out once and load each routed
+                    // expert only once per layer instead of once per token.
+                    let mut hs = vec![vec![0f32; es]; batch];
+                    let mut flat = vec![0f32; batch * es];
+                    cu.download(&b.norm, &mut flat);
+                    for (t, h) in hs.iter_mut().enumerate() {
+                        h.copy_from_slice(&flat[t * es..(t + 1) * es]);
+                    }
+                    let ffs = self.moe_ffn_batch(l, &hs)?;
+                    for (t, ff) in ffs.iter().enumerate() {
+                        cu.upload(&FwdBatch::at(&b.ff, t, es), ff);
                     }
                 } else {
                     self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_gate.weight"), &b.norm, &b.gate, batch)?;
