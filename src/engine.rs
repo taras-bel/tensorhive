@@ -974,6 +974,28 @@ impl Engine {
     /// Run one token of a sequence through the CPU path. `pos` is the logical
     /// position and `table` maps logical KV blocks to physical pool blocks.
     fn forward_cpu_at(&mut self, token: u32, pos: usize, table: &[u32]) -> Result<Vec<f32>> {
+        let h = self.forward_cpu_hidden(token, pos, table)?;
+        self.cpu_logits(&h)
+    }
+
+    /// Final RMSNorm + output projection on the CPU.
+    fn cpu_logits(&self, x: &[f32]) -> Result<Vec<f32>> {
+        let cfg = &self.model.cfg;
+        let out_norm = self
+            .model
+            .small("output_norm.weight")
+            .ok_or_else(|| anyhow::anyhow!("missing output_norm.weight"))?;
+        let h = rmsnorm(x, out_norm, cfg.eps);
+        if self.model.has("output.weight") {
+            self.model.matvec("output.weight", &h)
+        } else {
+            self.model.matvec("token_embd.weight", &h)
+        }
+    }
+
+    /// Transformer layers on the CPU without the output head; used when a
+    /// prefill chunk only needs logits for its last row.
+    fn forward_cpu_hidden(&mut self, token: u32, pos: usize, table: &[u32]) -> Result<Vec<f32>> {
         if pos >= self.ctx {
             bail!("context exhausted ({} tokens)", self.ctx);
         }
@@ -1074,16 +1096,7 @@ impl Engine {
                 x[i] += ff[i];
             }
         }
-        let out_norm = self
-            .model
-            .small("output_norm.weight")
-            .ok_or_else(|| anyhow::anyhow!("missing output_norm.weight"))?;
-        let x = rmsnorm(&x, out_norm, cfg.eps);
-        if self.model.has("output.weight") {
-            self.model.matvec("output.weight", &x)
-        } else {
-            self.model.matvec("token_embd.weight", &x)
-        }
+        Ok(x)
     }
 
     /// One token through the CUDA-resident forward: every kernel is enqueued
@@ -1725,11 +1738,20 @@ impl Engine {
             for &i in logit_rows {
                 want[i] = true;
             }
-            let mut out: Vec<Option<Vec<f32>>> = vec![None; batch];
+            // Rows are independent. Only requested rows pay for the final
+            // RMSNorm + vocabulary projection: a prompt chunk on the CPU
+            // needs logits solely for its last token.
+            let mut hidden: Vec<Option<Vec<f32>>> = vec![None; batch];
             for (i, r) in rows.iter().enumerate() {
-                let l = self.forward_cpu_at(r.token, r.pos, r.table)?;
+                let h = self.forward_cpu_hidden(r.token, r.pos, r.table)?;
                 if want[i] {
-                    out[i] = Some(l);
+                    hidden[i] = Some(h);
+                }
+            }
+            let mut out: Vec<Option<Vec<f32>>> = vec![None; batch];
+            for i in 0..batch {
+                if let Some(h) = hidden[i].take() {
+                    out[i] = Some(self.cpu_logits(&h)?);
                 }
             }
             return Ok(logit_rows.iter().map(|&i| out[i].take().unwrap_or_default()).collect());
