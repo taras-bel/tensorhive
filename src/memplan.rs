@@ -29,6 +29,9 @@ pub struct ModelInventory {
     pub vocab: usize,
     /// Raw packed bytes of every tensor (weights exactly as stored).
     pub raw_total_bytes: u64,
+    /// Sum of element counts with 2 bytes each: the f16 replica footprint
+    /// (small f32 norms included as an upper bound).
+    pub f16_weight_bytes: u64,
     pub embedding_bytes: u64,
     pub output_head_bytes: u64,
     pub attention_bytes: u64,
@@ -156,6 +159,9 @@ pub fn inventory_from_gguf(gguf: &Gguf, cfg: &crate::model::Config) -> Result<Mo
         }
         let bytes = quant::nbytes(t.dtype, n as usize)? as u64;
         inv.raw_total_bytes += bytes;
+        inv.f16_weight_bytes = inv
+            .f16_weight_bytes
+            .saturating_add(n.saturating_mul(2));
         inv.max_tensor_bytes = inv.max_tensor_bytes.max(bytes);
         match classify(&t.name) {
             "embedding" => inv.embedding_bytes += bytes,

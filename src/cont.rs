@@ -74,8 +74,12 @@ pub struct ContEngine {
 impl ContEngine {
     pub fn new(mut engine: Engine) -> Self {
         // A decode step is one GEMM over all active sequences; cuBLAS f16 is
-        // much faster per weight byte than the dp4a batch GEMV.
-        engine.set_prefer_f16(true);
+        // much faster per weight byte than the dp4a batch GEMV, but only if
+        // the f16 weight replica fits together with KV and workspace. For
+        // large models (e.g. 24B) keep the native quantized path instead of
+        // accumulating a partial f16 cache.
+        let f16 = engine.prefer_f16_fits();
+        engine.set_prefer_f16(f16);
         Self {
             engine,
             active: Vec::new(),

@@ -754,6 +754,42 @@ impl Engine {
         self.prefer_f16 = on;
     }
 
+    /// Whether the f16 weight replica can fit inside the device budget
+    /// together with the KV pool and the prefill workspace. Used to choose
+    /// the continuous-batching GEMM path instead of falling into a partially
+    /// built f16 cache for models like Devstral 24B.
+    pub fn prefer_f16_fits(&self) -> bool {
+        if self.model.cfg.is_moe() {
+            return false;
+        }
+        let cu = match self.model.gpu.as_ref() {
+            Some(Gpu::Cuda(c)) if c.device_ready() => c,
+            _ => return false,
+        };
+        let Ok(inv) = crate::memplan::inventory_from_model(&self.model) else {
+            return false;
+        };
+        let budget = cu.budget_mb() as u64 * 1048576;
+        let prefill_chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(512usize);
+        let opts = crate::memplan::MemoryOptions {
+            ctx: self.ctx,
+            slots: self.slots,
+            prefill_chunk,
+            kv_int8: self.int8_kv,
+            expert_cache_mb: 0,
+            vram_budget_bytes: Some(budget),
+            host_budget_bytes: None,
+        };
+        let p = crate::memplan::plan(inv, opts);
+        let reserve = 256u64 * 1024 * 1024;
+        p.inventory.f16_weight_bytes
+            .saturating_add(p.kv_pool_bytes)
+            .saturating_add(p.workspace.total_bytes)
+            .saturating_add(reserve)
+            <= budget
+    }
+
     /// Enable or disable CUDA-graph capture of the decode step.
     pub fn set_cuda_graph(&mut self, on: bool) {
         self.cuda_graph = on;
@@ -1384,6 +1420,7 @@ impl Engine {
         // other one in case it does not fit in VRAM.
         if dense
             && batch >= q8_batch
+            && !self.prefer_f16
             && !self.tuning.no_q8
         {
             let ok = cu.gemm_dev_q8_batch(name, rows, cols, t.dtype, data, x, y, batch);
