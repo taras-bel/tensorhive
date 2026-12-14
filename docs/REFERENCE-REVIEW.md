@@ -5,8 +5,10 @@
 лучше, чем у нас, и почему мы отстаём или не отстаём.
 
 Машина: RTX 5090 Laptop 24 GB, Core Ultra 9 285HX, 64 GB RAM, NVMe.
-Наша реализация: `D:\kali_blackarch_tools\implemented\rust\tensorhive`.
-Референсы: `C:\Users\user\AppData\Local\Temp\opencode\research\<repo>`.
+Наша реализация: TensorHive (этот репозиторий).
+Референсы: shallow-клоны upstream-репозиториев
+(llama.cpp, ik_llama.cpp, TensorRT-LLM, TokenSpeed, SGLang, mistral.rs,
+ExLlamaV2, text-embeddings-inference, AirLLM, KTransformers, LLMLingua).
 
 Оглавление:
 1. [llama.cpp](#1-llamacpp)
