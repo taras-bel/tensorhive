@@ -52,6 +52,19 @@ impl FwdState {
     fn new(cu: &Cuda, model: &Model, ctx: usize, int8_kv: bool) -> Option<Self> {
         let cfg = &model.cfg;
         let hd = cfg.head_dim();
+        // Only enable the device forward if every large matrix has a device
+        // kernel; otherwise a GEMV would fail mid-generation and the engine
+        // would abort with a partially updated KV state.
+        for t in &model.gguf.tensors {
+            let n: u64 = t.dims.iter().product();
+            if t.dims.len() >= 2 && n >= (1 << 20) && !cu.supports_dtype(t.dtype) {
+                return None;
+            }
+        }
+        // Head sizes beyond the int8 scratch bound are handled by the CPU path.
+        if cfg.value_len.unwrap_or(hd) != hd {
+            return None;
+        }
         let alloc = |n: usize| cu.alloc_buf(n * 4);
         let mut kv = Vec::new();
         let mut kv8 = Vec::new();
@@ -240,11 +253,17 @@ impl KvLayer {
     /// q . k(pos, head) without allocating: the attention loop calls this for
     /// every past position of every head, so a Vec per call dominated CPU time.
     fn dot_k(&self, pos: usize, head: usize, q: &[f32]) -> f32 {
+        if self.hd > MAX_HEAD_DIM {
+            // No silent truncation for oversized heads: fall back to the
+            // allocating read, which is exact for any dimension.
+            let (k, _) = self.read(pos, head);
+            return crate::simd::dot(&k, q);
+        }
         let off = pos * self.n_kv * self.hd + head * self.hd;
         if self.int8 {
             let s = self.ks[pos * self.n_kv + head];
             let mut buf = [0f32; MAX_HEAD_DIM];
-            let hd = self.hd.min(MAX_HEAD_DIM);
+            let hd = self.hd;
             for i in 0..hd {
                 buf[i] = self.k8[off + i] as f32 * s;
             }
@@ -256,10 +275,17 @@ impl KvLayer {
 
     /// out += w * v(pos, head), allocation-free.
     fn add_v(&self, pos: usize, head: usize, w: f32, out: &mut [f32]) {
+        if self.hd > MAX_HEAD_DIM {
+            let (_, v) = self.read(pos, head);
+            for i in 0..self.hd {
+                out[i] += w * v[i];
+            }
+            return;
+        }
         let off = pos * self.n_kv * self.hd + head * self.hd;
         if self.int8 {
             let s = self.vs[pos * self.n_kv + head];
-            let hd = self.hd.min(MAX_HEAD_DIM);
+            let hd = self.hd;
             let mut buf = [0f32; MAX_HEAD_DIM];
             for i in 0..hd {
                 buf[i] = self.v8[off + i] as f32 * s;
@@ -430,11 +456,16 @@ impl Engine {
         // Load every routed expert first (the prefetch above already started
         // the reads), then compute them in parallel: each expert is an
         // independent FFN, so one rayon task per expert beats parallelizing
-        // inside each of the many small matvecs.
-        let mut loaded = Vec::with_capacity(order.len());
-        for &e in &order {
-            loaded.push((probs[e] / norm, self.tier.get_or_load(&self.model, l, e)?));
-        }
+        // inside each of the many small matvecs. The batch is announced to the
+        // tier so eviction does not count memory that the live Arcs still hold.
+        let est = 3 * cfg.expert_ff * cfg.n_embd * std::mem::size_of::<f32>();
+        self.tier.begin_batch(order.len(), est);
+        let loaded: Result<Vec<(f32, std::sync::Arc<crate::tier::ExpertWeights>)>> = order
+            .iter()
+            .map(|&e| Ok((probs[e] / norm, self.tier.get_or_load(&self.model, l, e)?)))
+            .collect();
+        self.tier.end_batch();
+        let loaded = loaded?;
         use rayon::prelude::*;
         let parts: Vec<(f32, Vec<f32>)> = loaded
             .par_iter()

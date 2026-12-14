@@ -26,6 +26,9 @@ pub struct TierStats {
 
 pub struct ExpertTier {
     budget: usize,
+    /// Bytes promised to an in-flight batch: those experts are alive even if
+    /// the LRU evicts them, so the cache must not plan to reuse that space.
+    reserved: usize,
     used: usize,
     cache: HashMap<(usize, usize), Arc<ExpertWeights>>,
     order: VecDeque<(usize, usize)>,
@@ -36,6 +39,7 @@ impl ExpertTier {
     pub fn new(budget_mb: usize) -> Self {
         Self {
             budget: budget_mb.saturating_mul(1024 * 1024),
+            reserved: 0,
             used: 0,
             cache: HashMap::new(),
             order: VecDeque::new(),
@@ -45,6 +49,21 @@ impl ExpertTier {
 
     pub fn cached_bytes(&self) -> usize {
         self.used
+    }
+
+    /// Announce that `n` experts of `bytes_each` will be alive at once. The
+    /// cache shrinks its effective budget for the duration so the real peak
+    /// stays within --expert-cache-mb.
+    pub fn begin_batch(&mut self, n: usize, bytes_each: usize) {
+        self.reserved = n.saturating_mul(bytes_each);
+    }
+
+    pub fn end_batch(&mut self) {
+        self.reserved = 0;
+    }
+
+    fn effective_budget(&self) -> usize {
+        self.budget.saturating_sub(self.reserved)
     }
 
     fn gate_name(layer: usize) -> String {
@@ -99,10 +118,10 @@ impl ExpertTier {
         let down = model.expert_matrix(&down_t, expert)?;
         let bytes = (gate.len() + up.len() + down.len()) * 4;
         let w = Arc::new(ExpertWeights { gate, up, down, bytes });
-        if self.budget == 0 || w.bytes > self.budget {
+        if self.budget == 0 || w.bytes > self.effective_budget() {
             return Ok(w);
         }
-        while self.used + w.bytes > self.budget {
+        while self.used + w.bytes > self.effective_budget() {
             match self.order.pop_front() {
                 Some(k) => {
                     if let Some(old) = self.cache.remove(&k) {

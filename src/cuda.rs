@@ -144,7 +144,7 @@ pub struct Cuda {
     kernels: HashMap<&'static str, *mut c_void>,
     total_vram: usize,
     budget: usize,
-    used: AtomicUsize,
+    used: std::sync::Arc<AtomicUsize>,
     tensors: Mutex<HashMap<String, DevTensor>>,
     scratch: Mutex<Scratch>,
     pub device_count: i32,
@@ -423,7 +423,7 @@ impl Cuda {
                 kernels,
                 total_vram: total,
                 budget,
-                used: AtomicUsize::new(0),
+                used: std::sync::Arc::new(AtomicUsize::new(0)),
                 tensors: Mutex::new(HashMap::new()),
                 scratch: Mutex::new(Scratch {
                     x: std::ptr::null_mut(),
@@ -441,6 +441,11 @@ impl Cuda {
     /// True when the PTX module and all kernels loaded.
     pub fn device_ready(&self) -> bool {
         self.ptx_ready
+    }
+
+    /// Whether a device GEMV kernel exists for this tensor type.
+    pub fn supports_dtype(&self, dtype: u32) -> bool {
+        self.ptx_ready && kernel_name(dtype).is_some()
     }
 
     pub fn vram_mb(&self) -> (usize, usize) {
@@ -918,11 +923,23 @@ impl Cuda {
     /// against the weight-cache budget; the caller keeps them for the engine's
     /// lifetime.
     pub fn alloc_buf(&self, bytes: usize) -> Option<DevBuf> {
-        let ptr = self.alloc(bytes)?;
+        // Activation/KV buffers count against the same budget as weights,
+        // otherwise --vram-share would only limit half of the VRAM use.
+        if !self.reserve(bytes) {
+            return None;
+        }
+        let ptr = match self.alloc(bytes) {
+            Some(p) => p,
+            None => {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                return None;
+            }
+        };
         Some(DevBuf {
             ptr,
             bytes,
             free: self.free,
+            used: self.used.clone(),
         })
     }
 
@@ -1338,6 +1355,7 @@ pub struct DevBuf {
     ptr: *mut c_void,
     bytes: usize,
     free: CudaFree,
+    used: std::sync::Arc<AtomicUsize>,
 }
 
 impl DevBuf {
@@ -1354,6 +1372,7 @@ impl Drop for DevBuf {
         if !self.ptr.is_null() {
             unsafe { (self.free)(self.ptr) };
             self.ptr = std::ptr::null_mut();
+            self.used.fetch_sub(self.bytes, Ordering::Relaxed);
         }
     }
 }
