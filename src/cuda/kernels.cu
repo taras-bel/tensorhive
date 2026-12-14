@@ -301,3 +301,201 @@ extern "C" __global__ void gemv_q3_k(const unsigned char *__restrict__ w,
     }
     ROW_WARP_DONE
 }
+
+// ---------------------------------------------------------------------------
+// Device-resident forward helpers: all of these run on activation buffers that
+// never leave the GPU, so a whole token is enqueued with a single sync.
+
+// out = x / rms(x) * w   (one block per vector)
+extern "C" __global__ void rmsnorm(const float *__restrict__ x,
+                                  const float *__restrict__ w,
+                                  float *__restrict__ out, int n, float eps) {
+    __shared__ float red[32];
+    const int tid = threadIdx.x;
+    float ss = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) ss += x[i] * x[i];
+    ss = warp_reduce(ss);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = rsqrtf(v / (float)n + eps);
+    }
+    __syncthreads();
+    const float scale = red[0];
+    for (int i = tid; i < n; i += blockDim.x) out[i] = x[i] * scale * w[i];
+}
+
+// In-place RoPE for q (n_head) and k (n_kv), llama/GPT-J half-split layout.
+extern "C" __global__ void rope(float *__restrict__ q, float *__restrict__ k,
+                               int pos, int n_head, int n_kv, int hd,
+                               float theta) {
+    const int half = hd >> 1;
+    const int total = (n_head + n_kv) * half;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += blockDim.x * gridDim.x) {
+        const int which = idx / half;
+        const int i = idx % half;
+        float *v = (which < n_head) ? q + which * hd : k + (which - n_head) * hd;
+        const float freq = 1.0f / powf(theta, 2.0f * (float)i / (float)hd);
+        const float angle = (float)pos * freq;
+        float s, c;
+        sincosf(angle, &s, &c);
+        const float x0 = v[i];
+        const float x1 = v[i + half];
+        v[i] = x0 * c - x1 * s;
+        v[i + half] = x0 * s + x1 * c;
+    }
+}
+
+// Append one position to the K/V caches.
+extern "C" __global__ void kv_store(const float *__restrict__ k,
+                                    const float *__restrict__ v,
+                                    float *__restrict__ kc,
+                                    float *__restrict__ vc, int pos, int n_kv,
+                                    int hd) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = n_kv * hd;
+    if (i < n) {
+        const long off = (long)pos * n + i;
+        kc[off] = k[i];
+        vc[off] = v[i];
+    }
+}
+
+// Causal GQA attention for one token; one block per query head.
+extern "C" __global__ void attn(const float *__restrict__ q,
+                               const float *__restrict__ kc,
+                               const float *__restrict__ vc,
+                               float *__restrict__ out, float *__restrict__ scores,
+                               int pos, int n_head, int n_kv, int hd,
+                               float scale) {
+    const int h = blockIdx.x;
+    const int kvh = h / (n_head / n_kv);
+    const int tid = threadIdx.x;
+    const float *qh = q + h * hd;
+    for (int p = tid; p <= pos; p += blockDim.x) {
+        const float *kp = kc + ((long)p * n_kv + kvh) * hd;
+        float s = 0.0f;
+        for (int i = 0; i < hd; ++i) s += qh[i] * kp[i];
+        scores[p] = s * scale;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float mx = -INFINITY;
+        for (int p = 0; p <= pos; ++p) mx = fmaxf(mx, scores[p]);
+        float sum = 0.0f;
+        for (int p = 0; p <= pos; ++p) {
+            const float e = expf(scores[p] - mx);
+            scores[p] = e;
+            sum += e;
+        }
+        const float inv = 1.0f / sum;
+        for (int p = 0; p <= pos; ++p) scores[p] *= inv;
+    }
+    __syncthreads();
+    for (int d = tid; d < hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int p = 0; p <= pos; ++p) acc += scores[p] * vc[((long)p * n_kv + kvh) * hd + d];
+        out[h * hd + d] = acc;
+    }
+}
+
+// x += y
+extern "C" __global__ void add_inplace(float *__restrict__ x,
+                                      const float *__restrict__ y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] += y[i];
+}
+
+// out = silu(gate) * up
+extern "C" __global__ void silu_mul(const float *__restrict__ gate,
+                                   const float *__restrict__ up,
+                                   float *__restrict__ out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float g = gate[i];
+        out[i] = (g / (1.0f + expf(-g))) * up[i];
+    }
+}
+
+// Q4_1: d, m, 16 nibble bytes; value = d * nibble + m.
+extern "C" __global__ void gemv_q4_1(const unsigned char *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int rows, int cols,
+                                     int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 20;
+        const float d = h2f(blk);
+        const float m = h2f(blk + 2);
+        const unsigned char q = blk[4 + (lane & 15)];
+        const int v = (lane < 16) ? (q & 0x0F) : (q >> 4);
+        acc += (d * (float)v + m) * x[b * 32 + lane];
+    }
+    ROW_WARP_DONE
+}
+
+// Q5_0: d, 4-byte high-bit mask, 16 nibble bytes; value = d * ((nib | bit5) - 16).
+extern "C" __global__ void gemv_q5_0(const unsigned char *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int rows, int cols,
+                                     int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 22;
+        const float d = h2f(blk);
+        // blk + 2 is only 2-byte aligned (22-byte blocks), so read byte-wise.
+        const unsigned int qh = (unsigned int)blk[2] | ((unsigned int)blk[3] << 8) |
+                                ((unsigned int)blk[4] << 16) | ((unsigned int)blk[5] << 24);
+        const unsigned char q = blk[6 + (lane & 15)];
+        const int nib = (lane < 16) ? (q & 0x0F) : (q >> 4);
+        const int v = nib | (int)((qh >> lane) & 1) << 4;
+        acc += d * (float)(v - 16) * x[b * 32 + lane];
+    }
+    ROW_WARP_DONE
+}
+
+// Q5_1: d, m, 4-byte high-bit mask, 16 nibble bytes; value = d * (nib | bit5) + m.
+extern "C" __global__ void gemv_q5_1(const unsigned char *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int rows, int cols,
+                                     int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 24;
+        const float d = h2f(blk);
+        const float m = h2f(blk + 2);
+        const unsigned int qh = (unsigned int)blk[4] | ((unsigned int)blk[5] << 8) |
+                                ((unsigned int)blk[6] << 16) | ((unsigned int)blk[7] << 24);
+        const unsigned char q = blk[8 + (lane & 15)];
+        const int nib = (lane < 16) ? (q & 0x0F) : (q >> 4);
+        const int v = nib | (int)((qh >> lane) & 1) << 4;
+        acc += (d * (float)v + m) * x[b * 32 + lane];
+    }
+    ROW_WARP_DONE
+}
+
+// Per-head RMSNorm for Qwen3-style QK-norm (one block per head).
+extern "C" __global__ void rmsnorm_heads(float *__restrict__ x,
+                                        const float *__restrict__ w, int hd,
+                                        float eps) {
+    __shared__ float red[32];
+    const int h = blockIdx.x;
+    const int tid = threadIdx.x;
+    float *xh = x + h * hd;
+    float ss = 0.0f;
+    for (int i = tid; i < hd; i += blockDim.x) ss += xh[i] * xh[i];
+    ss = warp_reduce(ss);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = rsqrtf(v / (float)hd + eps);
+    }
+    __syncthreads();
+    const float scale = red[0];
+    for (int i = tid; i < hd; i += blockDim.x) xh[i] = xh[i] * scale * w[i];
+}

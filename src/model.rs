@@ -52,8 +52,24 @@ impl Config {
         let eps = g
             .get_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
             .unwrap_or(1e-5);
-        let key_len = get("attention.key_length").map(|v| v as usize);
-        let value_len = get("attention.value_length").map(|v| v as usize);
+        let key_len = get("attention.key_length")
+            .map(|v| v as usize)
+            .or_else(|| {
+                // Some architectures omit the metadata; the projection shape
+                // is authoritative (Qwen3 has head_dim != n_embd/n_head).
+                g.tensor("blk.0.attn_q.weight")
+                    .and_then(|t| t.dims.get(1).copied())
+                    .map(|d| d as usize / n_head.max(1))
+            })
+            .filter(|v| *v > 0);
+        let value_len = get("attention.value_length")
+            .map(|v| v as usize)
+            .or_else(|| {
+                g.tensor("blk.0.attn_v.weight")
+                    .and_then(|t| t.dims.get(1).copied())
+                    .map(|d| d as usize / n_head_kv.max(1))
+            })
+            .filter(|v| *v > 0);
         // vocab from token_embd dims [n_embd, vocab]
         let emb = g.tensor("token_embd.weight").context("missing token_embd.weight")?;
         let vocab = *emb.dims.get(1).context("token_embd has no vocab dim")? as usize;

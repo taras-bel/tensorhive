@@ -230,6 +230,9 @@ fn kernel_name(dtype: u32) -> Option<(&'static str, usize)> {
         GGML_TYPE_F32 => ("gemv_f32", 4),
         GGML_TYPE_F16 => ("gemv_f16", 2),
         GGML_TYPE_Q4_0 => ("gemv_q4_0", 18),
+        GGML_TYPE_Q4_1 => ("gemv_q4_1", 20),
+        GGML_TYPE_Q5_0 => ("gemv_q5_0", 22),
+        GGML_TYPE_Q5_1 => ("gemv_q5_1", 24),
         GGML_TYPE_Q8_0 => ("gemv_q8_0", 34),
         GGML_TYPE_Q2_K => ("gemv_q2_k", 84),
         GGML_TYPE_Q3_K => ("gemv_q3_k", 110),
@@ -319,6 +322,9 @@ impl Cuda {
                         quant::GGML_TYPE_F32,
                         quant::GGML_TYPE_F16,
                         quant::GGML_TYPE_Q4_0,
+                        quant::GGML_TYPE_Q4_1,
+                        quant::GGML_TYPE_Q5_0,
+                        quant::GGML_TYPE_Q5_1,
                         quant::GGML_TYPE_Q8_0,
                         quant::GGML_TYPE_Q2_K,
                         quant::GGML_TYPE_Q3_K,
@@ -328,6 +334,28 @@ impl Cuda {
                         quant::GGML_TYPE_Q8_K,
                     ] {
                         if let Some((name, _)) = kernel_name(dtype) {
+                            let cname = format!("{name}\0");
+                            let mut f: *mut c_void = std::ptr::null_mut();
+                            if get_fn(&mut f, module, cname.as_ptr() as *const i8).failed()
+                                || f.is_null()
+                            {
+                                ptx_ready = false;
+                                break;
+                            }
+                            kernels.insert(name, f);
+                        }
+                    }
+                    // Activation-path kernels used by the device forward.
+                    if ptx_ready {
+                        for name in [
+                            "rmsnorm",
+                            "rmsnorm_heads",
+                            "rope",
+                            "kv_store",
+                            "attn",
+                            "add_inplace",
+                            "silu_mul",
+                        ] {
                             let cname = format!("{name}\0");
                             let mut f: *mut c_void = std::ptr::null_mut();
                             if get_fn(&mut f, module, cname.as_ptr() as *const i8).failed()
@@ -371,6 +399,11 @@ impl Cuda {
                 ptx_ready,
             })
         }
+    }
+
+    /// True when the PTX module and all kernels loaded.
+    pub fn device_ready(&self) -> bool {
+        self.ptx_ready
     }
 
     pub fn vram_mb(&self) -> (usize, usize) {
@@ -832,7 +865,369 @@ impl Cuda {
     pub fn resident_tensors(&self) -> usize {
         self.tensors.lock().map(|m| m.len()).unwrap_or(0)
     }
+
+    // ------------------- device-resident forward primitives -------------------
+    //
+    // These operate on `DevBuf` allocations and never copy activations back
+    // to the host, so a whole token can be enqueued with one sync.
+
+    /// Allocate a device buffer. Small activation buffers are not counted
+    /// against the weight-cache budget; the caller keeps them for the engine's
+    /// lifetime.
+    pub fn alloc_buf(&self, bytes: usize) -> Option<DevBuf> {
+        let ptr = self.alloc(bytes)?;
+        Some(DevBuf {
+            ptr,
+            bytes,
+            free: self.free,
+        })
+    }
+
+    pub fn upload(&self, dst: &DevBuf, src: &[f32]) -> bool {
+        if src.len() * 4 > dst.bytes {
+            return false;
+        }
+        unsafe {
+            (self.memcpy)(
+                dst.ptr,
+                src.as_ptr() as *const c_void,
+                src.len() * 4,
+                CUDA_MEMCPY_HOST_TO_DEVICE,
+            ) == 0
+        }
+    }
+
+    pub fn download(&self, src: &DevBuf, dst: &mut [f32]) -> bool {
+        if dst.len() * 4 > src.bytes {
+            return false;
+        }
+        unsafe {
+            (self.memcpy)(
+                dst.as_mut_ptr() as *mut c_void,
+                src.ptr,
+                dst.len() * 4,
+                CUDA_MEMCPY_DEVICE_TO_HOST,
+            ) == 0
+        }
+    }
+
+    pub fn sync_dev(&self) -> bool {
+        unsafe { (self.sync)() == 0 }
+    }
+
+    fn launch(
+        &self,
+        kname: &str,
+        grid: u32,
+        block: u32,
+        shared: u32,
+        args: &mut [*mut c_void],
+    ) -> bool {
+        let func = match self.kernels.get(kname) {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let grid = grid.max(1);
+        unsafe {
+            let rc = cu_launch(
+                func,
+                grid,
+                1,
+                1,
+                block,
+                1,
+                1,
+                shared,
+                std::ptr::null_mut(),
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+                eprintln!("[gpu-launch] {kname} grid={grid} block={block} rc={rc}");
+            }
+            rc == 0
+        }
+    }
+
+    fn arg_ptr(p: &mut *mut c_void) -> *mut c_void {
+        p as *mut *mut c_void as *mut c_void
+    }
+
+    fn arg_i32(v: &mut i32) -> *mut c_void {
+        v as *mut i32 as *mut c_void
+    }
+
+    fn arg_f32(v: &mut f32) -> *mut c_void {
+        v as *mut f32 as *mut c_void
+    }
+
+    /// out = x / rms(x) * w
+    pub fn rmsnorm_dev(&self, x: &DevBuf, w: &DevBuf, out: &DevBuf, n: usize, eps: f32) -> bool {
+        let (mut a_x, mut a_w, mut a_o) = (x.ptr(), w.ptr(), out.ptr());
+        let (mut a_n, mut a_eps) = (n as i32, eps);
+        let mut args = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_n),
+            Self::arg_f32(&mut a_eps),
+        ];
+        self.launch("rmsnorm", 1, 256, 0, &mut args)
+    }
+
+    /// Per-head RMSNorm in place (Qwen3 QK-norm): x is [n_heads, hd].
+    pub fn rmsnorm_heads_dev(&self, x: &DevBuf, w: &DevBuf, n_heads: usize, hd: usize, eps: f32) -> bool {
+        let (mut a_x, mut a_w) = (x.ptr(), w.ptr());
+        let (mut a_hd, mut a_eps) = (hd as i32, eps);
+        let mut args = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_w),
+            Self::arg_i32(&mut a_hd),
+            Self::arg_f32(&mut a_eps),
+        ];
+        self.launch("rmsnorm_heads", n_heads as u32, 128, 0, &mut args)
+    }
+
+    /// In-place RoPE on q and k.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_dev(
+        &self,
+        q: &DevBuf,
+        k: &DevBuf,
+        pos: usize,
+        n_head: usize,
+        n_kv: usize,
+        hd: usize,
+        theta: f32,
+    ) -> bool {
+        let (mut a_q, mut a_k) = (q.ptr(), k.ptr());
+        let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
+            (pos as i32, n_head as i32, n_kv as i32, hd as i32);
+        let mut a_theta = theta;
+        let mut args = [
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_k),
+            Self::arg_i32(&mut a_pos),
+            Self::arg_i32(&mut a_nh),
+            Self::arg_i32(&mut a_nkv),
+            Self::arg_i32(&mut a_hd),
+            Self::arg_f32(&mut a_theta),
+        ];
+        let total = (n_head + n_kv) * (hd / 2);
+        let grid = ((total + 255) / 256) as u32;
+        self.launch("rope", grid, 256, 0, &mut args)
+    }
+
+    pub fn kv_store_dev(
+        &self,
+        k: &DevBuf,
+        v: &DevBuf,
+        kc: &DevBuf,
+        vc: &DevBuf,
+        pos: usize,
+        n_kv: usize,
+        hd: usize,
+    ) -> bool {
+        let (mut a_k, mut a_v, mut a_kc, mut a_vc) = (k.ptr(), v.ptr(), kc.ptr(), vc.ptr());
+        let (mut a_pos, mut a_nkv, mut a_hd) = (pos as i32, n_kv as i32, hd as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_k),
+            Self::arg_ptr(&mut a_v),
+            Self::arg_ptr(&mut a_kc),
+            Self::arg_ptr(&mut a_vc),
+            Self::arg_i32(&mut a_pos),
+            Self::arg_i32(&mut a_nkv),
+            Self::arg_i32(&mut a_hd),
+        ];
+        let n = (n_kv * hd) as u32;
+        self.launch("kv_store", (n + 127) / 128, 128, 0, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_dev(
+        &self,
+        q: &DevBuf,
+        kc: &DevBuf,
+        vc: &DevBuf,
+        out: &DevBuf,
+        scores: &DevBuf,
+        pos: usize,
+        n_head: usize,
+        n_kv: usize,
+        hd: usize,
+        scale: f32,
+    ) -> bool {
+        let (mut a_q, mut a_kc, mut a_vc, mut a_o, mut a_s) =
+            (q.ptr(), kc.ptr(), vc.ptr(), out.ptr(), scores.ptr());
+        let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
+            (pos as i32, n_head as i32, n_kv as i32, hd as i32);
+        let mut a_scale = scale;
+        let mut args = [
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_kc),
+            Self::arg_ptr(&mut a_vc),
+            Self::arg_ptr(&mut a_o),
+            Self::arg_ptr(&mut a_s),
+            Self::arg_i32(&mut a_pos),
+            Self::arg_i32(&mut a_nh),
+            Self::arg_i32(&mut a_nkv),
+            Self::arg_i32(&mut a_hd),
+            Self::arg_f32(&mut a_scale),
+        ];
+        self.launch("attn", n_head as u32, 128, 0, &mut args)
+    }
+
+    pub fn add_dev(&self, x: &DevBuf, y: &DevBuf, n: usize) -> bool {
+        let (mut a_x, mut a_y, mut a_n) = (x.ptr(), y.ptr(), n as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_n),
+        ];
+        self.launch("add_inplace", ((n + 255) / 256) as u32, 256, 0, &mut args)
+    }
+
+    pub fn silu_mul_dev(&self, gate: &DevBuf, up: &DevBuf, out: &DevBuf, n: usize) -> bool {
+        let (mut a_g, mut a_u, mut a_o, mut a_n) = (gate.ptr(), up.ptr(), out.ptr(), n as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_g),
+            Self::arg_ptr(&mut a_u),
+            Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_n),
+        ];
+        self.launch("silu_mul", ((n + 255) / 256) as u32, 256, 0, &mut args)
+    }
+
+    /// y = W x with both activation buffers on the device (no host round trip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_dev(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+        x: &DevBuf,
+        y: &DevBuf,
+    ) -> bool {
+        let (kname, block_bytes) = match kernel_name(dtype) {
+            Some(v) => v,
+            None => return false,
+        };
+        let func = match self.kernels.get(kname) {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let nblocks = match quant::nbytes(dtype, cols) {
+            Ok(n) => n / block_bytes,
+            Err(_) => return false,
+        };
+        if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+            eprintln!("[gpu-gemv] {name} begin");
+        }
+        let mut cache = match self.tensors.lock() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if !cache.contains_key(name) {
+            if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+                eprintln!("[gpu-gemv] {name} upload {} bytes", bytes.len());
+            }
+            let ptr = match self.upload_raw(bytes) {
+                Some(p) => p,
+                None => return false,
+            };
+            cache.insert(
+                name.to_string(),
+                DevTensor {
+                    ptr,
+                    rows,
+                    cols,
+                    kind: Kind::Quant,
+                    row_bytes: bytes.len() / rows.max(1),
+                    nblocks,
+                },
+            );
+        }
+        let w = match cache.get(name) {
+            Some(w) if w.rows == rows && w.cols == cols && w.kind == Kind::Quant => w,
+            _ => return false,
+        };
+        let warps = 4u32;
+        let grid = ((rows as u32) + warps - 1) / warps;
+        let mut a_w = w.ptr;
+        let mut a_x = x.ptr();
+        let mut a_y = y.ptr();
+        let mut a_rows = rows as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = w.row_bytes as i32;
+        let mut a_nb = w.nblocks as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rows),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+        ];
+        if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+            eprintln!("[gpu-gemv] {name} {rows}x{cols}");
+        }
+        unsafe {
+            cu_launch(
+                func,
+                grid,
+                1,
+                1,
+                warps * 32,
+                1,
+                1,
+                0,
+                std::ptr::null_mut(),
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) == 0
+        }
+    }
 }
+
+/// A device allocation that frees itself. Keeps a copy of `cudaFree` so it
+/// does not borrow the `Cuda` that created it.
+pub struct DevBuf {
+    ptr: *mut c_void,
+    bytes: usize,
+    free: CudaFree,
+}
+
+impl DevBuf {
+    pub fn ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl Drop for DevBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.free)(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+unsafe impl Send for DevBuf {}
+unsafe impl Sync for DevBuf {}
 
 impl Drop for Cuda {
     fn drop(&mut self) {
@@ -875,6 +1270,138 @@ mod tests {
         assert_eq!(super::CUBLAS_COMPUTE_32F, 68);
     }
 
+    /// Device primitives must match the CPU reference one by one.
+    #[test]
+    fn device_primitives_match_cpu() {
+        let Some(cu) = Cuda::load() else {
+            return;
+        };
+        if !cu.device_ready() {
+            return;
+        }
+        let n = 896;
+        let x: Vec<f32> = (0..n).map(|i| (i as f32 * 0.1).sin()).collect();
+        let w: Vec<f32> = (0..n).map(|i| 0.5 + i as f32 * 0.01).collect();
+        let dev_x = cu.alloc_buf(n * 4).unwrap();
+        let dev_w = cu.alloc_buf(n * 4).unwrap();
+        let dev_o = cu.alloc_buf(n * 4).unwrap();
+        assert!(cu.upload(&dev_x, &x));
+        assert!(cu.upload(&dev_w, &w));
+        assert!(cu.rmsnorm_dev(&dev_x, &dev_w, &dev_o, n, 1e-5));
+        assert!(cu.sync_dev());
+        let mut got = vec![0f32; n];
+        assert!(cu.download(&dev_o, &mut got));
+        let rms = (x.iter().map(|v| v * v).sum::<f32>() / n as f32 + 1e-5).sqrt();
+        for i in 0..n {
+            let want = x[i] / rms * w[i];
+            assert!((got[i] - want).abs() < 1e-4, "rmsnorm at {i}: {} vs {want}", got[i]);
+        }
+
+        // rope: compare against the CPU implementation for one head.
+        let hd = 8;
+        let q = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let dev_q = cu.alloc_buf(q.len() * 4).unwrap();
+        let dev_k = cu.alloc_buf(q.len() * 4).unwrap();
+        assert!(cu.upload(&dev_q, &q));
+        assert!(cu.upload(&dev_k, &q));
+        assert!(cu.rope_dev(&dev_q, &dev_k, 3, 1, 1, hd, 10000.0));
+        assert!(cu.sync_dev());
+        let mut got_q = vec![0f32; hd];
+        assert!(cu.download(&dev_q, &mut got_q));
+        let mut want_q = q.clone();
+        crate::engine::rope_for_test(&mut want_q, 1, hd, 3, 10000.0);
+        for i in 0..hd {
+            assert!((got_q[i] - want_q[i]).abs() < 1e-5, "rope at {i}");
+        }
+
+        // kv_store + attention against a CPU reference.
+        let (nh, nkv, hd, ctx, pos) = (2usize, 1usize, 8usize, 16usize, 3usize);
+        let kc_host: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.03).cos()).collect();
+        let vc_host: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.05).sin()).collect();
+        let q_host: Vec<f32> = (0..nh * hd).map(|i| (i as f32 * 0.07).sin()).collect();
+        let k_new: Vec<f32> = (0..nkv * hd).map(|i| (i as f32 * 0.11).cos()).collect();
+        let v_new: Vec<f32> = (0..nkv * hd).map(|i| (i as f32 * 0.13).sin()).collect();
+        let d_kc = cu.alloc_buf(kc_host.len() * 4).unwrap();
+        let d_vc = cu.alloc_buf(vc_host.len() * 4).unwrap();
+        let d_q = cu.alloc_buf(q_host.len() * 4).unwrap();
+        let d_kn = cu.alloc_buf(k_new.len() * 4).unwrap();
+        let d_vn = cu.alloc_buf(v_new.len() * 4).unwrap();
+        let d_out = cu.alloc_buf(nh * hd * 4).unwrap();
+        let d_scores = cu.alloc_buf(ctx * 4).unwrap();
+        assert!(cu.upload(&d_kc, &kc_host));
+        assert!(cu.upload(&d_vc, &vc_host));
+        assert!(cu.upload(&d_q, &q_host));
+        assert!(cu.upload(&d_kn, &k_new));
+        assert!(cu.upload(&d_vn, &v_new));
+        assert!(cu.kv_store_dev(&d_kn, &d_vn, &d_kc, &d_vc, pos, nkv, hd));
+        let scale = 1.0 / (hd as f32).sqrt();
+        assert!(cu.attn_dev(&d_q, &d_kc, &d_vc, &d_out, &d_scores, pos, nh, nkv, hd, scale));
+        assert!(cu.sync_dev());
+        let mut out = vec![0f32; nh * hd];
+        assert!(cu.download(&d_out, &mut out));
+        for h in 0..nh {
+            let mut scores = vec![0f32; pos + 1];
+            for p in 0..=pos {
+                for i in 0..hd {
+                    let kv = if p == pos { k_new[i] } else { kc_host[p * nkv * hd + i] };
+                    scores[p] += q_host[h * hd + i] * kv;
+                }
+                scores[p] *= scale;
+            }
+            let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = scores.iter().map(|s| (s - mx).exp()).sum();
+            for p in 0..=pos {
+                let wgt = (scores[p] - mx).exp() / sum;
+                for i in 0..hd {
+                    let vv = if p == pos { v_new[i] } else { vc_host[p * nkv * hd + i] };
+                    let want = wgt * vv;
+                    let _ = want;
+                }
+            }
+            for i in 0..hd {
+                let mut want = 0f32;
+                for p in 0..=pos {
+                    let wgt = (scores[p] - mx).exp() / sum;
+                    let vv = if p == pos { v_new[i] } else { vc_host[p * nkv * hd + i] };
+                    want += wgt * vv;
+                }
+                assert!((out[h * hd + i] - want).abs() < 1e-4, "attn h{h} d{i}");
+            }
+        }
+
+        // gemv_dev: same result as the host-copy matvec path.
+        let dtype = crate::quant::GGML_TYPE_Q4_K;
+        let (rows, cols) = (2048usize, 512usize);
+        let ts = crate::quant::type_size(dtype).unwrap();
+        let per_row = crate::quant::nbytes(dtype, cols).unwrap();
+        let mut data = vec![0u8; per_row * rows];
+        let mut seed = 7u32;
+        for b in data.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = seed as u8;
+        }
+        // keep the f16 scales finite
+        let one = half::f16::from_f32(0.05).to_le_bytes();
+        for blk in data.chunks_mut(ts) {
+            blk[..2].copy_from_slice(&one);
+            blk[2..4].copy_from_slice(&one);
+        }
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.02).sin()).collect();
+        let d_x = cu.alloc_buf(cols * 4).unwrap();
+        let d_y = cu.alloc_buf(rows * 4).unwrap();
+        assert!(cu.upload(&d_x, &x));
+        assert!(cu.gemv_dev("test.gemv_dev", rows, cols, dtype, &data, &d_x, &d_y));
+        assert!(cu.sync_dev());
+        let mut got = vec![0f32; rows];
+        assert!(cu.download(&d_y, &mut got));
+        for r in 0..4 {
+            let mut w = vec![0f32; cols];
+            crate::quant::dequant(dtype, &data[r * per_row..(r + 1) * per_row], &mut w).unwrap();
+            let want = crate::simd::dot(&w, &x);
+            assert!((got[r] - want).abs() < want.abs().max(1.0) * 5e-3, "gemv row {r}");
+        }
+    }
+
     /// Every registered GEMV kernel must reproduce the CPU dequant+dot path.
     /// Skipped automatically on machines without a CUDA device.
     #[test]
@@ -889,6 +1416,9 @@ mod tests {
             quant::GGML_TYPE_F32,
             quant::GGML_TYPE_F16,
             quant::GGML_TYPE_Q4_0,
+            quant::GGML_TYPE_Q4_1,
+            quant::GGML_TYPE_Q5_0,
+            quant::GGML_TYPE_Q5_1,
             quant::GGML_TYPE_Q8_0,
             quant::GGML_TYPE_Q4_K,
             quant::GGML_TYPE_Q5_K,

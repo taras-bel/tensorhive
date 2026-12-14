@@ -50,14 +50,29 @@ in competitor engines:
 - **CPU kernels**: hand-written AVX2+FMA (x86_64) and NEON (aarch64, i.e.
   phones) dot products with runtime dispatch; the quantized row kernel avoids
   per-row allocation and runs f32 lanes with f64 block accumulation.
+
+### Measured on a laptop RTX 5090 (24 GB) + Core Ultra 9 285HX
+
+| Model | CPU | CUDA | Notes |
+|---|---|---|---|
+| Qwen2.5-0.5B Q4_K_M | 15 tok/s | 94 tok/s | 6.1x |
+| Qwen2.5-Coder-7B Q4_K_M | 1.5 tok/s | ~48 tok/s steady | 4.2 GB resident in VRAM |
+| Devstral-Small-2 24B Q4_K_M | - | runs, 1.2 tok/s incl. 13 GB weight upload | fits 24 GB VRAM |
+
+Large models work because weights are streamed from the mmap/VRAM cache per
+layer instead of being copied into RAM as f32.
 - **GPU offload** (`--device auto|cuda|opencl`):
   - **CUDA**: runtime-loaded (`libloading`, no build-time toolkit dependency).
     Quantized GEMV kernels (PTX from `src/cuda/kernels.cu`, JIT via the driver
-    API) keep weights compressed in VRAM; cuBLAS f16 GEMM is the fallback for
-    other types. VRAM budget is reserved politely and every failure falls back
-    to CPU. `TENSORHIVE_CUDA=0` disables it.
+    API) keep weights compressed in VRAM. Dense layers run as a
+    **device-resident forward**: RMSNorm, RoPE, QK-norm, causal GQA attention,
+    SwiGLU and the residual adds are all kernels on the same stream, so a token
+    is one launch burst with a single sync and one logits copy. MoE expert FFNs
+    stay in the CPU tier and hand the activation over. Any failure falls back to
+    CPU. `TENSORHIVE_CUDA=0` disables it.
   - **OpenCL**: the portable path for Android/Adreno/Mali and desktop GPUs,
-    workgroup-per-row kernel with local-memory reduction.
+    workgroup-per-row kernel with local-memory reduction (matrix-vector
+    products only; the rest runs on the CPU with one sync per matvec).
   - GPU tensors are shared across server engines (`Arc<Model>`), so
     `--parallel` does not multiply VRAM.
   - **Work partition**: `--gpu-share 0.85` sends 85% of each matvec's output
@@ -165,10 +180,9 @@ stories15M (falling back to a DoH-resolved address when UDP DNS is blocked).
 
 ## Limitations
 
-- GPU offload covers the matrix-vector products; attention and norms still run
-  on the CPU, and each matvec is synchronized individually. On a laptop RTX 5090
-  that is ~17 tok/s for a 7B Q4_K_M model (vs ~1.9 tok/s CPU), not the
-  fully-graph-captured speed of llama.cpp.
+- GPU offload: the CUDA device forward covers attention, norms, RoPE and dense
+  FFNs; MoE experts still run in the CPU tier (one activation round trip per
+  MoE layer), and the OpenCL backend offloads only the matrix-vector products.
 - Speculative decoding is prompt-lookup n-gram only (no trained MTP head); it is
   exact and helps repetitive output, but can be slower on creative text.
 - No continuous batching inside a single engine; concurrency comes from

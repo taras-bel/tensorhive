@@ -3,6 +3,8 @@
 // Weights are read from the mmap on demand; expert FFNs are optionally cached
 // in RAM by tier.rs (SSD is the cold tier).
 
+use crate::cuda::{Cuda, DevBuf};
+use crate::gpu::Gpu;
 use crate::model::Model;
 use crate::sample::{GenParams, Sampler};
 use crate::tier::ExpertTier;
@@ -11,6 +13,136 @@ use std::time::Instant;
 
 /// Stack buffer bound for int8 KV dequantization in the attention hot loop.
 const MAX_HEAD_DIM: usize = 512;
+
+/// Device-resident buffers for the CUDA forward path.
+///
+/// Everything an activation touches lives here, so a token is one stream of
+/// kernel launches with a single sync at the end. `DevBuf` frees itself, so
+/// the state can outlive the model handle safely.
+struct FwdState {
+    x: DevBuf,
+    norm: DevBuf,
+    q: DevBuf,
+    k: DevBuf,
+    v: DevBuf,
+    attn: DevBuf,
+    o: DevBuf,
+    gate: DevBuf,
+    up: DevBuf,
+    act: DevBuf,
+    ff: DevBuf,
+    logits: DevBuf,
+    scores: DevBuf,
+    kv: Vec<(DevBuf, DevBuf)>,
+    attn_norm: Vec<DevBuf>,
+    ffn_norm: Vec<DevBuf>,
+    q_norm: Vec<Option<DevBuf>>,
+    k_norm: Vec<Option<DevBuf>>,
+    q_bias: Vec<Option<DevBuf>>,
+    k_bias: Vec<Option<DevBuf>>,
+    v_bias: Vec<Option<DevBuf>>,
+    out_norm: DevBuf,
+    kv_bytes: usize,
+}
+
+impl FwdState {
+    fn new(cu: &Cuda, model: &Model, ctx: usize) -> Option<Self> {
+        let cfg = &model.cfg;
+        let hd = cfg.head_dim();
+        let alloc = |n: usize| cu.alloc_buf(n * 4);
+        let mut kv = Vec::with_capacity(cfg.n_layer);
+        for _ in 0..cfg.n_layer {
+            kv.push((
+                alloc(ctx * cfg.n_head_kv * hd)?,
+                alloc(ctx * cfg.n_head_kv * hd)?,
+            ));
+        }
+        let mut attn_norm = Vec::with_capacity(cfg.n_layer);
+        let mut ffn_norm = Vec::with_capacity(cfg.n_layer);
+        let mut q_norm = Vec::with_capacity(cfg.n_layer);
+        let mut k_norm = Vec::with_capacity(cfg.n_layer);
+        let mut q_bias = Vec::with_capacity(cfg.n_layer);
+        let mut k_bias = Vec::with_capacity(cfg.n_layer);
+        let mut v_bias = Vec::with_capacity(cfg.n_layer);
+        // The device path handles Q/K/V biases; anything else falls back.
+        for l in 0..cfg.n_layer {
+            for suffix in ["ffn_gate.bias", "ffn_up.bias", "ffn_down.bias", "attn_output.bias"] {
+                if model.has(&format!("blk.{l}.{suffix}")) {
+                    return None;
+                }
+            }
+        }
+        let mut upload_opt = |name: String, v: &mut Vec<Option<DevBuf>>| -> Option<()> {
+            match model.small(&name) {
+                Some(w) => {
+                    let b = cu.alloc_buf(w.len() * 4)?;
+                    cu.upload(&b, w).then_some(())?;
+                    v.push(Some(b));
+                }
+                None => v.push(None),
+            }
+            Some(())
+        };
+        for l in 0..cfg.n_layer {
+            let an = model.small(&format!("blk.{l}.attn_norm.weight"))?;
+            attn_norm.push(cu.alloc_buf(an.len() * 4)?);
+            cu.upload(attn_norm.last()?, an).then_some(())?;
+            let fn_ = model.small(&format!("blk.{l}.ffn_norm.weight"))?;
+            ffn_norm.push(cu.alloc_buf(fn_.len() * 4)?);
+            cu.upload(ffn_norm.last()?, fn_).then_some(())?;
+            let qn = model.small(&format!("blk.{l}.attn_q_norm.weight"));
+            q_norm.push(match qn {
+                Some(w) => {
+                    let b = cu.alloc_buf(w.len() * 4)?;
+                    cu.upload(&b, w).then_some(())?;
+                    Some(b)
+                }
+                None => None,
+            });
+            let kn = model.small(&format!("blk.{l}.attn_k_norm.weight"));
+            k_norm.push(match kn {
+                Some(w) => {
+                    let b = cu.alloc_buf(w.len() * 4)?;
+                    cu.upload(&b, w).then_some(())?;
+                    Some(b)
+                }
+                None => None,
+            });
+            upload_opt(format!("blk.{l}.attn_q.bias"), &mut q_bias)?;
+            upload_opt(format!("blk.{l}.attn_k.bias"), &mut k_bias)?;
+            upload_opt(format!("blk.{l}.attn_v.bias"), &mut v_bias)?;
+        }
+        let on = model.small("output_norm.weight")?;
+        let out_norm = cu.alloc_buf(on.len() * 4)?;
+        cu.upload(&out_norm, on).then_some(())?;
+        let kv_bytes = cfg.n_layer * ctx * cfg.n_head_kv * hd * 4 * 2;
+        Some(Self {
+            x: alloc(cfg.n_embd)?,
+            norm: alloc(cfg.n_embd)?,
+            q: alloc(cfg.n_head * hd)?,
+            k: alloc(cfg.n_head_kv * hd)?,
+            v: alloc(cfg.n_head_kv * hd)?,
+            attn: alloc(cfg.n_head * hd)?,
+            o: alloc(cfg.n_embd)?,
+            gate: alloc(cfg.n_ff)?,
+            up: alloc(cfg.n_ff)?,
+            act: alloc(cfg.n_ff)?,
+            ff: alloc(cfg.n_embd)?,
+            logits: alloc(cfg.vocab)?,
+            scores: alloc(ctx)?,
+            kv,
+            attn_norm,
+            ffn_norm,
+            q_norm,
+            k_norm,
+            q_bias,
+            k_bias,
+            v_bias,
+            out_norm,
+            kv_bytes,
+        })
+    }
+}
 
 struct KvLayer {
     int8: bool,
@@ -150,6 +282,9 @@ pub struct GenStats {
 }
 
 pub struct Engine {
+    /// Device buffers must drop before the model that owns the CUDA library,
+    /// so this field is declared first (Rust drops fields in order).
+    fwd: Option<FwdState>,
     pub model: std::sync::Arc<Model>,
     pub ctx: usize,
     pub pos: usize,
@@ -183,15 +318,28 @@ impl Engine {
         let kv = (0..model.cfg.n_layer)
             .map(|_| KvLayer::new(n_kv, hd, ctx, int8_kv))
             .collect();
-        Ok(Self {
-            model,
-            ctx,
-            pos: 0,
-            kv,
-            tier: ExpertTier::new(cache_mb),
-            int8_kv,
-            prefetch_layers: 0,
-            weight_prefetch_bytes: 0,
+        Ok({
+            let mut eng = Self {
+                fwd: None,
+                model,
+                ctx,
+                pos: 0,
+                kv,
+                tier: ExpertTier::new(cache_mb),
+                int8_kv,
+                prefetch_layers: 0,
+                weight_prefetch_bytes: 0,
+            };
+            // Use the device-resident forward when the CUDA kernels are
+            // available. int8 KV needs the CPU path (the device KV is f32).
+            if !int8_kv {
+                if let Some(Gpu::Cuda(cu)) = eng.model.gpu.as_ref() {
+                    if cu.device_ready() {
+                        eng.fwd = FwdState::new(cu, &eng.model, ctx);
+                    }
+                }
+            }
+            eng
         })
     }
 
@@ -201,6 +349,9 @@ impl Engine {
     }
 
     pub fn kv_bytes(&self) -> usize {
+        if let Some(f) = &self.fwd {
+            return f.kv_bytes;
+        }
         self.kv.iter().map(|l| l.bytes()).sum()
     }
 
@@ -255,13 +406,18 @@ impl Engine {
         let mut order: Vec<usize> = (0..probs.len()).collect();
         order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
         order.truncate(k);
+        // Start the SSD reads for every routed expert now, so they overlap
+        // with the compute of the first one.
+        self.tier.prefetch_experts(&self.model, l, &order);
         let norm: f32 = order.iter().map(|&e| probs[e]).sum::<f32>().max(1e-9);
         let mut out = vec![0f32; cfg.n_embd];
         for e in order {
             let weight = probs[e] / norm;
             let w = self.tier.get_or_load(&self.model, l, e)?;
-            let gate = matvec_dense(&w.gate, cfg.expert_ff, cfg.n_embd, x);
-            let up = matvec_dense(&w.up, cfg.expert_ff, cfg.n_embd, x);
+            let (gate, up) = rayon::join(
+                || matvec_dense(&w.gate, cfg.expert_ff, cfg.n_embd, x),
+                || matvec_dense(&w.up, cfg.expert_ff, cfg.n_embd, x),
+            );
             let mut act = vec![0f32; cfg.expert_ff];
             for i in 0..cfg.expert_ff {
                 act[i] = silu(gate[i]) * up[i];
@@ -276,6 +432,14 @@ impl Engine {
 
     /// Run one token through the model, returning next-token logits.
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
+        if self.fwd.is_some() {
+            return self.forward_device(token);
+        }
+        self.forward_cpu(token)
+    }
+
+    /// Run one token through the model, returning next-token logits.
+    fn forward_cpu(&mut self, token: u32) -> Result<Vec<f32>> {
         if self.pos >= self.ctx {
             bail!("context exhausted ({} tokens)", self.ctx);
         }
@@ -313,11 +477,26 @@ impl Engine {
             )?;
             let mut q = q;
             let mut k = k;
+            // Qwen3/Qwen3-MoE apply RMSNorm per head before RoPE.
+            if let Some(qn) = self.model.small(&format!("blk.{l}.attn_q_norm.weight")) {
+                for h in 0..cfg.n_head {
+                    let s = &mut q[h * hd..(h + 1) * hd];
+                    let n = rmsnorm(s, qn, cfg.eps);
+                    s.copy_from_slice(&n);
+                }
+            }
+            if let Some(kn) = self.model.small(&format!("blk.{l}.attn_k_norm.weight")) {
+                for h in 0..cfg.n_head_kv {
+                    let s = &mut k[h * hd..(h + 1) * hd];
+                    let n = rmsnorm(s, kn, cfg.eps);
+                    s.copy_from_slice(&n);
+                }
+            }
             rope(&mut q, cfg.n_head, hd, self.pos, cfg.rope_theta);
             rope(&mut k, cfg.n_head_kv, hd, self.pos, cfg.rope_theta);
             self.kv[l].put(self.pos, &k, &v);
 
-            let mut attn = vec![0f32; cfg.n_embd];
+            let mut attn = vec![0f32; cfg.n_head * hd];
             let kv_group = cfg.n_head / cfg.n_head_kv;
             let kv = &self.kv[l];
             let pos = self.pos;
@@ -367,6 +546,150 @@ impl Engine {
         } else {
             self.model.matvec("token_embd.weight", &x)
         }
+    }
+
+    /// One token through the CUDA-resident forward: every kernel is enqueued
+    /// on the same stream, and the only host round trip is the logits copy.
+    fn forward_device(&mut self, token: u32) -> Result<Vec<f32>> {
+        let cfg = self.model.cfg.clone();
+        let model = self.model.clone();
+        let cu = match model.gpu.as_ref() {
+            Some(Gpu::Cuda(c)) => c,
+            _ => bail!("device forward requested without CUDA"),
+        };
+        if self.pos >= self.ctx {
+            bail!("context exhausted ({} tokens)", self.ctx);
+        }
+        let hd = cfg.head_dim();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut f = match self.fwd.take() {
+            Some(f) => f,
+            None => bail!("device forward without state"),
+        };
+        let res = (|| -> Result<Vec<f32>> {
+            let emb = model.embedding(token)?;
+            if !cu.upload(&f.x, &emb) {
+                bail!("GPU upload of the token embedding failed");
+            }
+            for l in 0..cfg.n_layer {
+                if !cu.rmsnorm_dev(&f.x, &f.attn_norm[l], &f.norm, cfg.n_embd, cfg.eps) {
+                    bail!("rmsnorm kernel failed at layer {l}");
+                }
+                if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() { eprintln!("[fwd] l{l} q gemv"); }
+                self.dev_gemv(cu, &format!("blk.{l}.attn_q.weight"), &f.norm, &f.q)?;
+                if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() { eprintln!("[fwd] l{l} q done"); }
+                self.dev_gemv(cu, &format!("blk.{l}.attn_k.weight"), &f.norm, &f.k)?;
+                self.dev_gemv(cu, &format!("blk.{l}.attn_v.weight"), &f.norm, &f.v)?;
+                if let Some(b) = &f.q_bias[l] {
+                    if !cu.add_dev(&f.q, b, cfg.n_head * hd) {
+                        bail!("q bias add failed at layer {l}");
+                    }
+                }
+                if let Some(b) = &f.k_bias[l] {
+                    if !cu.add_dev(&f.k, b, cfg.n_head_kv * hd) {
+                        bail!("k bias add failed at layer {l}");
+                    }
+                }
+                if let Some(b) = &f.v_bias[l] {
+                    if !cu.add_dev(&f.v, b, cfg.n_head_kv * hd) {
+                        bail!("v bias add failed at layer {l}");
+                    }
+                }
+                if let Some(qn) = &f.q_norm[l] {
+                    if !cu.rmsnorm_heads_dev(&f.q, qn, cfg.n_head, hd, cfg.eps) {
+                        bail!("qk-norm kernel failed at layer {l}");
+                    }
+                }
+                if let Some(kn) = &f.k_norm[l] {
+                    if !cu.rmsnorm_heads_dev(&f.k, kn, cfg.n_head_kv, hd, cfg.eps) {
+                        bail!("qk-norm kernel failed at layer {l}");
+                    }
+                }
+                if !cu.rope_dev(&f.q, &f.k, self.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta)
+                {
+                    bail!("rope kernel failed at layer {l}");
+                }
+                if !cu.kv_store_dev(&f.k, &f.v, &f.kv[l].0, &f.kv[l].1, self.pos, cfg.n_head_kv, hd)
+                {
+                    bail!("kv_store kernel failed at layer {l}");
+                }
+                if !cu.attn_dev(
+                    &f.q, &f.kv[l].0, &f.kv[l].1, &f.attn, &f.scores, self.pos, cfg.n_head,
+                    cfg.n_head_kv, hd, scale,
+                ) {
+                    bail!("attention kernel failed at layer {l}");
+                }
+                self.dev_gemv(cu, &format!("blk.{l}.attn_output.weight"), &f.attn, &f.o)?;
+                if !cu.add_dev(&f.x, &f.o, cfg.n_embd) {
+                    bail!("residual add failed at layer {l}");
+                }
+                if !cu.rmsnorm_dev(&f.x, &f.ffn_norm[l], &f.norm, cfg.n_embd, cfg.eps) {
+                    bail!("rmsnorm kernel failed at layer {l}");
+                }
+                if cfg.is_moe() && model.has(&format!("blk.{l}.ffn_gate_exps.weight")) {
+                    // Experts live in the CPU tier (RAM/SSD), so this layer
+                    // hands the activation over and takes the result back.
+                    let mut h = vec![0f32; cfg.n_embd];
+                    if !cu.download(&f.norm, &mut h) {
+                        bail!("activation download failed at layer {l}");
+                    }
+                    let ff = self.moe_ffn(l, &h)?;
+                    if !cu.upload(&f.ff, &ff) {
+                        bail!("expert result upload failed at layer {l}");
+                    }
+                    if !cu.add_dev(&f.x, &f.ff, cfg.n_embd) {
+                        bail!("expert residual add failed at layer {l}");
+                    }
+                } else {
+                    self.dev_gemv(cu, &format!("blk.{l}.ffn_gate.weight"), &f.norm, &f.gate)?;
+                    self.dev_gemv(cu, &format!("blk.{l}.ffn_up.weight"), &f.norm, &f.up)?;
+                    if !cu.silu_mul_dev(&f.gate, &f.up, &f.act, cfg.n_ff) {
+                        bail!("silu kernel failed at layer {l}");
+                    }
+                    self.dev_gemv(cu, &format!("blk.{l}.ffn_down.weight"), &f.act, &f.ff)?;
+                    if !cu.add_dev(&f.x, &f.ff, cfg.n_embd) {
+                        bail!("ffn residual add failed at layer {l}");
+                    }
+                }
+            }
+            if !cu.rmsnorm_dev(&f.x, &f.out_norm, &f.norm, cfg.n_embd, cfg.eps) {
+                bail!("final rmsnorm failed");
+            }
+            let head = if model.has("output.weight") {
+                "output.weight"
+            } else {
+                "token_embd.weight"
+            };
+            self.dev_gemv(cu, head, &f.norm, &f.logits)?;
+            if !cu.sync_dev() {
+                bail!("GPU sync failed");
+            }
+            let mut logits = vec![0f32; cfg.vocab];
+            if !cu.download(&f.logits, &mut logits) {
+                bail!("GPU logits download failed");
+            }
+            Ok(logits)
+        })();
+        self.fwd = Some(f);
+        let logits = res?;
+        self.pos += 1;
+        Ok(logits)
+    }
+
+    /// Launch one GEMV on the device into a device-resident output buffer.
+    fn dev_gemv(&self, cu: &Cuda, name: &str, x: &DevBuf, y: &DevBuf) -> Result<()> {
+        let t = self.model.tensor(name)?;
+        let cols = t.dims[0] as usize;
+        let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+        let data = self.model.gguf.tensor_bytes(t)?;
+        let dbg = std::env::var("TENSORHIVE_GPU_DEBUG").is_ok();
+        if dbg { eprintln!("[dev_gemv] {name} {rows}x{cols} dtype {} -> calling gemv_dev", t.dtype); }
+        let ok = cu.gemv_dev(name, rows, cols, t.dtype, data, x, y);
+        if dbg { eprintln!("[dev_gemv] {name} gemv_dev returned {ok}"); }
+        if !ok {
+            bail!("GPU GEMV failed for {name}");
+        }
+        Ok(())
     }
 
     /// Prefill + sample. `on_token` receives (id, decoded_piece).
@@ -629,6 +952,11 @@ mod tests {
         let s: f32 = v.iter().sum();
         assert!((s - 1.0).abs() < 1e-6);
     }
+}
+
+#[cfg(test)]
+pub fn rope_for_test(v: &mut [f32], heads: usize, hd: usize, pos: usize, theta: f32) {
+    rope(v, heads, hd, pos, theta);
 }
 
 fn find_drafts(history: &[u32], n: usize, k: usize) -> Vec<u32> {

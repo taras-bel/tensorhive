@@ -57,6 +57,23 @@ impl ExpertTier {
         format!("blk.{layer}.ffn_down_exps.weight")
     }
 
+    /// Ask the OS to read the selected experts ahead of use. Called once per
+    /// MoE layer for all routed experts, so their SSD reads overlap with the
+    /// compute of the first expert instead of serializing behind it.
+    pub fn prefetch_experts(&mut self, model: &Model, layer: usize, experts: &[usize]) {
+        for &expert in experts {
+            if self.cache.contains_key(&(layer, expert)) {
+                continue;
+            }
+            for name in [Self::gate_name(layer), Self::up_name(layer), Self::down_name(layer)] {
+                if let (Ok((off, len)), Ok(t)) = (model.expert_byte_range(&name, expert), model.tensor(&name)) {
+                    model.gguf.advise_range(t, off, len);
+                    self.stats.prefetched_bytes += len;
+                }
+            }
+        }
+    }
+
     pub fn get_or_load(&mut self, model: &Model, layer: usize, expert: usize) -> Result<Arc<ExpertWeights>> {
         if let Some(w) = self.cache.get(&(layer, expert)) {
             self.stats.hits += 1;
