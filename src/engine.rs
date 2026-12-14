@@ -324,6 +324,8 @@ pub struct GenStats {
     pub kv_bytes: usize,
     /// Wall time per generated token, for p50/p95 latency reporting.
     pub token_ms: Vec<f32>,
+    /// Prompt processing time (excluded from the per-token numbers).
+    pub prefill_ms: f32,
 }
 
 pub struct Engine {
@@ -781,6 +783,7 @@ impl Engine {
         for &t in prompt {
             logits = self.forward(t)?;
         }
+        stats.prefill_ms = start.elapsed().as_secs_f32() * 1000.0;
         if logits.is_empty() {
             bail!("empty prompt");
         }
@@ -844,6 +847,7 @@ impl Engine {
         for &t in prompt {
             logits = self.forward(t)?;
         }
+        stats.prefill_ms = start.elapsed().as_secs_f32() * 1000.0;
         if logits.is_empty() {
             bail!("empty prompt");
         }

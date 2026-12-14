@@ -125,6 +125,12 @@ enum Cmd {
         /// Duty-cycle cap for device load (0..1, e.g. 0.85); 1 = full speed
         #[arg(long = "util-cap", default_value_t = 1.0)]
         util_cap: f32,
+        /// Machine-readable benchmark metrics
+        #[arg(long)]
+        json: bool,
+        /// Skip the 1-token warmup run (first run includes the weight upload)
+        #[arg(long = "no-warmup")]
+        no_warmup: bool,
     },
     /// Encode text and print token ids (debug)
     Tokens {
@@ -258,9 +264,9 @@ fn main() -> Result<()> {
                 vram_share,
             )
         }
-        Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, prefetch, kv_int8, speculative, draft_n, draft_k, device, gpu_share, vram_share, util_cap } => {
+        Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, prefetch, kv_int8, speculative, draft_n, draft_k, device, gpu_share, vram_share, util_cap, json, no_warmup } => {
             init_threads(threads);
-            bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative, draft_n, draft_k, &device, gpu_share, vram_share, util_cap)
+            bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative, draft_n, draft_k, &device, gpu_share, vram_share, util_cap, json, !no_warmup)
         }
         Cmd::Tokens { model, text } => tokens(&model, &text),
         Cmd::Devices => devices(),
@@ -476,6 +482,8 @@ fn bench(
     gpu_share: f32,
     vram_share: f32,
     util_cap: f32,
+    json: bool,
+    warmup: bool,
 ) -> Result<()> {
     let dev = tensorhive::gpu::Device::parse(device)?;
     let model = Model::open_device_shares(path, dev, gpu_share, vram_share)?;
@@ -494,6 +502,16 @@ fn bench(
         util_cap,
         ..Default::default()
     };
+    if warmup {
+        // One token warms the CUDA weight upload so prefill is not measured
+        // as a multi-GB PCIe transfer.
+        let warm = GenParams {
+            max_tokens: 1,
+            ..params.clone()
+        };
+        eng.generate(&ids, &warm, |_, _| {})?;
+        eng.reset();
+    }
     let t0 = std::time::Instant::now();
     let stats = if params.speculative {
         eng.generate_speculative(&ids, &params, params.draft_n, params.draft_k, |_, _| {})?
@@ -502,24 +520,63 @@ fn bench(
     };
     let wall = t0.elapsed().as_secs_f64();
     let (p50, p95) = latency_percentiles(&stats.token_ms);
+    let decode_ms: f32 = stats.token_ms.iter().sum();
+    let decode_tps = if decode_ms > 0.0 {
+        stats.token_ms.len() as f64 * 1000.0 / decode_ms as f64
+    } else {
+        0.0
+    };
+    let prefill_tps = if stats.prefill_ms > 0.0 {
+        stats.prompt_tokens as f64 * 1000.0 / stats.prefill_ms as f64
+    } else {
+        0.0
+    };
+    // Prefill and decode are reported separately: mixing them (the old
+    // "gen tok/s" over wall time) understates decode on long prompts.
     println!(
-        "tokens={} prompt={} wall={:.2}s gen={:.2} tok/s total={:.2} tok/s kv={:.1}MB hits={} misses={} draft={}/{} device={}",
-        stats.generated,
+        "prefill: {} tok in {:.0}ms = {:.1} tok/s | decode: {} tok = {:.2} tok/s | wall {:.2}s | kv {:.1}MB | device {}",
         stats.prompt_tokens,
+        stats.prefill_ms,
+        prefill_tps,
+        stats.token_ms.len(),
+        decode_tps,
         wall,
-        stats.generated as f64 / wall,
-        (stats.generated + stats.prompt_tokens) as f64 / wall,
         stats.kv_bytes as f64 / 1048576.0,
-        stats.tier_hits,
-        stats.tier_misses,
-        stats.draft_accepted,
-        stats.draft_proposed,
         eng.model.device_description()
     );
     println!(
-        "latency p50={p50:.1}ms p95={p95:.1}ms first={:.1}ms",
-        stats.token_ms.first().copied().unwrap_or(0.0)
+        "latency p50={p50:.1}ms p95={p95:.1}ms first={:.1}ms | experts hit {} miss {} evict {} | draft {}/{}",
+        stats.token_ms.first().copied().unwrap_or(0.0),
+        stats.tier_hits,
+        stats.tier_misses,
+        stats.tier_evictions,
+        stats.draft_accepted,
+        stats.draft_proposed
     );
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "model": path.display().to_string(),
+                "device": eng.model.device_description(),
+                "prompt_tokens": stats.prompt_tokens,
+                "generated_tokens": stats.generated,
+                "prefill_ms": stats.prefill_ms,
+                "prefill_tps": prefill_tps,
+                "decode_tps": decode_tps,
+                "wall_s": wall,
+                "p50_ms": p50,
+                "p95_ms": p95,
+                "first_ms": stats.token_ms.first().copied().unwrap_or(0.0),
+                "kv_bytes": stats.kv_bytes,
+                "expert_hits": stats.tier_hits,
+                "expert_misses": stats.tier_misses,
+                "expert_evictions": stats.tier_evictions,
+                "draft_accepted": stats.draft_accepted,
+                "draft_proposed": stats.draft_proposed,
+            })
+        );
+    }
     Ok(())
 }
 
