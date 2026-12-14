@@ -71,9 +71,9 @@ attention/silu/residual are launched once per layer instead of once per token,
 and each weight matrix is applied to the whole batch. Two matmul paths are
 available: the exact integer dp4a batch GEMV, and cuBLAS f16 GEMM on tensor
 cores with fp32 accumulation. The f16 path needs a one-time dequantization of
-the weights (~5 s on the 7B), so it is used only for prompts of 256+ tokens
-(`TENSORHIVE_F16_MIN_BATCH`); on a 961-token prompt it runs at ~471 tok/s
-(2.0 s total) versus ~31 tok/s for dp4a. Greedy output was verified identical
+the weights (done on the GPU, ~2 s on the 7B), so it is used only for prompts
+of 64+ tokens (`TENSORHIVE_F16_MIN_BATCH`); on a 961-token prompt it runs at
+~471 tok/s (2.0 s warm, 4.3 s cold) versus ~31 tok/s for dp4a. Greedy output was verified identical
 to the per-token path on five prompts (f16 rounding shifts logits by ~0.1 but
 not the chosen token). `TENSORHIVE_NO_PREFILL_F16` forces the exact integer
 path and `TENSORHIVE_NO_BATCH_PREFILL` the old sequential one.
