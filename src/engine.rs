@@ -468,7 +468,9 @@ impl Engine {
         self.tier.prefetch_experts(&self.model, l, &order);
         self.tier.note_prefetch_result(&predicted, &order);
         self.tier.observe(l, &order);
-        let norm: f32 = order.iter().map(|&e| probs[e]).sum::<f32>().max(1e-9);
+        // llama.cpp passes norm_w = false for qwen2moe: the softmax weights are
+        // used as-is, not renormalized over the selected experts.
+        let norm: f32 = 1.0;
         // Load every routed expert first (the prefetch above already started
         // the reads), then compute them in parallel: each expert is an
         // independent FFN, so one rayon task per expert beats parallelizing
