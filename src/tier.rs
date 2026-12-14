@@ -26,30 +26,38 @@ pub struct QuantMatrix {
 
 impl QuantMatrix {
     /// y = M x, using the Q8 activation path when the type supports it.
-    pub fn matvec(&self, x: &[f32]) -> Vec<f32> {
+    ///
+    /// Errors are propagated: an inference engine must never return zeros for
+    /// a corrupt or truncated weight slice.
+    pub fn matvec(&self, x: &[f32]) -> Result<Vec<f32>> {
         let bs = quant::block_size(self.dtype).unwrap_or(1).max(1);
+        if x.len() != self.cols {
+            anyhow::bail!(
+                "expert matvec: expected {} inputs, got {}",
+                self.cols,
+                x.len()
+            );
+        }
+        let rb = quant::nbytes(self.dtype, self.cols)?;
         let int_act = if quant::has_int_path(self.dtype) && x.len() % 32 == 0 {
             Some(quant::quantize_act(x))
         } else {
             None
         };
-        let rb = match quant::nbytes(self.dtype, self.cols) {
-            Ok(n) => n,
-            Err(_) => return vec![0f32; self.rows],
-        };
-        (0..self.rows)
+        let out: Result<Vec<f32>> = (0..self.rows)
             .into_par_iter()
             .map_init(
                 || vec![0f32; bs],
                 |buf, r| {
                     let row = &self.data[r * rb..(r + 1) * rb];
                     match &int_act {
-                        Some(act) => quant::dot_q8(self.dtype, row, act).unwrap_or(0.0),
-                        None => quant::dot_buf(self.dtype, row, x, buf).unwrap_or(0.0),
+                        Some(act) => quant::dot_q8(self.dtype, row, act),
+                        None => quant::dot_buf(self.dtype, row, x, buf),
                     }
                 },
             )
-            .collect()
+            .collect();
+        out
     }
 }
 
@@ -65,7 +73,10 @@ pub struct TierStats {
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
-    pub prefetched_bytes: u64,
+    /// Bytes for which the OS read-ahead hint was issued. This is not a
+    /// measurement of physical disk reads - Windows/Linux do not expose that
+    /// per process without ETW/eBPF counters.
+    pub advised_bytes: u64,
 }
 
 pub struct ExpertTier {
@@ -131,7 +142,7 @@ impl ExpertTier {
             for name in [Self::gate_name(layer), Self::up_name(layer), Self::down_name(layer)] {
                 if let (Ok((off, len)), Ok(t)) = (model.expert_byte_range(&name, expert), model.tensor(&name)) {
                     model.gguf.advise_range(t, off, len);
-                    self.stats.prefetched_bytes += len;
+                    self.stats.advised_bytes += len;
                 }
             }
         }
@@ -154,7 +165,7 @@ impl ExpertTier {
         for name in [&gate_t, &up_t, &down_t] {
             if let Ok((off, len)) = model.expert_byte_range(name, expert) {
                 model.gguf.advise_range(model.tensor(name)?, off, len);
-                self.stats.prefetched_bytes += len;
+                self.stats.advised_bytes += len;
             }
         }
         let (gd, gc, gr, gb) = model.expert_matrix_raw(&gate_t, expert)?;

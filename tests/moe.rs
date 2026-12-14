@@ -222,7 +222,7 @@ fn synthetic_moe_forward_and_tier() {
     assert!(logits.iter().all(|x| x.is_finite()));
     assert_eq!(eng.tier_hits(), 0);
     assert_eq!(eng.tier_misses(), 2);
-    assert!(eng.prefetched_bytes() > 0);
+    assert!(eng.advised_bytes() > 0);
 
     // Second token should hit the cache for at least one expert.
     let _ = eng.forward(4).unwrap();

@@ -445,7 +445,7 @@ fn generate(
     println!();
     let secs = stats.elapsed_ms as f64 / 1000.0;
     eprintln!(
-        "[+] {} tokens in {:.2}s ({:.2} tok/s) | kv {:.1} MB | experts hit {} miss {} evict {} | expert prefetch {:.1} MB | layer prefetch {:.1} MB",
+        "[+] {} tokens in {:.2}s ({:.2} tok/s) | kv {:.1} MB | experts hit {} miss {} evict {} | expert read-ahead {:.1} MB | layer prefetch {:.1} MB",
         stats.generated,
         secs,
         if secs > 0.0 { stats.generated as f64 / secs } else { 0.0 },
@@ -453,7 +453,7 @@ fn generate(
         stats.tier_hits,
         stats.tier_misses,
         stats.tier_evictions,
-        stats.prefetched_bytes as f64 / 1048576.0,
+        stats.advised_bytes as f64 / 1048576.0,
         stats.weight_prefetch_bytes as f64 / 1048576.0
     );
     if stats.draft_proposed > 0 {

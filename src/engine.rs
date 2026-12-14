@@ -317,7 +317,7 @@ pub struct GenStats {
     pub tier_hits: u64,
     pub tier_misses: u64,
     pub tier_evictions: u64,
-    pub prefetched_bytes: u64,
+    pub advised_bytes: u64,
     pub weight_prefetch_bytes: u64,
     pub draft_proposed: u64,
     pub draft_accepted: u64,
@@ -416,8 +416,8 @@ impl Engine {
     pub fn tier_misses(&self) -> u64 {
         self.tier.stats.misses
     }
-    pub fn prefetched_bytes(&self) -> u64 {
-        self.tier.stats.prefetched_bytes
+    pub fn advised_bytes(&self) -> u64 {
+        self.tier.stats.advised_bytes
     }
 
     fn linear(&self, name: &str, x: &[f32], bias: Option<&str>) -> Result<Vec<f32>> {
@@ -476,19 +476,20 @@ impl Engine {
         self.tier.end_batch();
         let loaded = loaded?;
         use rayon::prelude::*;
-        let parts: Vec<(f32, Vec<f32>)> = loaded
+        let parts: Result<Vec<(f32, Vec<f32>)>> = loaded
             .par_iter()
             .map(|(weight, w)| {
-                let gate = w.gate.matvec(x);
-                let up = w.up.matvec(x);
+                let gate = w.gate.matvec(x)?;
+                let up = w.up.matvec(x)?;
                 let mut act = vec![0f32; cfg.expert_ff];
                 for i in 0..cfg.expert_ff {
                     act[i] = silu(gate[i]) * up[i];
                 }
-                let down = w.down.matvec(&act);
-                (*weight, down)
+                let down = w.down.matvec(&act)?;
+                Ok((*weight, down))
             })
             .collect();
+        let parts = parts?;
         let mut out = vec![0f32; cfg.n_embd];
         for (weight, down) in parts {
             for i in 0..cfg.n_embd {
@@ -826,7 +827,7 @@ impl Engine {
         stats.tier_hits = self.tier.stats.hits;
         stats.tier_misses = self.tier.stats.misses;
         stats.tier_evictions = self.tier.stats.evictions;
-        stats.prefetched_bytes = self.tier.stats.prefetched_bytes;
+        stats.advised_bytes = self.tier.stats.advised_bytes;
         stats.weight_prefetch_bytes = self.weight_prefetch_bytes;
         stats.kv_bytes = self.kv_bytes();
         Ok(stats)
@@ -944,7 +945,7 @@ impl Engine {
         stats.tier_hits = self.tier.stats.hits;
         stats.tier_misses = self.tier.stats.misses;
         stats.tier_evictions = self.tier.stats.evictions;
-        stats.prefetched_bytes = self.tier.stats.prefetched_bytes;
+        stats.advised_bytes = self.tier.stats.advised_bytes;
         stats.weight_prefetch_bytes = self.weight_prefetch_bytes;
         stats.kv_bytes = self.kv_bytes();
         Ok(stats)
