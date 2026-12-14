@@ -75,6 +75,9 @@ in competitor engines:
 - **Speculative decoding**: `--speculative` (greedy only) drafts tokens from
   earlier n-grams and verifies them against the target; output is token-identical
   to plain greedy decoding (`--draft-n`, `--draft-k`).
+- **Stop sequences**: `--stop` on the CLI and `stop` (string or array) in the
+  OpenAI API; matched across token boundaries with streaming holdback, and the
+  stop text itself is never emitted.
 - **HTTP server**: `/v1/models`, `/v1/chat/completions`, `/v1/completions`,
   `/health`; chat templates `plain`, `chatml`/`qwen`, `llama2`.
   - **Streaming** (`stream: true`) with SSE deltas and `[DONE]`.

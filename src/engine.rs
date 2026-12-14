@@ -389,16 +389,26 @@ impl Engine {
         let mut sampler = Sampler::new(params.seed);
         let mut history: Vec<u32> = prompt.to_vec();
         let eos = self.model.tok.eos;
+        let mut stopf = crate::sample::StopFilter::new(&params.stop);
+        let mut last_id = *prompt.last().unwrap_or(&0);
         for _ in 0..params.max_tokens {
             let next = sampler.sample(&logits, params, &history);
             history.push(next);
+            last_id = next;
             let piece = self.model.tok.decode_bytes(&[next]);
-            on_token(next, &piece);
+            let out = stopf.push(&piece);
+            if !out.is_empty() {
+                on_token(next, &out);
+            }
             stats.generated += 1;
-            if Some(next) == eos {
+            if Some(next) == eos || stopf.hit() {
                 break;
             }
             logits = self.forward(next)?;
+        }
+        let tail = stopf.flush();
+        if !tail.is_empty() {
+            on_token(last_id, &tail);
         }
         stats.elapsed_ms = start.elapsed().as_millis();
         stats.tier_hits = self.tier.stats.hits;
@@ -437,14 +447,21 @@ impl Engine {
         }
         let eos = self.model.tok.eos;
         let mut history: Vec<u32> = prompt.to_vec();
+        let mut stopf = crate::sample::StopFilter::new(&params.stop);
+        let mut last_id = *prompt.last().unwrap_or(&0);
         while stats.generated < params.max_tokens {
             let drafts = find_drafts(&history, draft_n.max(1), draft_k.max(1));
             if drafts.is_empty() {
                 let t = greedy(&logits, params, &history);
                 history.push(t);
                 stats.generated += 1;
-                emit(&self.model.tok, t, &mut on_token);
-                if Some(t) == eos || stats.generated >= params.max_tokens {
+                last_id = t;
+                let piece = self.model.tok.decode_bytes(&[t]);
+                let out = stopf.push(&piece);
+                if !out.is_empty() {
+                    on_token(t, &out);
+                }
+                if Some(t) == eos || stopf.hit() || stats.generated >= params.max_tokens {
                     break;
                 }
                 logits = self.forward(t)?;
@@ -468,8 +485,13 @@ impl Engine {
                 };
                 history.push(chosen);
                 stats.generated += 1;
-                emit(&self.model.tok, chosen, &mut on_token);
-                if Some(chosen) == eos {
+                last_id = chosen;
+                let piece = self.model.tok.decode_bytes(&[chosen]);
+                let out = stopf.push(&piece);
+                if !out.is_empty() {
+                    on_token(chosen, &out);
+                }
+                if Some(chosen) == eos || stopf.hit() {
                     stop = true;
                     break;
                 }
@@ -485,12 +507,21 @@ impl Engine {
                 let t = greedy(&logits, params, &history);
                 history.push(t);
                 stats.generated += 1;
-                emit(&self.model.tok, t, &mut on_token);
-                if Some(t) == eos || stats.generated >= params.max_tokens {
+                last_id = t;
+                let piece = self.model.tok.decode_bytes(&[t]);
+                let out = stopf.push(&piece);
+                if !out.is_empty() {
+                    on_token(t, &out);
+                }
+                if Some(t) == eos || stopf.hit() || stats.generated >= params.max_tokens {
                     break;
                 }
                 logits = self.forward(t)?;
             }
+        }
+        let tail = stopf.flush();
+        if !tail.is_empty() {
+            on_token(last_id, &tail);
         }
         stats.elapsed_ms = start.elapsed().as_millis();
         stats.tier_hits = self.tier.stats.hits;
@@ -611,11 +642,6 @@ fn find_drafts(history: &[u32], n: usize, k: usize) -> Vec<u32> {
         }
     }
     Vec::new()
-}
-
-fn emit<F: FnMut(u32, &[u8])>(tok: &crate::tokenizer::Tokenizer, id: u32, f: &mut F) {
-    let bytes = tok.decode_bytes(&[id]);
-    f(id, &bytes);
 }
 
 #[cfg(test)]

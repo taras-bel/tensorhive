@@ -72,6 +72,9 @@ enum Cmd {
         /// Print only the completion (no prompt echo)
         #[arg(long)]
         quiet: bool,
+        /// Stop sequence (repeatable); generation ends before it is emitted
+        #[arg(long)]
+        stop: Vec<String>,
         /// Compute device: auto, cpu, cuda, opencl, npu
         #[arg(long, default_value = "auto")]
         device: String,
@@ -193,6 +196,7 @@ fn main() -> Result<()> {
             prefetch,
             no_bos,
             quiet,
+            stop,
             device,
         } => {
             init_threads(threads);
@@ -210,6 +214,7 @@ fn main() -> Result<()> {
                     speculative,
                     draft_n,
                     draft_k,
+                    stop,
                 },
                 ctx,
                 kv_int8,
@@ -710,6 +715,14 @@ fn now_secs() -> u64 {
 
 fn params_from(body: &serde_json::Value) -> GenParams {
     let f = |k: &str, d: f32| body.get(k).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(d);
+    let stop: Vec<String> = match body.get("stop") {
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    };
     GenParams {
         max_tokens: body
             .get("max_tokens")
@@ -724,6 +737,7 @@ fn params_from(body: &serde_json::Value) -> GenParams {
         speculative: false,
         draft_n: 3,
         draft_k: 4,
+        stop,
     }
 }
 

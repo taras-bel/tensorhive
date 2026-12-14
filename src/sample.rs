@@ -15,6 +15,9 @@ pub struct GenParams {
     pub speculative: bool,
     pub draft_n: usize,
     pub draft_k: usize,
+    /// Stop sequences: generation ends as soon as one appears in the output,
+    /// and the sequence itself is never emitted (OpenAI `stop` semantics).
+    pub stop: Vec<String>,
 }
 
 impl Default for GenParams {
@@ -30,8 +33,99 @@ impl Default for GenParams {
             speculative: false,
             draft_n: 3,
             draft_k: 4,
+            stop: Vec::new(),
         }
     }
+}
+
+/// Streaming stop-sequence filter.
+///
+/// Token pieces are fed in arbitrary byte chunks, so a stop string can span
+/// several tokens. We hold back the longest suffix that is still a prefix of
+/// some stop string and emit everything before it; on a full match the rest is
+/// dropped and `hit` becomes true.
+pub struct StopFilter {
+    stops: Vec<Vec<u8>>,
+    pending: Vec<u8>,
+    hit: bool,
+}
+
+impl StopFilter {
+    pub fn new(stops: &[String]) -> Self {
+        Self {
+            stops: stops
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.as_bytes().to_vec())
+                .collect(),
+            pending: Vec::new(),
+            hit: false,
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        !self.stops.is_empty()
+    }
+
+    /// Feed a piece; returns the bytes that are safe to emit.
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        if self.hit {
+            return Vec::new();
+        }
+        if self.stops.is_empty() {
+            return bytes.to_vec();
+        }
+        self.pending.extend_from_slice(bytes);
+        // Earliest complete stop match wins.
+        let mut earliest: Option<usize> = None;
+        for s in &self.stops {
+            if let Some(pos) = find(&self.pending, s) {
+                earliest = Some(match earliest {
+                    Some(e) => e.min(pos),
+                    None => pos,
+                });
+            }
+        }
+        if let Some(pos) = earliest {
+            let out = self.pending[..pos].to_vec();
+            self.pending.clear();
+            self.hit = true;
+            return out;
+        }
+        let hold = self.holdback();
+        let emit = self.pending.len() - hold;
+        self.pending.drain(..emit).collect()
+    }
+
+    /// Longest suffix of the pending buffer that could still grow into a stop.
+    fn holdback(&self) -> usize {
+        let mut best = 0;
+        for s in &self.stops {
+            let max = s.len().min(self.pending.len());
+            for l in (best + 1)..=max {
+                if self.pending[self.pending.len() - l..] == s[..l] {
+                    best = l;
+                }
+            }
+        }
+        best
+    }
+
+    pub fn hit(&self) -> bool {
+        self.hit
+    }
+
+    /// Emit whatever is still held back when generation ends normally.
+    pub fn flush(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 pub struct Sampler {
@@ -148,5 +242,41 @@ mod tests {
             let t = s.sample(&logits, &p, &[]);
             assert!(t == 1 || t == 2);
         }
+    }
+
+    #[test]
+    fn stop_filter_spans_tokens() {
+        let mut f = StopFilter::new(&["</s>".to_string()]);
+        assert_eq!(f.push(b"hello <"), b"hello ");
+        assert_eq!(f.push(b"/s"), b"");
+        assert_eq!(f.push(b"> more"), b"");
+        assert!(f.hit());
+        // Nothing after a hit is emitted.
+        assert_eq!(f.push(b"tail"), b"");
+    }
+
+    #[test]
+    fn stop_filter_holdback_without_hit() {
+        let mut f = StopFilter::new(&["END".to_string()]);
+        assert_eq!(f.push(b"abc E"), b"abc ");
+        // "EN" is a prefix of END: still held back.
+        assert_eq!(f.push(b"N"), b"");
+        assert_eq!(f.push(b"EX"), b"ENEX");
+        assert!(!f.hit());
+        assert_eq!(f.flush(), b"");
+    }
+
+    #[test]
+    fn stop_filter_flushes_held_prefix_at_end() {
+        let mut f = StopFilter::new(&["END".to_string()]);
+        assert_eq!(f.push(b"abc EN"), b"abc ");
+        assert_eq!(f.flush(), b"EN");
+    }
+
+    #[test]
+    fn stop_filter_disabled_emits_everything() {
+        let mut f = StopFilter::new(&[]);
+        assert_eq!(f.push(b"raw bytes"), b"raw bytes");
+        assert!(!f.hit());
     }
 }
