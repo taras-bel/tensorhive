@@ -553,7 +553,13 @@ impl Cuda {
                             "add_bias_batch",
                             "silu_mul_batch",
                             "rope_batch",
+                            "rope_batch_pos",
                             "kv_store_batch",
+                            "kv_store_paged_batch",
+                            "kv_store_paged_int8_batch",
+                            "kv_gather_paged",
+                            "attn_paged_batch",
+                            "attn_paged_int8_batch",
                             "attn_batch",
                             "attn_flash",
                             "attn_softmax_f16",
@@ -1805,6 +1811,140 @@ impl Cuda {
             Self::arg_i32(&mut a_hd),
         ];
         self.launch_2d("kv_store_batch", ((n_kv * hd + 127) / 128) as u32, batch as u32, 128, &mut args)
+    }
+
+    /// RoPE with one position per batch row (mixed batches, chunked prefill).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_batch_pos(&self, q: &DevBuf, k: &DevBuf, positions: &DevBuf,
+                          n_head: usize, n_kv: usize, hd: usize, theta: f32,
+                          batch: usize) -> bool {
+        let (mut a_q, mut a_k, mut a_pos) = (q.ptr(), k.ptr(), positions.ptr());
+        let (mut a_nh, mut a_nkv, mut a_hd) = (n_head as i32, n_kv as i32, hd as i32);
+        let mut a_theta = theta;
+        let mut args = [
+            Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_k), Self::arg_ptr(&mut a_pos),
+            Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd),
+            Self::arg_f32(&mut a_theta),
+        ];
+        let total = (n_head + n_kv) * hd / 2;
+        self.launch_2d("rope_batch_pos", ((total + 255) / 256) as u32, batch as u32, 256, &mut args)
+    }
+
+    /// Store one K/V row per batch token into paged KV blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_store_paged_batch(&self, k: &DevBuf, v: &DevBuf, kc: &DevBuf,
+                                vc: &DevBuf, positions: &DevBuf, tables: &DevBuf,
+                                table_stride: usize, n_kv: usize, hd: usize,
+                                batch: usize, bs_shift: usize) -> bool {
+        let (mut a_k, mut a_v, mut a_kc, mut a_vc) = (k.ptr(), v.ptr(), kc.ptr(), vc.ptr());
+        let (mut a_pos, mut a_tbl) = (positions.ptr(), tables.ptr());
+        let (mut a_ts, mut a_nkv, mut a_hd, mut a_sh) =
+            (table_stride as i32, n_kv as i32, hd as i32, bs_shift as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_k), Self::arg_ptr(&mut a_v), Self::arg_ptr(&mut a_kc),
+            Self::arg_ptr(&mut a_vc), Self::arg_ptr(&mut a_pos), Self::arg_ptr(&mut a_tbl),
+            Self::arg_i32(&mut a_ts), Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd),
+            Self::arg_i32(&mut a_sh),
+        ];
+        self.launch_2d("kv_store_paged_batch", ((n_kv * hd + 127) / 128) as u32,
+                       batch as u32, 128, &mut args)
+    }
+
+    /// int8 paged KV store: one block per (kv head, row).
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_store_paged_int8_batch(&self, k: &DevBuf, v: &DevBuf, k8: &DevBuf,
+                                     v8: &DevBuf, ks: &DevBuf, vs: &DevBuf,
+                                     positions: &DevBuf, tables: &DevBuf,
+                                     table_stride: usize, n_kv: usize, hd: usize,
+                                     batch: usize, bs_shift: usize) -> bool {
+        let (mut a_k, mut a_v, mut a_k8, mut a_v8, mut a_ks, mut a_vs) =
+            (k.ptr(), v.ptr(), k8.ptr(), v8.ptr(), ks.ptr(), vs.ptr());
+        let (mut a_pos, mut a_tbl) = (positions.ptr(), tables.ptr());
+        let (mut a_ts, mut a_nkv, mut a_hd, mut a_sh) =
+            (table_stride as i32, n_kv as i32, hd as i32, bs_shift as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_k), Self::arg_ptr(&mut a_v), Self::arg_ptr(&mut a_k8),
+            Self::arg_ptr(&mut a_v8), Self::arg_ptr(&mut a_ks), Self::arg_ptr(&mut a_vs),
+            Self::arg_ptr(&mut a_pos), Self::arg_ptr(&mut a_tbl), Self::arg_i32(&mut a_ts),
+            Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd), Self::arg_i32(&mut a_sh),
+        ];
+        self.launch_2d("kv_store_paged_int8_batch", n_kv as u32, batch as u32, 128, &mut args)
+    }
+
+    /// Copy `len` logical positions of a sequence into contiguous scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_gather_paged(&self, kc: &DevBuf, vc: &DevBuf, kscr: &DevBuf,
+                           vscr: &DevBuf, table: &DevBuf, len: usize, n_kv: usize,
+                           hd: usize, bs_shift: usize) -> bool {
+        let (mut a_kc, mut a_vc, mut a_ks, mut a_vs) =
+            (kc.ptr(), vc.ptr(), kscr.ptr(), vscr.ptr());
+        let (mut a_tbl, mut a_len, mut a_nkv, mut a_hd, mut a_sh) =
+            (table.ptr(), len as i32, n_kv as i32, hd as i32, bs_shift as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_kc), Self::arg_ptr(&mut a_vc), Self::arg_ptr(&mut a_ks),
+            Self::arg_ptr(&mut a_vs), Self::arg_ptr(&mut a_tbl), Self::arg_i32(&mut a_len),
+            Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd), Self::arg_i32(&mut a_sh),
+        ];
+        let total = len * n_kv * hd;
+        self.launch("kv_gather_paged", ((total + 255) / 256) as u32, 256, 0, &mut args)
+    }
+
+    /// Paged attention for a mixed batch: every row has its own position and
+    /// block table row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_paged_batch(&self, q: &DevBuf, kc: &DevBuf, vc: &DevBuf,
+                            out: &DevBuf, scores: &DevBuf, positions: &DevBuf,
+                            tables: &DevBuf, table_stride: usize, n_head: usize,
+                            n_kv: usize, hd: usize, scale: f32, batch: usize,
+                            scores_stride: usize, bs_shift: usize) -> bool {
+        let (mut a_q, mut a_kc, mut a_vc, mut a_o, mut a_s) =
+            (q.ptr(), kc.ptr(), vc.ptr(), out.ptr(), scores.ptr());
+        let (mut a_pos, mut a_tbl) = (positions.ptr(), tables.ptr());
+        let (mut a_ts, mut a_nh, mut a_nkv, mut a_hd, mut a_ss, mut a_sh) =
+            (table_stride as i32, n_head as i32, n_kv as i32, hd as i32,
+             scores_stride as i32, bs_shift as i32);
+        let mut a_scale = scale;
+        let mut args = [
+            Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_kc), Self::arg_ptr(&mut a_vc),
+            Self::arg_ptr(&mut a_o), Self::arg_ptr(&mut a_s), Self::arg_ptr(&mut a_pos),
+            Self::arg_ptr(&mut a_tbl), Self::arg_i32(&mut a_ts), Self::arg_i32(&mut a_nh),
+            Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd), Self::arg_f32(&mut a_scale),
+            Self::arg_i32(&mut a_ss), Self::arg_i32(&mut a_sh),
+        ];
+        let t = std::time::Instant::now();
+        let r = self.launch_2d("attn_paged_batch", n_head as u32, batch as u32, 128, &mut args);
+        ATTN_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+
+    /// Paged attention over int8 KV codes with per-head scales.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_paged_int8_batch(&self, q: &DevBuf, k8: &DevBuf, v8: &DevBuf,
+                                 ks: &DevBuf, vs: &DevBuf, out: &DevBuf,
+                                 scores: &DevBuf, positions: &DevBuf,
+                                 tables: &DevBuf, table_stride: usize,
+                                 n_head: usize, n_kv: usize, hd: usize, scale: f32,
+                                 batch: usize, scores_stride: usize,
+                                 bs_shift: usize) -> bool {
+        let (mut a_q, mut a_k8, mut a_v8, mut a_ks, mut a_vs, mut a_o, mut a_s) =
+            (q.ptr(), k8.ptr(), v8.ptr(), ks.ptr(), vs.ptr(), out.ptr(), scores.ptr());
+        let (mut a_pos, mut a_tbl) = (positions.ptr(), tables.ptr());
+        let (mut a_ts, mut a_nh, mut a_nkv, mut a_hd, mut a_ss, mut a_sh) =
+            (table_stride as i32, n_head as i32, n_kv as i32, hd as i32,
+             scores_stride as i32, bs_shift as i32);
+        let mut a_scale = scale;
+        let mut args = [
+            Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_k8), Self::arg_ptr(&mut a_v8),
+            Self::arg_ptr(&mut a_ks), Self::arg_ptr(&mut a_vs), Self::arg_ptr(&mut a_o),
+            Self::arg_ptr(&mut a_s), Self::arg_ptr(&mut a_pos), Self::arg_ptr(&mut a_tbl),
+            Self::arg_i32(&mut a_ts), Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv),
+            Self::arg_i32(&mut a_hd), Self::arg_f32(&mut a_scale), Self::arg_i32(&mut a_ss),
+            Self::arg_i32(&mut a_sh),
+        ];
+        let t = std::time::Instant::now();
+        let r = self.launch_2d("attn_paged_int8_batch", n_head as u32, batch as u32, 128, &mut args);
+        ATTN_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3438,6 +3578,123 @@ mod tests {
         let flops = 2.0 * rows as f64 * cols as f64 * batch as f64;
         eprintln!("DBG gemm probe: f16 {f16_ms:.2} ms ({:.1} TFLOPS), q8 {q8_ms:.2} ms ({:.1} TOPS)",
             flops / (f16_ms * 1e9), flops / (q8_ms * 1e9));
+    }
+
+    /// Paged KV kernels: scattered block tables must reproduce the
+    /// contiguous attn_batch result, and store/gather must round-trip through
+    /// physical blocks.
+    #[test]
+    fn paged_kv_matches_contiguous() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        let (n_head, n_kv, hd) = (8usize, 2usize, 32usize);
+        let shift = 4usize; // block size 16
+        let block = 1usize << shift;
+        let n_blocks = 8usize;
+        let cap = n_blocks * block;
+        let nkd = n_kv * hd;
+        let nhd = n_head * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let tables: Vec<i32> = vec![
+            5, 2, 0,  // seq 0: 20 tokens
+            1, 7, 0,  // seq 1: 37 tokens
+        ];
+        let lens = [20usize, 37usize];
+        let table_stride = 3usize;
+        // Contiguous per-sequence KV for the reference kernel.
+        let k0: Vec<f32> = (0..lens[0] * nkd).map(|i| (i as f32 * 0.013).sin()).collect();
+        let v0: Vec<f32> = (0..lens[0] * nkd).map(|i| (i as f32 * 0.017).cos()).collect();
+        let k1: Vec<f32> = (0..lens[1] * nkd).map(|i| (i as f32 * 0.019).sin()).collect();
+        let v1: Vec<f32> = (0..lens[1] * nkd).map(|i| (i as f32 * 0.023).cos()).collect();
+        // The same data scattered into physical blocks.
+        let mut kp = vec![0f32; cap * nkd];
+        let mut vp = vec![0f32; cap * nkd];
+        for p in 0..lens[0] {
+            let phys = (tables[p >> shift] as usize) << shift | (p & (block - 1));
+            kp[phys * nkd..(phys + 1) * nkd].copy_from_slice(&k0[p * nkd..(p + 1) * nkd]);
+            vp[phys * nkd..(phys + 1) * nkd].copy_from_slice(&v0[p * nkd..(p + 1) * nkd]);
+        }
+        for p in 0..lens[1] {
+            let phys = (tables[table_stride + (p >> shift)] as usize) << shift | (p & (block - 1));
+            kp[phys * nkd..(phys + 1) * nkd].copy_from_slice(&k1[p * nkd..(p + 1) * nkd]);
+            vp[phys * nkd..(phys + 1) * nkd].copy_from_slice(&v1[p * nkd..(p + 1) * nkd]);
+        }
+        let q: Vec<f32> = (0..2 * nhd).map(|i| (i as f32 * 0.031).sin()).collect();
+        let d_q = cu.alloc_buf(2 * nhd * 4).unwrap();
+        let d_k0 = cu.alloc_buf(k0.len() * 4).unwrap();
+        let d_v0 = cu.alloc_buf(v0.len() * 4).unwrap();
+        let d_k1 = cu.alloc_buf(k1.len() * 4).unwrap();
+        let d_v1 = cu.alloc_buf(v1.len() * 4).unwrap();
+        let d_kp = cu.alloc_buf(kp.len() * 4).unwrap();
+        let d_vp = cu.alloc_buf(vp.len() * 4).unwrap();
+        assert!(cu.upload(&d_q, &q));
+        assert!(cu.upload(&d_k0, &k0));
+        assert!(cu.upload(&d_v0, &v0));
+        assert!(cu.upload(&d_k1, &k1));
+        assert!(cu.upload(&d_v1, &v1));
+        assert!(cu.upload(&d_kp, &kp));
+        assert!(cu.upload(&d_vp, &vp));
+        let positions: Vec<i32> = vec![(lens[0] - 1) as i32, (lens[1] - 1) as i32];
+        let d_pos = cu.alloc_buf(2 * 4).unwrap();
+        assert!(cu.upload_bytes(&d_pos, &positions.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
+        let d_tbl = cu.alloc_buf(tables.len() * 4).unwrap();
+        assert!(cu.upload_bytes(&d_tbl, &tables.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
+        let d_o_ref = cu.alloc_buf(2 * nhd * 4).unwrap();
+        let d_o_pg = cu.alloc_buf(2 * nhd * 4).unwrap();
+        let d_sc = cu.alloc_buf(2 * n_head * 64 * 4).unwrap();
+        // References: one token at its position over the contiguous cache.
+        let q0 = DevBuf::view(d_q.ptr(), nhd * 4);
+        let o0 = DevBuf::view(d_o_ref.ptr(), nhd * 4);
+        assert!(cu.attn_batch(&q0, &d_k0, &d_v0, &o0, &d_sc, lens[0] - 1, n_head, n_kv,
+                              hd, scale, 1, 64));
+        let q1 = DevBuf::view((d_q.ptr() as usize + nhd * 4) as *mut std::ffi::c_void, nhd * 4);
+        let o1 = DevBuf::view((d_o_ref.ptr() as usize + nhd * 4) as *mut std::ffi::c_void, nhd * 4);
+        assert!(cu.attn_batch(&q1, &d_k1, &d_v1, &o1, &d_sc, lens[1] - 1, n_head, n_kv,
+                              hd, scale, 1, 64));
+        // Paged: both rows in one launch, each over its own table.
+        assert!(cu.attn_paged_batch(&d_q, &d_kp, &d_vp, &d_o_pg, &d_sc, &d_pos,
+                                    &d_tbl, table_stride, n_head, n_kv, hd, scale, 2, 64, shift));
+        assert!(cu.sync_dev());
+        let (mut r, mut p) = (vec![0f32; 2 * nhd], vec![0f32; 2 * nhd]);
+        assert!(cu.download(&d_o_ref, &mut r));
+        assert!(cu.download(&d_o_pg, &mut p));
+        let mut worst = 0f32;
+        for i in 0..r.len() {
+            worst = worst.max((r[i] - p[i]).abs());
+        }
+        assert!(worst < 1e-4, "paged attn mismatch {worst}");
+
+        // Gather the whole of sequence 1 through its shuffled table.
+        let d_kscr = cu.alloc_buf(k1.len() * 4).unwrap();
+        let d_vscr = cu.alloc_buf(v1.len() * 4).unwrap();
+        let tbl1 = DevBuf::view((d_tbl.ptr() as usize + table_stride * 4) as *mut std::ffi::c_void,
+                                table_stride * 4);
+        assert!(cu.kv_gather_paged(&d_kp, &d_vp, &d_kscr, &d_vscr, &tbl1, lens[1], n_kv, hd, shift));
+        assert!(cu.sync_dev());
+        let (mut gk, mut gv) = (vec![0f32; k1.len()], vec![0f32; v1.len()]);
+        assert!(cu.download(&d_kscr, &mut gk));
+        assert!(cu.download(&d_vscr, &mut gv));
+        assert!(gk == k1 && gv == v1, "gather mismatch");
+
+        // Store rows into paged slots and read them back through the tables.
+        let d_knew = cu.alloc_buf(2 * nkd * 4).unwrap();
+        let d_vnew = cu.alloc_buf(2 * nkd * 4).unwrap();
+        let knew: Vec<f32> = (0..2 * nkd).map(|i| (i as f32 * 0.07).sin()).collect();
+        let vnew: Vec<f32> = (0..2 * nkd).map(|i| (i as f32 * 0.09).cos()).collect();
+        assert!(cu.upload(&d_knew, &knew));
+        assert!(cu.upload(&d_vnew, &vnew));
+        assert!(cu.kv_store_paged_batch(&d_knew, &d_vnew, &d_kp, &d_vp, &d_pos,
+                                        &d_tbl, table_stride, n_kv, hd, 2, shift));
+        assert!(cu.sync_dev());
+        let (mut kp2, mut vp2) = (vec![0f32; kp.len()], vec![0f32; vp.len()]);
+        assert!(cu.download(&d_kp, &mut kp2));
+        assert!(cu.download(&d_vp, &mut vp2));
+        for row in 0..2usize {
+            let pos = positions[row] as usize;
+            let phys = (tables[row * table_stride + (pos >> shift)] as usize) << shift | (pos & (block - 1));
+            assert!(kp2[phys * nkd..(phys + 1) * nkd] == knew[row * nkd..(row + 1) * nkd]);
+            assert!(vp2[phys * nkd..(phys + 1) * nkd] == vnew[row * nkd..(row + 1) * nkd]);
+        }
     }
 
     /// Int8 tensor-core batched GEMM must match the f16 cuBLAS path.

@@ -1614,3 +1614,258 @@ extern "C" __global__ void dequant_q8_0_to_q8(const unsigned char *__restrict__ 
     dst[idx] = (signed char)qi;
     if (v == 0) scales[idx >> 5] = scale;
 }
+
+
+// ---------------------------------------------------------------------------
+// Paged KV cache: positions are grouped into blocks of 1 << bs_shift tokens
+// and each sequence maps logical blocks to physical blocks through a table.
+// Position p lives at physical slot
+//     (table[p >> bs_shift] << bs_shift) | (p & ((1 << bs_shift) - 1)).
+// Inside a block the layout stays [position][kv_head][head_dim], exactly like
+// the contiguous cache, so consecutive blocks are byte-identical to it.
+// A zero table_stride means every row shares the same table (prefill of one
+// sequence).
+
+__device__ __forceinline__ long kv_phys_pos(const int *tables, int table_stride,
+                                            int row, int pos, int bs_shift) {
+    const int blk = tables[(long)row * table_stride + (pos >> bs_shift)];
+    return ((long)blk << bs_shift) | (long)(pos & ((1 << bs_shift) - 1));
+}
+
+// RoPE with one position per batch row (mixed batches, chunked prefill).
+extern "C" __global__ void rope_batch_pos(float *__restrict__ q,
+                                          float *__restrict__ k,
+                                          const int *__restrict__ positions,
+                                          int n_head, int n_kv, int hd,
+                                          float theta) {
+    const int half = hd >> 1;
+    const int total = (n_head + n_kv) * half;
+    const int t = blockIdx.y;
+    const int pos = positions[t];
+    const long qo = (long)t * n_head * hd;
+    const long ko = (long)t * n_kv * hd;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += blockDim.x * gridDim.x) {
+        const int which = idx / half;
+        const int i = idx % half;
+        float *v = (which < n_head) ? q + qo + which * hd : k + ko + (which - n_head) * hd;
+        const float freq = 1.0f / powf(theta, 2.0f * (float)i / (float)hd);
+        const float angle = (float)pos * freq;
+        float s, c;
+        sincosf(angle, &s, &c);
+        const float x0 = v[i];
+        const float x1 = v[i + half];
+        v[i] = x0 * c - x1 * s;
+        v[i + half] = x0 * s + x1 * c;
+    }
+}
+
+// Store one row of K/V per batch token into its paged slot.
+extern "C" __global__ void kv_store_paged_batch(const float *__restrict__ k,
+                                                const float *__restrict__ v,
+                                                float *__restrict__ kc,
+                                                float *__restrict__ vc,
+                                                const int *__restrict__ positions,
+                                                const int *__restrict__ tables,
+                                                int table_stride, int n_kv,
+                                                int hd, int bs_shift) {
+    const int row = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = n_kv * hd;
+    if (i < n) {
+        const int pos = positions[row];
+        const long phys = kv_phys_pos(tables, table_stride, row, pos, bs_shift);
+        const long off = phys * n + i;
+        kc[off] = k[(long)row * n + i];
+        vc[off] = v[(long)row * n + i];
+    }
+}
+
+// int8 variant: one block per (kv head, row); quantizes per head and keeps the
+// scale in the physical position slot, like kv_store_int8 does contiguously.
+extern "C" __global__ void kv_store_paged_int8_batch(const float *__restrict__ k,
+                                                     const float *__restrict__ v,
+                                                     signed char *__restrict__ k8,
+                                                     signed char *__restrict__ v8,
+                                                     float *__restrict__ ks,
+                                                     float *__restrict__ vs,
+                                                     const int *__restrict__ positions,
+                                                     const int *__restrict__ tables,
+                                                     int table_stride, int n_kv,
+                                                     int hd, int bs_shift) {
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int pos = positions[row];
+    const long phys = kv_phys_pos(tables, table_stride, row, pos, bs_shift);
+    __shared__ float red[32];
+    const int tid = threadIdx.x;
+    const long off = phys * (long)n_kv * hd + (long)h * hd;
+    quant_head(k + ((long)row * n_kv + h) * hd, k8 + off, ks + phys * n_kv + h,
+               hd, red, tid);
+    __syncthreads();
+    quant_head(v + ((long)row * n_kv + h) * hd, v8 + off, vs + phys * n_kv + h,
+               hd, red, tid);
+}
+
+// Copy the first `len` logical positions of a sequence into contiguous
+// scratch, so the tiled prefill attention kernels can run unchanged.
+extern "C" __global__ void kv_gather_paged(const float *__restrict__ kc,
+                                           const float *__restrict__ vc,
+                                           float *__restrict__ kscr,
+                                           float *__restrict__ vscr,
+                                           const int *__restrict__ table,
+                                           int len, int n_kv, int hd,
+                                           int bs_shift) {
+    const long n = (long)n_kv * hd;
+    const long total = (long)len * n;
+    const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int p = (int)(idx / n);
+    const long i = idx - (long)p * n;
+    const long phys = kv_phys_pos(table, 0, 0, p, bs_shift);
+    const long off = phys * n + i;
+    kscr[idx] = kc[off];
+    vscr[idx] = vc[off];
+}
+
+// Attention for a batch of arbitrary (row, position, table) queries: used for
+// batched decode of several sequences at once, where every row has its own
+// position and its own block table. The math mirrors attn_batch/attn exactly.
+extern "C" __global__ void attn_paged_batch(const float *__restrict__ q,
+                                            const float *__restrict__ kc,
+                                            const float *__restrict__ vc,
+                                            float *__restrict__ out,
+                                            float *__restrict__ scores,
+                                            const int *__restrict__ positions,
+                                            const int *__restrict__ tables,
+                                            int table_stride, int n_head,
+                                            int n_kv, int hd, float scale,
+                                            int scores_stride, int bs_shift) {
+    __shared__ float red[32];
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int pos = positions[row];
+    const int kvh = h / (n_head / n_kv);
+    const int tid = threadIdx.x;
+    const float *qh = q + ((long)row * n_head + h) * hd;
+    float *sp = scores + ((long)row * n_head + h) * scores_stride;
+    for (int p = tid; p <= pos; p += blockDim.x) {
+        const long phys = kv_phys_pos(tables, table_stride, row, p, bs_shift);
+        const float *kp = kc + (phys * n_kv + kvh) * hd;
+        float s = 0.0f;
+        for (int i = 0; i < hd; ++i) s += qh[i] * kp[i];
+        sp[p] = s * scale;
+    }
+    __syncthreads();
+    float lmax = -INFINITY;
+    for (int p = tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, sp[p]);
+    lmax = warp_max(lmax);
+    if ((tid & 31) == 0) red[tid >> 5] = lmax;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : -INFINITY;
+        v = warp_max(v);
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float mx = red[0];
+    float lsum = 0.0f;
+    for (int p = tid; p <= pos; p += blockDim.x) {
+        const float e = expf(sp[p] - mx);
+        sp[p] = e;
+        lsum += e;
+    }
+    lsum = warp_reduce(lsum);
+    __syncthreads();
+    if ((tid & 31) == 0) red[tid >> 5] = lsum;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = 1.0f / v;
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int p = tid; p <= pos; p += blockDim.x) sp[p] *= inv;
+    __syncthreads();
+    float *oh = out + ((long)row * n_head + h) * hd;
+    for (int d = tid; d < hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int p = 0; p <= pos; ++p) {
+            const long phys = kv_phys_pos(tables, table_stride, row, p, bs_shift);
+            acc += sp[p] * vc[(phys * n_kv + kvh) * hd + d];
+        }
+        oh[d] = acc;
+    }
+}
+
+extern "C" __global__ void attn_paged_int8_batch(const float *__restrict__ q,
+                                                 const signed char *__restrict__ k8,
+                                                 const signed char *__restrict__ v8,
+                                                 const float *__restrict__ ks,
+                                                 const float *__restrict__ vs,
+                                                 float *__restrict__ out,
+                                                 float *__restrict__ scores,
+                                                 const int *__restrict__ positions,
+                                                 const int *__restrict__ tables,
+                                                 int table_stride, int n_head,
+                                                 int n_kv, int hd, float scale,
+                                                 int scores_stride, int bs_shift) {
+    __shared__ float red[32];
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    const int pos = positions[row];
+    const int kvh = h / (n_head / n_kv);
+    const int tid = threadIdx.x;
+    const float *qh = q + ((long)row * n_head + h) * hd;
+    float *sp = scores + ((long)row * n_head + h) * scores_stride;
+    for (int p = tid; p <= pos; p += blockDim.x) {
+        const long phys = kv_phys_pos(tables, table_stride, row, p, bs_shift);
+        const signed char *kp = k8 + (phys * n_kv + kvh) * hd;
+        float s = 0.0f;
+        for (int i = 0; i < hd; ++i) s += (float)kp[i] * qh[i];
+        sp[p] = s * ks[phys * n_kv + kvh] * scale;
+    }
+    __syncthreads();
+    float lmax = -INFINITY;
+    for (int p = tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, sp[p]);
+    lmax = warp_max(lmax);
+    if ((tid & 31) == 0) red[tid >> 5] = lmax;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : -INFINITY;
+        v = warp_max(v);
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float mx = red[0];
+    float lsum = 0.0f;
+    for (int p = tid; p <= pos; p += blockDim.x) {
+        const float e = expf(sp[p] - mx);
+        sp[p] = e;
+        lsum += e;
+    }
+    lsum = warp_reduce(lsum);
+    __syncthreads();
+    if ((tid & 31) == 0) red[tid >> 5] = lsum;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = 1.0f / v;
+    }
+    __syncthreads();
+    const float inv = red[0];
+    for (int p = tid; p <= pos; p += blockDim.x) sp[p] *= inv;
+    __syncthreads();
+    float *oh = out + ((long)row * n_head + h) * hd;
+    for (int d = tid; d < hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int p = 0; p <= pos; ++p) {
+            const long phys = kv_phys_pos(tables, table_stride, row, p, bs_shift);
+            acc += sp[p] * vs[phys * n_kv + kvh] *
+                   (float)v8[(phys * n_kv + kvh) * hd + d];
+        }
+        oh[d] = acc;
+    }
+}

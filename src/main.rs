@@ -830,27 +830,26 @@ fn emit_utf8(pending: &mut Vec<u8>, bytes: &[u8]) {
 
 // ------------------------- OpenAI-compatible server -------------------------
 
-struct Pool {
-    engines: Vec<std::sync::Mutex<Engine>>,
-    free: std::sync::Mutex<Vec<usize>>,
-    permits: std::sync::Arc<tokio::sync::Semaphore>,
+use tensorhive::cont::{ContEngine, ContEvent, ContRequest};
+
+struct Server {
+    model: std::sync::Arc<Model>,
+    /// Requests go to the continuous-batching scheduler thread.
+    tx: std::sync::mpsc::Sender<ContRequest>,
     template: String,
     /// Duty-cycle cap for device load (1.0 = full speed).
     util_cap: f32,
 }
 
-type ServerState = std::sync::Arc<Pool>;
+type ServerState = std::sync::Arc<Server>;
 
-impl Pool {
-    fn take(&self) -> usize {
-        self.free.lock().ok().and_then(|mut v| v.pop()).unwrap_or(0)
-    }
-    fn put(&self, idx: usize) {
-        if let Ok(mut v) = self.free.lock() {
-            if !v.contains(&idx) {
-                v.push(idx);
-            }
-        }
+/// Sets the request's cancel flag if the handler future is dropped (client
+/// disconnected before the response finished).
+struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -870,25 +869,51 @@ async fn serve(
 ) -> Result<()> {
     use axum::routing::{get, post};
     let dev = tensorhive::gpu::Device::parse(device)?;
-    // One model, N engines: the GPU weight cache and the mmap are shared, so
-    // --parallel does not multiply the VRAM footprint.
+    // One model and one engine with a paged KV pool of `parallel` slots:
+    // requests share the weights and are decoded as one batched forward per
+    // step instead of time-slicing separate engines.
     let model = std::sync::Arc::new(
         Model::open_device_shares(path, dev, gpu_share, vram_share).context("loading model")?,
     );
-    let mut engines = Vec::with_capacity(parallel);
-    for _ in 0..parallel {
-        engines.push(std::sync::Mutex::new(Engine::new_shared(
-            model.clone(),
-            ctx,
-            kv_int8,
-            expert_cache_mb,
-        )?));
-    }
+    let slots = parallel.max(1);
+    let engine = Engine::new_batched(model.clone(), ctx, slots, kv_int8, expert_cache_mb)?;
     println!("[+] device: {}", model.device_description());
-    let pool = std::sync::Arc::new(Pool {
-        engines,
-        free: std::sync::Mutex::new((0..parallel).collect()),
-        permits: std::sync::Arc::new(tokio::sync::Semaphore::new(parallel)),
+    let (tx, rx) = std::sync::mpsc::channel::<ContRequest>();
+    let sched = std::thread::Builder::new()
+        .name("tensorhive-scheduler".to_string())
+        .spawn(move || {
+            let mut cont = ContEngine::new(engine);
+            loop {
+                loop {
+                    match rx.try_recv() {
+                        Ok(req) => cont.submit(req),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            let _ = cont.run_until_idle();
+                            return;
+                        }
+                    }
+                }
+                if cont.has_work() {
+                    if let Err(e) = cont.step() {
+                        eprintln!("[scheduler] step failed: {e}");
+                        cont.fail_all(&format!("{e}"));
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(req) => cont.submit(req),
+                        Err(_) => return,
+                    }
+                }
+            }
+        })
+        .context("spawning scheduler thread")?;
+    // The scheduler owns the engine and exits when the last sender drops;
+    // keep the join handle detached, the process exit cleans it up.
+    drop(sched);
+    let state = std::sync::Arc::new(Server {
+        model,
+        tx,
         template: template.to_string(),
         util_cap,
     });
@@ -897,12 +922,12 @@ async fn serve(
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
-        .with_state(pool);
+        .with_state(state);
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    println!("[+] tensorhive serving on http://{addr} (template {template}, parallel {parallel})");
+    println!("[+] tensorhive serving on http://{addr} (template {template}, continuous batching, {slots} slots)");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -915,21 +940,21 @@ async fn models() -> axum::Json<serde_json::Value> {
 }
 
 async fn chat_completions(
-    axum::extract::State(pool): axum::extract::State<ServerState>,
+    axum::extract::State(state): axum::extract::State<ServerState>,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let prompt = render_prompt(&body, &pool.template);
-    let params = params_from(&body, pool.util_cap);
+    let prompt = render_prompt(&body, &state.template);
+    let params = params_from(&body, state.util_cap);
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or("tensorhive")
         .to_string();
     if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return stream_completion(pool, prompt, params, model_id, true);
+        return stream_completion(state, prompt, params, model_id, true);
     }
-    match complete(pool, prompt, params).await {
+    match complete(state, prompt, params).await {
         Ok((text, pt, ct)) => axum::Json(serde_json::json!({
             "id": "chatcmpl-tensorhive",
             "object": "chat.completion",
@@ -948,21 +973,21 @@ async fn chat_completions(
 }
 
 async fn completions(
-    axum::extract::State(pool): axum::extract::State<ServerState>,
+    axum::extract::State(state): axum::extract::State<ServerState>,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let prompt = render_prompt(&body, &pool.template);
-    let params = params_from(&body, pool.util_cap);
+    let prompt = render_prompt(&body, &state.template);
+    let params = params_from(&body, state.util_cap);
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or("tensorhive")
         .to_string();
     if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return stream_completion(pool, prompt, params, model_id, false);
+        return stream_completion(state, prompt, params, model_id, false);
     }
-    match complete(pool, prompt, params).await {
+    match complete(state, prompt, params).await {
         Ok((text, pt, ct)) => axum::Json(serde_json::json!({
             "id": "cmpl-tensorhive",
             "object": "text_completion",
@@ -1082,55 +1107,91 @@ fn render_prompt(body: &serde_json::Value, template: &str) -> String {
     s
 }
 
-fn run_pool<F: FnMut(&[u8])>(
-    pool: &Pool,
-    idx: usize,
-    prompt: &str,
-    params: &GenParams,
-    mut sink: F,
-) -> Result<(usize, usize)> {
-    let mut eng = pool.engines[idx]
-        .lock()
-        .map_err(|_| anyhow::anyhow!("engine lock poisoned"))?;
-    eng.reset();
-    let mut ids = eng.model.tok.encode(prompt);
-    if let Some(b) = eng.model.tok.bos {
+/// Encode a prompt the same way the CLI does (with BOS when the model uses it).
+fn tokenize(state: &Server, prompt: &str) -> Result<Vec<u32>> {
+    let mut ids = state.model.tok.encode(prompt);
+    if let Some(b) = state.model.tok.bos {
         ids.insert(0, b);
     }
     if ids.is_empty() {
         anyhow::bail!("empty prompt");
     }
-    let stats = eng.generate(&ids, params, |_, b| sink(b))?;
-    Ok((stats.prompt_tokens, stats.generated))
+    Ok(ids)
 }
 
+/// Submit a request to the scheduler and wait for the complete answer.
 async fn complete(
-    pool: std::sync::Arc<Pool>,
+    state: ServerState,
     prompt: String,
     params: GenParams,
 ) -> Result<(String, usize, usize)> {
-    let permit = pool
-        .permits
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| anyhow::anyhow!("server shutting down"))?;
-    let idx = pool.take();
-    let pool2 = pool.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let mut out = Vec::new();
-        let r = run_pool(&pool2, idx, &prompt, &params, |b| out.extend_from_slice(b));
-        pool2.put(idx);
-        drop(permit);
-        r.map(|(pt, ct)| (String::from_utf8_lossy(&out).to_string(), pt, ct))
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("worker failed: {e}"))??;
-    Ok(res)
+    let ids = tokenize(&state, &prompt)?;
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _guard = CancelOnDrop(cancel.clone());
+    let mut params = params;
+    params.cancel = Some(cancel);
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<ContEvent>();
+    let req = ContRequest::new(ids, params, move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+    state
+        .tx
+        .send(req)
+        .map_err(|_| anyhow::anyhow!("scheduler is not running"))?;
+    let mut out = Vec::new();
+    loop {
+        match ev_rx.recv().await {
+            Some(ContEvent::Token(_, bytes)) => out.extend_from_slice(&bytes),
+            Some(ContEvent::Done { prompt_tokens, generated, error }) => {
+                if let Some(e) = error {
+                    anyhow::bail!("{e}");
+                }
+                return Ok((String::from_utf8_lossy(&out).to_string(), prompt_tokens, generated));
+            }
+            None => anyhow::bail!("scheduler stopped"),
+        }
+    }
+}
+
+/// Send complete UTF-8 characters from `pending` to `tx`; returns false when
+/// the receiver is gone (client disconnected).
+async fn flush_utf8(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<String>) -> bool {
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                if !s.is_empty() && tx.send(s.to_string()).await.is_err() {
+                    return false;
+                }
+                pending.clear();
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    if let Ok(s) = std::str::from_utf8(&pending[..valid]) {
+                        if tx.send(s.to_string()).await.is_err() {
+                            return false;
+                        }
+                    }
+                    pending.drain(..valid);
+                }
+                match e.error_len() {
+                    Some(n) => {
+                        pending.drain(..n);
+                        if tx.send("\u{FFFD}".to_string()).await.is_err() {
+                            return false;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    true
 }
 
 fn stream_completion(
-    pool: std::sync::Arc<Pool>,
+    state: ServerState,
     prompt: String,
     params: GenParams,
     _model_id: String,
@@ -1138,44 +1199,50 @@ fn stream_completion(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
+    let ids = match tokenize(&state, &prompt) {
+        Ok(v) => v,
+        Err(e) => return error_json(&format!("generation failed: {e}")).into_response(),
+    };
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel2 = cancel.clone();
+    let mut params = params;
+    params.cancel = Some(cancel);
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<ContEvent>();
+    let req = ContRequest::new(ids, params, move |ev| {
+        let _ = ev_tx.send(ev);
+    });
+    if state.tx.send(req).is_err() {
+        return error_json("generation failed: scheduler is not running").into_response();
+    }
     let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
-    let pool2 = pool.clone();
     tokio::spawn(async move {
-        let permit = match pool2.permits.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => {
-                let _ = tx.send("[DONE]".to_string()).await;
-                return;
-            }
-        };
-        let idx = pool2.take();
-        let p3 = pool2.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut pending: Vec<u8> = Vec::new();
-            let tx2 = tx.clone();
-            // If the client disconnects the receiver is dropped, the send
-            // below fails, and the flag stops the engine at the next token
-            // instead of generating the whole answer into the void.
-            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let cancel2 = cancel.clone();
-            let mut params = params;
-            params.cancel = Some(cancel);
-            let res = run_pool(&p3, idx, &prompt, &params, |bytes| {
-                pending.extend_from_slice(bytes);
-                if !emit_stream_utf8(&mut pending, &tx2) {
-                    cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            match ev_rx.recv().await {
+                Some(ContEvent::Token(_, bytes)) => {
+                    pending.extend_from_slice(&bytes);
+                    if !flush_utf8(&mut pending, &tx).await {
+                        // Client disconnected: ask the scheduler to stop this
+                        // sequence instead of generating into the void.
+                        cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
-            });
-            if let Err(e) = res {
-                let _ = tx.blocking_send(format!("\n[error: {e}]"));
+                Some(ContEvent::Done { error, .. }) => {
+                    if let Some(e) = error {
+                        let _ = tx.send(format!("\n[error: {e}]")).await;
+                    }
+                    if !pending.is_empty() {
+                        let _ = tx.send(String::from_utf8_lossy(&pending).to_string()).await;
+                    }
+                    let _ = tx.send(SENTINEL_DONE.to_string()).await;
+                    break;
+                }
+                None => {
+                    let _ = tx.send(SENTINEL_DONE.to_string()).await;
+                    break;
+                }
             }
-            if !pending.is_empty() {
-                let _ = tx.blocking_send(String::from_utf8_lossy(&pending).to_string());
-            }
-            let _ = tx.blocking_send(SENTINEL_DONE.to_string());
-            p3.put(idx);
-            drop(permit);
-        });
+        }
     });
     let sentinel = SENTINEL_DONE.to_string();
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |chunk| {
@@ -1197,40 +1264,3 @@ fn stream_completion(
 }
 
 const SENTINEL_DONE: &str = "\u{0}TENSORHIVE_DONE";
-
-/// Returns false when the receiver is gone (client disconnected).
-fn emit_stream_utf8(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<String>) -> bool {
-    loop {
-        match std::str::from_utf8(pending) {
-            Ok(s) => {
-                if !s.is_empty() && tx.blocking_send(s.to_string()).is_err() {
-                    return false;
-                }
-                pending.clear();
-                break;
-            }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                if valid > 0 {
-                    if let Ok(s) = std::str::from_utf8(&pending[..valid]) {
-                        if tx.blocking_send(s.to_string()).is_err() {
-                            return false;
-                        }
-                    }
-                    pending.drain(..valid);
-                }
-                match e.error_len() {
-                    Some(n) => {
-                        pending.drain(..n);
-                        if tx.blocking_send("\u{FFFD}".to_string()).is_err() {
-                            return false;
-                        }
-                    }
-                    None => break,
-                }
-            }
-        }
-    }
-    true
-}
-

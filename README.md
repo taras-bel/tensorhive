@@ -47,8 +47,10 @@ in competitor engines:
 - **Sampling**: greedy, temperature, top-k, top-p, repetition penalty, seeded
   RNG.
 - **KV cache**: f32 or **int8** (per-head scale), configurable context, on both the
-  CPU path and the CUDA device path. int8 KV is lossy by nature, so CPU and GPU
-  outputs can diverge in text while staying coherent.
+  CPU path and the CUDA device path. KV lives in 16-token blocks mapped by
+  per-sequence block tables over a shared pool, so concurrent requests take
+  blocks on demand instead of each reserving a full context. int8 KV is lossy
+  by nature, so CPU and GPU outputs can diverge in text while staying coherent.
 - **CPU kernels**: hand-written AVX2+FMA (x86_64) and NEON (aarch64, i.e.
   phones) dot products with runtime dispatch; the quantized row kernel avoids
   per-row allocation and runs f32 lanes with f64 block accumulation.
@@ -109,6 +111,25 @@ because its rounding can flip a discrete top-k routing decision. On
 Qwen1.5-MoE-A2.7B Q4_K_M an 86-token prefill takes ~7 s instead of ~26 s
 (~3.8x), with token-identical greedy output.
 
+**Continuous batching** (server): one engine and one paged KV pool serve all
+requests. Every active request holds a block table and a length; each decode
+step forwards one token per active request as a single mixed batch (one row per
+sequence, its own position and block table), so each weight matrix is read once
+per step regardless of how many requests are decoding. A new request is
+prefilled in 512-token chunks into its blocks when a slot is free and joins the
+decode batch from the next step. Prefill attention gathers the sequence's
+blocks into a contiguous scratch copy for the tiled kernels; batched decode
+runs one paged-attention launch over the block tables. `--parallel N` now sets
+the number of KV pool slots (N sequences of up to `--ctx` tokens). Measured on
+Qwen2.5-Coder-7B Q4_K_M with four concurrent 48-token requests: 3-4x the
+aggregate decode throughput of `--parallel 1` (60.7 vs 19.9 tok/s in one pair
+of runs, 41.7 vs 10.4 in another; the laptop throttles, so absolute numbers
+drift), with greedy text identical to the sequential engine (covered by the
+`cont::tests` suite). Server decode prefers the cuBLAS f16 GEMM over the dp4a
+batch GEMV for small batches because a decode step is one GEMM over all rows
+and cuBLAS streams f16 weights much faster; that costs a ~14.4 GB f16 weight
+cache on the 7B (VRAM budget permitting, otherwise it falls back to gemv).
+
 What TensorHive does do differently: weights are streamed from mmap/VRAM per
 layer instead of being copied into RAM as f32, so a 24B model runs inside
 24 GB of VRAM and MoE models larger than RAM are supported by design.
@@ -127,8 +148,8 @@ layer instead of being copied into RAM as f32.
   - **OpenCL**: the portable path for Android/Adreno/Mali and desktop GPUs,
     workgroup-per-row kernel with local-memory reduction (matrix-vector
     products only; the rest runs on the CPU with one sync per matvec).
-  - GPU tensors are shared across server engines (`Arc<Model>`), so
-    `--parallel` does not multiply VRAM.
+  - GPU tensors live in the shared model (`Arc<Model>`), and the server runs
+    one engine whose paged KV pool is shared by every request.
   - **Work partition**: `--gpu-share 0.85` sends 85% of each matvec's output
     rows to the GPU while the CPU computes the rest at the same time (0 = CPU
     only, 1 = GPU only). Verified token-identical to pure CPU output.
@@ -164,9 +185,9 @@ layer instead of being copied into RAM as f32.
 - **HTTP server**: `/v1/models`, `/v1/chat/completions`, `/v1/completions`,
   `/health`; chat templates `plain`, `chatml`/`qwen`, `llama2`.
   - **Streaming** (`stream: true`) with SSE deltas and `[DONE]`.
-  - **Concurrent engines** (`--parallel N`): separate KV caches, shared mmap,
-    page cache and GPU weights, real parallel requests instead of one global
-    mutex.
+  - **Continuous batching** (`--parallel N`): N paged-KV slots in one engine;
+    concurrent requests decode together as one batched forward per step, and
+    streaming responses keep working per request.
 
 ## Usage
 
@@ -249,8 +270,10 @@ stories15M (falling back to a DoH-resolved address when UDP DNS is blocked).
   MoE layer), and the OpenCL backend offloads only the matrix-vector products.
 - Speculative decoding is prompt-lookup n-gram only (no trained MTP head); it is
   exact and helps repetitive output, but can be slower on creative text.
-- No continuous batching inside a single engine; concurrency comes from
-  `--parallel` separate engines.
+- Continuous batching prefills a new request to completion (in 512-token
+  chunks) before it joins the decode batch; prefill is not yet interleaved
+  chunk-by-chunk with decode, and the mixed decode step is not CUDA-graph
+  captured (the single-sequence CLI path is).
 - IQ-quants beyond IQ4_NL are not implemented; K-quants and classic quants are.
 - Tokenizer pretokenization for GPT-2 is an approximation (Rust regex has no
   lookahead); SentencePiece mode is score-based like llama.cpp.

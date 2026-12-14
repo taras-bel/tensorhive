@@ -14,6 +14,14 @@ use std::time::Instant;
 /// Stack buffer bound for int8 KV dequantization in the attention hot loop.
 const MAX_HEAD_DIM: usize = 512;
 
+/// Paged KV block size: positions are grouped into blocks of `KV_BLOCK`
+/// tokens, and a sequence maps logical blocks to physical blocks of the
+/// engine-wide pool through its block table. 16 keeps the table tiny (one
+/// int per 16 positions) while blocks are still several times larger than a
+/// cache line of KV rows.
+pub const KV_SHIFT: usize = 4;
+pub const KV_BLOCK: usize = 1 << KV_SHIFT;
+
 /// Device-resident buffers for the CUDA forward path.
 ///
 /// Everything an activation touches lives here, so a token is one stream of
@@ -46,6 +54,20 @@ struct FwdState {
     v_bias: Vec<Option<DevBuf>>,
     out_norm: DevBuf,
     kv_bytes: usize,
+    /// Contiguous scratch copy of one sequence's live KV for the tiled
+    /// prefill attention kernels.
+    kscr: DevBuf,
+    vscr: DevBuf,
+    /// Positions of the current mixed batch (device int array).
+    pos_multi: DevBuf,
+    /// Block tables of the current mixed batch.
+    tbl_multi: DevBuf,
+    /// Identity block table of the single-sequence path.
+    table_dev: DevBuf,
+    /// Compact logits staging for up to `cap_l` selected rows.
+    logit_x: DevBuf,
+    logit_y: DevBuf,
+    cap_l: usize,
     /// One int in device memory: the current position. Kernels read it so a
     /// captured CUDA graph stays valid for every token.
     pos: DevBuf,
@@ -60,9 +82,13 @@ struct FwdState {
 }
 
 impl FwdState {
-    fn new(cu: &Cuda, model: &Model, ctx: usize, int8_kv: bool) -> Option<Self> {
+    fn new(cu: &Cuda, model: &Model, ctx: usize, slots: usize, int8_kv: bool) -> Option<Self> {
         let cfg = &model.cfg;
         let hd = cfg.head_dim();
+        // The block pool covers `slots` sequences of up to `ctx` tokens each.
+        let max_blocks = (ctx + KV_BLOCK - 1) / KV_BLOCK;
+        let n_blocks = max_blocks * slots;
+        let cap_tokens = n_blocks * KV_BLOCK;
         // Only enable the device forward if every large matrix has a device
         // kernel; otherwise a GEMV would fail mid-generation and the engine
         // would abort with a partially updated KV state.
@@ -83,12 +109,12 @@ impl FwdState {
         for _ in 0..cfg.n_layer {
             if int8_kv {
                 kv8.push((
-                    cu.alloc_buf(ctx * cfg.n_head_kv * hd)?,
-                    cu.alloc_buf(ctx * cfg.n_head_kv * hd)?,
+                    cu.alloc_buf(cap_tokens * cfg.n_head_kv * hd)?,
+                    cu.alloc_buf(cap_tokens * cfg.n_head_kv * hd)?,
                 ));
-                kv_scale.push((alloc(ctx * cfg.n_head_kv)?, alloc(ctx * cfg.n_head_kv)?));
+                kv_scale.push((alloc(cap_tokens * cfg.n_head_kv)?, alloc(cap_tokens * cfg.n_head_kv)?));
             } else {
-                kv.push((alloc(ctx * cfg.n_head_kv * hd)?, alloc(ctx * cfg.n_head_kv * hd)?));
+                kv.push((alloc(cap_tokens * cfg.n_head_kv * hd)?, alloc(cap_tokens * cfg.n_head_kv * hd)?));
             }
         }
         let mut attn_norm = Vec::with_capacity(cfg.n_layer);
@@ -150,10 +176,14 @@ impl FwdState {
         let out_norm = cu.alloc_buf(on.len() * 4)?;
         cu.upload(&out_norm, on).then_some(())?;
         let kv_bytes = if int8_kv {
-            cfg.n_layer * (ctx * cfg.n_head_kv * hd * 2 + ctx * cfg.n_head_kv * 4 * 2)
+            cfg.n_layer * (cap_tokens * cfg.n_head_kv * hd * 2 + cap_tokens * cfg.n_head_kv * 4 * 2)
         } else {
-            cfg.n_layer * ctx * cfg.n_head_kv * hd * 4 * 2
+            cfg.n_layer * cap_tokens * cfg.n_head_kv * hd * 4 * 2
         };
+        let cap_l = slots.max(16);
+        let table_dev = alloc(max_blocks)?;
+        let ident: Vec<u8> = (0..max_blocks as i32).flat_map(|v| v.to_le_bytes()).collect();
+        cu.upload_bytes(&table_dev, &ident).then_some(())?;
         Some(Self {
             x: alloc(cfg.n_embd)?,
             norm: alloc(cfg.n_embd)?,
@@ -181,6 +211,14 @@ impl FwdState {
             v_bias,
             out_norm,
             kv_bytes,
+            kscr: alloc(ctx * cfg.n_head_kv * hd)?,
+            vscr: alloc(ctx * cfg.n_head_kv * hd)?,
+            pos_multi: alloc(ctx + slots + 64)?,
+            tbl_multi: alloc((slots + 1) * max_blocks)?,
+            table_dev,
+            logit_x: alloc(cap_l * cfg.n_embd)?,
+            logit_y: alloc(cap_l * cfg.vocab)?,
+            cap_l,
             pos: alloc(1)?,
             graph: None,
             graph_gen: 0,
@@ -208,35 +246,44 @@ struct FwdBatch {
     scores: DevBuf,
     /// f16 attention probabilities for the cuBLAS (tensor-core) path.
     probs: DevBuf,
-    batch: usize,
+    /// Row capacity; a call may use any prefix of it.
+    cap: usize,
 }
 
 impl FwdBatch {
-    fn new(cu: &Cuda, model: &Model, batch: usize, ctx: usize) -> Option<Self> {
+    fn new(cu: &Cuda, model: &Model, cap: usize, ctx: usize) -> Option<Self> {
         let cfg = &model.cfg;
         let hd = cfg.head_dim();
         let a = |n: usize| cu.alloc_buf(n * 4);
         Some(Self {
-            x: a(batch * cfg.n_embd)?,
-            norm: a(batch * cfg.n_embd)?,
-            q: a(batch * cfg.n_head * hd)?,
-            k: a(batch * cfg.n_head_kv * hd)?,
-            v: a(batch * cfg.n_head_kv * hd)?,
-            attn: a(batch * cfg.n_head * hd)?,
-            o: a(batch * cfg.n_embd)?,
-            gate: a(batch * cfg.n_ff)?,
-            up: a(batch * cfg.n_ff)?,
-            act: a(batch * cfg.n_ff)?,
-            ff: a(batch * cfg.n_embd)?,
-            scores: a(batch * cfg.n_head * ctx)?,
-            probs: cu.alloc_buf(batch * cfg.n_head * (ctx + 8) * 2)?,
-            batch,
+            x: a(cap * cfg.n_embd)?,
+            norm: a(cap * cfg.n_embd)?,
+            q: a(cap * cfg.n_head * hd)?,
+            k: a(cap * cfg.n_head_kv * hd)?,
+            v: a(cap * cfg.n_head_kv * hd)?,
+            attn: a(cap * cfg.n_head * hd)?,
+            o: a(cap * cfg.n_embd)?,
+            gate: a(cap * cfg.n_ff)?,
+            up: a(cap * cfg.n_ff)?,
+            act: a(cap * cfg.n_ff)?,
+            ff: a(cap * cfg.n_embd)?,
+            scores: a(cap * cfg.n_head * ctx)?,
+            probs: cu.alloc_buf(cap * cfg.n_head * (ctx + 8) * 2)?,
+            cap,
         })
     }
 
-    /// Borrow token `t` of a [batch, elems] buffer as a regular device buffer.
+    /// Borrow token `t` of a [cap, elems] buffer as a regular device buffer.
     fn at(buf: &DevBuf, t: usize, elems: usize) -> DevBuf {
         DevBuf::view((buf.ptr() as usize + t * elems * 4) as *mut std::ffi::c_void, elems * 4)
+    }
+
+    /// Borrow `rows` consecutive rows starting at `start`.
+    fn at_rows(buf: &DevBuf, start: usize, rows: usize, elems: usize) -> DevBuf {
+        DevBuf::view(
+            (buf.ptr() as usize + start * elems * 4) as *mut std::ffi::c_void,
+            rows * elems * 4,
+        )
     }
 }
 
@@ -405,13 +452,39 @@ pub struct Engine {
     pub model: std::sync::Arc<Model>,
     pub ctx: usize,
     pub pos: usize,
+    /// Number of sequences the KV pool is sized for (continuous batching).
+    pub slots: usize,
+    max_blocks: usize,
+    n_blocks: usize,
+    /// Block table of the single-sequence path (identity: blocks 0..max_blocks).
+    table: Vec<u32>,
+    /// Free physical blocks of the KV pool shared by all sequences.
+    free_blocks: Vec<u32>,
     kv: Vec<KvLayer>,
     tier: ExpertTier,
     int8_kv: bool,
     /// Capture the decode step into a CUDA graph (dense models only).
     cuda_graph: bool,
+    /// Prefer cuBLAS f16 GEMM over the dp4a batch GEMV for small batches too
+    /// (continuous batching: one weight read serves every active sequence).
+    prefer_f16: bool,
     prefetch_layers: usize,
     weight_prefetch_bytes: u64,
+}
+
+/// One row of a mixed batch: the token to embed, its logical position in its
+/// sequence, and the sequence's KV block table (must cover `pos`).
+#[derive(Clone, Copy)]
+pub struct BatchRow<'a> {
+    pub token: u32,
+    pub pos: usize,
+    pub table: &'a [u32],
+}
+
+/// Paged KV state of one sequence in continuous batching.
+pub struct SeqKv {
+    pub table: Vec<u32>,
+    pub len: usize,
 }
 
 impl Engine {
@@ -428,15 +501,30 @@ impl Engine {
         int8_kv: bool,
         cache_mb: usize,
     ) -> Result<Self> {
+        Self::new_batched(model, ctx, 1, int8_kv, cache_mb)
+    }
+
+    /// Build an engine whose KV pool holds `slots` concurrent sequences of up
+    /// to `ctx` tokens each, for continuous batching.
+    pub fn new_batched(
+        model: std::sync::Arc<Model>,
+        ctx: usize,
+        slots: usize,
+        int8_kv: bool,
+        cache_mb: usize,
+    ) -> Result<Self> {
         if ctx == 0 {
             bail!("context size must be > 0");
         }
+        let slots = slots.max(1);
         model.check_runnable()?;
-        let hd = model.cfg.head_dim();
-        let n_kv = model.cfg.n_head_kv;
-        let kv = (0..model.cfg.n_layer)
-            .map(|_| KvLayer::new(n_kv, hd, ctx, int8_kv))
-            .collect();
+        let max_blocks = (ctx + KV_BLOCK - 1) / KV_BLOCK;
+        let n_blocks = max_blocks * slots;
+        // The block pool starts completely free. The single-sequence path
+        // uses the identity table over blocks 0..max_blocks directly; paged
+        // sequences allocate from the pool.
+        let free_blocks: Vec<u32> = (0..n_blocks as u32).rev().collect();
+        let table: Vec<u32> = (0..max_blocks as u32).collect();
         let mut tier = ExpertTier::new(cache_mb);
         // Start the background expert loader so prefetch overlaps with compute.
         tier.attach_model(model.clone());
@@ -447,10 +535,16 @@ impl Engine {
                 model,
                 ctx,
                 pos: 0,
-                kv,
+                slots,
+                max_blocks,
+                n_blocks,
+                table,
+                free_blocks,
+                kv: Vec::new(),
                 tier,
                 int8_kv,
                 cuda_graph: true,
+                prefer_f16: false,
                 prefetch_layers: 0,
                 weight_prefetch_bytes: 0,
             };
@@ -458,11 +552,40 @@ impl Engine {
             // available (int8 KV included).
             if let Some(Gpu::Cuda(cu)) = eng.model.gpu.as_ref() {
                 if cu.device_ready() {
-                    eng.fwd = FwdState::new(cu, &eng.model, ctx, int8_kv);
+                    eng.fwd = FwdState::new(cu, &eng.model, ctx, slots, int8_kv);
                 }
             }
             eng
         })
+    }
+
+    /// Total number of token slots in the KV pool.
+    fn cap_tokens(&self) -> usize {
+        self.n_blocks * KV_BLOCK
+    }
+
+    fn kv_bytes_formula(&self) -> usize {
+        let cfg = &self.model.cfg;
+        let hd = cfg.head_dim();
+        let cap = self.cap_tokens();
+        if self.int8_kv {
+            cfg.n_layer * (cap * cfg.n_head_kv * hd * 2 + cap * cfg.n_head_kv * 4 * 2)
+        } else {
+            cfg.n_layer * cap * cfg.n_head_kv * hd * 4 * 2
+        }
+    }
+
+    /// Host KV arrays are only allocated when a CPU forward actually runs, so
+    /// a CUDA engine does not pay for a second copy of the context.
+    fn ensure_cpu_kv(&mut self) {
+        if self.kv.is_empty() {
+            let hd = self.model.cfg.head_dim();
+            let n_kv = self.model.cfg.n_head_kv;
+            let cap = self.cap_tokens();
+            self.kv = (0..self.model.cfg.n_layer)
+                .map(|_| KvLayer::new(n_kv, hd, cap, self.int8_kv))
+                .collect();
+        }
     }
 
     /// Enable read-ahead of dense weights N layers before use (SSD tier).
@@ -473,6 +596,9 @@ impl Engine {
     pub fn kv_bytes(&self) -> usize {
         if let Some(f) = &self.fwd {
             return f.kv_bytes;
+        }
+        if self.kv.is_empty() {
+            return self.kv_bytes_formula();
         }
         self.kv.iter().map(|l| l.bytes()).sum()
     }
@@ -485,6 +611,14 @@ impl Engine {
             .as_ref()
             .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
             .unwrap_or(false)
+    }
+
+    /// Let small batches use the cuBLAS f16 GEMM path as well. Continuous
+    /// batching wants this: a decode step is one GEMM over the whole batch,
+    /// and cuBLAS streams the f16 weights far closer to HBM speed than the
+    /// dp4a batch GEMV does.
+    pub fn set_prefer_f16(&mut self, on: bool) {
+        self.prefer_f16 = on;
     }
 
     /// Enable or disable CUDA-graph capture of the decode step.
@@ -500,11 +634,11 @@ impl Engine {
         if let Some(f) = self.fwd.as_mut() {
             f.graph = None;
         }
-        let hd = self.model.cfg.head_dim();
-        let n_kv = self.model.cfg.n_head_kv;
-        for l in &mut self.kv {
-            *l = KvLayer::new(n_kv, hd, self.ctx, self.int8_kv);
-        }
+        // Return every block to the pool and hand the default sequence the
+        // identity table again. Host KV arrays keep their allocation: future
+        // positions are overwritten before any attention reads them.
+        self.free_blocks = (0..self.n_blocks as u32).rev().collect();
+        self.table = (0..self.max_blocks as u32).collect();
         self.pos = 0;
     }
 
@@ -631,14 +765,25 @@ impl Engine {
         if self.fwd.is_some() {
             return self.forward_device(token);
         }
-        self.forward_cpu(token)
+        let table = self.table.clone();
+        let logits = self.forward_cpu_at(token, self.pos, &table)?;
+        self.pos += 1;
+        Ok(logits)
     }
 
-    /// Run one token through the model, returning next-token logits.
-    fn forward_cpu(&mut self, token: u32) -> Result<Vec<f32>> {
-        if self.pos >= self.ctx {
+    /// Run one token of a sequence through the CPU path. `pos` is the logical
+    /// position and `table` maps logical KV blocks to physical pool blocks.
+    fn forward_cpu_at(&mut self, token: u32, pos: usize, table: &[u32]) -> Result<Vec<f32>> {
+        if pos >= self.ctx {
             bail!("context exhausted ({} tokens)", self.ctx);
         }
+        if table.len() <= (pos >> KV_SHIFT) {
+            bail!("KV block table too short for position {pos}");
+        }
+        self.ensure_cpu_kv();
+        let phys = |p: usize| -> usize {
+            ((table[p >> KV_SHIFT] as usize) << KV_SHIFT) | (p & (KV_BLOCK - 1))
+        };
         let cfg = self.model.cfg.clone();
         let hd = cfg.head_dim();
         let mut x = self.model.embedding(token)?;
@@ -688,14 +833,13 @@ impl Engine {
                     s.copy_from_slice(&n);
                 }
             }
-            rope(&mut q, cfg.n_head, hd, self.pos, cfg.rope_theta);
-            rope(&mut k, cfg.n_head_kv, hd, self.pos, cfg.rope_theta);
-            self.kv[l].put(self.pos, &k, &v);
+            rope(&mut q, cfg.n_head, hd, pos, cfg.rope_theta);
+            rope(&mut k, cfg.n_head_kv, hd, pos, cfg.rope_theta);
+            self.kv[l].put(phys(pos), &k, &v);
 
             let mut attn = vec![0f32; cfg.n_head * hd];
             let kv_group = cfg.n_head / cfg.n_head_kv;
             let kv = &self.kv[l];
-            let pos = self.pos;
             // Heads are independent; parallelize over them and keep each
             // head's output slice private (no allocation inside the loops).
             use rayon::prelude::*;
@@ -704,11 +848,11 @@ impl Engine {
                 let qh = &q[h * hd..(h + 1) * hd];
                 let mut scores = vec![0f32; pos + 1];
                 for (p, s) in scores.iter_mut().enumerate() {
-                    *s = kv.dot_k(p, kvh, qh) * scale;
+                    *s = kv.dot_k(phys(p), kvh, qh) * scale;
                 }
                 softmax(&mut scores);
                 for (p, w) in scores.iter().enumerate() {
-                    kv.add_v(p, kvh, *w, out);
+                    kv.add_v(phys(p), kvh, *w, out);
                 }
             });
             let o = self.model.matvec(&format!("blk.{l}.attn_output.weight"), &attn)?;
@@ -730,8 +874,6 @@ impl Engine {
                 x[i] += ff[i];
             }
         }
-        self.pos += 1;
-
         let out_norm = self
             .model
             .small("output_norm.weight")
@@ -852,27 +994,31 @@ impl Engine {
                     bail!("rope kernel failed at layer {l}");
                 }
                 if f.int8_kv {
-                    if !cu.kv_store_int8_dev(
+                    if !cu.kv_store_paged_int8_batch(
                         &f.k, &f.v, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0,
-                        &f.kv_scale[l].1, &f.pos, cfg.n_head_kv, hd,
+                        &f.kv_scale[l].1, &f.pos, &f.table_dev, 0, cfg.n_head_kv, hd, 1,
+                        KV_SHIFT,
                     ) {
                         bail!("kv_store_int8 kernel failed at layer {l}");
                     }
-                    if !cu.attn_int8_dev(
+                    if !cu.attn_paged_int8_batch(
                         &f.q, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
-                        &f.attn, &f.scores, &f.pos, cfg.n_head, cfg.n_head_kv, hd, scale, self.ctx,
+                        &f.attn, &f.scores, &f.pos, &f.table_dev, 0, cfg.n_head,
+                        cfg.n_head_kv, hd, scale, 1, self.ctx, KV_SHIFT,
                     ) {
                         bail!("attention(int8) kernel failed at layer {l}");
                     }
                 } else {
-                    if !cu.kv_store_dev(
-                        &f.k, &f.v, &f.kv[l].0, &f.kv[l].1, &f.pos, cfg.n_head_kv, hd,
+                    if !cu.kv_store_paged_batch(
+                        &f.k, &f.v, &f.kv[l].0, &f.kv[l].1, &f.pos, &f.table_dev, 0,
+                        cfg.n_head_kv, hd, 1, KV_SHIFT,
                     ) {
                         bail!("kv_store kernel failed at layer {l}");
                     }
-                    if !cu.attn_dev(
-                        &f.q, &f.kv[l].0, &f.kv[l].1, &f.attn, &f.scores, &f.pos, cfg.n_head,
-                        cfg.n_head_kv, hd, scale, self.ctx,
+                    if !cu.attn_paged_batch(
+                        &f.q, &f.kv[l].0, &f.kv[l].1, &f.attn, &f.scores, &f.pos,
+                        &f.table_dev, 0, cfg.n_head, cfg.n_head_kv, hd, scale, 1, self.ctx,
+                        KV_SHIFT,
                     ) {
                         bail!("attention kernel failed at layer {l}");
                     }
@@ -1099,7 +1245,7 @@ impl Engine {
         let min_batch: usize = std::env::var("TENSORHIVE_F16_MIN_BATCH")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let dense = !self.model.cfg.is_moe()
-            && (batch >= min_batch || cu.f16_cached())
+            && (batch >= min_batch || cu.f16_cached() || self.prefer_f16)
             && std::env::var("TENSORHIVE_NO_PREFILL_F16").is_err();
         let q8_batch: usize = std::env::var("TENSORHIVE_Q8_MIN_BATCH")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(384);
@@ -1145,8 +1291,10 @@ impl Engine {
             }
         }
         // The f16 cache did not fit (or failed): the int8 replica is half the
-        // size and can still serve the batch.
+        // size and can still serve the batch. Its 128x256 tile is wasted on
+        // tiny decode batches, so only use it for prefill-sized work.
         if dense
+            && batch >= 16
             && std::env::var("TENSORHIVE_NO_Q8_GEMM").is_err()
             && cu.gemm_dev_q8_batch(name, rows, cols, t.dtype, data, x, y, batch)
         {
@@ -1239,19 +1387,108 @@ impl Engine {
         self.forward_batch_inner(tokens, true)
     }
 
-    fn forward_batch_inner(&mut self, tokens: &[u32], all_logits: bool) -> Result<Vec<Vec<f32>>> {
-        let batch = tokens.len();
+    /// Create an empty sequence state; blocks are allocated on demand.
+    pub fn alloc_seq(&self) -> SeqKv {
+        SeqKv { table: Vec::new(), len: 0 }
+    }
+
+    /// Make sure `seq` has enough blocks to store positions `0..upto`.
+    pub fn grow_seq(&mut self, seq: &mut SeqKv, upto: usize) -> Result<()> {
+        let need = (upto + KV_BLOCK - 1) / KV_BLOCK;
+        while seq.table.len() < need {
+            match self.free_blocks.pop() {
+                Some(b) => seq.table.push(b),
+                None => bail!(
+                    "KV cache pool exhausted: {} blocks of {} tokens are in use",
+                    self.n_blocks, KV_BLOCK
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// Return a finished sequence's blocks to the pool.
+    pub fn free_seq(&mut self, seq: &mut SeqKv) {
+        for b in seq.table.drain(..) {
+            self.free_blocks.push(b);
+        }
+        seq.len = 0;
+    }
+
+    pub fn free_kv_blocks(&self) -> usize {
+        self.free_blocks.len()
+    }
+
+    pub fn total_kv_blocks(&self) -> usize {
+        self.n_blocks
+    }
+
+    /// Prefill a prompt into a paged sequence (chunked to the prefill batch
+    /// size). Returns the logits of the last prompt token.
+    pub fn prefill_seq(&mut self, seq: &mut SeqKv, tokens: &[u32]) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            bail!("empty prompt");
+        }
+        self.grow_seq(seq, seq.len + tokens.len())?;
+        let chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(512usize).max(1);
+        let mut logits = Vec::new();
+        for part in tokens.chunks(chunk) {
+            let pos0 = seq.len;
+            let rows: Vec<BatchRow> = part
+                .iter()
+                .enumerate()
+                .map(|(t, &token)| BatchRow { token, pos: pos0 + t, table: &seq.table })
+                .collect();
+            let last = rows.len() - 1;
+            let mut out = self.forward_mixed(&rows, &[last])?;
+            seq.len += part.len();
+            logits = out.pop().unwrap_or_default();
+        }
+        Ok(logits)
+    }
+
+    /// One batched forward over arbitrary rows. Each row is a token at its own
+    /// logical position with its own block table, so this serves both paged
+    /// prefill of one sequence (consecutive positions sharing a table) and a
+    /// continuous-batching decode step (one row per active sequence).
+    /// Returns logits for the requested rows, in `logit_rows` order.
+    pub fn forward_mixed(&mut self, rows: &[BatchRow], logit_rows: &[usize]) -> Result<Vec<Vec<f32>>> {
+        let batch = rows.len();
         if batch == 0 {
             bail!("empty batch");
         }
-        if self.pos + batch > self.ctx {
-            bail!("context exhausted ({} + {} tokens)", self.pos, batch);
+        for (i, r) in rows.iter().enumerate() {
+            if r.pos >= self.ctx {
+                bail!("context exhausted at row {i} (pos {} >= {})", r.pos, self.ctx);
+            }
+            if r.table.len() <= (r.pos >> KV_SHIFT) {
+                bail!("KV block table too short at row {i} (pos {})", r.pos);
+            }
         }
-        if std::env::var("TENSORHIVE_NO_BATCH_PREFILL").is_ok() {
-            bail!("batched prefill disabled");
+        for &i in logit_rows {
+            if i >= batch {
+                bail!("logit row {i} out of range");
+            }
         }
-        if !self.batch_supported() {
-            bail!("batched prefill unsupported for this model");
+        let gpu_ok = self.fwd.is_some()
+            && matches!(self.model.gpu.as_ref(), Some(Gpu::Cuda(c)) if c.ptx_ready)
+            && self.batch_supported();
+        if !gpu_ok {
+            // CPU path, and the fallback for weight types without batch
+            // kernels: rows are independent, so process them in order.
+            let mut want = vec![false; batch];
+            for &i in logit_rows {
+                want[i] = true;
+            }
+            let mut out: Vec<Option<Vec<f32>>> = vec![None; batch];
+            for (i, r) in rows.iter().enumerate() {
+                let l = self.forward_cpu_at(r.token, r.pos, r.table)?;
+                if want[i] {
+                    out[i] = Some(l);
+                }
+            }
+            return Ok(logit_rows.iter().map(|&i| out[i].take().unwrap_or_default()).collect());
         }
         let cfg = self.model.cfg.clone();
         let model = self.model.clone();
@@ -1259,45 +1496,111 @@ impl Engine {
             Some(Gpu::Cuda(c)) => c,
             _ => bail!("batched prefill requires CUDA"),
         };
-        if !cu.ptx_ready {
-            bail!("batched prefill requires compiled CUDA kernels");
-        }
         let hd = cfg.head_dim();
         let es = cfg.n_embd;
         let nhd = cfg.n_head * hd;
         let nkd = cfg.n_head_kv * hd;
         let scale = 1.0 / (hd as f32).sqrt();
+        let int8_kv = self.int8_kv;
+        let ctx = self.ctx;
+        let max_blocks = self.max_blocks;
         let moe_ffn = cfg.is_moe() && model.has(&format!("blk.0.ffn_gate_exps.weight"));
         let f = match self.fwd.take() {
             Some(f) => f,
             None => bail!("device state missing"),
         };
+        let cap = batch.max(self.slots);
         let b = match self.fwd_batch.take() {
-            Some(b) if b.batch == batch => b,
-            _ => match FwdBatch::new(cu, &model, batch, self.ctx) {
-                Some(b) => b,
-                None => {
-                    self.fwd = Some(f);
-                    bail!("batch buffers allocation failed");
+            Some(b) if b.cap >= batch => b,
+            old => {
+                drop(old);
+                match FwdBatch::new(cu, &model, cap, ctx) {
+                    Some(b) => b,
+                    None => {
+                        self.fwd = Some(f);
+                        bail!("batch buffers allocation failed");
+                    }
                 }
-            },
+            }
         };
         let result = (|| -> Result<Vec<Vec<f32>>> {
             // Embeddings -> x[batch, n_embd].
-            for (t, tok) in tokens.iter().enumerate() {
-                let emb = model.embedding(*tok)?;
-                cu.upload(&FwdBatch::at(&b.x, t, es), &emb);
+            for (t, r) in rows.iter().enumerate() {
+                let emb = model.embedding(r.token)?;
+                if !cu.upload(&FwdBatch::at(&b.x, t, es), &emb) {
+                    bail!("GPU upload of the token embedding failed");
+                }
             }
+            let pos_bytes: Vec<u8> = rows.iter().flat_map(|r| (r.pos as i32).to_le_bytes()).collect();
+            if !cu.upload_bytes(&f.pos_multi, &pos_bytes) {
+                bail!("positions upload failed");
+            }
+            // Block tables: a single shared table (one sequence) needs one
+            // row with stride 0; a mixed batch uploads one padded row per
+            // token. Both live in the same device buffer.
+            let same_table = rows.iter().all(|r| r.table == rows[0].table);
+            let table_stride: usize;
+            if same_table {
+                table_stride = 0;
+                let mut flat = vec![0i32; max_blocks];
+                for (k, &blk) in rows[0].table.iter().enumerate().take(max_blocks) {
+                    flat[k] = blk as i32;
+                }
+                let bytes: Vec<u8> = flat.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if !cu.upload_bytes(&f.tbl_multi, &bytes) {
+                    bail!("block table upload failed");
+                }
+            } else {
+                let stride = rows.iter().map(|r| r.table.len()).max().unwrap_or(1).max(1);
+                table_stride = stride;
+                let mut flat = vec![0i32; batch * stride];
+                for (row, r) in rows.iter().enumerate() {
+                    for (k, &blk) in r.table.iter().enumerate().take(stride) {
+                        flat[row * stride + k] = blk as i32;
+                    }
+                }
+                let bytes: Vec<u8> = flat.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if !cu.upload_bytes(&f.tbl_multi, &bytes) {
+                    bail!("block table upload failed");
+                }
+            }
+            // Contiguous runs of rows sharing a table with consecutive
+            // positions can use the tiled prefill attention kernels over a
+            // gathered contiguous copy; single rows use the paged kernel.
+            let mut groups: Vec<(usize, usize)> = Vec::new();
+            let mut gi = 0usize;
+            while gi < batch {
+                let mut gj = gi + 1;
+                while gj < batch
+                    && rows[gj].pos == rows[gj - 1].pos + 1
+                    && rows[gj].table == rows[gi].table
+                {
+                    gj += 1;
+                }
+                groups.push((gi, gj - gi));
+                gi = gj;
+            }
+            // Device view of the block table belonging to `row`.
+            let table_of = |row: usize| -> DevBuf {
+                if table_stride == 0 {
+                    DevBuf::view(f.tbl_multi.ptr(), max_blocks * 4)
+                } else {
+                    DevBuf::view(
+                        (f.tbl_multi.ptr() as usize + row * table_stride * 4) as *mut std::ffi::c_void,
+                        table_stride * 4,
+                    )
+                }
+            };
             let phase = std::env::var("TENSORHIVE_PHASE").is_ok();
             for l in 0..cfg.n_layer {
                 let tl = std::time::Instant::now();
-                cu.rmsnorm_batch(&b.x, &f.attn_norm[l], &b.norm, es, batch, cfg.eps);
+                if !cu.rmsnorm_batch(&b.x, &f.attn_norm[l], &b.norm, es, batch, cfg.eps) {
+                    bail!("rmsnorm_batch failed at layer {l}");
+                }
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_q.weight"), &b.norm, &b.q, batch)?;
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_k.weight"), &b.norm, &b.k, batch)?;
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_v.weight"), &b.norm, &b.v, batch)?;
-                if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 qkv {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
-                // Biases are added for the whole batch in one launch each; the
-                // per-head norms (Qwen3 QK-norm) still loop over tokens.
+                if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 qkv {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
                 if let Some(bias) = &f.q_bias[l] { cu.add_bias_batch(&b.q, bias, nhd, batch); }
                 if let Some(bias) = &f.k_bias[l] { cu.add_bias_batch(&b.k, bias, nkd, batch); }
                 if let Some(bias) = &f.v_bias[l] { cu.add_bias_batch(&b.v, bias, nkd, batch); }
@@ -1313,123 +1616,145 @@ impl Engine {
                         }
                     }
                 }
-                if f.int8_kv {
-                    for t in 0..batch {
-                        let pos = self.pos + t;
-                        cu.upload_bytes(&f.pos, &(pos as i32).to_le_bytes());
-                        cu.rope_dev(
-                            &FwdBatch::at(&b.q, t, nhd), &FwdBatch::at(&b.k, t, nkd),
-                            &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta,
-                        );
-                        cu.kv_store_int8_dev(
-                            &FwdBatch::at(&b.k, t, nkd), &FwdBatch::at(&b.v, t, nkd),
-                            &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
-                            &f.pos, cfg.n_head_kv, hd,
-                        );
-                        cu.attn_int8_dev(
-                            &FwdBatch::at(&b.q, t, nhd), &f.kv8[l].0, &f.kv8[l].1,
-                            &f.kv_scale[l].0, &f.kv_scale[l].1, &FwdBatch::at(&b.attn, t, nhd),
-                            &f.scores, &f.pos, cfg.n_head, cfg.n_head_kv, hd, scale, self.ctx,
-                        );
+                if int8_kv {
+                    if !cu.rope_batch_pos(&b.q, &b.k, &f.pos_multi, cfg.n_head, cfg.n_head_kv,
+                                          hd, cfg.rope_theta, batch) {
+                        bail!("rope_batch_pos failed at layer {l}");
+                    }
+                    if !cu.kv_store_paged_int8_batch(
+                        &b.k, &b.v, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0,
+                        &f.kv_scale[l].1, &f.pos_multi, &f.tbl_multi, table_stride,
+                        cfg.n_head_kv, hd, batch, KV_SHIFT,
+                    ) {
+                        bail!("kv_store_paged_int8 failed at layer {l}");
+                    }
+                    if !cu.attn_paged_int8_batch(
+                        &b.q, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
+                        &b.attn, &b.scores, &f.pos_multi, &f.tbl_multi, table_stride,
+                        cfg.n_head, cfg.n_head_kv, hd, scale, batch, ctx, KV_SHIFT,
+                    ) {
+                        bail!("attn_paged_int8 failed at layer {l}");
                     }
                 } else {
-                    let batch_kv = true;
-                    let batch_scores = std::env::var("TENSORHIVE_NO_BATCH_ATTN").is_err();
-                    if batch_kv {
-                        cu.rope_batch(&b.q, &b.k, self.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta, batch);
-                        cu.kv_store_batch(&b.k, &b.v, &f.kv[l].0, &f.kv[l].1, self.pos, cfg.n_head_kv, hd, batch);
+                    if !cu.rope_batch_pos(&b.q, &b.k, &f.pos_multi, cfg.n_head, cfg.n_head_kv,
+                                          hd, cfg.rope_theta, batch) {
+                        bail!("rope_batch_pos failed at layer {l}");
                     }
-                    for t in 0..batch {
-                        let pos = self.pos + t;
-                        if !batch_kv || !batch_scores {
-                            cu.upload_bytes(&f.pos, &(pos as i32).to_le_bytes());
+                    if !cu.kv_store_paged_batch(
+                        &b.k, &b.v, &f.kv[l].0, &f.kv[l].1, &f.pos_multi, &f.tbl_multi,
+                        table_stride, cfg.n_head_kv, hd, batch, KV_SHIFT,
+                    ) {
+                        bail!("kv_store_paged failed at layer {l}");
+                    }
+                    let force = std::env::var("TENSORHIVE_ATTN").unwrap_or_default();
+                    let all_single = groups.iter().all(|&(_, gl)| gl == 1);
+                    if all_single {
+                        // Decode batch: every row has its own position and
+                        // table, one launch covers all of them.
+                        if !cu.attn_paged_batch(
+                            &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn, &b.scores,
+                            &f.pos_multi, &f.tbl_multi, table_stride, cfg.n_head,
+                            cfg.n_head_kv, hd, scale, batch, ctx, KV_SHIFT,
+                        ) {
+                            bail!("attn_paged failed at layer {l}");
                         }
-                        if !batch_kv {
-                            cu.rope_dev(&FwdBatch::at(&b.q, t, nhd), &FwdBatch::at(&b.k, t, nkd),
-                                        &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta);
-                            cu.kv_store_dev(&FwdBatch::at(&b.k, t, nkd), &FwdBatch::at(&b.v, t, nkd),
-                                            &f.kv[l].0, &f.kv[l].1, &f.pos, cfg.n_head_kv, hd);
+                    }
+                    for &(gs, gl) in &groups {
+                        if all_single {
+                            break;
                         }
-                        if batch_scores {
-                            // handled below in one launch
+                        let qv = FwdBatch::at_rows(&b.q, gs, gl, nhd);
+                        let ov = FwdBatch::at_rows(&b.attn, gs, gl, nhd);
+                        let tdv = table_of(gs);
+                        if gl == 1 {
+                            let sv = FwdBatch::at_rows(&b.scores, gs, 1, cfg.n_head * ctx);
+                            let posv = DevBuf::view(
+                                (f.pos_multi.ptr() as usize + gs * 4) as *mut std::ffi::c_void, 4);
+                            if !cu.attn_paged_batch(
+                                &qv, &f.kv[l].0, &f.kv[l].1, &ov, &sv, &posv, &tdv, 0,
+                                cfg.n_head, cfg.n_head_kv, hd, scale, 1, ctx, KV_SHIFT,
+                            ) {
+                                bail!("attn_paged failed at layer {l}");
+                            }
                         } else {
-                            cu.attn_dev(&FwdBatch::at(&b.q, t, nhd), &f.kv[l].0, &f.kv[l].1,
-                                        &FwdBatch::at(&b.attn, t, nhd), &f.scores,
-                                        &f.pos, cfg.n_head, cfg.n_head_kv, hd, scale, self.ctx);
-                        }
-                    }
-                    if batch_scores {
-                        // Flash-style kernel first (it stages K/V once per
-                        // tile); the simple batched kernel is the fallback.
-                        // Below ~64 queries the simple kernel has more blocks
-                        // and wins; above that staging K/V pays off.
-                        // Tensor-core attention (cuBLAS f16 GEMMs) wins once
-                        // the context is long enough for the tensor cores to
-                        // pay for the f16 staging; below that the small scalar
-                        // kernel is cheaper. TENSORHIVE_ATTN selects the path.
-                        let force = std::env::var("TENSORHIVE_ATTN").unwrap_or_default();
-                        let est_work = batch * (self.pos + batch / 2);
-                        let want_cublas = match force.as_str() {
-                            "cublas" => true,
-                            "flash" | "batch" => false,
-                            _ => est_work >= 55_000,
-                        };
-                        let cublas = want_cublas
-                            && cu.attn_cublas(
-                                &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn,
-                                &b.scores, &b.probs,
-                                self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, batch,
+                            let pos0 = rows[gs].pos;
+                            let total = pos0 + gl;
+                            if !cu.kv_gather_paged(
+                                &f.kv[l].0, &f.kv[l].1, &f.kscr, &f.vscr, &tdv, total,
+                                cfg.n_head_kv, hd, KV_SHIFT,
+                            ) {
+                                bail!("kv_gather_paged failed at layer {l}");
+                            }
+                            let sv = FwdBatch::at_rows(&b.scores, gs, gl, cfg.n_head * ctx);
+                            let pv = DevBuf::view(
+                                (b.probs.ptr() as usize
+                                    + gs * cfg.n_head * (ctx + 8) * 2) as *mut std::ffi::c_void,
+                                gl * cfg.n_head * (ctx + 8) * 2,
                             );
-                        if !cublas {
-                            let flash_min: usize = std::env::var("TENSORHIVE_FLASH_MIN_BATCH")
-                                .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-                            // Flash attention is the middle option: it wins
-                            // over the scalar kernel once there are enough
-                            // queries, and over cuBLAS on short contexts.
-                            let flash = (force == "flash"
-                                || (force != "batch" && batch >= flash_min))
-                                && cu.attn_flash(
-                                    &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn,
-                                    self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, batch,
+                            let est_work = gl * (pos0 + gl / 2);
+                            let want_cublas = match force.as_str() {
+                                "cublas" => true,
+                                "flash" | "batch" => false,
+                                _ => est_work >= 55_000,
+                            };
+                            let cublas = want_cublas
+                                && cu.attn_cublas(
+                                    &qv, &f.kscr, &f.vscr, &ov, &sv, &pv,
+                                    pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl,
                                 );
-                            if !flash {
-                                cu.attn_batch(
-                                    &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn, &b.scores,
-                                    self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, batch, self.ctx,
-                                );
+                            if !cublas {
+                                let flash_min: usize = std::env::var("TENSORHIVE_FLASH_MIN_BATCH")
+                                    .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+                                let flash = (force == "flash"
+                                    || (force != "batch" && gl >= flash_min))
+                                    && cu.attn_flash(
+                                        &qv, &f.kscr, &f.vscr, &ov,
+                                        pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl,
+                                    );
+                                if !flash
+                                    && !cu.attn_batch(
+                                        &qv, &f.kscr, &f.vscr, &ov, &sv,
+                                        pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl, ctx,
+                                    )
+                                {
+                                    bail!("batched attention failed at layer {l}");
+                                }
                             }
                         }
                     }
                 }
-                if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 attn {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
+                if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 attn {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_output.weight"), &b.attn, &b.o, batch)?;
-                cu.add_batch(&b.x, &b.o, es, batch);
-                if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 attnadd {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
-                cu.rmsnorm_batch(&b.x, &f.ffn_norm[l], &b.norm, es, batch, cfg.eps);
-                if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 ffnnorm {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
+                if !cu.add_batch(&b.x, &b.o, es, batch) { bail!("add_batch failed at layer {l}"); }
+                if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 attnadd {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
+                if !cu.rmsnorm_batch(&b.x, &f.ffn_norm[l], &b.norm, es, batch, cfg.eps) {
+                    bail!("rmsnorm_batch failed at layer {l}");
+                }
+                if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 ffnnorm {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
                 if moe_ffn {
-                    // Experts still live in the CPU tier: pull the whole batch
-                    // of normalized activations out once and load each routed
-                    // expert only once per layer instead of once per token.
                     let mut hs = vec![vec![0f32; es]; batch];
                     let mut flat = vec![0f32; batch * es];
-                    cu.download(&b.norm, &mut flat);
+                    if !cu.download(&b.norm, &mut flat) { bail!("activation download failed"); }
                     for (t, h) in hs.iter_mut().enumerate() {
                         h.copy_from_slice(&flat[t * es..(t + 1) * es]);
                     }
                     let ffs = self.moe_ffn_batch(l, &hs)?;
                     for (t, ff) in ffs.iter().enumerate() {
-                        cu.upload(&FwdBatch::at(&b.ff, t, es), ff);
+                        if !cu.upload(&FwdBatch::at(&b.ff, t, es), ff) {
+                            bail!("expert result upload failed");
+                        }
                     }
                 } else {
                     self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_gate.weight"), &b.norm, &b.gate, batch)?;
                     self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_up.weight"), &b.norm, &b.up, batch)?;
-                    if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 gateup {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
-                    cu.silu_mul_batch(&b.gate, &b.up, &b.act, cfg.n_ff, batch);
+                    if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 gateup {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
+                    if !cu.silu_mul_batch(&b.gate, &b.up, &b.act, cfg.n_ff, batch) {
+                        bail!("silu_mul_batch failed at layer {l}");
+                    }
                     self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_down.weight"), &b.act, &b.ff, batch)?;
                 }
-                cu.add_batch(&b.x, &b.ff, es, batch);
-                if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 down {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
+                if !cu.add_batch(&b.x, &b.ff, es, batch) { bail!("add_batch failed at layer {l}"); }
+                if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 down {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
             }
             if std::env::var("TENSORHIVE_TIME_FWD").is_ok() {
                 let an = crate::cuda::ATTN_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -1441,58 +1766,84 @@ impl Engine {
                 eprintln!("[prefill] gemm {:.1} ms in {gc} calls, convert {:.1} ms in {cc} calls, attn {:.1} ms, rmsnorm {:.1} ms",
                     gn as f64 / 1e6, cn as f64 / 1e6, an as f64 / 1e6, en as f64 / 1e6);
             }
+            // Logits for the selected rows only: normalize each requested
+            // row into the compact staging buffer and run one batched head
+            // GEMV per chunk, so the LM head is read once across the batch.
             let head = if model.has("output.weight") { "output.weight" } else { "token_embd.weight" };
-            if !all_logits {
-                // Only the final token's logits matter for sampling.
-                let last = batch - 1;
-                cu.rmsnorm_dev(
-                    &FwdBatch::at(&b.x, last, es), &f.out_norm, &f.norm, es, cfg.eps,
-                );
-                self.dev_gemv(cu, head, &f.norm, &f.logits)?;
+            let tt = self.model.tensor(head)?;
+            let cols = tt.dims[0] as usize;
+            let rows_h: usize = tt.dims[1..].iter().product::<u64>() as usize;
+            let data = self.model.gguf.tensor_bytes(tt)?;
+            let vocab = cfg.vocab;
+            let mut out: Vec<Vec<f32>> = Vec::with_capacity(logit_rows.len());
+            let mut done = 0usize;
+            while done < logit_rows.len() {
+                let n = (logit_rows.len() - done).min(f.cap_l);
+                for k in 0..n {
+                    let r = logit_rows[done + k];
+                    let xv = FwdBatch::at(&b.x, r, es);
+                    let nv = FwdBatch::at(&f.logit_x, k, es);
+                    if !cu.rmsnorm_dev(&xv, &f.out_norm, &nv, es, cfg.eps) {
+                        bail!("final rmsnorm failed");
+                    }
+                }
+                let xl = FwdBatch::at_rows(&f.logit_x, 0, n, es);
+                let yl = FwdBatch::at_rows(&f.logit_y, 0, n, vocab);
+                if !cu.gemv_dev_batch(head, rows_h, cols, tt.dtype, data, &xl, &yl, n) {
+                    bail!("head GEMV failed");
+                }
                 if !cu.sync_dev() {
                     bail!("GPU sync failed");
                 }
-                let mut logits = vec![0f32; cfg.vocab];
-                if !cu.download(&f.logits, &mut logits) {
+                let mut flat = vec![0f32; n * vocab];
+                if !cu.download(&yl, &mut flat) {
                     bail!("GPU logits download failed");
                 }
-                return Ok(vec![logits]);
-            }
-            // Every position: normalize the whole batch, project all of them in
-            // one batched GEMV, then a single download.
-            cu.rmsnorm_batch(&b.x, &f.out_norm, &b.norm, es, batch, cfg.eps);
-            let tt = self.model.tensor(head)?;
-            let cols = tt.dims[0] as usize;
-            let rows: usize = tt.dims[1..].iter().product::<u64>() as usize;
-            let data = self.model.gguf.tensor_bytes(tt)?;
-            let all_buf = match cu.alloc_buf(batch * cfg.vocab * 4) {
-                Some(v) => v,
-                None => bail!("logits buffer allocation failed"),
-            };
-            for c in 0..batch {
-                let xv = DevBuf::view(
-                    (b.norm.ptr() as usize + c * es * 4) as *mut std::ffi::c_void, es * 4);
-                let yv = DevBuf::view(
-                    (all_buf.ptr() as usize + c * cfg.vocab * 4) as *mut std::ffi::c_void,
-                    cfg.vocab * 4);
-                if !cu.gemv_dev_batch(head, rows, cols, tt.dtype, data, &xv, &yv, 1) {
-                    bail!("head GEMV failed");
+                for k in 0..n {
+                    out.push(flat[k * vocab..(k + 1) * vocab].to_vec());
                 }
+                done += n;
             }
-            if !cu.sync_dev() {
-                bail!("GPU sync failed");
-            }
-            let mut flat = vec![0f32; batch * cfg.vocab];
-            if !cu.download(&all_buf, &mut flat) {
-                bail!("GPU logits download failed");
-            }
-            Ok(flat.chunks(cfg.vocab).map(|c| c.to_vec()).collect())
+            Ok(out)
         })();
         self.fwd = Some(f);
         self.fwd_batch = Some(b);
-        let all = result?;
+        result
+    }
+
+    fn forward_batch_inner(&mut self, tokens: &[u32], all_logits: bool) -> Result<Vec<Vec<f32>>> {
+        let batch = tokens.len();
+        if batch == 0 {
+            bail!("empty batch");
+        }
+        if self.pos + batch > self.ctx {
+            bail!("context exhausted ({} + {} tokens)", self.pos, batch);
+        }
+        if std::env::var("TENSORHIVE_NO_BATCH_PREFILL").is_ok() {
+            bail!("batched prefill disabled");
+        }
+        if !self.batch_supported() {
+            bail!("batched prefill unsupported for this model");
+        }
+        let cuda_ok = matches!(self.model.gpu.as_ref(), Some(Gpu::Cuda(c)) if c.ptx_ready)
+            && self.fwd.is_some();
+        if !cuda_ok {
+            bail!("batched prefill requires CUDA");
+        }
+        let table = self.table.clone();
+        let rows: Vec<BatchRow> = tokens
+            .iter()
+            .enumerate()
+            .map(|(t, &token)| BatchRow { token, pos: self.pos + t, table: &table })
+            .collect();
+        let logit_rows: Vec<usize> = if all_logits {
+            (0..batch).collect()
+        } else {
+            vec![batch - 1]
+        };
+        let out = self.forward_mixed(&rows, &logit_rows)?;
         self.pos += batch;
-        Ok(all)
+        Ok(out)
     }
 
     /// Prefill + sample. `on_token` receives (id, decoded_piece).
@@ -1992,6 +2343,50 @@ mod tests {
         softmax(&mut v);
         let s: f32 = v.iter().sum();
         assert!((s - 1.0).abs() < 1e-6);
+    }
+
+    /// Timing probe: batched decode step cost for batch 1/2/4 on the 7B.
+    #[test]
+    #[ignore]
+    fn mixed_decode_timing_probe() {
+        let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
+        if !path.exists() { return; }
+        let dev = crate::gpu::Device::parse("cuda").unwrap();
+        let model = std::sync::Arc::new(crate::model::Model::open_device_shares(path, dev, 1.0, 0.82).unwrap());
+        let mut eng = Engine::new_batched(model.clone(), 256, 4, false, 0).unwrap();
+        eng.set_prefer_f16(true);
+        let ids = model.tok.encode("The capital of France is");
+        for batch in [1usize, 2, 4] {
+            let mut seqs: Vec<SeqKv> = Vec::new();
+            for _ in 0..batch {
+                let mut k = eng.alloc_seq();
+                eng.grow_seq(&mut k, ids.len() + 32).unwrap();
+                let _ = eng.prefill_seq(&mut k, &ids).unwrap();
+                seqs.push(k);
+            }
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                let rows: Vec<BatchRow> = seqs.iter()
+                    .map(|k| BatchRow { token: 100, pos: k.len, table: &k.table })
+                    .collect();
+                let lr: Vec<usize> = (0..batch).collect();
+                let _ = eng.forward_mixed(&rows, &lr).unwrap();
+                for k in seqs.iter_mut() { k.len += 1; }
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+            eprintln!("DBG mixed batch={batch}: {ms:.2} ms/step ({:.1} tok/s)", batch as f64 * 1000.0 / ms);
+            for mut k in seqs { eng.free_seq(&mut k); }
+        }
+        drop(eng);
+        for graph in [false, true] {
+            let mut eng = Engine::new_shared(model.clone(), 256, false, 0).unwrap();
+            eng.set_cuda_graph(graph);
+            let _ = eng.prefill_batched(&ids).unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 { let _ = eng.forward(100).unwrap(); }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+            eprintln!("DBG single-seq graph={graph}: {ms:.2} ms/step");
+        }
     }
 }
 
