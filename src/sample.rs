@@ -12,6 +12,9 @@ pub struct GenParams {
     pub repeat_penalty: f32,
     pub repeat_last_n: usize,
     pub seed: u64,
+    pub speculative: bool,
+    pub draft_n: usize,
+    pub draft_k: usize,
 }
 
 impl Default for GenParams {
@@ -24,12 +27,38 @@ impl Default for GenParams {
             repeat_penalty: 1.1,
             repeat_last_n: 64,
             seed: 42,
+            speculative: false,
+            draft_n: 3,
+            draft_k: 4,
         }
     }
 }
 
 pub struct Sampler {
     rng: StdRng,
+}
+
+pub fn greedy(logits: &[f32], p: &GenParams, recent: &[u32]) -> u32 {
+    let mut scores = logits.to_vec();
+    apply_penalty(&mut scores, p, recent);
+    argmax(&scores) as u32
+}
+
+fn apply_penalty(scores: &mut [f32], p: &GenParams, recent: &[u32]) {
+    if p.repeat_penalty == 1.0 || p.repeat_last_n == 0 {
+        return;
+    }
+    let start = recent.len().saturating_sub(p.repeat_last_n);
+    for &t in &recent[start..] {
+        let i = t as usize;
+        if i < scores.len() {
+            if scores[i] > 0.0 {
+                scores[i] /= p.repeat_penalty;
+            } else {
+                scores[i] *= p.repeat_penalty;
+            }
+        }
+    }
 }
 
 impl Sampler {
@@ -39,20 +68,7 @@ impl Sampler {
 
     pub fn sample(&mut self, logits: &[f32], p: &GenParams, recent: &[u32]) -> u32 {
         let mut scores = logits.to_vec();
-        // Repetition penalty over the last N tokens.
-        if p.repeat_penalty != 1.0 && p.repeat_last_n > 0 {
-            let start = recent.len().saturating_sub(p.repeat_last_n);
-            for &t in &recent[start..] {
-                let i = t as usize;
-                if i < scores.len() {
-                    if scores[i] > 0.0 {
-                        scores[i] /= p.repeat_penalty;
-                    } else {
-                        scores[i] *= p.repeat_penalty;
-                    }
-                }
-            }
-        }
+        apply_penalty(&mut scores, p, recent);
         if p.temperature <= 0.0 {
             return argmax(&scores) as u32;
         }

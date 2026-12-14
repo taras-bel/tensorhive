@@ -18,6 +18,8 @@ export default function App() {
   const [cacheMb, setCacheMb] = createSignal(256);
   const [threads, setThreads] = createSignal(0);
   const [kvInt8, setKvInt8] = createSignal(false);
+  const [speculative, setSpeculative] = createSignal(false);
+  const [prefetch, setPrefetch] = createSignal(1);
   const [noBos, setNoBos] = createSignal(false);
 
   const [running, setRunning] = createSignal(false);
@@ -56,6 +58,8 @@ export default function App() {
           cacheMb: cacheMb(),
           threads: threads(),
           kvInt8: kvInt8(),
+          speculative: speculative(),
+          prefetch: prefetch(),
           noBos: noBos(),
         },
       });
@@ -126,6 +130,10 @@ export default function App() {
           </div>
         </Show>
         <div class="row">
+          <label>Prefetch layers
+            <input type="number" min="0" value={prefetch()}
+              onInput={(e) => setPrefetch(+e.currentTarget.value || 0)} />
+          </label>
           <label>Expert cache MB
             <input type="number" min="0" value={cacheMb()}
               onInput={(e) => setCacheMb(+e.currentTarget.value || 0)} />
@@ -138,6 +146,7 @@ export default function App() {
         <div class="row checks">
           <label><input type="checkbox" checked={kvInt8()} onChange={(e) => setKvInt8(e.currentTarget.checked)} /> int8 KV</label>
           <label><input type="checkbox" checked={noBos()} onChange={(e) => setNoBos(e.currentTarget.checked)} /> no BOS</label>
+          <label><input type="checkbox" checked={speculative()} onChange={(e) => setSpeculative(e.currentTarget.checked)} /> speculative</label>
         </div>
         <div class="row">
           <button class="primary" disabled={running() || !model()} onClick={start}>Run</button>

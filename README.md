@@ -23,15 +23,16 @@ in competitor engines:
 | NVIDIA/CUDA kernels | no | yes | yes | no | yes |
 | MoE expert tiering | mmap + RAM LRU + `WILLNEED` prefetch | VRAM/RAM/disk | GPU/RAM/SSD prefetch | RAM/disk mmap | mmap |
 | int8 KV cache | yes | yes | yes | yes | yes |
-| OpenAI API | yes (non-streaming) | yes | yes | yes | yes |
+| OpenAI API | yes (streaming + parallel) | yes | yes | yes | yes |
 | Speculative/MTP | no | yes | yes | yes | optional |
 | Continuous batching | no | yes | yes | no | yes |
 
 ## Features
 
 - **GGUF v2/v3** metadata, tensor table and mmap weights (no full-file copy).
-- **Tensor formats**: F32, F16, Q8_0, Q8_1, Q4_0, Q4_1, Q5_0, Q5_1. K-quants
-  and IQ-quants are rejected with a clear error instead of silent corruption.
+- **Tensor formats**: F32, F16, Q8_0, Q8_1, Q4_0, Q4_1, Q5_0, Q5_1 and the
+  K-quant family Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K. IQ-quants are rejected with a
+  clear error instead of silent corruption.
 - **Architectures**: Llama / Qwen2-style dense transformers and MoE blocks
   (`ffn_gate_inp` + 3-D `ffn_*_exps`), GQA, RoPE, RMSNorm, SwiGLU, tied output.
 - **Tokenizer**: GPT-2 byte-level BPE and Llama SentencePiece (score-based
@@ -43,8 +44,15 @@ in competitor engines:
   `--expert-cache-mb`; misses advise the OS (`madvise(WILLNEED)` /
   `PrefetchVirtualMemory`) before reading the expert slice from the mmap.
   Hit/miss/eviction/prefetch counters are printed after generation.
+  Dense layers can be read ahead with `--prefetch N` (default 1).
+- **Speculative decoding**: `--speculative` (greedy only) drafts tokens from
+  earlier n-grams and verifies them against the target; output is token-identical
+  to plain greedy decoding (`--draft-n`, `--draft-k`).
 - **HTTP server**: `/v1/models`, `/v1/chat/completions`, `/v1/completions`,
   `/health`; chat templates `plain`, `chatml`/`qwen`, `llama2`.
+  - **Streaming** (`stream: true`) with SSE deltas and `[DONE]`.
+  - **Concurrent engines** (`--parallel N`): separate KV caches, shared mmap and
+    page cache, real parallel requests instead of one global mutex.
 
 ## Usage
 
@@ -61,7 +69,11 @@ in competitor engines:
 .\tensorhive.exe bench --model model.gguf --tokens 64 --ctx 512
 
 # OpenAI-compatible server
-.\tensorhive.exe serve --model model.gguf --host 127.0.0.1 --port 8080 --ctx 1024
+.\tensorhive.exe serve --model model.gguf --host 127.0.0.1 --port 8080 --ctx 1024 --parallel 2
+
+# Speculative + K-quant example
+.\tensorhive.exe generate --model qwen2.5-0.5b-q4_k_m.gguf --prompt "The capital of France is" `
+  --temp 0 --speculative --draft-n 3 --draft-k 4 --prefetch 2 --kv-int8
 ```
 
 ```bash
@@ -97,9 +109,11 @@ blocked on the host).
 ## Limitations
 
 - CPU only; no CUDA/Metal/Vulkan kernels and no GPU/VRAM tier.
-- No speculative decoding/MTP, no continuous batching, no streaming responses.
-- Only the classic quant formats; K-quant/IQ-quant models must be re-quantized
-  to Q4_0/Q5_x/Q8_0.
+- Speculative decoding is prompt-lookup n-gram only (no trained MTP head); it is
+  exact and helps repetitive output, but can be slower on creative text.
+- No continuous batching inside a single engine; concurrency comes from
+  `--parallel` separate engines.
+- IQ-quants (IQ2/IQ3/IQ4) are not implemented; K-quants and classic quants are.
 - Tokenizer pretokenization for GPT-2 is an approximation (Rust regex has no
   lookahead); SentencePiece mode is score-based like llama.cpp.
 - The OpenAI server handles one request at a time (a mutex around the engine).

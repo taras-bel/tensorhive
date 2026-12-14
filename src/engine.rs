@@ -100,6 +100,9 @@ pub struct GenStats {
     pub tier_misses: u64,
     pub tier_evictions: u64,
     pub prefetched_bytes: u64,
+    pub weight_prefetch_bytes: u64,
+    pub draft_proposed: u64,
+    pub draft_accepted: u64,
     pub kv_bytes: usize,
 }
 
@@ -110,6 +113,8 @@ pub struct Engine {
     kv: Vec<KvLayer>,
     tier: ExpertTier,
     int8_kv: bool,
+    prefetch_layers: usize,
+    weight_prefetch_bytes: u64,
 }
 
 impl Engine {
@@ -129,7 +134,14 @@ impl Engine {
             kv,
             tier: ExpertTier::new(cache_mb),
             int8_kv,
+            prefetch_layers: 0,
+            weight_prefetch_bytes: 0,
         })
+    }
+
+    /// Enable read-ahead of dense weights N layers before use (SSD tier).
+    pub fn set_prefetch(&mut self, layers: usize) {
+        self.prefetch_layers = layers;
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -217,6 +229,12 @@ impl Engine {
         let scale = 1.0 / (hd as f32).sqrt();
 
         for l in 0..cfg.n_layer {
+            if self.prefetch_layers > 0 {
+                let ahead = l + self.prefetch_layers;
+                if ahead < cfg.n_layer {
+                    self.weight_prefetch_bytes += self.model.prefetch_layer(ahead);
+                }
+            }
             let attn_norm = self
                 .model
                 .small(&format!("blk.{l}.attn_norm.weight"))
@@ -335,6 +353,99 @@ impl Engine {
         stats.tier_misses = self.tier.stats.misses;
         stats.tier_evictions = self.tier.stats.evictions;
         stats.prefetched_bytes = self.tier.stats.prefetched_bytes;
+        stats.weight_prefetch_bytes = self.weight_prefetch_bytes;
+        stats.kv_bytes = self.kv_bytes();
+        Ok(stats)
+    }
+
+    /// Greedy decoding with prompt-lookup speculative drafts.
+    ///
+    /// Drafts are copied from earlier occurrences of the last `draft_n` tokens.
+    /// Each draft is verified against the target's greedy token; accepted
+    /// tokens keep the KV state, a mismatch is corrected with the target token.
+    /// Output is token-identical to plain greedy decoding.
+    pub fn generate_speculative<F: FnMut(u32, &[u8])>(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        draft_n: usize,
+        draft_k: usize,
+        mut on_token: F,
+    ) -> Result<GenStats> {
+        use crate::sample::greedy;
+        let start = Instant::now();
+        let mut stats = GenStats::default();
+        stats.prompt_tokens = prompt.len();
+        let mut logits = Vec::new();
+        for &t in prompt {
+            logits = self.forward(t)?;
+        }
+        if logits.is_empty() {
+            bail!("empty prompt");
+        }
+        let eos = self.model.tok.eos;
+        let mut history: Vec<u32> = prompt.to_vec();
+        while stats.generated < params.max_tokens {
+            let drafts = find_drafts(&history, draft_n.max(1), draft_k.max(1));
+            if drafts.is_empty() {
+                let t = greedy(&logits, params, &history);
+                history.push(t);
+                stats.generated += 1;
+                emit(&self.model.tok, t, &mut on_token);
+                if Some(t) == eos || stats.generated >= params.max_tokens {
+                    break;
+                }
+                logits = self.forward(t)?;
+                continue;
+            }
+            let mut all_accepted = true;
+            let mut stop = false;
+            for &d in &drafts {
+                if stats.generated >= params.max_tokens {
+                    stop = true;
+                    break;
+                }
+                stats.draft_proposed += 1;
+                let target = greedy(&logits, params, &history);
+                let chosen = if target == d {
+                    stats.draft_accepted += 1;
+                    d
+                } else {
+                    all_accepted = false;
+                    target
+                };
+                history.push(chosen);
+                stats.generated += 1;
+                emit(&self.model.tok, chosen, &mut on_token);
+                if Some(chosen) == eos {
+                    stop = true;
+                    break;
+                }
+                logits = self.forward(chosen)?;
+                if chosen != d {
+                    break;
+                }
+            }
+            if stop || stats.generated >= params.max_tokens {
+                break;
+            }
+            if all_accepted {
+                let t = greedy(&logits, params, &history);
+                history.push(t);
+                stats.generated += 1;
+                emit(&self.model.tok, t, &mut on_token);
+                if Some(t) == eos || stats.generated >= params.max_tokens {
+                    break;
+                }
+                logits = self.forward(t)?;
+            }
+        }
+        stats.elapsed_ms = start.elapsed().as_millis();
+        stats.tier_hits = self.tier.stats.hits;
+        stats.tier_misses = self.tier.stats.misses;
+        stats.tier_evictions = self.tier.stats.evictions;
+        stats.prefetched_bytes = self.tier.stats.prefetched_bytes;
+        stats.weight_prefetch_bytes = self.weight_prefetch_bytes;
         stats.kv_bytes = self.kv_bytes();
         Ok(stats)
     }
@@ -438,5 +549,40 @@ mod tests {
         softmax(&mut v);
         let s: f32 = v.iter().sum();
         assert!((s - 1.0).abs() < 1e-6);
+    }
+}
+
+fn find_drafts(history: &[u32], n: usize, k: usize) -> Vec<u32> {
+    if history.len() < n + 1 {
+        return Vec::new();
+    }
+    let tail = &history[history.len() - n..];
+    for start in (0..history.len() - n).rev() {
+        if &history[start..start + n] == tail {
+            let from = start + n;
+            let to = (from + k).min(history.len());
+            if to > from {
+                return history[from..to].to_vec();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn emit<F: FnMut(u32, &[u8])>(tok: &crate::tokenizer::Tokenizer, id: u32, f: &mut F) {
+    let bytes = tok.decode_bytes(&[id]);
+    f(id, &bytes);
+}
+
+#[cfg(test)]
+mod speculative_tests {
+    use super::find_drafts;
+
+    #[test]
+    fn drafts_follow_last_ngram() {
+        let h = [1, 2, 3, 4, 5, 1, 2, 3];
+        assert_eq!(find_drafts(&h, 3, 2), vec![4, 5]);
+        assert_eq!(find_drafts(&h, 2, 2), vec![4, 5]);
+        assert!(find_drafts(&[1, 2], 3, 2).is_empty());
     }
 }

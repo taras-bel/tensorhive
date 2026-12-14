@@ -183,8 +183,23 @@ impl Model {
         Ok((expert as u64 * bytes, bytes))
     }
 
-    pub fn weight_types(&self) -> Vec<(String, usize)> {
-        let mut m: HashMap<String, usize> = HashMap::new();
+    /// Advise the OS to read a whole transformer layer ahead of use.
+    /// Returns the number of bytes covered by the hint.
+    pub fn prefetch_layer(&self, layer: usize) -> u64 {
+        let prefix = format!("blk.{layer}.");
+        let mut total = 0u64;
+        for t in &self.gguf.tensors {
+            if t.name.starts_with(&prefix) {
+                let n: u64 = t.dims.iter().product();
+                if let Ok(bytes) = crate::quant::nbytes(t.dtype, n as usize) {
+                    self.gguf.advise_range(t, 0, bytes as u64);
+                    total += bytes as u64;
+                }
+            }
+        }
+        total
+    }
+    pub fn weight_types(&self) -> Vec<(String, usize)> {        let mut m: HashMap<String, usize> = HashMap::new();
         for t in &self.gguf.tensors {
             *m.entry(quant::type_name(t.dtype).to_string()).or_default() += 1;
         }

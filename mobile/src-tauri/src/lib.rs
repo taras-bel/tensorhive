@@ -22,6 +22,8 @@ pub struct JobConfig {
     pub threads: usize,
     pub kv_int8: bool,
     pub no_bos: bool,
+    pub speculative: bool,
+    pub prefetch: usize,
 }
 
 #[derive(Clone, Serialize)]
@@ -85,6 +87,11 @@ fn build_args(cfg: &JobConfig) -> Vec<String> {
             if cfg.no_bos {
                 a.push("--no-bos".into());
             }
+            if cfg.speculative {
+                a.push("--speculative".into());
+            }
+            a.push("--prefetch".into());
+            a.push(cfg.prefetch.to_string());
         }
         "bench" => {
             a.push("--prompt".into());
@@ -242,6 +249,8 @@ mod tests {
             threads: 4,
             kv_int8: true,
             no_bos: true,
+            speculative: false,
+            prefetch: 1,
         }
     }
 
@@ -249,7 +258,7 @@ mod tests {
     fn generate_args() {
         assert_eq!(
             build_args(&base()).join(" "),
-            "generate --model /models/stories15M-q4_0.gguf --prompt Once upon a time --max-tokens 32 --temp 0.7 --top-k 40 --top-p 0.9 --ctx 256 --expert-cache-mb 128 --threads 4 --kv-int8 --no-bos"
+            "generate --model /models/stories15M-q4_0.gguf --prompt Once upon a time --max-tokens 32 --temp 0.7 --top-k 40 --top-p 0.9 --ctx 256 --expert-cache-mb 128 --threads 4 --kv-int8 --no-bos --prefetch 1"
         );
     }
 

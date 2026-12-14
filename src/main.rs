@@ -46,6 +46,13 @@ enum Cmd {
         repeat_penalty: f32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// Greedy prompt-lookup speculative decoding (temperature 0 only)
+        #[arg(long)]
+        speculative: bool,
+        #[arg(long = "draft-n", default_value_t = 3)]
+        draft_n: usize,
+        #[arg(long = "draft-k", default_value_t = 4)]
+        draft_k: usize,
         #[arg(long, default_value_t = 512)]
         ctx: usize,
         #[arg(short = 't', long, default_value_t = 0)]
@@ -56,6 +63,9 @@ enum Cmd {
         /// Expert hot-cache budget in MB (0 = dequantize every time)
         #[arg(long = "expert-cache-mb", default_value_t = 512)]
         expert_cache_mb: usize,
+        /// Read-ahead dense layers (0 = off)
+        #[arg(long, default_value_t = 1)]
+        prefetch: usize,
         /// Do not prepend the tokenizer BOS token
         #[arg(long = "no-bos")]
         no_bos: bool,
@@ -77,8 +87,17 @@ enum Cmd {
         threads: usize,
         #[arg(long = "expert-cache-mb", default_value_t = 512)]
         expert_cache_mb: usize,
+        #[arg(long, default_value_t = 1)]
+        prefetch: usize,
         #[arg(long)]
         kv_int8: bool,
+        /// Greedy prompt-lookup speculative decoding
+        #[arg(long)]
+        speculative: bool,
+        #[arg(long = "draft-n", default_value_t = 3)]
+        draft_n: usize,
+        #[arg(long = "draft-k", default_value_t = 4)]
+        draft_k: usize,
     },
     /// Encode text and print token ids (debug)
     Tokens {
@@ -103,6 +122,9 @@ enum Cmd {
         expert_cache_mb: usize,
         #[arg(short = 't', long, default_value_t = 0)]
         threads: usize,
+        /// Number of concurrent engines (separate KV caches, shared page cache)
+        #[arg(long, default_value_t = 1)]
+        parallel: usize,
         /// Prompt template: plain, chatml, llama2 (qwen is an alias of chatml)
         #[arg(long, default_value = "plain")]
         chat_template: String,
@@ -131,10 +153,14 @@ fn main() -> Result<()> {
             top_p,
             repeat_penalty,
             seed,
+            speculative,
+            draft_n,
+            draft_k,
             ctx,
             threads,
             kv_int8,
             expert_cache_mb,
+            prefetch,
             no_bos,
             quiet,
         } => {
@@ -150,17 +176,21 @@ fn main() -> Result<()> {
                     repeat_penalty,
                     repeat_last_n: 64,
                     seed,
+                    speculative,
+                    draft_n,
+                    draft_k,
                 },
                 ctx,
                 kv_int8,
                 expert_cache_mb,
+                prefetch,
                 !no_bos,
                 quiet,
             )
         }
-        Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, kv_int8 } => {
+        Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, prefetch, kv_int8, speculative, draft_n, draft_k } => {
             init_threads(threads);
-            bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb)
+            bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative, draft_n, draft_k)
         }
         Cmd::Tokens { model, text } => tokens(&model, &text),
         Cmd::Serve {
@@ -171,13 +201,23 @@ fn main() -> Result<()> {
             kv_int8,
             expert_cache_mb,
             threads,
+            parallel,
             chat_template,
         } => {
             init_threads(threads);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(serve(&model, &host, port, ctx, kv_int8, expert_cache_mb, &chat_template))
+            rt.block_on(serve(
+                &model,
+                &host,
+                port,
+                ctx,
+                kv_int8,
+                expert_cache_mb,
+                parallel.max(1),
+                &chat_template,
+            ))
         }
     }
 }
@@ -248,6 +288,7 @@ fn generate(
     ctx: usize,
     kv_int8: bool,
     expert_cache_mb: usize,
+    prefetch: usize,
     bos: bool,
     quiet: bool,
 ) -> Result<()> {
@@ -262,6 +303,7 @@ fn generate(
         anyhow::bail!("prompt produced no tokens");
     }
     let mut eng = Engine::new(model, ctx, kv_int8, expert_cache_mb)?;
+    eng.set_prefetch(prefetch);
     eprintln!(
         "[*] {} | prompt {} tok | ctx {} | kv {} | expert cache {} MB",
         path.display(),
@@ -275,9 +317,15 @@ fn generate(
         std::io::stdout().flush().ok();
     }
     let mut pending: Vec<u8> = Vec::new();
-    let stats = eng.generate(&ids, &params, |_, piece| {
-        emit_utf8(&mut pending, piece);
-    })?;
+    let stats = if params.speculative && params.temperature <= 0.0 {
+        eng.generate_speculative(&ids, &params, params.draft_n, params.draft_k, |_, piece| {
+            emit_utf8(&mut pending, piece);
+        })?
+    } else {
+        eng.generate(&ids, &params, |_, piece| {
+            emit_utf8(&mut pending, piece);
+        })?
+    };
     if !pending.is_empty() {
         print!("{}", String::from_utf8_lossy(&pending));
     }
@@ -285,7 +333,7 @@ fn generate(
     println!();
     let secs = stats.elapsed_ms as f64 / 1000.0;
     eprintln!(
-        "[+] {} tokens in {:.2}s ({:.2} tok/s) | kv {:.1} MB | experts hit {} miss {} evict {} | prefetched {:.1} MB",
+        "[+] {} tokens in {:.2}s ({:.2} tok/s) | kv {:.1} MB | experts hit {} miss {} evict {} | expert prefetch {:.1} MB | layer prefetch {:.1} MB",
         stats.generated,
         secs,
         if secs > 0.0 { stats.generated as f64 / secs } else { 0.0 },
@@ -293,8 +341,17 @@ fn generate(
         stats.tier_hits,
         stats.tier_misses,
         stats.tier_evictions,
-        stats.prefetched_bytes as f64 / 1048576.0
+        stats.prefetched_bytes as f64 / 1048576.0,
+        stats.weight_prefetch_bytes as f64 / 1048576.0
     );
+    if stats.draft_proposed > 0 {
+        eprintln!(
+            "[+] speculative drafts accepted {}/{} ({:.0}%)",
+            stats.draft_accepted,
+            stats.draft_proposed,
+            100.0 * stats.draft_accepted as f64 / stats.draft_proposed as f64
+        );
+    }
     Ok(())
 }
 
@@ -305,6 +362,10 @@ fn bench(
     ctx: usize,
     kv_int8: bool,
     expert_cache_mb: usize,
+    prefetch: usize,
+    speculative: bool,
+    draft_n: usize,
+    draft_k: usize,
 ) -> Result<()> {
     let model = Model::open(path)?;
     let mut ids = model.tok.encode(prompt);
@@ -312,16 +373,24 @@ fn bench(
         ids.insert(0, b);
     }
     let mut eng = Engine::new(model, ctx, kv_int8, expert_cache_mb)?;
+    eng.set_prefetch(prefetch);
     let params = GenParams {
         max_tokens: tokens,
         temperature: 0.0,
+        speculative,
+        draft_n,
+        draft_k,
         ..Default::default()
     };
     let t0 = std::time::Instant::now();
-    let stats = eng.generate(&ids, &params, |_, _| {})?;
+    let stats = if params.speculative {
+        eng.generate_speculative(&ids, &params, params.draft_n, params.draft_k, |_, _| {})?
+    } else {
+        eng.generate(&ids, &params, |_, _| {})?
+    };
     let wall = t0.elapsed().as_secs_f64();
     println!(
-        "tokens={} prompt={} wall={:.2}s gen={:.2} tok/s total={:.2} tok/s kv={:.1}MB hits={} misses={}",
+        "tokens={} prompt={} wall={:.2}s gen={:.2} tok/s total={:.2} tok/s kv={:.1}MB hits={} misses={} draft={}/{}",
         stats.generated,
         stats.prompt_tokens,
         wall,
@@ -329,7 +398,9 @@ fn bench(
         (stats.generated + stats.prompt_tokens) as f64 / wall,
         stats.kv_bytes as f64 / 1048576.0,
         stats.tier_hits,
-        stats.tier_misses
+        stats.tier_misses,
+        stats.draft_accepted,
+        stats.draft_proposed
     );
     Ok(())
 }
@@ -379,7 +450,27 @@ fn emit_utf8(pending: &mut Vec<u8>, bytes: &[u8]) {
 
 // ------------------------- OpenAI-compatible server -------------------------
 
-type ServerState = (std::sync::Arc<std::sync::Mutex<Engine>>, String);
+struct Pool {
+    engines: Vec<std::sync::Mutex<Engine>>,
+    free: std::sync::Mutex<Vec<usize>>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    template: String,
+}
+
+type ServerState = std::sync::Arc<Pool>;
+
+impl Pool {
+    fn take(&self) -> usize {
+        self.free.lock().ok().and_then(|mut v| v.pop()).unwrap_or(0)
+    }
+    fn put(&self, idx: usize) {
+        if let Ok(mut v) = self.free.lock() {
+            if !v.contains(&idx) {
+                v.push(idx);
+            }
+        }
+    }
+}
 
 async fn serve(
     path: &PathBuf,
@@ -388,26 +479,37 @@ async fn serve(
     ctx: usize,
     kv_int8: bool,
     expert_cache_mb: usize,
+    parallel: usize,
     template: &str,
 ) -> Result<()> {
     use axum::routing::{get, post};
-    let model = Model::open(path).context("loading model")?;
-    let eng = Engine::new(model, ctx, kv_int8, expert_cache_mb)?;
-    let state: ServerState = (
-        std::sync::Arc::new(std::sync::Mutex::new(eng)),
-        template.to_string(),
-    );
+    let mut engines = Vec::with_capacity(parallel);
+    for _ in 0..parallel {
+        let model = Model::open(path).context("loading model")?;
+        engines.push(std::sync::Mutex::new(Engine::new(
+            model,
+            ctx,
+            kv_int8,
+            expert_cache_mb,
+        )?));
+    }
+    let pool = std::sync::Arc::new(Pool {
+        engines,
+        free: std::sync::Mutex::new((0..parallel).collect()),
+        permits: std::sync::Arc::new(tokio::sync::Semaphore::new(parallel)),
+        template: template.to_string(),
+    });
     let app = axum::Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
-        .with_state(state);
+        .with_state(pool);
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    println!("[+] tensorhive serving on http://{addr} (template {template})");
+    println!("[+] tensorhive serving on http://{addr} (template {template}, parallel {parallel})");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -420,18 +522,22 @@ async fn models() -> axum::Json<serde_json::Value> {
 }
 
 async fn chat_completions(
-    axum::extract::State((st, tpl)): axum::extract::State<ServerState>,
+    axum::extract::State(pool): axum::extract::State<ServerState>,
     axum::Json(body): axum::Json<serde_json::Value>,
-) -> axum::Json<serde_json::Value> {
-    let prompt = render_prompt(&body, &tpl);
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let prompt = render_prompt(&body, &pool.template);
     let params = params_from(&body);
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or("tensorhive")
         .to_string();
-    match tokio::task::spawn_blocking(move || run_once(&st, &prompt, &params)).await {
-        Ok(Ok((text, pt, ct))) => axum::Json(serde_json::json!({
+    if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return stream_completion(pool, prompt, params, model_id, true);
+    }
+    match complete(pool, prompt, params).await {
+        Ok((text, pt, ct)) => axum::Json(serde_json::json!({
             "id": "chatcmpl-tensorhive",
             "object": "chat.completion",
             "created": now_secs(),
@@ -442,34 +548,38 @@ async fn chat_completions(
                 "finish_reason": "stop"
             }],
             "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
-        })),
-        Ok(Err(e)) => error_json(&format!("generation failed: {e}")),
-        Err(e) => error_json(&format!("worker failed: {e}")),
+        }))
+        .into_response(),
+        Err(e) => error_json(&format!("generation failed: {e}")).into_response(),
     }
 }
 
 async fn completions(
-    axum::extract::State((st, tpl)): axum::extract::State<ServerState>,
+    axum::extract::State(pool): axum::extract::State<ServerState>,
     axum::Json(body): axum::Json<serde_json::Value>,
-) -> axum::Json<serde_json::Value> {
-    let prompt = render_prompt(&body, &tpl);
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let prompt = render_prompt(&body, &pool.template);
     let params = params_from(&body);
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or("tensorhive")
         .to_string();
-    match tokio::task::spawn_blocking(move || run_once(&st, &prompt, &params)).await {
-        Ok(Ok((text, pt, ct))) => axum::Json(serde_json::json!({
+    if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return stream_completion(pool, prompt, params, model_id, false);
+    }
+    match complete(pool, prompt, params).await {
+        Ok((text, pt, ct)) => axum::Json(serde_json::json!({
             "id": "cmpl-tensorhive",
             "object": "text_completion",
             "created": now_secs(),
             "model": model_id,
             "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
-        })),
-        Ok(Err(e)) => error_json(&format!("generation failed: {e}")),
-        Err(e) => error_json(&format!("worker failed: {e}")),
+        }))
+        .into_response(),
+        Err(e) => error_json(&format!("generation failed: {e}")).into_response(),
     }
 }
 
@@ -497,6 +607,9 @@ fn params_from(body: &serde_json::Value) -> GenParams {
         repeat_penalty: f("repeat_penalty", 1.1),
         repeat_last_n: 64,
         seed: body.get("seed").and_then(|v| v.as_u64()).unwrap_or(42),
+        speculative: false,
+        draft_n: 3,
+        draft_k: 4,
     }
 }
 
@@ -561,12 +674,16 @@ fn render_prompt(body: &serde_json::Value, template: &str) -> String {
     s
 }
 
-fn run_once(
-    st: &std::sync::Arc<std::sync::Mutex<Engine>>,
+fn run_pool<F: FnMut(&[u8])>(
+    pool: &Pool,
+    idx: usize,
     prompt: &str,
     params: &GenParams,
-) -> Result<(String, usize, usize)> {
-    let mut eng = st.lock().map_err(|_| anyhow::anyhow!("engine lock poisoned"))?;
+    mut sink: F,
+) -> Result<(usize, usize)> {
+    let mut eng = pool.engines[idx]
+        .lock()
+        .map_err(|_| anyhow::anyhow!("engine lock poisoned"))?;
     eng.reset();
     let mut ids = eng.model.tok.encode(prompt);
     if let Some(b) = eng.model.tok.bos {
@@ -575,7 +692,122 @@ fn run_once(
     if ids.is_empty() {
         anyhow::bail!("empty prompt");
     }
-    let mut out = Vec::new();
-    let stats = eng.generate(&ids, params, |_, b| out.extend_from_slice(b))?;
-    Ok((String::from_utf8_lossy(&out).to_string(), stats.prompt_tokens, stats.generated))
+    let stats = eng.generate(&ids, params, |_, b| sink(b))?;
+    Ok((stats.prompt_tokens, stats.generated))
 }
+
+async fn complete(
+    pool: std::sync::Arc<Pool>,
+    prompt: String,
+    params: GenParams,
+) -> Result<(String, usize, usize)> {
+    let permit = pool
+        .permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| anyhow::anyhow!("server shutting down"))?;
+    let idx = pool.take();
+    let pool2 = pool.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let r = run_pool(&pool2, idx, &prompt, &params, |b| out.extend_from_slice(b));
+        pool2.put(idx);
+        drop(permit);
+        r.map(|(pt, ct)| (String::from_utf8_lossy(&out).to_string(), pt, ct))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("worker failed: {e}"))??;
+    Ok(res)
+}
+
+fn stream_completion(
+    pool: std::sync::Arc<Pool>,
+    prompt: String,
+    params: GenParams,
+    _model_id: String,
+    chat: bool,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use tokio_stream::StreamExt;
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+    let pool2 = pool.clone();
+    tokio::spawn(async move {
+        let permit = match pool2.permits.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = tx.send("[DONE]".to_string()).await;
+                return;
+            }
+        };
+        let idx = pool2.take();
+        let p3 = pool2.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut pending: Vec<u8> = Vec::new();
+            let tx2 = tx.clone();
+            let res = run_pool(&p3, idx, &prompt, &params, |bytes| {
+                pending.extend_from_slice(bytes);
+                emit_stream_utf8(&mut pending, &tx2);
+            });
+            if let Err(e) = res {
+                let _ = tx.blocking_send(format!("\n[error: {e}]"));
+            }
+            if !pending.is_empty() {
+                let _ = tx.blocking_send(String::from_utf8_lossy(&pending).to_string());
+            }
+            let _ = tx.blocking_send(SENTINEL_DONE.to_string());
+            p3.put(idx);
+            drop(permit);
+        });
+    });
+    let sentinel = SENTINEL_DONE.to_string();
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |chunk| {
+        let event = if chunk == sentinel {
+            axum::response::sse::Event::default().data("[DONE]")
+        } else {
+            let payload = if chat {
+                serde_json::json!({
+                    "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": null}]
+                })
+            } else {
+                serde_json::json!({"choices": [{"index": 0, "text": chunk}]})
+            };
+            axum::response::sse::Event::default().data(payload.to_string())
+        };
+        Ok::<_, std::convert::Infallible>(event)
+    });
+    axum::response::sse::Sse::new(stream).into_response()
+}
+
+const SENTINEL_DONE: &str = "\u{0}TENSORHIVE_DONE";
+
+fn emit_stream_utf8(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<String>) {
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                if !s.is_empty() {
+                    let _ = tx.blocking_send(s.to_string());
+                }
+                pending.clear();
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    if let Ok(s) = std::str::from_utf8(&pending[..valid]) {
+                        let _ = tx.blocking_send(s.to_string());
+                    }
+                    pending.drain(..valid);
+                }
+                match e.error_len() {
+                    Some(n) => {
+                        pending.drain(..n);
+                        let _ = tx.blocking_send("\u{FFFD}".to_string());
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+}
+

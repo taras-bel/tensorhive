@@ -15,6 +15,12 @@ pub const GGML_TYPE_Q5_0: u32 = 6;
 pub const GGML_TYPE_Q5_1: u32 = 7;
 pub const GGML_TYPE_Q8_0: u32 = 8;
 pub const GGML_TYPE_Q8_1: u32 = 9;
+pub const GGML_TYPE_Q2_K: u32 = 10;
+pub const GGML_TYPE_Q3_K: u32 = 11;
+pub const GGML_TYPE_Q4_K: u32 = 12;
+pub const GGML_TYPE_Q5_K: u32 = 13;
+pub const GGML_TYPE_Q6_K: u32 = 14;
+pub const GGML_TYPE_Q8_K: u32 = 15;
 
 pub fn type_name(t: u32) -> &'static str {
     match t {
@@ -26,6 +32,12 @@ pub fn type_name(t: u32) -> &'static str {
         GGML_TYPE_Q5_1 => "Q5_1",
         GGML_TYPE_Q8_0 => "Q8_0",
         GGML_TYPE_Q8_1 => "Q8_1",
+        GGML_TYPE_Q2_K => "Q2_K",
+        GGML_TYPE_Q3_K => "Q3_K",
+        GGML_TYPE_Q4_K => "Q4_K",
+        GGML_TYPE_Q5_K => "Q5_K",
+        GGML_TYPE_Q6_K => "Q6_K",
+        GGML_TYPE_Q8_K => "Q8_K",
         _ => "unsupported",
     }
 }
@@ -35,6 +47,8 @@ pub fn block_size(t: u32) -> Option<usize> {
         GGML_TYPE_F32 | GGML_TYPE_F16 => 1,
         GGML_TYPE_Q4_0 | GGML_TYPE_Q4_1 | GGML_TYPE_Q5_0 | GGML_TYPE_Q5_1
         | GGML_TYPE_Q8_0 | GGML_TYPE_Q8_1 => 32,
+        GGML_TYPE_Q2_K | GGML_TYPE_Q3_K | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K
+        | GGML_TYPE_Q6_K | GGML_TYPE_Q8_K => 256,
         _ => return None,
     })
 }
@@ -49,6 +63,12 @@ pub fn type_size(t: u32) -> Option<usize> {
         GGML_TYPE_Q5_1 => 24,
         GGML_TYPE_Q8_0 => 34,
         GGML_TYPE_Q8_1 => 40,
+        GGML_TYPE_Q2_K => 84,
+        GGML_TYPE_Q3_K => 110,
+        GGML_TYPE_Q4_K => 144,
+        GGML_TYPE_Q5_K => 176,
+        GGML_TYPE_Q6_K => 210,
+        GGML_TYPE_Q8_K => 292,
         _ => return None,
     })
 }
@@ -65,6 +85,16 @@ pub fn nbytes(t: u32, n: usize) -> Result<usize> {
 
 fn f16_at(b: &[u8], off: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([b[off], b[off + 1]])).to_f32()
+}
+
+fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        let d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        let m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+        (d, m)
+    }
 }
 
 fn dequant_block(t: u32, b: &[u8], out: &mut [f32]) {
@@ -131,6 +161,164 @@ fn dequant_block(t: u32, b: &[u8], out: &mut [f32]) {
                 out[j + 16] = d * hi as f32 + m;
             }
         }
+        GGML_TYPE_Q2_K => {
+            let d = f16_at(b, 80);
+            let dmin = f16_at(b, 82);
+            let scales = &b[0..16];
+            let mut is = 0;
+            for n in (0..256).step_by(128) {
+                let q = &b[16 + n / 4..16 + n / 4 + 32];
+                let mut shift = 0;
+                let mut pos = n;
+                for _j in 0..4 {
+                    let sc = scales[is];
+                    is += 1;
+                    let dl = d * (sc & 0xF) as f32;
+                    let ml = dmin * (sc >> 4) as f32;
+                    for l in 0..16 {
+                        out[pos + l] = dl * ((q[l] >> shift) & 3) as f32 - ml;
+                    }
+                    pos += 16;
+                    let sc = scales[is];
+                    is += 1;
+                    let dl = d * (sc & 0xF) as f32;
+                    let ml = dmin * (sc >> 4) as f32;
+                    for l in 0..16 {
+                        out[pos + l] = dl * ((q[l + 16] >> shift) & 3) as f32 - ml;
+                    }
+                    pos += 16;
+                    shift += 2;
+                }
+            }
+        }
+        GGML_TYPE_Q3_K => {
+            let d = f16_at(b, 108);
+            let hmask = &b[0..32];
+            let qs = &b[32..96];
+            let scales_raw = &b[96..108];
+            let mut sc = [0i32; 16];
+            for j in 0..16 {
+                let low = if j < 8 {
+                    (scales_raw[j] & 0xF) as i32
+                } else {
+                    (scales_raw[j - 8] >> 4) as i32
+                };
+                let high = ((scales_raw[8 + j % 4] >> (2 * (j / 4))) & 3) as i32;
+                sc[j] = (low | (high << 4)) - 32;
+            }
+            let mut is = 0;
+            let mut m: u8 = 1;
+            for n in (0..256).step_by(128) {
+                let q = &qs[n / 4..n / 4 + 32];
+                let mut shift = 0;
+                let mut pos = n;
+                for _j in 0..4 {
+                    let dl = d * sc[is] as f32;
+                    is += 1;
+                    for l in 0..16 {
+                        let v = ((q[l] >> shift) & 3) as i32
+                            - if hmask[l] & m != 0 { 0 } else { 4 };
+                        out[pos + l] = dl * v as f32;
+                    }
+                    pos += 16;
+                    let dl = d * sc[is] as f32;
+                    is += 1;
+                    for l in 0..16 {
+                        let v = ((q[l + 16] >> shift) & 3) as i32
+                            - if hmask[l + 16] & m != 0 { 0 } else { 4 };
+                        out[pos + l] = dl * v as f32;
+                    }
+                    pos += 16;
+                    shift += 2;
+                    m <<= 1;
+                }
+            }
+        }
+        GGML_TYPE_Q4_K => {
+            let d = f16_at(b, 0);
+            let min = f16_at(b, 2);
+            let scales = &b[4..16];
+            let qs = &b[16..144];
+            let mut is = 0;
+            for j in (0..256).step_by(64) {
+                let q = &qs[j / 2..j / 2 + 32];
+                let (sc1, m1) = scale_min_k4(is, scales);
+                let (sc2, m2) = scale_min_k4(is + 1, scales);
+                let d1 = d * sc1 as f32;
+                let mm1 = min * m1 as f32;
+                let d2 = d * sc2 as f32;
+                let mm2 = min * m2 as f32;
+                let mut pos = j;
+                for l in 0..32 {
+                    out[pos + l] = d1 * (q[l] & 0xF) as f32 - mm1;
+                }
+                pos += 32;
+                for l in 0..32 {
+                    out[pos + l] = d2 * (q[l] >> 4) as f32 - mm2;
+                }
+                is += 2;
+            }
+        }
+        GGML_TYPE_Q5_K => {
+            let d = f16_at(b, 0);
+            let min = f16_at(b, 2);
+            let scales = &b[4..16];
+            let qh = &b[16..48];
+            let qs = &b[48..176];
+            let mut is = 0;
+            let mut u1: u8 = 1;
+            let mut u2: u8 = 2;
+            for j in (0..256).step_by(64) {
+                let q = &qs[j / 2..j / 2 + 32];
+                let (sc1, m1) = scale_min_k4(is, scales);
+                let (sc2, m2) = scale_min_k4(is + 1, scales);
+                let d1 = d * sc1 as f32;
+                let mm1 = min * m1 as f32;
+                let d2 = d * sc2 as f32;
+                let mm2 = min * m2 as f32;
+                let mut pos = j;
+                for l in 0..32 {
+                    let qv = (q[l] & 0xF) as u8 + if qh[l] & u1 != 0 { 16 } else { 0 };
+                    out[pos + l] = d1 * qv as f32 - mm1;
+                }
+                pos += 32;
+                for l in 0..32 {
+                    let qv = (q[l] >> 4) as u8 + if qh[l] & u2 != 0 { 16 } else { 0 };
+                    out[pos + l] = d2 * qv as f32 - mm2;
+                }
+                is += 2;
+                u1 <<= 2;
+                u2 <<= 2;
+            }
+        }
+        GGML_TYPE_Q6_K => {
+            let d = f16_at(b, 208);
+            let ql = &b[0..128];
+            let qh = &b[128..192];
+            let sc = &b[192..208];
+            for n in (0..256).step_by(128) {
+                let ql = &ql[n / 2..n / 2 + 64];
+                let qh = &qh[n / 4..n / 4 + 32];
+                let sc = &sc[n / 16..n / 16 + 8];
+                for l in 0..32 {
+                    let is = l / 16;
+                    let q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) as i32 - 32;
+                    let q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
+                    let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
+                    let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
+                    out[n + l] = d * sc[is] as i8 as f32 * q1 as f32;
+                    out[n + l + 32] = d * sc[is + 2] as i8 as f32 * q2 as f32;
+                    out[n + l + 64] = d * sc[is + 4] as i8 as f32 * q3 as f32;
+                    out[n + l + 96] = d * sc[is + 6] as i8 as f32 * q4 as f32;
+                }
+            }
+        }
+        GGML_TYPE_Q8_K => {
+            let d = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            for i in 0..256 {
+                out[i] = d * (b[4 + i] as i8) as f32;
+            }
+        }
         _ => {}
     }
 }
@@ -146,7 +334,7 @@ pub fn dequant(t: u32, bytes: &[u8], out: &mut [f32]) -> Result<()> {
     if bytes.len() < need {
         bail!("tensor data is truncated ({} < {})", bytes.len(), need);
     }
-    let mut block = [0f32; 32];
+    let mut block = vec![0f32; bs];
     for (bi, chunk) in out.chunks_mut(bs).enumerate() {
         let src = &bytes[bi * ts..(bi + 1) * ts];
         dequant_block(t, src, &mut block[..bs]);
@@ -166,7 +354,7 @@ pub fn dot(t: u32, bytes: &[u8], x: &[f32]) -> Result<f32> {
     if bytes.len() < need {
         bail!("tensor data is truncated");
     }
-    let mut block = [0f32; 32];
+    let mut block = vec![0f32; bs];
     let mut sum = 0f64;
     for (bi, xchunk) in x.chunks(bs).enumerate() {
         let src = &bytes[bi * ts..(bi + 1) * ts];
