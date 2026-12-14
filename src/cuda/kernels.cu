@@ -360,6 +360,17 @@ __device__ __forceinline__ int load_i32(const signed char *p) {
     return (int)(unsigned char)p[0] | ((int)(unsigned char)p[1] << 8) |
            ((int)(unsigned char)p[2] << 16) | ((int)(unsigned char)p[3] << 24);
 }
+// Q6_K/Q8_0 blocks are only 2-byte aligned (stride 210/34), so assemble the
+// 32-bit word from two 16-bit loads like ggml's get_int_b2. Q4_K blocks are
+// 4-byte aligned, so a plain 32-bit load is safe there.
+__device__ __forceinline__ int load_i32_2(const signed char *p) {
+    const unsigned short *p16 = reinterpret_cast<const unsigned short *>(p);
+    return (int)((unsigned int)p16[0] | ((unsigned int)p16[1] << 16));
+}
+
+__device__ __forceinline__ unsigned int load_u32(const unsigned char *p) {
+    return *reinterpret_cast<const unsigned int *>(p);
+}
 
 // x[0..n) -> qs (signed codes), d (one scale per 32), sum (one int sum per 32).
 // One warp per 32-value block.
@@ -407,9 +418,9 @@ extern "C" __global__ void gemv_q6_k_q8(const unsigned char *__restrict__ w,
             const unsigned char *ql0 = ql + n / 2 + lane_b;
             const unsigned char *ql1 = ql0 + 32;
             const unsigned char *qh0 = blk + 128 + n / 4 + lane_b;
-            const int ql0v = load_i32(reinterpret_cast<const signed char *>(ql0));
-            const int ql1v = load_i32(reinterpret_cast<const signed char *>(ql1));
-            const int qhv = load_i32(reinterpret_cast<const signed char *>(qh0));
+            const int ql0v = load_i32_2(reinterpret_cast<const signed char *>(ql0));
+            const int ql1v = load_i32_2(reinterpret_cast<const signed char *>(ql1));
+            const int qhv = load_i32_2(reinterpret_cast<const signed char *>(qh0));
             const int w0 = (ql0v & 0x0F0F0F0F) | ((qhv & 0x03030303) << 4);
             const int w1 = (ql1v & 0x0F0F0F0F) | (((qhv >> 2) & 0x03030303) << 4);
             const int w2 = ((ql0v >> 4) & 0x0F0F0F0F) | (((qhv >> 4) & 0x03030303) << 4);
@@ -454,8 +465,7 @@ extern "C" __global__ void gemv_q4_k_q8(const unsigned char *__restrict__ w,
             scale_min_k4(s, scales, sc, m);
             const unsigned char *w4 = qs + (s >> 1) * 32 + lane_b;
             const signed char *q4 = q8 + (long)b * 256 + s * 32 + lane_b;
-            const unsigned int raw = (unsigned int)w4[0] | ((unsigned int)w4[1] << 8) |
-                                     ((unsigned int)w4[2] << 16) | ((unsigned int)w4[3] << 24);
+            const unsigned int raw = load_u32(w4);
             const unsigned int wv = (s & 1) ? ((raw >> 4) & 0x0F0F0F0Fu) : (raw & 0x0F0F0F0Fu);
             const int qv = load_i32(q4);
             const int ip = __dp4a((int)wv, qv, 0);
@@ -485,7 +495,7 @@ extern "C" __global__ void gemv_q8_0_q8(const unsigned char *__restrict__ w,
         const float d = h2f(blk);
         const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
         const signed char *q4 = q8 + (long)b * 32 + lane_b;
-        const int ip = __dp4a(load_i32(w4), load_i32(q4), 0);
+        const int ip = __dp4a(load_i32_2(w4), load_i32(q4), 0);
         acc += d * q8d[b] * (float)ip;
     }
     ROW_SPLITK_DONE
@@ -576,8 +586,7 @@ extern "C" __global__ void gemv_q4_k_batch(const unsigned char *__restrict__ w,
                 scale_min_k4(s, scales, sc, m);
                 const unsigned char *w4 = qs + (s >> 1) * 32 + lane_b;
                 const signed char *q4 = qa + (long)b * 256 + s * 32 + lane_b;
-                const unsigned int raw = (unsigned int)w4[0] | ((unsigned int)w4[1] << 8) |
-                                         ((unsigned int)w4[2] << 16) | ((unsigned int)w4[3] << 24);
+                const unsigned int raw = load_u32(w4);
                 const unsigned int wv = (s & 1) ? ((raw >> 4) & 0x0F0F0F0Fu) : (raw & 0x0F0F0F0Fu);
                 const int qv = load_i32(q4);
                 const int ip = __dp4a((int)wv, qv, 0);
@@ -614,9 +623,9 @@ extern "C" __global__ void gemv_q6_k_batch(const unsigned char *__restrict__ w,
                 const unsigned char *ql0 = ql + n / 2 + lane_b;
                 const unsigned char *ql1 = ql0 + 32;
                 const unsigned char *qh0 = blk + 128 + n / 4 + lane_b;
-                const int ql0v = load_i32(reinterpret_cast<const signed char *>(ql0));
-                const int ql1v = load_i32(reinterpret_cast<const signed char *>(ql1));
-                const int qhv = load_i32(reinterpret_cast<const signed char *>(qh0));
+                const int ql0v = load_i32_2(reinterpret_cast<const signed char *>(ql0));
+                const int ql1v = load_i32_2(reinterpret_cast<const signed char *>(ql1));
+                const int qhv = load_i32_2(reinterpret_cast<const signed char *>(qh0));
                 const int w0 = (ql0v & 0x0F0F0F0F) | ((qhv & 0x03030303) << 4);
                 const int w1 = (ql1v & 0x0F0F0F0F) | (((qhv >> 2) & 0x03030303) << 4);
                 const int w2 = ((ql0v >> 4) & 0x0F0F0F0F) | (((qhv >> 4) & 0x03030303) << 4);
@@ -656,7 +665,7 @@ extern "C" __global__ void gemv_q8_0_batch(const unsigned char *__restrict__ w,
             const float d = h2f(blk);
             const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
             const signed char *q4 = qa + (long)b * 32 + lane_b;
-            const int ip = __dp4a(load_i32(w4), load_i32(q4), 0);
+            const int ip = __dp4a(load_i32_2(w4), load_i32(q4), 0);
             acc += d * da[b] * (float)ip;
         }
         ROW_BATCH_DONE(token)
