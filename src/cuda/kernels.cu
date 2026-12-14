@@ -94,7 +94,7 @@ extern "C" __global__ void gemv_q4_0(const unsigned char *__restrict__ w,
                                      float *__restrict__ y, int rows, int cols,
                                      int row_bytes, int nblocks) {
     ROW_SPLITK_INIT
-    for (int b = warp; b < nblocks; b += nwarps) {
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
         const unsigned char *blk = rp + (long)b * 18;
         const float d = h2f(blk);
         const unsigned char q = blk[2 + (lane & 15)];
@@ -110,7 +110,7 @@ extern "C" __global__ void gemv_q8_0(const unsigned char *__restrict__ w,
                                      float *__restrict__ y, int rows, int cols,
                                      int row_bytes, int nblocks) {
     ROW_SPLITK_INIT
-    for (int b = warp; b < nblocks; b += nwarps) {
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
         const unsigned char *blk = rp + (long)b * 34;
         const float d = h2f(blk);
         const signed char q = reinterpret_cast<const signed char *>(blk + 2)[lane];
@@ -125,7 +125,7 @@ extern "C" __global__ void gemv_q8_k(const unsigned char *__restrict__ w,
                                      float *__restrict__ y, int rows, int cols,
                                      int row_bytes, int nblocks) {
     ROW_SPLITK_INIT
-    for (int b = warp; b < nblocks; b += nwarps) {
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
         const unsigned char *blk = rp + (long)b * 292;
         const float d = *reinterpret_cast<const float *>(blk);
         const signed char *qs = reinterpret_cast<const signed char *>(blk + 4);
@@ -155,7 +155,7 @@ extern "C" __global__ void gemv_q4_k(const unsigned char *__restrict__ w,
                                      float *__restrict__ y, int rows, int cols,
                                      int row_bytes, int nblocks) {
     ROW_SPLITK_INIT
-    for (int b = warp; b < nblocks; b += nwarps) {
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
         const unsigned char *blk = rp + (long)b * 144;
         const float d = h2f(blk);
         const float mn = h2f(blk + 2);
@@ -180,7 +180,7 @@ extern "C" __global__ void gemv_q5_k(const unsigned char *__restrict__ w,
                                      float *__restrict__ y, int rows, int cols,
                                      int row_bytes, int nblocks) {
     ROW_SPLITK_INIT
-    for (int b = warp; b < nblocks; b += nwarps) {
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
         const unsigned char *blk = rp + (long)b * 176;
         const float d = h2f(blk);
         const float mn = h2f(blk + 2);
@@ -207,7 +207,7 @@ extern "C" __global__ void gemv_q6_k(const unsigned char *__restrict__ w,
                                      float *__restrict__ y, int rows, int cols,
                                      int row_bytes, int nblocks) {
     ROW_SPLITK_INIT
-    for (int b = warp; b < nblocks; b += nwarps) {
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
         const unsigned char *blk = rp + (long)b * 210;
         const float d = h2f(blk + 208);
         const unsigned char *ql = blk;
@@ -531,7 +531,7 @@ extern "C" __global__ void gemv_q4_1(const unsigned char *__restrict__ w,
                                      float *__restrict__ y, int rows, int cols,
                                      int row_bytes, int nblocks) {
     ROW_SPLITK_INIT
-    for (int b = warp; b < nblocks; b += nwarps) {
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
         const unsigned char *blk = rp + (long)b * 20;
         const float d = h2f(blk);
         const float m = h2f(blk + 2);
@@ -548,7 +548,7 @@ extern "C" __global__ void gemv_q5_0(const unsigned char *__restrict__ w,
                                      float *__restrict__ y, int rows, int cols,
                                      int row_bytes, int nblocks) {
     ROW_SPLITK_INIT
-    for (int b = warp; b < nblocks; b += nwarps) {
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
         const unsigned char *blk = rp + (long)b * 22;
         const float d = h2f(blk);
         // blk + 2 is only 2-byte aligned (22-byte blocks), so read byte-wise.
@@ -568,7 +568,7 @@ extern "C" __global__ void gemv_q5_1(const unsigned char *__restrict__ w,
                                      float *__restrict__ y, int rows, int cols,
                                      int row_bytes, int nblocks) {
     ROW_SPLITK_INIT
-    for (int b = warp; b < nblocks; b += nwarps) {
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
         const unsigned char *blk = rp + (long)b * 24;
         const float d = h2f(blk);
         const float m = h2f(blk + 2);
