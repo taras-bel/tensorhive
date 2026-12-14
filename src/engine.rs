@@ -1417,6 +1417,8 @@ impl Engine {
                 break;
             }
             let token_start = Instant::now();
+            let mut stop_iter = false;
+            'iter: {
             let drafts = find_drafts(&history, draft_n.max(1), draft_k.max(1));
             if drafts.is_empty() {
                 let t = greedy(&logits, params, &history);
@@ -1433,10 +1435,11 @@ impl Engine {
                     || self.model.tok.is_control(t)
                     || stats.generated >= params.max_tokens
                 {
-                    break;
+                    stop_iter = true;
+                    break 'iter;
                 }
                 logits = self.forward(t)?;
-                continue;
+                break 'iter;
             }
             let mut all_accepted = true;
             let mut stop = false;
@@ -1475,7 +1478,8 @@ impl Engine {
                 }
             }
             if stop || stats.generated >= params.max_tokens {
-                break;
+                stop_iter = true;
+                break 'iter;
             }
             if all_accepted {
                 let t = greedy(&logits, params, &history);
@@ -1492,13 +1496,18 @@ impl Engine {
                     || self.model.tok.is_control(t)
                     || stats.generated >= params.max_tokens
                 {
-                    break;
+                    stop_iter = true;
+                    break 'iter;
                 }
                 logits = self.forward(t)?;
+            }
             }
             let busy = token_start.elapsed();
             stats.token_ms.push(busy.as_secs_f32() * 1000.0);
             crate::sample::apply_util_cap(params.util_cap, busy);
+            if stop_iter {
+                break;
+            }
         }
         let tail = stopf.flush();
         if !tail.is_empty() {
