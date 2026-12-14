@@ -326,6 +326,9 @@ pub struct GenStats {
     pub token_ms: Vec<f32>,
     /// Prompt processing time (excluded from the per-token numbers).
     pub prefill_ms: f32,
+    /// Predicted experts that were routed / were not.
+    pub prefetch_useful: u64,
+    pub prefetch_wasted: u64,
 }
 
 pub struct Engine {
@@ -448,12 +451,20 @@ impl Engine {
         let mut probs = router.clone();
         softmax(&mut probs);
         let k = cfg.n_expert_used.min(cfg.n_expert);
+        // Predictive read-ahead: experts this layer is likely to pick, learned
+        // from transitions out of the previous MoE layer's routing.
+        let predicted = self.tier.predict(l, 8, 0.3);
+        if !predicted.is_empty() {
+            self.tier.prefetch_experts(&self.model, l, &predicted);
+        }
         let mut order: Vec<usize> = (0..probs.len()).collect();
         order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
         order.truncate(k);
         // Start the SSD reads for every routed expert now, so they overlap
         // with the compute of the first one.
         self.tier.prefetch_experts(&self.model, l, &order);
+        self.tier.note_prefetch_result(&predicted, &order);
+        self.tier.observe(l, &order);
         let norm: f32 = order.iter().map(|&e| probs[e]).sum::<f32>().max(1e-9);
         // Load every routed expert first (the prefetch above already started
         // the reads), then compute them in parallel: each expert is an
@@ -830,6 +841,8 @@ impl Engine {
         stats.advised_bytes = self.tier.stats.advised_bytes;
         stats.weight_prefetch_bytes = self.weight_prefetch_bytes;
         stats.kv_bytes = self.kv_bytes();
+        stats.prefetch_useful = self.tier.stats.prefetch_useful;
+        stats.prefetch_wasted = self.tier.stats.prefetch_wasted;
         Ok(stats)
     }
 
@@ -948,6 +961,8 @@ impl Engine {
         stats.advised_bytes = self.tier.stats.advised_bytes;
         stats.weight_prefetch_bytes = self.weight_prefetch_bytes;
         stats.kv_bytes = self.kv_bytes();
+        stats.prefetch_useful = self.tier.stats.prefetch_useful;
+        stats.prefetch_wasted = self.tier.stats.prefetch_wasted;
         Ok(stats)
     }
 

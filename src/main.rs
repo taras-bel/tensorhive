@@ -545,11 +545,13 @@ fn bench(
         eng.model.device_description()
     );
     println!(
-        "latency p50={p50:.1}ms p95={p95:.1}ms first={:.1}ms | experts hit {} miss {} evict {} | draft {}/{}",
+        "latency p50={p50:.1}ms p95={p95:.1}ms first={:.1}ms | experts hit {} miss {} evict {} | predicted useful {} wasted {} | draft {}/{}",
         stats.token_ms.first().copied().unwrap_or(0.0),
         stats.tier_hits,
         stats.tier_misses,
         stats.tier_evictions,
+        stats.prefetch_useful,
+        stats.prefetch_wasted,
         stats.draft_accepted,
         stats.draft_proposed
     );
@@ -572,6 +574,8 @@ fn bench(
                 "expert_hits": stats.tier_hits,
                 "expert_misses": stats.tier_misses,
                 "expert_evictions": stats.tier_evictions,
+                "prefetch_useful": stats.prefetch_useful,
+                "prefetch_wasted": stats.prefetch_wasted,
                 "draft_accepted": stats.draft_accepted,
                 "draft_proposed": stats.draft_proposed,
             })

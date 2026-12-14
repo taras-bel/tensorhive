@@ -1,8 +1,13 @@
-// tier.rs — expert hot-cache with SSD-backed cold weights.
+// tier.rs — expert hot-cache with SSD-backed cold weights and a routing
+// predictor.
 //
 // The GGUF file is mmap'd, so untouched expert tensors live in the page cache
-// or on disk. This cache keeps dequantized expert FFNs in RAM up to a budget
-// and asks the OS to read ahead (madvise WILLNEED) before a miss.
+// or on disk. This cache keeps experts in their packed GGML form in RAM up to a
+// budget, asks the OS to read ahead (madvise WILLNEED) before a miss, evicts by
+// a combined recency/frequency score (CRF, as in llama.cpp's MoE cache) instead
+// of plain LRU, and learns expert-to-expert transitions to prefetch what the
+// router is likely to pick next (the idea Strata implements in its
+// RoutePredictor).
 
 use crate::model::Model;
 use crate::quant;
@@ -10,6 +15,12 @@ use anyhow::Result;
 use rayon::prelude::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+
+/// CRF half-life in tokens: an expert unused for this many tokens of its layer
+/// loses half of its accumulated score.
+const CRF_HALF_LIFE: f32 = 512.0;
+/// How many LRU candidates are scanned when choosing a victim.
+const VICTIM_SCAN: usize = 64;
 
 /// One expert projection kept in its packed GGML form.
 ///
@@ -68,7 +79,7 @@ pub struct ExpertWeights {
     pub bytes: usize,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct TierStats {
     pub hits: u64,
     pub misses: u64,
@@ -77,6 +88,9 @@ pub struct TierStats {
     /// measurement of physical disk reads - Windows/Linux do not expose that
     /// per process without ETW/eBPF counters.
     pub advised_bytes: u64,
+    /// Predicted experts that the router then actually selected / did not.
+    pub prefetch_useful: u64,
+    pub prefetch_wasted: u64,
 }
 
 pub struct ExpertTier {
@@ -87,6 +101,15 @@ pub struct ExpertTier {
     used: usize,
     cache: HashMap<(usize, usize), Arc<ExpertWeights>>,
     order: VecDeque<(usize, usize)>,
+    /// Combined recency/frequency score per expert, decayed with a half-life.
+    crf: HashMap<(usize, usize), f32>,
+    last_use: HashMap<(usize, usize), u64>,
+    /// Tokens seen per layer, used as the decay clock.
+    clock: Vec<u64>,
+    /// Expert-to-expert transition counts learned online.
+    transitions: HashMap<(usize, usize), HashMap<(usize, usize), u64>>,
+    /// Experts of the previous observed layer event.
+    prev: Vec<(usize, usize)>,
     pub stats: TierStats,
 }
 
@@ -98,6 +121,11 @@ impl ExpertTier {
             used: 0,
             cache: HashMap::new(),
             order: VecDeque::new(),
+            crf: HashMap::new(),
+            last_use: HashMap::new(),
+            clock: Vec::new(),
+            transitions: HashMap::new(),
+            prev: Vec::new(),
             stats: TierStats::default(),
         }
     }
@@ -131,6 +159,36 @@ impl ExpertTier {
         format!("blk.{layer}.ffn_down_exps.weight")
     }
 
+    /// Decay factor of a score last touched at `last` in `layer`.
+    fn decay(&self, layer: usize, last: u64) -> f32 {
+        let now = self.clock.get(layer).copied().unwrap_or(0);
+        let age = now.saturating_sub(last) as f32;
+        0.5f32.powf(age / CRF_HALF_LIFE)
+    }
+
+    /// Bump the combined recency/frequency score of an expert.
+    fn touch(&mut self, key: (usize, usize)) {
+        let now = self.clock.get(key.0).copied().unwrap_or(0);
+        let last = self.last_use.get(&key).copied().unwrap_or(now);
+        let old = self.crf.get(&key).copied().unwrap_or(0.0);
+        let score = old * self.decay(key.0, last) + 1.0;
+        self.crf.insert(key, score);
+        self.last_use.insert(key, now);
+    }
+
+    /// Evict the least valuable of the oldest [`VICTIM_SCAN`] entries.
+    fn choose_victim(&self) -> Option<(usize, usize)> {
+        let mut best: Option<((usize, usize), f32)> = None;
+        for &k in self.order.iter().take(VICTIM_SCAN) {
+            let last = self.last_use.get(&k).copied().unwrap_or(0);
+            let score = self.crf.get(&k).copied().unwrap_or(0.0) * self.decay(k.0, last);
+            if best.map(|(_, s)| score < s).unwrap_or(true) {
+                best = Some((k, score));
+            }
+        }
+        best.map(|(k, _)| k)
+    }
+
     /// Ask the OS to read the selected experts ahead of use. Called once per
     /// MoE layer for all routed experts, so their SSD reads overlap with the
     /// compute of the first expert instead of serializing behind it.
@@ -148,14 +206,70 @@ impl ExpertTier {
         }
     }
 
+    /// Learn from a routing decision and advance the layer clock.
+    pub fn observe(&mut self, layer: usize, experts: &[usize]) {
+        if self.clock.len() <= layer {
+            self.clock.resize(layer + 1, 0);
+        }
+        for &(pl, pe) in &self.prev {
+            let dst = self.transitions.entry((pl, pe)).or_default();
+            for &e in experts {
+                *dst.entry((layer, e)).or_default() += 1;
+            }
+        }
+        self.prev = experts.iter().map(|&e| (layer, e)).collect();
+        self.clock[layer] += 1;
+    }
+
+    /// Most likely experts of `layer` given the previous routing decision.
+    pub fn predict(&self, layer: usize, limit: usize, min_conf: f32) -> Vec<usize> {
+        let mut agg: HashMap<usize, u64> = HashMap::new();
+        for src in &self.prev {
+            if let Some(dst) = self.transitions.get(src) {
+                for (&(dl, de), &c) in dst {
+                    if dl == layer {
+                        *agg.entry(de).or_default() += c;
+                    }
+                }
+            }
+        }
+        let max = agg.values().copied().max().unwrap_or(0) as f32;
+        if max <= 0.0 {
+            return Vec::new();
+        }
+        let mut v: Vec<(usize, f32)> = agg
+            .into_iter()
+            .map(|(e, c)| (e, c as f32 / max))
+            .filter(|(_, c)| *c >= min_conf)
+            .collect();
+        v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        v.truncate(limit);
+        v.into_iter().map(|(e, _)| e).collect()
+    }
+
+    /// Record whether the predicted experts were actually routed.
+    pub fn note_prefetch_result(&mut self, predicted: &[usize], selected: &[usize]) {
+        for p in predicted {
+            if selected.contains(p) {
+                self.stats.prefetch_useful += 1;
+            } else {
+                self.stats.prefetch_wasted += 1;
+            }
+        }
+    }
+
     pub fn get_or_load(&mut self, model: &Model, layer: usize, expert: usize) -> Result<Arc<ExpertWeights>> {
-        if let Some(w) = self.cache.get(&(layer, expert)) {
+        if self.cache.contains_key(&(layer, expert)) {
+            let w = self.cache.get(&(layer, expert)).cloned();
             self.stats.hits += 1;
+            self.touch((layer, expert));
             if let Some(pos) = self.order.iter().position(|k| *k == (layer, expert)) {
                 self.order.remove(pos);
             }
             self.order.push_back((layer, expert));
-            return Ok(w.clone());
+            if let Some(w) = w {
+                return Ok(w);
+            }
         }
         self.stats.misses += 1;
         let gate_t = Self::gate_name(layer);
@@ -180,8 +294,9 @@ impl ExpertTier {
             return Ok(w);
         }
         while self.used + w.bytes > self.effective_budget() {
-            match self.order.pop_front() {
+            match self.choose_victim() {
                 Some(k) => {
+                    self.order.retain(|x| *x != k);
                     if let Some(old) = self.cache.remove(&k) {
                         self.used = self.used.saturating_sub(old.bytes);
                         self.stats.evictions += 1;
@@ -193,6 +308,46 @@ impl ExpertTier {
         self.cache.insert((layer, expert), w.clone());
         self.order.push_back((layer, expert));
         self.used += w.bytes;
+        self.touch((layer, expert));
         Ok(w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predictor_learns_layer_transitions() {
+        let mut t = ExpertTier::new(0);
+        for _ in 0..3 {
+            t.observe(0, &[1, 2]);
+            t.observe(1, &[5, 6]);
+        }
+        t.observe(0, &[1, 2]);
+        let p = t.predict(1, 4, 0.5);
+        assert!(p.contains(&5) && p.contains(&6), "predictions: {p:?}");
+    }
+
+    #[test]
+    fn crf_evicts_recent_but_rare_over_old_but_frequent() {
+        let mut t = ExpertTier::new(1024);
+        t.clock = vec![0; 2];
+        t.touch((0, 1)); // hot expert used many times
+        for _ in 0..10 {
+            t.clock[0] += 1;
+            t.touch((0, 1));
+        }
+        t.touch((0, 2)); // cold expert, used once but more recently
+        t.order = vec![(0, 2), (0, 1)].into();
+        assert_eq!(t.choose_victim(), Some((0, 2)));
+    }
+
+    #[test]
+    fn prefetch_stats_count_useful_and_wasted() {
+        let mut t = ExpertTier::new(0);
+        t.note_prefetch_result(&[1, 2, 3], &[2, 3, 9]);
+        assert_eq!(t.stats.prefetch_useful, 2);
+        assert_eq!(t.stats.prefetch_wasted, 1);
     }
 }
