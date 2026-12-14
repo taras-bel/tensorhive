@@ -122,6 +122,9 @@ struct Scratch {
     x: *mut c_void,
     y: *mut c_void,
     x16: *mut c_void,
+    q8: *mut c_void,
+    q8d: *mut c_void,
+    q8s: *mut c_void,
     cap_x: usize,
     cap_y: usize,
 }
@@ -259,6 +262,16 @@ fn is_splitk(kname: &str) -> bool {
     )
 }
 
+/// dp4a kernels that take a pre-quantized Q8 activation.
+fn kernel_name_q8(dtype: u32) -> Option<(&'static str, usize)> {
+    use quant::*;
+    Some(match dtype {
+        GGML_TYPE_Q8_0 => ("gemv_q8_0_q8", 34),
+        GGML_TYPE_Q4_K => ("gemv_q4_k_q8", 144),
+        _ => return None,
+    })
+}
+
 fn kernel_name(dtype: u32) -> Option<(&'static str, usize)> {
     use quant::*;
     Some(match dtype {
@@ -390,6 +403,9 @@ impl Cuda {
                             "attn",
                             "kv_store_int8",
                             "attn_int8",
+                            "quantize_q8",
+                            "gemv_q8_0_q8",
+                            "gemv_q4_k_q8",
                             "add_inplace",
                             "silu_mul",
                         ] {
@@ -429,6 +445,9 @@ impl Cuda {
                     x: std::ptr::null_mut(),
                     y: std::ptr::null_mut(),
                     x16: std::ptr::null_mut(),
+                    q8: std::ptr::null_mut(),
+                    q8d: std::ptr::null_mut(),
+                    q8s: std::ptr::null_mut(),
                     cap_x: 0,
                     cap_y: 0,
                 }),
@@ -562,6 +581,19 @@ impl Cuda {
                     s.cap_x = 0;
                     return false;
                 }
+            };
+            let nb = cols / 32 + 1;
+            s.q8 = match self.alloc(cols) {
+                Some(p) => p,
+                None => return false,
+            };
+            s.q8d = match self.alloc(nb * 4) {
+                Some(p) => p,
+                None => return false,
+            };
+            s.q8s = match self.alloc(nb * 4) {
+                Some(p) => p,
+                None => return false,
             };
             s.cap_x = cols;
         }
@@ -990,6 +1022,19 @@ impl Cuda {
         unsafe { (self.sync)() == 0 }
     }
 
+    /// Debug helper: copy raw bytes out of an arbitrary device pointer.
+    #[doc(hidden)]
+    pub fn download_ptr(&self, ptr: *mut c_void, dst: &mut [u8]) -> bool {
+        unsafe {
+            (self.memcpy)(
+                dst.as_mut_ptr() as *mut c_void,
+                ptr,
+                dst.len(),
+                CUDA_MEMCPY_DEVICE_TO_HOST,
+            ) == 0
+        }
+    }
+
     fn launch(
         &self,
         kname: &str,
@@ -1245,6 +1290,140 @@ impl Cuda {
             Self::arg_i32(&mut a_n),
         ];
         self.launch("silu_mul", ((n + 255) / 256) as u32, 256, 0, &mut args)
+    }
+
+    /// y = W x through the dp4a path: quantize the activation to Q8 once, then
+    /// run the integer GEMV. Returns false if the type has no dp4a kernel.
+    pub fn gemv_dev_dp4a(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+        x: &DevBuf,
+        y: &DevBuf,
+    ) -> bool {
+        let (kname, block_bytes) = match kernel_name_q8(dtype) {
+            Some(v) => v,
+            None => return false,
+        };
+        let func = match self.kernels.get(kname) {
+            Some(f) => *f,
+            None => return false,
+        };
+        let qf = match self.kernels.get("quantize_q8") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let nblocks = match quant::nbytes(dtype, cols) {
+            Ok(n) => n / block_bytes,
+            Err(_) => return false,
+        };
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if !self.ensure_scratch(&mut s, cols, rows) {
+            return false;
+        }
+        // 1. quantize the activation (one warp per 32 values)
+        let mut a_x = x.ptr();
+        let mut a_q = s.q8;
+        let mut a_d = s.q8d;
+        let mut a_s = s.q8s;
+        let mut a_n = cols as i32;
+        let mut qargs = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_d),
+            Self::arg_ptr(&mut a_s),
+            Self::arg_i32(&mut a_n),
+        ];
+        let qwarps = (cols / 32) as u32;
+        let qgrid = ((qwarps + 3) / 4).max(1);
+        unsafe {
+            if cu_launch(
+                qf,
+                qgrid,
+                1,
+                1,
+                128,
+                1,
+                1,
+                0,
+                std::ptr::null_mut(),
+                qargs.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                return false;
+            }
+        }
+        // 2. integer GEMV
+        let mut cache = match self.tensors.lock() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if !cache.contains_key(name) {
+            let ptr = match self.upload_raw(bytes) {
+                Some(p) => p,
+                None => return false,
+            };
+            cache.insert(
+                name.to_string(),
+                DevTensor {
+                    ptr,
+                    rows,
+                    cols,
+                    kind: Kind::Quant,
+                    row_bytes: bytes.len() / rows.max(1),
+                    nblocks,
+                },
+            );
+        }
+        let w = match cache.get(name) {
+            Some(w) if w.rows == rows && w.cols == cols => w,
+            _ => return false,
+        };
+        let warps = 4u32;
+        let mut a_w = w.ptr;
+        let mut a_q8 = s.q8;
+        let mut a_q8d = s.q8d;
+        let mut a_y = y.ptr();
+        let mut a_rows = rows as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = w.row_bytes as i32;
+        let mut a_nb = w.nblocks as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rows),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+        ];
+        unsafe {
+            cu_launch(
+                func,
+                rows.max(1) as u32,
+                1,
+                1,
+                warps * 32,
+                1,
+                1,
+                0,
+                std::ptr::null_mut(),
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) == 0
+        }
     }
 
     /// y = W x with both activation buffers on the device (no host round trip).
@@ -1611,6 +1790,102 @@ mod tests {
                 let want = wgt * vs * vq[i] as f32;
                 assert!((out[h * hd + i] - want).abs() < 2e-3, "attn_int8 h{h} d{i}: got {} want {want}", out[h * hd + i]);
             }
+        }
+    }
+
+    /// dp4a GEMV must match a hand-computed integer reference.
+    #[test]
+    fn dp4a_gemv_matches_cpu() {
+        let Some(cu) = Cuda::load() else {
+            return;
+        };
+        if !cu.device_ready() {
+            return;
+        }
+        let cols = 512usize;
+        let rows = 2048usize;
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.03).sin()).collect();
+        let mut seed = 4242u32;
+        let dtype = quant::GGML_TYPE_Q8_0;
+        let per_row = quant::nbytes(dtype, cols).unwrap();
+        let mut data = vec![0u8; per_row * rows];
+        for b in data.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = seed as u8;
+        }
+        let one = half::f16::from_f32(0.02).to_le_bytes();
+        for blk in data.chunks_mut(34) {
+            blk[..2].copy_from_slice(&one);
+        }
+        let d_x = cu.alloc_buf(cols * 4).unwrap();
+        let d_y = cu.alloc_buf(rows * 4).unwrap();
+        assert!(cu.upload(&d_x, &x));
+        assert!(cu.gemv_dev_dp4a("dp4a.q8_0", rows, cols, dtype, &data, &d_x, &d_y));
+        assert!(cu.sync_dev());
+        let mut got = vec![0f32; rows];
+        assert!(cu.download(&d_y, &mut got));
+        let act = quant::quantize_act(&x);
+        {
+            // Check the on-device Q8 activation against the CPU one.
+            let s = cu.scratch.lock().unwrap();
+            let mut q8 = vec![0u8; cols];
+            assert!(cu.download_ptr(s.q8, &mut q8));
+            let mut d = vec![0f32; cols / 32 + 1];
+            let mut db = vec![0u8; d.len() * 4];
+            assert!(cu.download_ptr(s.q8d, &mut db));
+            for (i, v) in db.chunks_exact(4).enumerate() {
+                d[i] = f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+            }
+            let cpu_q: Vec<i8> = act.qs.clone();
+            let same_q = q8.iter().enumerate().all(|(i, b)| *b as i8 == cpu_q[i]);
+            let max_dd = d
+                .iter()
+                .zip(act.d.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            eprintln!("DBG q8 equal={same_q} max scale diff={max_dd}");
+        }
+        for r in 0..4 {
+            // Hand-computed reference straight from the block layout.
+            let mut want = 0f64;
+            for b in 0..(cols / 32) {
+                let blk = &data[r * per_row + b * 34..r * per_row + (b + 1) * 34];
+                let d = half::f16::from_bits(u16::from_le_bytes([blk[0], blk[1]])).to_f32();
+                let mut ip = 0i64;
+                for i in 0..32 {
+                    ip += (blk[2 + i] as i8 as i64) * (act.qs[b * 32 + i] as i64);
+                }
+                want += d as f64 * act.d[b] as f64 * ip as f64;
+            }
+            let rel = (got[r] as f64 - want).abs() / want.abs().max(1.0);
+            eprintln!("DBG row {r}: gpu={} manual={want} rel={rel}", got[r]);
+            assert!(rel < 1e-3, "row {r} differs from the manual reference");
+        }
+
+        // Q4_K: same activation, compared against the CPU integer path (which
+        // the float-parity test already validates).
+        let dtype = quant::GGML_TYPE_Q4_K;
+        let per_row = quant::nbytes(dtype, cols).unwrap();
+        let mut data = vec![0u8; per_row * rows];
+        for b in data.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = seed as u8;
+        }
+        for blk in data.chunks_mut(144) {
+            blk[..2].copy_from_slice(&one);
+            blk[2..4].copy_from_slice(&one);
+        }
+        let d_y2 = cu.alloc_buf(rows * 4).unwrap();
+        assert!(cu.gemv_dev_dp4a("dp4a.q4_k", rows, cols, dtype, &data, &d_x, &d_y2));
+        assert!(cu.sync_dev());
+        let mut got = vec![0f32; rows];
+        assert!(cu.download(&d_y2, &mut got));
+        for r in 0..4 {
+            let want = quant::dot_q8(dtype, &data[r * per_row..(r + 1) * per_row], &act)
+                .unwrap();
+            let rel = (got[r] - want).abs() / want.abs().max(1.0);
+            eprintln!("DBG q4_k row {r}: gpu={} cpu_int={want} rel={rel}", got[r]);
+            assert!(rel < 1e-3, "Q4_K row {r} differs from the CPU int path");
         }
     }
 

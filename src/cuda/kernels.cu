@@ -335,6 +335,118 @@ extern "C" __global__ void gemv_q3_k(const unsigned char *__restrict__ w,
 }
 
 // ---------------------------------------------------------------------------
+// Q8_1 activation quantization + dp4a GEMV (algorithm from ggml's quantize.cu
+// and vecdotq.cuh). The activation is quantized once per matvec and reused by
+// every output row; the dot product is then an integer multiply-accumulate.
+
+__device__ __forceinline__ int warp_sum_i32(int v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max_f32(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    }
+    return v;
+}
+
+// Byte-wise 4-byte load: ggml block sizes are not 4-byte aligned.
+__device__ __forceinline__ int load_i32(const signed char *p) {
+    return (int)(unsigned char)p[0] | ((int)(unsigned char)p[1] << 8) |
+           ((int)(unsigned char)p[2] << 16) | ((int)(unsigned char)p[3] << 24);
+}
+
+// x[0..n) -> qs (signed codes), d (one scale per 32), sum (one int sum per 32).
+// One warp per 32-value block.
+extern "C" __global__ void quantize_q8(const float *__restrict__ x,
+                                      signed char *__restrict__ qs,
+                                      float *__restrict__ d,
+                                      int *__restrict__ sum, int n) {
+    const int wid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const long base = (long)wid * 32;
+    if (base >= n) return;
+    const float mx_raw = warp_max_f32(fabsf(x[base + lane]));
+    // shfl reductions leave the result in lane 0 only - broadcast it.
+    const float mx = __shfl_sync(0xffffffffu, mx_raw, 0);
+    const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
+    int q = __float2int_rn(x[base + lane] / scale);
+    q = max(-127, min(127, q));
+    qs[base + lane] = (signed char)q;
+    const int s = warp_sum_i32(q);
+    if (lane == 0) {
+        d[wid] = scale;
+        sum[wid] = s;
+    }
+}
+
+// Q4_K GEMV over Q8 activations: 8 lanes per sub-block (4 values each),
+// two passes cover the 8 sub-blocks of a block.
+extern "C" __global__ void gemv_q4_k_q8(const unsigned char *__restrict__ w,
+                                        const signed char *__restrict__ q8,
+                                        const float *__restrict__ q8d,
+                                        float *__restrict__ y, int rows, int cols,
+                                        int row_bytes, int nblocks) {
+    ROW_SPLITK_INIT
+    const int lane_s = lane >> 3;
+    const int lane_b = (lane & 7) * 4;
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
+        const unsigned char *blk = rp + (long)b * 144;
+        const float d = h2f(blk);
+        const float mn = h2f(blk + 2);
+        const unsigned char *scales = blk + 4;
+        const unsigned char *qs = blk + 16;
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int s = p * 4 + lane_s;
+            int sc, m;
+            scale_min_k4(s, scales, sc, m);
+            const unsigned char *w4 = qs + (s >> 1) * 32 + lane_b;
+            const signed char *q4 = q8 + (long)b * 256 + s * 32 + lane_b;
+            const unsigned int raw = (unsigned int)w4[0] | ((unsigned int)w4[1] << 8) |
+                                     ((unsigned int)w4[2] << 16) | ((unsigned int)w4[3] << 24);
+            const unsigned int wv = (s & 1) ? ((raw >> 4) & 0x0F0F0F0Fu) : (raw & 0x0F0F0F0Fu);
+            const int qv = load_i32(q4);
+            const int ip = __dp4a((int)wv, qv, 0);
+            const int qsum = __dp4a(0x01010101, qv, 0);
+            const int bi = b * 8 + s;
+            const float da = q8d[bi];
+            acc += (d * (float)sc * da) * (float)ip
+                 - (mn * (float)m * da) * (float)qsum;
+        }
+    }
+    ROW_SPLITK_DONE
+}
+
+// 8 lanes cover one 32-value block (4 values each), a warp covers 4 blocks.
+extern "C" __global__ void gemv_q8_0_q8(const unsigned char *__restrict__ w,
+                                        const signed char *__restrict__ q8,
+                                        const float *__restrict__ q8d,
+                                        float *__restrict__ y, int rows, int cols,
+                                        int row_bytes, int nblocks) {
+    ROW_SPLITK_INIT
+    const int lane_b = (lane & 7) * 4;
+    const int lane_g = lane >> 3;
+    const int first = (nblocks * warp) / nwarps;
+    const int last = (nblocks * (warp + 1)) / nwarps;
+    for (int b = first + lane_g; b < last; b += 4) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+        const signed char *q4 = q8 + (long)b * 32 + lane_b;
+        const int ip = __dp4a(load_i32(w4), load_i32(q4), 0);
+        acc += d * q8d[b] * (float)ip;
+    }
+    ROW_SPLITK_DONE
+}
+
+
+// ---------------------------------------------------------------------------
 // Device-resident forward helpers: all of these run on activation buffers that
 // never leave the GPU, so a whole token is enqueued with a single sync.
 

@@ -802,10 +802,12 @@ impl Engine {
         let cols = t.dims[0] as usize;
         let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
         let data = self.model.gguf.tensor_bytes(t)?;
-        let dbg = crate::cuda::debug_enabled();
-        if dbg { eprintln!("[dev_gemv] {name} {rows}x{cols} dtype {} -> calling gemv_dev", t.dtype); }
+        // dp4a path (Q8 activations) first, then the float GEMV.
+        let use_dp4a = std::env::var("TENSORHIVE_NO_DP4A").is_err();
+        if use_dp4a && cu.gemv_dev_dp4a(name, rows, cols, t.dtype, data, x, y) {
+            return Ok(());
+        }
         let ok = cu.gemv_dev(name, rows, cols, t.dtype, data, x, y);
-        if dbg { eprintln!("[dev_gemv] {name} gemv_dev returned {ok}"); }
         if !ok {
             bail!("GPU GEMV failed for {name}");
         }
@@ -947,7 +949,10 @@ impl Engine {
                 if !out.is_empty() {
                     on_token(chosen, &out);
                 }
-                if Some(chosen) == eos || stopf.hit() {
+                if Some(chosen) == eos
+                    || stopf.hit()
+                    || self.model.tok.is_control(chosen)
+                {
                     stop = true;
                     break;
                 }
