@@ -1005,6 +1005,34 @@ extern "C" __global__ void rmsnorm(const float *__restrict__ x,
     for (int i = tid; i < n; i += blockDim.x) out[i] = x[i] * scale * w[i];
 }
 
+// x += y followed by out = rmsnorm(x) * w in one launch: the residual write and
+// the normalization read are the same values, so this saves a full pass over
+// x plus one kernel launch per layer.
+extern "C" __global__ void rmsnorm_add(float *__restrict__ x,
+                                      const float *__restrict__ y,
+                                      const float *__restrict__ w,
+                                      float *__restrict__ out, int n, float eps) {
+    __shared__ float red[32];
+    const int tid = threadIdx.x;
+    float ss = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float v = x[i] + y[i];
+        x[i] = v;
+        ss += v * v;
+    }
+    ss = warp_reduce(ss);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = rsqrtf(v / (float)n + eps);
+    }
+    __syncthreads();
+    const float scale = red[0];
+    for (int i = tid; i < n; i += blockDim.x) out[i] = x[i] * scale * w[i];
+}
+
 // In-place RoPE for q (n_head) and k (n_kv), llama/GPT-J half-split layout.
 extern "C" __global__ void rope(float *__restrict__ q, float *__restrict__ k,
                                int pos, int n_head, int n_kv, int hd,

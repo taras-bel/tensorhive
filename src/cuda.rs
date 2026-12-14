@@ -424,6 +424,7 @@ impl Cuda {
                     if ptx_ready {
                         for name in [
                             "rmsnorm",
+                            "rmsnorm_add",
                             "rmsnorm_heads",
                             "rope",
                             "kv_store",
@@ -1256,6 +1257,18 @@ impl Cuda {
             Self::arg_f32(&mut a_eps),
         ];
         self.launch("rmsnorm", 1, 256, 0, &mut args)
+    }
+
+    /// x += y then out = rmsnorm(x) * w, in one kernel.
+    pub fn rmsnorm_add_dev(&self, x: &DevBuf, y: &DevBuf, w: &DevBuf, out: &DevBuf,
+                           n: usize, eps: f32) -> bool {
+        let (mut a_x, mut a_y, mut a_w, mut a_o) = (x.ptr(), y.ptr(), w.ptr(), out.ptr());
+        let (mut a_n, mut a_eps) = (n as i32, eps);
+        let mut args = [
+            Self::arg_ptr(&mut a_x), Self::arg_ptr(&mut a_y), Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_o), Self::arg_i32(&mut a_n), Self::arg_f32(&mut a_eps),
+        ];
+        self.launch("rmsnorm_add", 1, 256, 0, &mut args)
     }
 
     /// Per-head RMSNorm in place (Qwen3 QK-norm): x is [n_heads, hd].

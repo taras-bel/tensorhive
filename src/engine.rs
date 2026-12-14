@@ -790,11 +790,10 @@ impl Engine {
                     }
                 }
                 self.dev_gemv(cu, &format!("blk.{l}.attn_output.weight"), &f.attn, &f.o)?;
-                if !cu.add_dev(&f.x, &f.o, cfg.n_embd) {
-                    bail!("residual add failed at layer {l}");
-                }
-                if !cu.rmsnorm_dev(&f.x, &f.ffn_norm[l], &f.norm, cfg.n_embd, cfg.eps) {
-                    bail!("rmsnorm kernel failed at layer {l}");
+                // Residual add and the following RMSNorm share the same data,
+                // so they run as one kernel with one pass over x.
+                if !cu.rmsnorm_add_dev(&f.x, &f.o, &f.ffn_norm[l], &f.norm, cfg.n_embd, cfg.eps) {
+                    bail!("rmsnorm_add kernel failed at layer {l}");
                 }
                 if cfg.is_moe() && model.has(&format!("blk.{l}.ffn_gate_exps.weight")) {
                     // Experts live in the CPU tier (RAM/SSD), so this layer
