@@ -918,33 +918,43 @@ impl Engine {
             loaded.push((e, w));
         }
         self.tier.end_batch();
-        use rayon::prelude::*;
-        let mut parts: Vec<(usize, f32, std::sync::Arc<crate::tier::ExpertWeights>)> = Vec::new();
+        // Group routes by expert: an expert picked by k tokens decodes each
+        // weight row once and applies it to all k activations.
+        let mut by_expert: std::collections::HashMap<usize, Vec<(usize, f32)>> =
+            std::collections::HashMap::new();
         for (t, picked) in routes.iter().enumerate() {
             for (e, weight) in picked {
-                let w = loaded.iter().find(|(id, _)| id == e).map(|(_, w)| w.clone())
-                    .ok_or_else(|| anyhow::anyhow!("expert {e} missing after load"))?;
-                parts.push((t, *weight, w));
+                by_expert.entry(*e).or_default().push((t, *weight));
             }
         }
-        // Each part is (token, weight, expert); compute in parallel then sum.
-        let computed: Result<Vec<(usize, f32, Vec<f32>)>> = parts
-            .into_par_iter()
-            .map(|(t, weight, w)| {
-                let gate = w.gate.matvec(&xs[t])?;
-                let up = w.up.matvec(&xs[t])?;
-                let mut act = vec![0f32; gate.len()];
-                for i in 0..gate.len() {
-                    act[i] = silu(gate[i]) * up[i];
-                }
-                Ok((t, weight, w.down.matvec(&act)?))
-            })
-            .collect();
         let mut out: Vec<Vec<f32>> = xs.iter().map(|_| vec![0f32; cfg.n_embd]).collect();
-        for (t, weight, down) in computed? {
-            let o = &mut out[t];
-            for i in 0..cfg.n_embd {
-                o[i] += weight * down[i];
+        for (e, uses) in by_expert {
+            let w = loaded
+                .iter()
+                .find(|(id, _)| *id == e)
+                .map(|(_, w)| w.clone())
+                .ok_or_else(|| anyhow::anyhow!("expert {e} missing after load"))?;
+            let acts: Vec<&[f32]> = uses.iter().map(|(t, _)| xs[*t].as_slice()).collect();
+            let gates = w.gate.matvec_multi(&acts)?;
+            let ups = w.up.matvec_multi(&acts)?;
+            let actives: Vec<Vec<f32>> = gates
+                .iter()
+                .zip(ups.iter())
+                .map(|(g, u)| {
+                    let mut a = vec![0f32; g.len()];
+                    for i in 0..g.len() {
+                        a[i] = silu(g[i]) * u[i];
+                    }
+                    a
+                })
+                .collect();
+            let act_refs: Vec<&[f32]> = actives.iter().map(|a| a.as_slice()).collect();
+            let downs = w.down.matvec_multi(&act_refs)?;
+            for (i, (t, weight)) in uses.iter().enumerate() {
+                let o = &mut out[*t];
+                for d in 0..cfg.n_embd {
+                    o[d] += weight * downs[i][d];
+                }
             }
         }
         // Shared expert: always active, sigmoid-gated.
