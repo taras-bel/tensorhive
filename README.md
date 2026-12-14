@@ -60,6 +60,16 @@ in competitor engines:
     workgroup-per-row kernel with local-memory reduction.
   - GPU tensors are shared across server engines (`Arc<Model>`), so
     `--parallel` does not multiply VRAM.
+  - **Work partition**: `--gpu-share 0.85` sends 85% of each matvec's output
+    rows to the GPU while the CPU computes the rest at the same time (0 = CPU
+    only, 1 = GPU only). Verified token-identical to pure CPU output.
+  - **Memory headroom**: `--vram-share 0.85` caps how much of the free VRAM the
+    weight cache may reserve, leaving the rest for the display and other apps.
+- **Load cap**: `--util-cap 0.85` (CLI) or `"util_cap": 0.85` (OpenAI request)
+  throttles generation with a duty cycle so the average device load stays at
+  or below the given fraction instead of pegging the hardware. It is a
+  configurable work/sleep ratio, not a hardware utilization meter (no OS
+  exposes one), and it does not change the generated tokens.
 - **NPU**: `tensorhive devices` probes Intel NPU (AI Boost) through the
   OpenVINO runtime; `tensorhive npu --model <openvino-model> --target NPU`
   runs generation on it through the bundled OpenVINO GenAI bridge. The bridge
@@ -98,6 +108,10 @@ in competitor engines:
 .\tensorhive.exe generate --model qwen2.5-0.5b-q4_k_m.gguf --prompt "Once upon a time" `
   --max-tokens 128 --ctx 512 --temp 0.8 --top-k 40 --top-p 0.95 --kv-int8 `
   --expert-cache-mb 512 --threads 8 --device auto
+
+# Same, but capped at 85% device load and 85% of free VRAM
+.\tensorhive.exe generate --model qwen2.5-0.5b-q4_k_m.gguf --prompt "Once upon a time" `
+  --device cuda --util-cap 0.85 --vram-share 0.85 --gpu-share 0.85
 
 # Throughput
 .\tensorhive.exe bench --model model.gguf --tokens 64 --ctx 512

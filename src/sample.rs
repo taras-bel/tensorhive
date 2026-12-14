@@ -18,6 +18,9 @@ pub struct GenParams {
     /// Stop sequences: generation ends as soon as one appears in the output,
     /// and the sequence itself is never emitted (OpenAI `stop` semantics).
     pub stop: Vec<String>,
+    /// Duty-cycle cap (0..1): generation sleeps between tokens so the average
+    /// device load stays at or below this fraction. 1.0 = no throttle.
+    pub util_cap: f32,
 }
 
 impl Default for GenParams {
@@ -34,6 +37,7 @@ impl Default for GenParams {
             draft_n: 3,
             draft_k: 4,
             stop: Vec::new(),
+            util_cap: 1.0,
         }
     }
 }
@@ -130,6 +134,26 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 pub struct Sampler {
     rng: StdRng,
+}
+
+/// Sleep so that a busy period occupies at most `cap` of wall time.
+///
+/// Device "utilization" is not directly settable, but a duty cycle is: after
+/// each token we know how long the work took and how long the gap should be
+/// for the average load to stay at `cap`. Returns the time slept.
+pub fn apply_util_cap(cap: f32, busy: std::time::Duration) -> std::time::Duration {
+    if !(0.01..1.0).contains(&cap) {
+        return std::time::Duration::ZERO;
+    }
+    let busy_s = busy.as_secs_f64();
+    let target = busy_s / cap as f64;
+    let sleep_s = target - busy_s;
+    if sleep_s <= 0.0 {
+        return std::time::Duration::ZERO;
+    }
+    let d = std::time::Duration::from_secs_f64(sleep_s);
+    std::thread::sleep(d);
+    d
 }
 
 pub fn greedy(logits: &[f32], p: &GenParams, recent: &[u32]) -> u32 {
@@ -278,5 +302,17 @@ mod tests {
         let mut f = StopFilter::new(&[]);
         assert_eq!(f.push(b"raw bytes"), b"raw bytes");
         assert!(!f.hit());
+    }
+
+    #[test]
+    fn util_cap_sleeps_proportionally() {
+        use std::time::Duration;
+        // 100 ms busy at a 50% cap should sleep ~100 ms.
+        let slept = apply_util_cap(0.5, Duration::from_millis(100));
+        assert!((slept.as_millis() as i64 - 100).abs() <= 20, "slept {slept:?}");
+        // No cap: no sleep.
+        assert_eq!(apply_util_cap(1.0, Duration::from_millis(100)), Duration::ZERO);
+        // Cap above 1 or zero: no sleep.
+        assert_eq!(apply_util_cap(0.0, Duration::from_millis(100)), Duration::ZERO);
     }
 }

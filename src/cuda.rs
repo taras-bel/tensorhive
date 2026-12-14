@@ -244,6 +244,12 @@ fn kernel_name(dtype: u32) -> Option<(&'static str, usize)> {
 impl Cuda {
     /// Try to bring up CUDA. Returns None when there is no usable driver/GPU.
     pub fn load() -> Option<Self> {
+        Self::load_with(0.82)
+    }
+
+    /// `vram_share` is the fraction of the free device memory the weight
+    /// cache may reserve; the rest stays free for the display and other apps.
+    pub fn load_with(vram_share: f32) -> Option<Self> {
         if std::env::var("TENSORHIVE_CUDA").map(|v| v == "0").unwrap_or(false) {
             return None;
         }
@@ -273,7 +279,7 @@ impl Cuda {
             if mem_get_info(&mut free_bytes, &mut total).failed() {
                 return None;
             }
-            let budget = (free_bytes as f64 * 0.82) as usize;
+            let budget = (free_bytes as f64 * vram_share.clamp(0.1, 0.99) as f64) as usize;
 
             // Driver API + PTX module (optional: needs nvcc at build time).
             let mut cu_launch = None;
@@ -501,6 +507,8 @@ impl Cuda {
     }
 
     /// y = W x with W resident in VRAM in its quantized GGML form.
+    /// Computes output rows start..start+count (full range from matvec).
+    #[allow(clippy::too_many_arguments)]
     fn matvec_quant(
         &self,
         name: &str,
@@ -511,7 +519,12 @@ impl Cuda {
         x: &[f32],
         kname: &'static str,
         block_bytes: usize,
+        start: usize,
+        count: usize,
     ) -> Option<Vec<f32>> {
+        if count == 0 || start.checked_add(count)? > rows {
+            return None;
+        }
         let func = *self.kernels.get(kname)?;
         let cu_launch = self.cu_launch?;
         let nblocks = quant::nbytes(dtype, cols).ok()? / block_bytes;
@@ -565,10 +578,12 @@ impl Cuda {
             return None;
         }
         let mut args: [*mut c_void; 7] = [std::ptr::null_mut(); 7];
-        let mut a_w = w.ptr;
+        // The kernel addresses rows relative to the base pointer, so a slice
+        // is just an offset into the resident buffer.
+        let mut a_w = unsafe { (w.ptr as *mut u8).add(start * w.row_bytes) } as *mut c_void;
         let mut a_x = s.x;
         let mut a_y = s.y;
-        let mut a_rows = rows as i32;
+        let mut a_rows = count as i32;
         let mut a_cols = cols as i32;
         let mut a_rb = w.row_bytes as i32;
         let mut a_nb = w.nblocks as i32;
@@ -580,7 +595,7 @@ impl Cuda {
         args[5] = &mut a_rb as *mut i32 as *mut c_void;
         args[6] = &mut a_nb as *mut i32 as *mut c_void;
         let warps = 4u32;
-        let grid = ((rows as u32) + warps - 1) / warps;
+        let grid = ((count as u32) + warps - 1) / warps;
         // SAFETY: argument array matches the kernel signature in kernels.cu.
         let rc = unsafe {
             cu_launch(
@@ -613,12 +628,12 @@ impl Cuda {
                 eprintln!("[gpu-time] {name} {kname} {rows}x{cols} {ms:.2} ms");
             }
         }
-        let mut out = vec![0f32; rows];
+        let mut out = vec![0f32; count];
         let rc = unsafe {
             (self.memcpy)(
                 out.as_mut_ptr() as *mut c_void,
                 s.y,
-                rows * 4,
+                count * 4,
                 CUDA_MEMCPY_DEVICE_TO_HOST,
             )
         };
@@ -629,6 +644,7 @@ impl Cuda {
     }
 
     /// cuBLAS f16 fallback for tensor types without a custom kernel.
+    #[allow(clippy::too_many_arguments)]
     fn matvec_f16(
         &self,
         name: &str,
@@ -637,7 +653,12 @@ impl Cuda {
         dtype: u32,
         bytes: &[u8],
         x: &[f32],
+        start: usize,
+        count: usize,
     ) -> Option<Vec<f32>> {
+        if count == 0 || start.checked_add(count)? > rows {
+            return None;
+        }
         let mut cache = self.tensors.lock().ok()?;
         if !cache.contains_key(name) {
             let n = rows.checked_mul(cols)?;
@@ -682,16 +703,18 @@ impl Cuda {
         }
         let alpha = 1.0f32;
         let beta = 0.0f32;
+        // Rows `start..start+count` of the resident f16 matrix.
+        let a_ptr = unsafe { (w.ptr as *mut u8).add(start * cols * 2) } as *const c_void;
         let rc = unsafe {
             (self.gemm)(
                 self.handle,
                 CUBLAS_OP_T,
                 CUBLAS_OP_N,
-                rows as i32,
+                count as i32,
                 1,
                 cols as i32,
                 &alpha as *const f32 as *const c_void,
-                w.ptr,
+                a_ptr,
                 CUDA_R_16F,
                 cols as i32,
                 s.x16,
@@ -700,7 +723,7 @@ impl Cuda {
                 &beta as *const f32 as *const c_void,
                 s.y,
                 CUDA_R_32F,
-                rows as i32,
+                count as i32,
                 CUBLAS_COMPUTE_32F,
                 CUBLAS_GEMM_DEFAULT,
             )
@@ -711,12 +734,12 @@ impl Cuda {
         if unsafe { (self.sync)() } != 0 {
             return None;
         }
-        let mut out = vec![0f32; rows];
+        let mut out = vec![0f32; count];
         let rc = unsafe {
             (self.memcpy)(
                 out.as_mut_ptr() as *mut c_void,
                 s.y,
-                rows * 4,
+                count * 4,
                 CUDA_MEMCPY_DEVICE_TO_HOST,
             )
         };
@@ -736,17 +759,35 @@ impl Cuda {
         bytes: &[u8],
         x: &[f32],
     ) -> Option<Vec<f32>> {
+        self.matvec_rows(name, rows, cols, dtype, bytes, x, 0, rows)
+    }
+
+    /// Compute rows `start..start+count` of y = W x on the device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_rows(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+        x: &[f32],
+        start: usize,
+        count: usize,
+    ) -> Option<Vec<f32>> {
         if rows.checked_mul(cols)? < MIN_ELEMS || x.len() != cols {
             return None;
         }
         let mut out = None;
         if let Some((kname, block_bytes)) = kernel_name(dtype) {
             if self.ptx_ready {
-                out = self.matvec_quant(name, rows, cols, dtype, bytes, x, kname, block_bytes);
+                out = self.matvec_quant(
+                    name, rows, cols, dtype, bytes, x, kname, block_bytes, start, count,
+                );
             }
         }
         if out.is_none() {
-            out = self.matvec_f16(name, rows, cols, dtype, bytes, x);
+            out = self.matvec_f16(name, rows, cols, dtype, bytes, x, start, count);
         }
         if std::env::var("TENSORHIVE_GPU_CHECK").is_ok() {
             if let Some(y) = &out {

@@ -94,6 +94,9 @@ pub struct Model {
     pub cfg: Config,
     pub tok: Tokenizer,
     pub gpu: Option<Gpu>,
+    /// Fraction of each matvec's rows sent to the GPU (rest runs on CPU
+    /// concurrently). 1.0 = GPU only, 0.0 = CPU only.
+    pub gpu_share: f32,
     tensors: HashMap<String, TensorInfo>,
     small: HashMap<String, Vec<f32>>,
 }
@@ -105,7 +108,19 @@ impl Model {
 
     /// Open a model and optionally bring up CUDA/OpenCL for its large matvecs.
     pub fn open_device(path: &Path, device: Device) -> Result<Self> {
-        let gpu = Gpu::create(device);
+        Self::open_device_shares(path, device, 1.0, 0.82)
+    }
+
+    /// Full control: `gpu_share` partitions matvec rows between GPU and CPU,
+    /// `vram_share` caps how much of the free device memory the weight cache
+    /// may reserve.
+    pub fn open_device_shares(
+        path: &Path,
+        device: Device,
+        gpu_share: f32,
+        vram_share: f32,
+    ) -> Result<Self> {
+        let gpu = Gpu::create_with(device, vram_share);
         let gguf = Gguf::open(path)?;
         let cfg = Config::from_gguf(&gguf)?;
         let tok = Tokenizer::from_gguf(&gguf)?;
@@ -123,7 +138,15 @@ impl Model {
                 }
             }
         }
-        Ok(Self { gguf, cfg, tok, gpu, tensors, small })
+        Ok(Self {
+            gguf,
+            cfg,
+            tok,
+            gpu,
+            gpu_share: gpu_share.clamp(0.0, 1.0),
+            tensors,
+            small,
+        })
     }
 
     pub fn device_description(&self) -> String {
@@ -162,8 +185,12 @@ impl Model {
 
     /// y = W x for a tensor shaped [cols, rows...].
     ///
-    /// The accelerator path (if enabled) keeps f16 copies of large matrices in
-    /// VRAM; on any GPU failure this falls back to the SIMD CPU row kernel.
+    /// The accelerator path (if enabled) keeps compressed copies of large
+    /// matrices in VRAM. With `gpu_share < 1` a slice of the output rows goes
+    /// to the GPU while the rest is computed on the CPU at the same time, so
+    /// both devices work on one matvec (the share is a work partition, not a
+    /// hardware utilization setting). On any GPU failure this falls back to
+    /// the SIMD CPU row kernel.
     pub fn matvec(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
         let t = self.tensor(name)?;
         let cols = t.dims[0] as usize;
@@ -173,22 +200,40 @@ impl Model {
         let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
         let rb = quant::nbytes(t.dtype, cols)?;
         let data = self.gguf.tensor_bytes(t)?;
+        let bs = quant::block_size(t.dtype).unwrap_or(1).max(1);
+        let dtype = t.dtype;
+        let cpu_rows = |start: usize, end: usize| -> Vec<f32> {
+            (start..end)
+                .into_par_iter()
+                .map_init(
+                    || vec![0f32; bs],
+                    |buf, r| quant::dot_buf(dtype, &data[r * rb..(r + 1) * rb], x, buf).unwrap_or(0.0),
+                )
+                .collect()
+        };
         if let Some(gpu) = &self.gpu {
-            if let Some(y) = gpu.matvec(name, rows, cols, t.dtype, data, x) {
-                return Ok(y);
+            let share = self.gpu_share.clamp(0.0, 1.0);
+            let gpu_rows = ((rows as f64 * share as f64) as usize).min(rows);
+            if gpu_rows >= rows {
+                if let Some(y) = gpu.matvec(name, rows, cols, dtype, data, x) {
+                    return Ok(y);
+                }
+            } else if gpu_rows > 0 {
+                // Run the GPU slice and the CPU slice concurrently.
+                let (gpu_part, cpu_part) = std::thread::scope(|s| {
+                    let h = s.spawn(|| {
+                        gpu.matvec_rows(name, rows, cols, dtype, data, x, 0, gpu_rows)
+                    });
+                    let cpu_part = cpu_rows(gpu_rows, rows);
+                    (h.join().unwrap_or(None), cpu_part)
+                });
+                if let Some(mut y) = gpu_part {
+                    y.extend(cpu_part);
+                    return Ok(y);
+                }
             }
         }
-        let bs = quant::block_size(t.dtype).unwrap_or(1).max(1);
-        Ok((0..rows)
-            .into_par_iter()
-            .map_init(
-                || vec![0f32; bs],
-                |buf, r| {
-                    quant::dot_buf(t.dtype, &data[r * rb..(r + 1) * rb], x, buf)
-                        .unwrap_or(0.0)
-                },
-            )
-            .collect())
+        Ok(cpu_rows(0, rows))
     }
 
     /// Embedding row for a token.

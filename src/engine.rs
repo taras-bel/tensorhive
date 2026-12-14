@@ -392,6 +392,7 @@ impl Engine {
         let mut stopf = crate::sample::StopFilter::new(&params.stop);
         let mut last_id = *prompt.last().unwrap_or(&0);
         for _ in 0..params.max_tokens {
+            let token_start = Instant::now();
             let next = sampler.sample(&logits, params, &history);
             history.push(next);
             last_id = next;
@@ -405,6 +406,7 @@ impl Engine {
                 break;
             }
             logits = self.forward(next)?;
+            crate::sample::apply_util_cap(params.util_cap, token_start.elapsed());
         }
         let tail = stopf.flush();
         if !tail.is_empty() {
@@ -450,6 +452,7 @@ impl Engine {
         let mut stopf = crate::sample::StopFilter::new(&params.stop);
         let mut last_id = *prompt.last().unwrap_or(&0);
         while stats.generated < params.max_tokens {
+            let token_start = Instant::now();
             let drafts = find_drafts(&history, draft_n.max(1), draft_k.max(1));
             if drafts.is_empty() {
                 let t = greedy(&logits, params, &history);
@@ -518,6 +521,7 @@ impl Engine {
                 }
                 logits = self.forward(t)?;
             }
+            crate::sample::apply_util_cap(params.util_cap, token_start.elapsed());
         }
         let tail = stopf.flush();
         if !tail.is_empty() {

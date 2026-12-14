@@ -78,6 +78,15 @@ enum Cmd {
         /// Compute device: auto, cpu, cuda, opencl, npu
         #[arg(long, default_value = "auto")]
         device: String,
+        /// Fraction of each matvec sent to the GPU; the rest runs on the CPU concurrently (0..1)
+        #[arg(long = "gpu-share", default_value_t = 1.0)]
+        gpu_share: f32,
+        /// Fraction of free VRAM the weight cache may reserve (leaves headroom)
+        #[arg(long = "vram-share", default_value_t = 0.82)]
+        vram_share: f32,
+        /// Duty-cycle cap for device load (0..1, e.g. 0.85); 1 = full speed
+        #[arg(long = "util-cap", default_value_t = 1.0)]
+        util_cap: f32,
     },
     /// Measure tokens/s on a prompt
     Bench {
@@ -107,6 +116,15 @@ enum Cmd {
         /// Compute device: auto, cpu, cuda, opencl, npu
         #[arg(long, default_value = "auto")]
         device: String,
+        /// Fraction of each matvec sent to the GPU; the rest runs on the CPU concurrently (0..1)
+        #[arg(long = "gpu-share", default_value_t = 1.0)]
+        gpu_share: f32,
+        /// Fraction of free VRAM the weight cache may reserve (leaves headroom)
+        #[arg(long = "vram-share", default_value_t = 0.82)]
+        vram_share: f32,
+        /// Duty-cycle cap for device load (0..1, e.g. 0.85); 1 = full speed
+        #[arg(long = "util-cap", default_value_t = 1.0)]
+        util_cap: f32,
     },
     /// Encode text and print token ids (debug)
     Tokens {
@@ -140,6 +158,15 @@ enum Cmd {
         /// Compute device: auto, cpu, cuda, opencl
         #[arg(long, default_value = "auto")]
         device: String,
+        /// Fraction of each matvec sent to the GPU; the rest runs on the CPU concurrently (0..1)
+        #[arg(long = "gpu-share", default_value_t = 1.0)]
+        gpu_share: f32,
+        /// Fraction of free VRAM the weight cache may reserve (leaves headroom)
+        #[arg(long = "vram-share", default_value_t = 0.82)]
+        vram_share: f32,
+        /// Duty-cycle cap for device load (0..1, e.g. 0.85); 1 = full speed
+        #[arg(long = "util-cap", default_value_t = 1.0)]
+        util_cap: f32,
     },
     /// List available compute backends (CPU, CUDA, OpenCL, NPU)
     Devices,
@@ -198,6 +225,9 @@ fn main() -> Result<()> {
             quiet,
             stop,
             device,
+            gpu_share,
+            vram_share,
+            util_cap,
         } => {
             init_threads(threads);
             generate(
@@ -215,6 +245,7 @@ fn main() -> Result<()> {
                     draft_n,
                     draft_k,
                     stop,
+                    util_cap,
                 },
                 ctx,
                 kv_int8,
@@ -223,11 +254,13 @@ fn main() -> Result<()> {
                 !no_bos,
                 quiet,
                 &device,
+                gpu_share,
+                vram_share,
             )
         }
-        Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, prefetch, kv_int8, speculative, draft_n, draft_k, device } => {
+        Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, prefetch, kv_int8, speculative, draft_n, draft_k, device, gpu_share, vram_share, util_cap } => {
             init_threads(threads);
-            bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative, draft_n, draft_k, &device)
+            bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative, draft_n, draft_k, &device, gpu_share, vram_share, util_cap)
         }
         Cmd::Tokens { model, text } => tokens(&model, &text),
         Cmd::Devices => devices(),
@@ -263,6 +296,9 @@ fn main() -> Result<()> {
             parallel,
             chat_template,
             device,
+            gpu_share,
+            vram_share,
+            util_cap,
         } => {
             init_threads(threads);
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -278,6 +314,9 @@ fn main() -> Result<()> {
                 parallel.max(1),
                 &chat_template,
                 &device,
+                gpu_share,
+                vram_share,
+                util_cap,
             ))
         }
     }
@@ -353,9 +392,12 @@ fn generate(
     bos: bool,
     quiet: bool,
     device: &str,
+    gpu_share: f32,
+    vram_share: f32,
 ) -> Result<()> {
     let dev = tensorhive::gpu::Device::parse(device)?;
-    let model = Model::open_device(path, dev).context("loading model")?;
+    let model = Model::open_device_shares(path, dev, gpu_share, vram_share)
+        .context("loading model")?;
     let mut ids = model.tok.encode(prompt);
     if bos {
         if let Some(b) = model.tok.bos {
@@ -431,9 +473,12 @@ fn bench(
     draft_n: usize,
     draft_k: usize,
     device: &str,
+    gpu_share: f32,
+    vram_share: f32,
+    util_cap: f32,
 ) -> Result<()> {
     let dev = tensorhive::gpu::Device::parse(device)?;
-    let model = Model::open_device(path, dev)?;
+    let model = Model::open_device_shares(path, dev, gpu_share, vram_share)?;
     let mut ids = model.tok.encode(prompt);
     if let Some(b) = model.tok.bos {
         ids.insert(0, b);
@@ -446,6 +491,7 @@ fn bench(
         speculative,
         draft_n,
         draft_k,
+        util_cap,
         ..Default::default()
     };
     let t0 = std::time::Instant::now();
@@ -569,6 +615,8 @@ struct Pool {
     free: std::sync::Mutex<Vec<usize>>,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
     template: String,
+    /// Duty-cycle cap for device load (1.0 = full speed).
+    util_cap: f32,
 }
 
 type ServerState = std::sync::Arc<Pool>;
@@ -596,12 +644,17 @@ async fn serve(
     parallel: usize,
     template: &str,
     device: &str,
+    gpu_share: f32,
+    vram_share: f32,
+    util_cap: f32,
 ) -> Result<()> {
     use axum::routing::{get, post};
     let dev = tensorhive::gpu::Device::parse(device)?;
     // One model, N engines: the GPU weight cache and the mmap are shared, so
     // --parallel does not multiply the VRAM footprint.
-    let model = std::sync::Arc::new(Model::open_device(path, dev).context("loading model")?);
+    let model = std::sync::Arc::new(
+        Model::open_device_shares(path, dev, gpu_share, vram_share).context("loading model")?,
+    );
     let mut engines = Vec::with_capacity(parallel);
     for _ in 0..parallel {
         engines.push(std::sync::Mutex::new(Engine::new_shared(
@@ -617,6 +670,7 @@ async fn serve(
         free: std::sync::Mutex::new((0..parallel).collect()),
         permits: std::sync::Arc::new(tokio::sync::Semaphore::new(parallel)),
         template: template.to_string(),
+        util_cap,
     });
     let app = axum::Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -646,7 +700,7 @@ async fn chat_completions(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let prompt = render_prompt(&body, &pool.template);
-    let params = params_from(&body);
+    let params = params_from(&body, pool.util_cap);
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
@@ -679,7 +733,7 @@ async fn completions(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let prompt = render_prompt(&body, &pool.template);
-    let params = params_from(&body);
+    let params = params_from(&body, pool.util_cap);
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
@@ -713,7 +767,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn params_from(body: &serde_json::Value) -> GenParams {
+fn params_from(body: &serde_json::Value, util_cap: f32) -> GenParams {
     let f = |k: &str, d: f32| body.get(k).and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(d);
     let stop: Vec<String> = match body.get("stop") {
         Some(serde_json::Value::String(s)) => vec![s.clone()],
@@ -738,6 +792,11 @@ fn params_from(body: &serde_json::Value) -> GenParams {
         draft_n: 3,
         draft_k: 4,
         stop,
+        util_cap: body
+            .get("util_cap")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32)
+            .unwrap_or(util_cap),
     }
 }
 

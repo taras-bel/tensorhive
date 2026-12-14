@@ -99,12 +99,13 @@ __kernel void matvec(__global const float* w,
                      __global float* y,
                      const int rows,
                      const int cols,
+                     const int row0,
                      __local float* scratch) {
     const int row = get_group_id(0);
     const int lid = get_local_id(0);
     const int n = get_local_size(0);
     if (row >= rows) return;
-    __global const float* rp = w + (long)row * cols;
+    __global const float* rp = w + (long)(row0 + row) * cols;
     float acc = 0.0f;
     for (int i = lid; i < cols; i += n) {
         acc += rp[i] * x[i];
@@ -194,6 +195,11 @@ fn load_ocl() -> Option<Library> {
 
 impl OpenCl {
     pub fn load() -> Option<Self> {
+        Self::load_with(0.55)
+    }
+
+    /// ram_share caps how much of the device memory the weight cache uses.
+    pub fn load_with(vram_share: f32) -> Option<Self> {
         if std::env::var("TENSORHIVE_OPENCL").map(|v| v == "0").unwrap_or(false) {
             return None;
         }
@@ -330,7 +336,7 @@ impl OpenCl {
             }
             let _ = (write_buffer, read_buffer, set_arg, enqueue, finish, release_mem);
             let budget = {
-                let by_mem = (global_mem as f64 * 0.55) as usize;
+                let by_mem = (global_mem as f64 * vram_share.clamp(0.1, 0.99) as f64) as usize;
                 let by_alloc = if max_alloc > 0 {
                     max_alloc as usize
                 } else {
@@ -426,7 +432,26 @@ impl OpenCl {
         bytes: &[u8],
         x: &[f32],
     ) -> Option<Vec<f32>> {
+        self.matvec_rows(name, rows, cols, dtype, bytes, x, 0, rows)
+    }
+
+    /// Compute rows start..start+count of y = W x on the device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_rows(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+        x: &[f32],
+        start: usize,
+        count: usize,
+    ) -> Option<Vec<f32>> {
         if rows.checked_mul(cols)? < (1 << 20) || x.len() != cols {
+            return None;
+        }
+        if count == 0 || start.checked_add(count)? > rows {
             return None;
         }
         let (set_arg, enqueue, finish, create_buffer, release) = self.kernel_call()?;
@@ -519,11 +544,13 @@ impl OpenCl {
                 return None;
             }
         }
-        let rows_i = rows as i32;
+        let rows_i = count as i32;
         let cols_i = cols as i32;
+        let row0_i = start as i32;
         unsafe {
             if set_arg(self.kernel, 3, std::mem::size_of::<i32>(), &rows_i as *const _ as *const c_void) != 0
                 || set_arg(self.kernel, 4, std::mem::size_of::<i32>(), &cols_i as *const _ as *const c_void) != 0
+                || set_arg(self.kernel, 5, std::mem::size_of::<i32>(), &row0_i as *const _ as *const c_void) != 0
             {
                 return None;
             }
@@ -532,7 +559,7 @@ impl OpenCl {
         unsafe {
             if set_arg(
                 self.kernel,
-                5,
+                6,
                 local * 4,
                 std::ptr::null(),
             ) != 0
@@ -540,7 +567,7 @@ impl OpenCl {
                 return None;
             }
         }
-        let global = [rows * local];
+        let global = [count * local];
         let local_sz = [local];
         let err = unsafe {
             enqueue(
@@ -561,8 +588,8 @@ impl OpenCl {
         if unsafe { finish(self.queue) } != 0 {
             return None;
         }
-        let mut out = vec![0f32; rows];
-        if !self.read(s.y, bytemuck_cast_mut(&mut out), rows * 4) {
+        let mut out = vec![0f32; count];
+        if !self.read(s.y, bytemuck_cast_mut(&mut out), count * 4) {
             return None;
         }
         Some(out)
