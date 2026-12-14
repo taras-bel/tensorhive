@@ -372,6 +372,12 @@ __device__ __forceinline__ unsigned int load_u32(const unsigned char *p) {
     return *reinterpret_cast<const unsigned int *>(p);
 }
 
+// Q8 activations live in a cudaMalloc buffer at 32-byte aligned offsets, so a
+// plain 32-bit load is both legal and four times cheaper than byte assembly.
+__device__ __forceinline__ int load_q8_i32(const signed char *p) {
+    return *reinterpret_cast<const int *>(p);
+}
+
 // x[0..n) -> qs (signed codes), d (one scale per 32), sum (one int sum per 32).
 // One warp per 32-value block.
 extern "C" __global__ void quantize_q8(const float *__restrict__ x,
@@ -430,7 +436,7 @@ extern "C" __global__ void gemv_q6_k_q8(const unsigned char *__restrict__ w,
             const int g = lane_s;
             const int wg = (g == 0) ? w0 : (g == 1) ? w1 : (g == 2) ? w2 : w3;
             const signed char *q4 = q8 + (long)b * 256 + n + g * 32 + lane_b;
-            const int qv = load_i32(q4);
+            const int qv = load_q8_i32(q4);
             const int ip = __dp4a(wg, qv, 0);
             const int qsum = __dp4a(0x01010101, qv, 0);
             const int sc_idx = n / 16 + 2 * g + (lane_b >= 16 ? 1 : 0);
@@ -467,7 +473,7 @@ extern "C" __global__ void gemv_q4_k_q8(const unsigned char *__restrict__ w,
             const signed char *q4 = q8 + (long)b * 256 + s * 32 + lane_b;
             const unsigned int raw = load_u32(w4);
             const unsigned int wv = (s & 1) ? ((raw >> 4) & 0x0F0F0F0Fu) : (raw & 0x0F0F0F0Fu);
-            const int qv = load_i32(q4);
+            const int qv = load_q8_i32(q4);
             const int ip = __dp4a((int)wv, qv, 0);
             const int qsum = __dp4a(0x01010101, qv, 0);
             const int bi = b * 8 + s;
@@ -495,7 +501,7 @@ extern "C" __global__ void gemv_q8_0_q8(const unsigned char *__restrict__ w,
         const float d = h2f(blk);
         const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
         const signed char *q4 = q8 + (long)b * 32 + lane_b;
-        const int ip = __dp4a(load_i32_2(w4), load_i32(q4), 0);
+        const int ip = __dp4a(load_i32_2(w4), load_q8_i32(q4), 0);
         acc += d * q8d[b] * (float)ip;
     }
     ROW_SPLITK_DONE
@@ -737,7 +743,7 @@ extern "C" __global__ void gemv_q4_k_batch(const unsigned char *__restrict__ w,
                 const signed char *q4 = qa + (long)b * 256 + s * 32 + lane_b;
                 const unsigned int raw = load_u32(w4);
                 const unsigned int wv = (s & 1) ? ((raw >> 4) & 0x0F0F0F0Fu) : (raw & 0x0F0F0F0Fu);
-                const int qv = load_i32(q4);
+                const int qv = load_q8_i32(q4);
                 const int ip = __dp4a((int)wv, qv, 0);
                 const int qsum = __dp4a(0x01010101, qv, 0);
                 const float da8 = da[b * 8 + s];
@@ -782,7 +788,7 @@ extern "C" __global__ void gemv_q6_k_batch(const unsigned char *__restrict__ w,
                 const int g = lane_s;
                 const int wg = (g == 0) ? w0 : (g == 1) ? w1 : (g == 2) ? w2 : w3;
                 const signed char *q4 = qa + (long)b * 256 + n + g * 32 + lane_b;
-                const int qv = load_i32(q4);
+                const int qv = load_q8_i32(q4);
                 const int ip = __dp4a(wg, qv, 0);
                 const int qsum = __dp4a(0x01010101, qv, 0);
                 const int sc_idx = n / 16 + 2 * g + (lane_b >= 16 ? 1 : 0);
@@ -814,7 +820,7 @@ extern "C" __global__ void gemv_q8_0_batch(const unsigned char *__restrict__ w,
             const float d = h2f(blk);
             const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
             const signed char *q4 = qa + (long)b * 32 + lane_b;
-            const int ip = __dp4a(load_i32_2(w4), load_i32(q4), 0);
+            const int ip = __dp4a(load_i32_2(w4), load_q8_i32(q4), 0);
             acc += d * da[b] * (float)ip;
         }
         ROW_BATCH_DONE(token)
