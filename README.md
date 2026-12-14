@@ -66,9 +66,16 @@ Vulkan backend, same GGUF files, greedy settings:
 | Qwen2.5-Coder-7B Q4_K_M | CPU (24 threads) | 10.8 | 2.6 | 4.2x slower |
 | Devstral-Small-2 24B Q4_K_M | GPU | 13.6 | ~7 | 1.9x slower |
 
-Prompt processing (prefill) is TensorHive's weakest number: llama.cpp does
-~3,870 tok/s on the 7B (batched GEMM), TensorHive ~27 tok/s (tokens are
-processed one by one). Batched prefill is the top remaining item.
+Prompt processing (prefill) uses a layer-major batched path: one CUDA GEMV
+per weight matrix reuses each weight row across the whole prompt batch, and
+norm/RoPE/KV/attention/silu/residual are launched once per layer instead of
+once per token. On a 121-token prompt this is ~3.4x faster than the old
+token-by-token path (median 6.6 s vs 22.7 s, ~18 vs ~5 tok/s; thermal noise
+on this laptop spans 3.8-10.9 s). Greedy output is bit-identical to the
+per-token path; `TENSORHIVE_NO_BATCH_PREFILL` restores it. The remaining gap
+to llama.cpp (~3,870 tok/s) is that our batched GEMV still loops over tokens
+inside one CTA instead of tiling a true GEMM, and attention is still O(ctx)
+per token rather than flash-attention.
 
 What TensorHive does do differently: weights are streamed from mmap/VRAM per
 layer instead of being copied into RAM as f32, so a 24B model runs inside

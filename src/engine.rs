@@ -156,7 +156,7 @@ impl FwdState {
             act: alloc(cfg.n_ff)?,
             ff: alloc(cfg.n_embd)?,
             logits: alloc(cfg.vocab)?,
-            scores: alloc(ctx)?,
+            scores: alloc(cfg.n_head * ctx)?,
             kv,
             kv8,
             kv_scale,
@@ -171,6 +171,53 @@ impl FwdState {
             out_norm,
             kv_bytes,
         })
+    }
+}
+
+/// One contiguous [batch, dim] device buffer per activation. The batched GEMV
+/// reads a whole column of activations at once and reuses each weight row
+/// across every token in the batch.
+struct FwdBatch {
+    x: DevBuf,
+    norm: DevBuf,
+    q: DevBuf,
+    k: DevBuf,
+    v: DevBuf,
+    attn: DevBuf,
+    o: DevBuf,
+    gate: DevBuf,
+    up: DevBuf,
+    act: DevBuf,
+    ff: DevBuf,
+    scores: DevBuf,
+    batch: usize,
+}
+
+impl FwdBatch {
+    fn new(cu: &Cuda, model: &Model, batch: usize, ctx: usize) -> Option<Self> {
+        let cfg = &model.cfg;
+        let hd = cfg.head_dim();
+        let a = |n: usize| cu.alloc_buf(n * 4);
+        Some(Self {
+            x: a(batch * cfg.n_embd)?,
+            norm: a(batch * cfg.n_embd)?,
+            q: a(batch * cfg.n_head * hd)?,
+            k: a(batch * cfg.n_head_kv * hd)?,
+            v: a(batch * cfg.n_head_kv * hd)?,
+            attn: a(batch * cfg.n_head * hd)?,
+            o: a(batch * cfg.n_embd)?,
+            gate: a(batch * cfg.n_ff)?,
+            up: a(batch * cfg.n_ff)?,
+            act: a(batch * cfg.n_ff)?,
+            ff: a(batch * cfg.n_embd)?,
+            scores: a(batch * cfg.n_head * ctx)?,
+            batch,
+        })
+    }
+
+    /// Borrow token `t` of a [batch, elems] buffer as a regular device buffer.
+    fn at(buf: &DevBuf, t: usize, elems: usize) -> DevBuf {
+        DevBuf::view((buf.ptr() as usize + t * elems * 4) as *mut std::ffi::c_void, elems * 4)
     }
 }
 
@@ -335,6 +382,7 @@ pub struct Engine {
     /// Device buffers must drop before the model that owns the CUDA library,
     /// so this field is declared first (Rust drops fields in order).
     fwd: Option<FwdState>,
+    fwd_batch: Option<FwdBatch>,
     pub model: std::sync::Arc<Model>,
     pub ctx: usize,
     pub pos: usize,
@@ -374,6 +422,7 @@ impl Engine {
         Ok({
             let mut eng = Self {
                 fwd: None,
+                fwd_batch: None,
                 model,
                 ctx,
                 pos: 0,
@@ -722,7 +771,7 @@ impl Engine {
                     }
                     if !cu.attn_int8_dev(
                         &f.q, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
-                        &f.attn, &f.scores, self.pos, cfg.n_head, cfg.n_head_kv, hd, scale,
+                        &f.attn, &f.scores, self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, self.ctx,
                     ) {
                         bail!("attention(int8) kernel failed at layer {l}");
                     }
@@ -734,7 +783,7 @@ impl Engine {
                     }
                     if !cu.attn_dev(
                         &f.q, &f.kv[l].0, &f.kv[l].1, &f.attn, &f.scores, self.pos, cfg.n_head,
-                        cfg.n_head_kv, hd, scale,
+                        cfg.n_head_kv, hd, scale, self.ctx,
                     ) {
                         bail!("attention kernel failed at layer {l}");
                     }
@@ -814,6 +863,218 @@ impl Engine {
         Ok(())
     }
 
+    /// Batched GEMV for one weight matrix; fails up front on unsupported dtypes.
+    fn dev_gemv_batch(
+        &self,
+        cu: &Cuda,
+        name: &str,
+        x: &DevBuf,
+        y: &DevBuf,
+        batch: usize,
+    ) -> Result<()> {
+        let t = self.model.tensor(name)?;
+        let cols = t.dims[0] as usize;
+        let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+        let data = self.model.gguf.tensor_bytes(t)?;
+        if cu.gemv_dev_batch(name, rows, cols, t.dtype, data, x, y, batch) {
+            return Ok(());
+        }
+        bail!("batched GEMV unsupported for {name} (dtype {})", t.dtype);
+    }
+
+    /// True when every GEMV of a dense layer has a batch kernel. Checked before
+    /// any state is touched, so a failure falls back cleanly to token-by-token.
+    fn batch_supported(&self) -> bool {
+        let cfg = &self.model.cfg;
+        if cfg.is_moe() {
+            return false;
+        }
+        let supported = |t: &crate::gguf::TensorInfo| {
+            t.dims.len() >= 2
+                && matches!(
+                    t.dtype,
+                    crate::quant::GGML_TYPE_Q4_K
+                        | crate::quant::GGML_TYPE_Q6_K
+                        | crate::quant::GGML_TYPE_Q8_0
+                )
+        };
+        for l in 0..cfg.n_layer {
+            for name in [
+                format!("blk.{l}.attn_q.weight"),
+                format!("blk.{l}.attn_k.weight"),
+                format!("blk.{l}.attn_v.weight"),
+                format!("blk.{l}.attn_output.weight"),
+                format!("blk.{l}.ffn_gate.weight"),
+                format!("blk.{l}.ffn_up.weight"),
+                format!("blk.{l}.ffn_down.weight"),
+            ] {
+                match self.model.tensor(&name) {
+                    Ok(t) if supported(t) => {}
+                    _ => return false,
+                }
+            }
+        }
+        match self.model.tensor("output.weight").or_else(|_| self.model.tensor("token_embd.weight")) {
+            Ok(t) => supported(t),
+            Err(_) => false,
+        }
+    }
+
+    /// Prefill a whole prompt in one layer-major sweep. Q/K/V and FFN GEMVs
+    /// reuse each weight row across all tokens; attention still runs one token
+    /// at a time because it is causal over the KV cache. Only the last token's
+    /// logits are needed to sample the next token.
+    pub fn forward_batch(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let batch = tokens.len();
+        if batch == 0 {
+            bail!("empty batch");
+        }
+        if self.pos + batch > self.ctx {
+            bail!("context exhausted ({} + {} tokens)", self.pos, batch);
+        }
+        if std::env::var("TENSORHIVE_NO_BATCH_PREFILL").is_ok() {
+            bail!("batched prefill disabled");
+        }
+        if !self.batch_supported() {
+            bail!("batched prefill unsupported for this model");
+        }
+        let cfg = self.model.cfg.clone();
+        let model = self.model.clone();
+        let cu = match model.gpu.as_ref() {
+            Some(Gpu::Cuda(c)) => c,
+            _ => bail!("batched prefill requires CUDA"),
+        };
+        if !cu.ptx_ready {
+            bail!("batched prefill requires compiled CUDA kernels");
+        }
+        let hd = cfg.head_dim();
+        let es = cfg.n_embd;
+        let nhd = cfg.n_head * hd;
+        let nkd = cfg.n_head_kv * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let f = match self.fwd.take() {
+            Some(f) => f,
+            None => bail!("device state missing"),
+        };
+        let b = match self.fwd_batch.take() {
+            Some(b) if b.batch == batch => b,
+            _ => match FwdBatch::new(cu, &model, batch, self.ctx) {
+                Some(b) => b,
+                None => {
+                    self.fwd = Some(f);
+                    bail!("batch buffers allocation failed");
+                }
+            },
+        };
+        let result = (|| -> Result<Vec<f32>> {
+            // Embeddings -> x[batch, n_embd].
+            for (t, tok) in tokens.iter().enumerate() {
+                let emb = model.embedding(*tok)?;
+                cu.upload(&FwdBatch::at(&b.x, t, es), &emb);
+            }
+            for l in 0..cfg.n_layer {
+                cu.rmsnorm_batch(&b.x, &f.attn_norm[l], &b.norm, es, batch, cfg.eps);
+                self.dev_gemv_batch(cu, &format!("blk.{l}.attn_q.weight"), &b.norm, &b.q, batch)?;
+                self.dev_gemv_batch(cu, &format!("blk.{l}.attn_k.weight"), &b.norm, &b.k, batch)?;
+                self.dev_gemv_batch(cu, &format!("blk.{l}.attn_v.weight"), &b.norm, &b.v, batch)?;
+                if f.q_bias[l].is_some() || f.k_bias[l].is_some() || f.v_bias[l].is_some()
+                    || f.q_norm[l].is_some() || f.k_norm[l].is_some()
+                {
+                    for t in 0..batch {
+                        let qv = FwdBatch::at(&b.q, t, nhd);
+                        let kv = FwdBatch::at(&b.k, t, nkd);
+                        let vv = FwdBatch::at(&b.v, t, nkd);
+                        if let Some(bias) = &f.q_bias[l] { cu.add_dev(&qv, bias, nhd); }
+                        if let Some(bias) = &f.k_bias[l] { cu.add_dev(&kv, bias, nkd); }
+                        if let Some(bias) = &f.v_bias[l] { cu.add_dev(&vv, bias, nkd); }
+                        if let Some(qn) = &f.q_norm[l] {
+                            cu.rmsnorm_heads_dev(&qv, qn, cfg.n_head, hd, cfg.eps);
+                        }
+                        if let Some(kn) = &f.k_norm[l] {
+                            cu.rmsnorm_heads_dev(&kv, kn, cfg.n_head_kv, hd, cfg.eps);
+                        }
+                    }
+                }
+                if f.int8_kv {
+                    for t in 0..batch {
+                        let pos = self.pos + t;
+                        cu.rope_dev(
+                            &FwdBatch::at(&b.q, t, nhd), &FwdBatch::at(&b.k, t, nkd),
+                            pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta,
+                        );
+                        cu.kv_store_int8_dev(
+                            &FwdBatch::at(&b.k, t, nkd), &FwdBatch::at(&b.v, t, nkd),
+                            &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
+                            pos, cfg.n_head_kv, hd,
+                        );
+                        cu.attn_int8_dev(
+                            &FwdBatch::at(&b.q, t, nhd), &f.kv8[l].0, &f.kv8[l].1,
+                            &f.kv_scale[l].0, &f.kv_scale[l].1, &FwdBatch::at(&b.attn, t, nhd),
+                            &f.scores, pos, cfg.n_head, cfg.n_head_kv, hd, scale, self.ctx,
+                        );
+                    }
+                } else {
+                    let batch_kv = true;
+                    let batch_scores = std::env::var("TENSORHIVE_NO_BATCH_ATTN").is_err();
+                    if batch_kv {
+                        cu.rope_batch(&b.q, &b.k, self.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta, batch);
+                        cu.kv_store_batch(&b.k, &b.v, &f.kv[l].0, &f.kv[l].1, self.pos, cfg.n_head_kv, hd, batch);
+                    }
+                    for t in 0..batch {
+                        let pos = self.pos + t;
+                        if !batch_kv {
+                            cu.rope_dev(&FwdBatch::at(&b.q, t, nhd), &FwdBatch::at(&b.k, t, nkd),
+                                        pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta);
+                            cu.kv_store_dev(&FwdBatch::at(&b.k, t, nkd), &FwdBatch::at(&b.v, t, nkd),
+                                            &f.kv[l].0, &f.kv[l].1, pos, cfg.n_head_kv, hd);
+                        }
+                        if batch_scores {
+                            // handled below in one launch
+                        } else {
+                            cu.attn_dev(&FwdBatch::at(&b.q, t, nhd), &f.kv[l].0, &f.kv[l].1,
+                                        &FwdBatch::at(&b.attn, t, nhd), &f.scores,
+                                        pos, cfg.n_head, cfg.n_head_kv, hd, scale, self.ctx);
+                        }
+                    }
+                    if batch_scores {
+                        cu.attn_batch(
+                            &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn, &b.scores,
+                            self.pos, cfg.n_head, cfg.n_head_kv, hd, scale, batch, self.ctx,
+                        );
+                    }
+                }
+                self.dev_gemv_batch(cu, &format!("blk.{l}.attn_output.weight"), &b.attn, &b.o, batch)?;
+                cu.add_batch(&b.x, &b.o, es, batch);
+                cu.rmsnorm_batch(&b.x, &f.ffn_norm[l], &b.norm, es, batch, cfg.eps);
+                self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_gate.weight"), &b.norm, &b.gate, batch)?;
+                self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_up.weight"), &b.norm, &b.up, batch)?;
+                cu.silu_mul_batch(&b.gate, &b.up, &b.act, cfg.n_ff, batch);
+                self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_down.weight"), &b.act, &b.ff, batch)?;
+                cu.add_batch(&b.x, &b.ff, es, batch);
+            }
+            // Only the final token's logits matter for sampling.
+            let last = batch - 1;
+            cu.rmsnorm_dev(
+                &FwdBatch::at(&b.x, last, es), &f.out_norm, &f.norm, es, cfg.eps,
+            );
+            let head = if model.has("output.weight") { "output.weight" } else { "token_embd.weight" };
+            self.dev_gemv(cu, head, &f.norm, &f.logits)?;
+            if !cu.sync_dev() {
+                bail!("GPU sync failed");
+            }
+            let mut logits = vec![0f32; cfg.vocab];
+            if !cu.download(&f.logits, &mut logits) {
+                bail!("GPU logits download failed");
+            }
+            Ok(logits)
+        })();
+        self.fwd = Some(f);
+        self.fwd_batch = Some(b);
+        let logits = result?;
+        self.pos += batch;
+        Ok(logits)
+    }
+
     /// Prefill + sample. `on_token` receives (id, decoded_piece).
     pub fn generate<F: FnMut(u32, &[u8])>(
         &mut self,
@@ -824,10 +1085,18 @@ impl Engine {
         let start = Instant::now();
         let mut stats = GenStats::default();
         stats.prompt_tokens = prompt.len();
-        let mut logits = Vec::new();
-        for &t in prompt {
-            logits = self.forward(t)?;
-        }
+        let mut logits = match self.forward_batch(prompt) {
+            Ok(l) => l,
+            Err(_) => {
+                // Dtype/model without a batch kernel: the failure happens
+                // before any state changes, so plain GEMV is still exact.
+                let mut l = Vec::new();
+                for &t in prompt {
+                    l = self.forward(t)?;
+                }
+                l
+            }
+        };
         stats.prefill_ms = start.elapsed().as_secs_f32() * 1000.0;
         if logits.is_empty() {
             bail!("empty prompt");
@@ -890,10 +1159,18 @@ impl Engine {
         let start = Instant::now();
         let mut stats = GenStats::default();
         stats.prompt_tokens = prompt.len();
-        let mut logits = Vec::new();
-        for &t in prompt {
-            logits = self.forward(t)?;
-        }
+        let mut logits = match self.forward_batch(prompt) {
+            Ok(l) => l,
+            Err(_) => {
+                // Dtype/model without a batch kernel: the failure happens
+                // before any state changes, so plain GEMV is still exact.
+                let mut l = Vec::new();
+                for &t in prompt {
+                    l = self.forward(t)?;
+                }
+                l
+            }
+        };
         stats.prefill_ms = start.elapsed().as_secs_f32() * 1000.0;
         if logits.is_empty() {
             bail!("empty prompt");
@@ -1067,6 +1344,54 @@ fn softmax(v: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Compare batched prefill against the per-token path, token by token in
+    /// logit space. Skipped when the local 7B model is not present.
+    #[test]
+    fn batch_prefill_matches_sequential_logits() {
+        let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
+        if !path.exists() {
+            return;
+        }
+        let dev = match crate::gpu::Device::parse("cuda") {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let m1 = match crate::model::Model::open_device_shares(path, dev.clone(), 1.0, 0.82) {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let m2 = match crate::model::Model::open_device_shares(path, dev, 1.0, 0.82) {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        let toks: Vec<u32> = m1.tok.encode("The capital of France is");
+        let mut seq = Engine::new(m1, 64, false, 0).unwrap();
+        let mut bat = Engine::new(m2, 64, false, 0).unwrap();
+        let a = {
+            let mut l = Vec::new();
+            for &t in &toks {
+                l = seq.forward(t).unwrap();
+            }
+            l
+        };
+        let b = bat.forward_batch(&toks).unwrap();
+        assert_eq!(a.len(), b.len());
+        let mut worst = 0.0f32;
+        for i in 0..a.len() {
+            let d = (a[i] - b[i]).abs();
+            if d > worst {
+                worst = d;
+            }
+        }
+        let top = |v: &[f32]| -> Vec<usize> {
+            let mut idx: Vec<usize> = (0..v.len()).collect();
+            idx.sort_by(|&i, &j| v[j].partial_cmp(&v[i]).unwrap());
+            idx[..3].to_vec()
+        };
+        eprintln!("DBG worst logit diff={worst} top seq={:?} top batch={:?}", top(&a), top(&b));
+        assert!(worst < 0.05, "batched logits differ from sequential: {worst}");
+    }
 
     #[test]
     fn rmsnorm_scales_and_weights() {

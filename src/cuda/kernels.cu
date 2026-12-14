@@ -493,6 +493,330 @@ extern "C" __global__ void gemv_q8_0_q8(const unsigned char *__restrict__ w,
 
 
 // ---------------------------------------------------------------------------
+// Batched GEMV for prompt prefill. The per-token kernels above read the whole
+// weight matrix from VRAM for every token. During prefill we have many tokens
+// ready at once, so one CTA loads a row's quantized weights into shared memory
+// once and then iterates over all tokens. That is the same weight-reuse trick
+// as ggml's mul_mat (mmq/mmvq): DRAM traffic drops by ~batch_size.
+//
+// q8/q8d hold [batch, cols] Q8 activations produced by quantize_q8_batch.
+
+#define ROW_BATCH_INIT                                                         \
+    extern __shared__ unsigned char smem[];                                    \
+    const int warp = threadIdx.x >> 5;                                         \
+    const int nwarps = blockDim.x >> 5;                                        \
+    const int lane = threadIdx.x & 31;                                         \
+    const long row = blockIdx.x;                                               \
+    if (row >= rows) return;                                                   \
+    const int rbs = (row_bytes + 3) & ~3;                                      \
+    float *sk_red = (float *)(smem + rbs);                                     \
+    for (int i = threadIdx.x; i < row_bytes; i += blockDim.x)                   \
+        smem[i] = w[row * (long)row_bytes + i];                                \
+    __syncthreads();                                                           \
+    const unsigned char *rp = smem;                                            \
+    const int nb32 = cols >> 5;
+
+#define ROW_BATCH_DONE(token)                                                  \
+    {                                                                          \
+        const float acc_r = warp_reduce(acc);                                  \
+        if (lane == 0) sk_red[warp] = acc_r;                                   \
+        __syncthreads();                                                       \
+        if (threadIdx.x == 0) {                                                \
+            float total = 0.0f;                                                \
+            for (int i = 0; i < nwarps; ++i) total += sk_red[i];               \
+            y[(long)(token) * rows + row] = total;                             \
+        }                                                                      \
+        __syncthreads();                                                       \
+    }
+
+// Quantize several activation vectors in one launch: wid = token*blocks+blk.
+extern "C" __global__ void quantize_q8_batch(const float *__restrict__ x,
+                                             signed char *__restrict__ qs,
+                                             float *__restrict__ d,
+                                             int n, int nvec) {
+    const int wid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (wid >= nvec * (n >> 5)) return;
+    const long base = (long)wid * 32;
+    const float mx_raw = warp_max_f32(fabsf(x[base + lane]));
+    const float mx = __shfl_sync(0xffffffffu, mx_raw, 0);
+    const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
+    int q = __float2int_rn(x[base + lane] / scale);
+    q = max(-127, min(127, q));
+    qs[base + lane] = (signed char)q;
+    const int s = warp_sum_i32(q);
+    if (lane == 0) {
+        d[wid] = scale;
+    }
+}
+
+extern "C" __global__ void gemv_q4_k_batch(const unsigned char *__restrict__ w,
+                                           const signed char *__restrict__ q8,
+                                           const float *__restrict__ q8d,
+                                           float *__restrict__ y, int rows,
+                                           int cols, int batch, int row_bytes,
+                                           int nblocks) {
+    ROW_BATCH_INIT
+    const int lane_s = lane >> 3;
+    const int lane_b = (lane & 7) * 4;
+    for (int token = 0; token < batch; ++token) {
+        const signed char *qa = q8 + (long)token * cols;
+        const float *da = q8d + (long)token * nb32;
+        float acc = 0.0f;
+        for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
+            const unsigned char *blk = rp + (long)b * 144;
+            const float d = h2f(blk);
+            const float mn = h2f(blk + 2);
+            const unsigned char *scales = blk + 4;
+            const unsigned char *qs = blk + 16;
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                const int s = p * 4 + lane_s;
+                int sc, m;
+                scale_min_k4(s, scales, sc, m);
+                const unsigned char *w4 = qs + (s >> 1) * 32 + lane_b;
+                const signed char *q4 = qa + (long)b * 256 + s * 32 + lane_b;
+                const unsigned int raw = (unsigned int)w4[0] | ((unsigned int)w4[1] << 8) |
+                                         ((unsigned int)w4[2] << 16) | ((unsigned int)w4[3] << 24);
+                const unsigned int wv = (s & 1) ? ((raw >> 4) & 0x0F0F0F0Fu) : (raw & 0x0F0F0F0Fu);
+                const int qv = load_i32(q4);
+                const int ip = __dp4a((int)wv, qv, 0);
+                const int qsum = __dp4a(0x01010101, qv, 0);
+                const float da8 = da[b * 8 + s];
+                acc += (d * (float)sc * da8) * (float)ip
+                     - (mn * (float)m * da8) * (float)qsum;
+            }
+        }
+        ROW_BATCH_DONE(token)
+    }
+}
+
+extern "C" __global__ void gemv_q6_k_batch(const unsigned char *__restrict__ w,
+                                           const signed char *__restrict__ q8,
+                                           const float *__restrict__ q8d,
+                                           float *__restrict__ y, int rows,
+                                           int cols, int batch, int row_bytes,
+                                           int nblocks) {
+    ROW_BATCH_INIT
+    const int lane_b = (lane & 7) * 4;
+    const int lane_s = lane >> 3;
+    for (int token = 0; token < batch; ++token) {
+        const signed char *qa = q8 + (long)token * cols;
+        const float *da = q8d + (long)token * nb32;
+        float acc = 0.0f;
+        for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
+            const unsigned char *blk = rp + (long)b * 210;
+            const float d = h2f(blk + 208);
+            const unsigned char *ql = blk;
+            const signed char *sc = reinterpret_cast<const signed char *>(blk + 192);
+#pragma unroll
+            for (int n = 0; n < 256; n += 128) {
+                const unsigned char *ql0 = ql + n / 2 + lane_b;
+                const unsigned char *ql1 = ql0 + 32;
+                const unsigned char *qh0 = blk + 128 + n / 4 + lane_b;
+                const int ql0v = load_i32(reinterpret_cast<const signed char *>(ql0));
+                const int ql1v = load_i32(reinterpret_cast<const signed char *>(ql1));
+                const int qhv = load_i32(reinterpret_cast<const signed char *>(qh0));
+                const int w0 = (ql0v & 0x0F0F0F0F) | ((qhv & 0x03030303) << 4);
+                const int w1 = (ql1v & 0x0F0F0F0F) | (((qhv >> 2) & 0x03030303) << 4);
+                const int w2 = ((ql0v >> 4) & 0x0F0F0F0F) | (((qhv >> 4) & 0x03030303) << 4);
+                const int w3 = ((ql1v >> 4) & 0x0F0F0F0F) | (((qhv >> 6) & 0x03030303) << 4);
+                const int g = lane_s;
+                const int wg = (g == 0) ? w0 : (g == 1) ? w1 : (g == 2) ? w2 : w3;
+                const signed char *q4 = qa + (long)b * 256 + n + g * 32 + lane_b;
+                const int qv = load_i32(q4);
+                const int ip = __dp4a(wg, qv, 0);
+                const int qsum = __dp4a(0x01010101, qv, 0);
+                const int sc_idx = n / 16 + 2 * g + (lane_b >= 16 ? 1 : 0);
+                acc += d * da[b * 8 + (n + g * 32) / 32] * (float)sc[sc_idx] *
+                       (float)(ip - 32 * qsum);
+            }
+        }
+        ROW_BATCH_DONE(token)
+    }
+}
+
+extern "C" __global__ void gemv_q8_0_batch(const unsigned char *__restrict__ w,
+                                           const signed char *__restrict__ q8,
+                                           const float *__restrict__ q8d,
+                                           float *__restrict__ y, int rows,
+                                           int cols, int batch, int row_bytes,
+                                           int nblocks) {
+    ROW_BATCH_INIT
+    const int lane_b = (lane & 7) * 4;
+    const int lane_g = lane >> 3;
+    const int first = (nblocks * warp) / nwarps;
+    const int last = (nblocks * (warp + 1)) / nwarps;
+    for (int token = 0; token < batch; ++token) {
+        const signed char *qa = q8 + (long)token * cols;
+        const float *da = q8d + (long)token * nb32;
+        float acc = 0.0f;
+        for (int b = first + lane_g; b < last; b += 4) {
+            const unsigned char *blk = rp + (long)b * 34;
+            const float d = h2f(blk);
+            const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+            const signed char *q4 = qa + (long)b * 32 + lane_b;
+            const int ip = __dp4a(load_i32(w4), load_i32(q4), 0);
+            acc += d * da[b] * (float)ip;
+        }
+        ROW_BATCH_DONE(token)
+    }
+}
+
+// Batched elementwise helpers. One launch per layer instead of one per token:
+// blockIdx.y selects the token, so the host avoids thousands of tiny launches.
+extern "C" __global__ void rmsnorm_batch(const float *__restrict__ x,
+                                         const float *__restrict__ w,
+                                         float *__restrict__ out, int n,
+                                         float eps) {
+    const int t = blockIdx.y;
+    const float *xt = x + (long)t * n;
+    float *ot = out + (long)t * n;
+    __shared__ float red[32];
+    const int tid = threadIdx.x;
+    float ss = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) ss += xt[i] * xt[i];
+    ss = warp_reduce(ss);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = rsqrtf(v / (float)n + eps);
+    }
+    __syncthreads();
+    const float scale = red[0];
+    for (int i = tid; i < n; i += blockDim.x) ot[i] = xt[i] * scale * w[i];
+}
+
+extern "C" __global__ void add_batch_inplace(float *__restrict__ x,
+                                             const float *__restrict__ y, int n) {
+    const long i = (long)blockIdx.y * n + (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (long)(blockIdx.y + 1) * n) x[i] += y[i];
+}
+
+extern "C" __global__ void silu_mul_batch(const float *__restrict__ g,
+                                          const float *__restrict__ u,
+                                          float *__restrict__ o, int n) {
+    const long i = (long)blockIdx.y * n + (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (long)(blockIdx.y + 1) * n) {
+        const float v = g[i];
+        o[i] = (v / (1.0f + expf(-v))) * u[i];
+    }
+}
+
+extern "C" __global__ void rope_batch(float *__restrict__ q, float *__restrict__ k,
+                                      int pos0, int n_head, int n_kv, int hd,
+                                      float theta) {
+    const int half = hd >> 1;
+    const int total = (n_head + n_kv) * half;
+    const int t = blockIdx.y;
+    const long qo = (long)t * n_head * hd;
+    const long ko = (long)t * n_kv * hd;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += blockDim.x * gridDim.x) {
+        const int which = idx / half;
+        const int i = idx % half;
+        float *v = (which < n_head) ? q + qo + which * hd : k + ko + (which - n_head) * hd;
+        const float freq = 1.0f / powf(theta, 2.0f * (float)i / (float)hd);
+        const float angle = (float)(pos0 + t) * freq;
+        float s, c;
+        sincosf(angle, &s, &c);
+        const float x0 = v[i];
+        const float x1 = v[i + half];
+        v[i] = x0 * c - x1 * s;
+        v[i + half] = x0 * s + x1 * c;
+    }
+}
+
+extern "C" __global__ void kv_store_batch(const float *__restrict__ k,
+                                          const float *__restrict__ v,
+                                          float *__restrict__ kc,
+                                          float *__restrict__ vc, int pos0,
+                                          int n_kv, int hd) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = n_kv * hd;
+    if (i < n) {
+        const long off = (long)(pos0 + t) * n + i;
+        kc[off] = k[(long)t * n + i];
+        vc[off] = v[(long)t * n + i];
+    }
+}
+
+// Batched causal attention: one block per (head, token), scores are [batch, ctx].
+extern "C" __global__ void attn_batch(const float *__restrict__ q,
+                                      const float *__restrict__ kc,
+                                      const float *__restrict__ vc,
+                                      float *__restrict__ out,
+                                      float *__restrict__ scores, int pos0,
+                                      int n_head, int n_kv, int hd,
+                                      float scale, int scores_stride) {
+    __shared__ float red[32];
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int pos = pos0 + t;
+    const int kvh = h / (n_head / n_kv);
+    const int tid = threadIdx.x;
+    const float *qh = q + ((long)t * n_head + h) * hd;
+    // Each (token, head) block owns its scores slice: sharing one slice
+    // across heads lets concurrent blocks overwrite each other's softmax.
+    float *sp = scores + ((long)t * n_head + h) * scores_stride;
+    for (int p = tid; p <= pos; p += blockDim.x) {
+        const float *kp = kc + ((long)p * n_kv + kvh) * hd;
+        float s = 0.0f;
+        for (int i = 0; i < hd; ++i) s += qh[i] * kp[i];
+        sp[p] = s * scale;
+    }
+    __syncthreads();
+    float lmax = -INFINITY;
+    for (int p = tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, sp[p]);
+    lmax = warp_max(lmax);
+    if ((tid & 31) == 0) red[tid >> 5] = lmax;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : -INFINITY;
+        v = warp_max(v);
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float mx = red[0];
+    float lsum = 0.0f;
+    for (int p = tid; p <= pos; p += blockDim.x) {
+        const float e = expf(sp[p] - mx);
+        sp[p] = e;
+        lsum += e;
+    }
+    lsum = warp_reduce(lsum);
+    __syncthreads();
+    if ((tid & 31) == 0) red[tid >> 5] = lsum;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    float inv = red[0];
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = 1.0f / v;
+    }
+    __syncthreads();
+    inv = red[0];
+    for (int p = tid; p <= pos; p += blockDim.x) sp[p] *= inv;
+    __syncthreads();
+    float *oh = out + ((long)t * n_head + h) * hd;
+    for (int d = tid; d < hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int p = 0; p <= pos; ++p)
+            acc += sp[p] * vc[((long)p * n_kv + kvh) * hd + d];
+        oh[d] = acc;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Device-resident forward helpers: all of these run on activation buffers that
 // never leave the GPU, so a whole token is enqueued with a single sync.
 
@@ -600,23 +924,24 @@ extern "C" __global__ void attn(const float *__restrict__ q,
                                const float *__restrict__ vc,
                                float *__restrict__ out, float *__restrict__ scores,
                                int pos, int n_head, int n_kv, int hd,
-                               float scale) {
+                               float scale, int scores_stride) {
     __shared__ float red[32];
     const int h = blockIdx.x;
     const int kvh = h / (n_head / n_kv);
     const int tid = threadIdx.x;
     const float *qh = q + h * hd;
+    float *sp = scores + h * (long)scores_stride;
     for (int p = tid; p <= pos; p += blockDim.x) {
         const float *kp = kc + ((long)p * n_kv + kvh) * hd;
         float s = 0.0f;
         for (int i = 0; i < hd; ++i) s += qh[i] * kp[i];
-        scores[p] = s * scale;
+        sp[p] = s * scale;
     }
     __syncthreads();
     // Parallel softmax: the serial version was O(pos) on one thread and
     // dominated long-context decode.
     float lmax = -INFINITY;
-    for (int p = tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, scores[p]);
+    for (int p = tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, sp[p]);
     lmax = warp_max(lmax);
     if ((tid & 31) == 0) red[tid >> 5] = lmax;
     __syncthreads();
@@ -629,8 +954,8 @@ extern "C" __global__ void attn(const float *__restrict__ q,
     const float mx = red[0];
     float lsum = 0.0f;
     for (int p = tid; p <= pos; p += blockDim.x) {
-        const float e = expf(scores[p] - mx);
-        scores[p] = e;
+        const float e = expf(sp[p] - mx);
+        sp[p] = e;
         lsum += e;
     }
     lsum = warp_reduce(lsum);
@@ -644,11 +969,11 @@ extern "C" __global__ void attn(const float *__restrict__ q,
     }
     __syncthreads();
     const float inv = red[0];
-    for (int p = tid; p <= pos; p += blockDim.x) scores[p] *= inv;
+    for (int p = tid; p <= pos; p += blockDim.x) sp[p] *= inv;
     __syncthreads();
     for (int d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
-        for (int p = 0; p <= pos; ++p) acc += scores[p] * vc[((long)p * n_kv + kvh) * hd + d];
+        for (int p = 0; p <= pos; ++p) acc += sp[p] * vc[((long)p * n_kv + kvh) * hd + d];
         out[h * hd + d] = acc;
     }
 }
@@ -661,21 +986,22 @@ extern "C" __global__ void attn_int8(const float *__restrict__ q,
                                     const float *__restrict__ vs,
                                     float *__restrict__ out,
                                     float *__restrict__ scores, int pos,
-                                    int n_head, int n_kv, int hd, float scale) {
+                                    int n_head, int n_kv, int hd, float scale, int scores_stride) {
     const int h = blockIdx.x;
     const int kvh = h / (n_head / n_kv);
     const int tid = threadIdx.x;
     const float *qh = q + h * hd;
+    float *sp = scores + h * (long)scores_stride;
     for (int p = tid; p <= pos; p += blockDim.x) {
         const signed char *kp = k8 + ((long)p * n_kv + kvh) * hd;
         float s = 0.0f;
         for (int i = 0; i < hd; ++i) s += (float)kp[i] * qh[i];
-        scores[p] = s * ks[p * n_kv + kvh] * scale;
+        sp[p] = s * ks[p * n_kv + kvh] * scale;
     }
     __syncthreads();
     __shared__ float red[32];
     float lmax = -INFINITY;
-    for (int p = tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, scores[p]);
+    for (int p = tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, sp[p]);
     lmax = warp_max(lmax);
     if ((tid & 31) == 0) red[tid >> 5] = lmax;
     __syncthreads();
@@ -688,8 +1014,8 @@ extern "C" __global__ void attn_int8(const float *__restrict__ q,
     const float mx = red[0];
     float lsum = 0.0f;
     for (int p = tid; p <= pos; p += blockDim.x) {
-        const float e = expf(scores[p] - mx);
-        scores[p] = e;
+        const float e = expf(sp[p] - mx);
+        sp[p] = e;
         lsum += e;
     }
     lsum = warp_reduce(lsum);
@@ -703,12 +1029,12 @@ extern "C" __global__ void attn_int8(const float *__restrict__ q,
     }
     __syncthreads();
     const float inv = red[0];
-    for (int p = tid; p <= pos; p += blockDim.x) scores[p] *= inv;
+    for (int p = tid; p <= pos; p += blockDim.x) sp[p] *= inv;
     __syncthreads();
     for (int d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
         for (int p = 0; p <= pos; ++p)
-            acc += scores[p] * vs[p * n_kv + kvh] * (float)v8[((long)p * n_kv + kvh) * hd + d];
+            acc += sp[p] * vs[p * n_kv + kvh] * (float)v8[((long)p * n_kv + kvh) * hd + d];
         out[h * hd + d] = acc;
     }
 }

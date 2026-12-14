@@ -125,6 +125,9 @@ struct Scratch {
     q8: *mut c_void,
     q8d: *mut c_void,
     q8s: *mut c_void,
+    bq8: *mut c_void,
+    bq8d: *mut c_void,
+    cap_bq: usize,
     cap_x: usize,
     cap_y: usize,
 }
@@ -273,6 +276,16 @@ fn kernel_name_q8(dtype: u32) -> Option<(&'static str, usize)> {
     })
 }
 
+fn kernel_name_batch(dtype: u32) -> Option<(&'static str, usize)> {
+    use quant::*;
+    Some(match dtype {
+        GGML_TYPE_Q8_0 => ("gemv_q8_0_batch", 34),
+        GGML_TYPE_Q4_K => ("gemv_q4_k_batch", 144),
+        GGML_TYPE_Q6_K => ("gemv_q6_k_batch", 210),
+        _ => return None,
+    })
+}
+
 fn kernel_name(dtype: u32) -> Option<(&'static str, usize)> {
     use quant::*;
     Some(match dtype {
@@ -408,6 +421,16 @@ impl Cuda {
                             "gemv_q8_0_q8",
                             "gemv_q4_k_q8",
                             "gemv_q6_k_q8",
+                            "quantize_q8_batch",
+                            "gemv_q8_0_batch",
+                            "gemv_q4_k_batch",
+                            "gemv_q6_k_batch",
+                            "rmsnorm_batch",
+                            "add_batch_inplace",
+                            "silu_mul_batch",
+                            "rope_batch",
+                            "kv_store_batch",
+                            "attn_batch",
                             "add_inplace",
                             "silu_mul",
                         ] {
@@ -450,6 +473,9 @@ impl Cuda {
                     q8: std::ptr::null_mut(),
                     q8d: std::ptr::null_mut(),
                     q8s: std::ptr::null_mut(),
+                    bq8: std::ptr::null_mut(),
+                    bq8d: std::ptr::null_mut(),
+                    cap_bq: 0,
                     cap_x: 0,
                     cap_y: 0,
                 }),
@@ -560,6 +586,29 @@ impl Cuda {
             return None;
         }
         Some(ptr)
+    }
+
+    /// Scratch for [batch, cols] Q8 activations during prefill.
+    fn ensure_batch_scratch(&self, s: &mut Scratch, batch_cols: usize, batch_nb: usize) -> bool {
+        if s.cap_bq >= batch_cols {
+            return true;
+        }
+        if !s.bq8.is_null() {
+            unsafe { (self.free)(s.bq8) };
+        }
+        if !s.bq8d.is_null() {
+            unsafe { (self.free)(s.bq8d) };
+        }
+        s.bq8 = match self.alloc(batch_cols) {
+            Some(p) => p,
+            None => return false,
+        };
+        s.bq8d = match self.alloc(batch_nb * 4) {
+            Some(p) => p,
+            None => return false,
+        };
+        s.cap_bq = batch_cols;
+        true
     }
 
     fn ensure_scratch(&self, s: &mut Scratch, cols: usize, rows: usize) -> bool {
@@ -1075,6 +1124,39 @@ impl Cuda {
         }
     }
 
+    fn launch_2d(
+        &self,
+        kname: &str,
+        grid_x: u32,
+        grid_y: u32,
+        block: u32,
+        args: &mut [*mut c_void],
+    ) -> bool {
+        let func = match self.kernels.get(kname) {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        unsafe {
+            cu_launch(
+                func,
+                grid_x.max(1),
+                grid_y.max(1),
+                1,
+                block,
+                1,
+                1,
+                0,
+                std::ptr::null_mut(),
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
     fn arg_ptr(p: &mut *mut c_void) -> *mut c_void {
         p as *mut *mut c_void as *mut c_void
     }
@@ -1182,12 +1264,14 @@ impl Cuda {
         n_kv: usize,
         hd: usize,
         scale: f32,
+        scores_stride: usize,
     ) -> bool {
         let (mut a_q, mut a_kc, mut a_vc, mut a_o, mut a_s) =
             (q.ptr(), kc.ptr(), vc.ptr(), out.ptr(), scores.ptr());
         let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
             (pos as i32, n_head as i32, n_kv as i32, hd as i32);
         let mut a_scale = scale;
+        let mut a_ss = scores_stride as i32;
         let mut args = [
             Self::arg_ptr(&mut a_q),
             Self::arg_ptr(&mut a_kc),
@@ -1199,6 +1283,7 @@ impl Cuda {
             Self::arg_i32(&mut a_nkv),
             Self::arg_i32(&mut a_hd),
             Self::arg_f32(&mut a_scale),
+            Self::arg_i32(&mut a_ss),
         ];
         self.launch("attn", n_head as u32, 128, 0, &mut args)
     }
@@ -1250,12 +1335,14 @@ impl Cuda {
         n_kv: usize,
         hd: usize,
         scale: f32,
+        scores_stride: usize,
     ) -> bool {
         let (mut a_q, mut a_k8, mut a_v8, mut a_ks, mut a_vs, mut a_o, mut a_s) =
             (q.ptr(), k8.ptr(), v8.ptr(), ks.ptr(), vs.ptr(), out.ptr(), scores.ptr());
         let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
             (pos as i32, n_head as i32, n_kv as i32, hd as i32);
         let mut a_scale = scale;
+        let mut a_ss = scores_stride as i32;
         let mut args = [
             Self::arg_ptr(&mut a_q),
             Self::arg_ptr(&mut a_k8),
@@ -1269,6 +1356,7 @@ impl Cuda {
             Self::arg_i32(&mut a_nkv),
             Self::arg_i32(&mut a_hd),
             Self::arg_f32(&mut a_scale),
+            Self::arg_i32(&mut a_ss),
         ];
         self.launch("attn_int8", n_head as u32, 128, 0, &mut args)
     }
@@ -1292,6 +1380,80 @@ impl Cuda {
             Self::arg_i32(&mut a_n),
         ];
         self.launch("silu_mul", ((n + 255) / 256) as u32, 256, 0, &mut args)
+    }
+
+    pub fn rmsnorm_batch(&self, x: &DevBuf, w: &DevBuf, out: &DevBuf, n: usize, batch: usize, eps: f32) -> bool {
+        let (mut a_x, mut a_w, mut a_o) = (x.ptr(), w.ptr(), out.ptr());
+        let (mut a_n, mut a_eps) = (n as i32, eps);
+        let mut args = [
+            Self::arg_ptr(&mut a_x), Self::arg_ptr(&mut a_w), Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_n), Self::arg_f32(&mut a_eps),
+        ];
+        self.launch_2d("rmsnorm_batch", 1, batch as u32, 256, &mut args)
+    }
+
+    pub fn add_batch(&self, x: &DevBuf, y: &DevBuf, n: usize, batch: usize) -> bool {
+        let (mut a_x, mut a_y, mut a_n) = (x.ptr(), y.ptr(), n as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_x), Self::arg_ptr(&mut a_y), Self::arg_i32(&mut a_n),
+        ];
+        self.launch_2d("add_batch_inplace", ((n + 255) / 256) as u32, batch as u32, 256, &mut args)
+    }
+
+    pub fn silu_mul_batch(&self, g: &DevBuf, u: &DevBuf, o: &DevBuf, n: usize, batch: usize) -> bool {
+        let (mut a_g, mut a_u, mut a_o, mut a_n) = (g.ptr(), u.ptr(), o.ptr(), n as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_g), Self::arg_ptr(&mut a_u), Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_n),
+        ];
+        self.launch_2d("silu_mul_batch", ((n + 255) / 256) as u32, batch as u32, 256, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_batch(&self, q: &DevBuf, k: &DevBuf, pos0: usize, n_head: usize,
+                      n_kv: usize, hd: usize, theta: f32, batch: usize) -> bool {
+        let (mut a_q, mut a_k) = (q.ptr(), k.ptr());
+        let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
+            (pos0 as i32, n_head as i32, n_kv as i32, hd as i32);
+        let mut a_theta = theta;
+        let mut args = [
+            Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_k), Self::arg_i32(&mut a_pos),
+            Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd),
+            Self::arg_f32(&mut a_theta),
+        ];
+        let total = (n_head + n_kv) * hd / 2;
+        self.launch_2d("rope_batch", ((total + 255) / 256) as u32, batch as u32, 256, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_store_batch(&self, k: &DevBuf, v: &DevBuf, kc: &DevBuf, vc: &DevBuf,
+                          pos0: usize, n_kv: usize, hd: usize, batch: usize) -> bool {
+        let (mut a_k, mut a_v, mut a_kc, mut a_vc) = (k.ptr(), v.ptr(), kc.ptr(), vc.ptr());
+        let (mut a_pos, mut a_nkv, mut a_hd) = (pos0 as i32, n_kv as i32, hd as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_k), Self::arg_ptr(&mut a_v), Self::arg_ptr(&mut a_kc),
+            Self::arg_ptr(&mut a_vc), Self::arg_i32(&mut a_pos), Self::arg_i32(&mut a_nkv),
+            Self::arg_i32(&mut a_hd),
+        ];
+        self.launch_2d("kv_store_batch", ((n_kv * hd + 127) / 128) as u32, batch as u32, 128, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_batch(&self, q: &DevBuf, kc: &DevBuf, vc: &DevBuf, out: &DevBuf,
+                      scores: &DevBuf, pos0: usize, n_head: usize, n_kv: usize,
+                      hd: usize, scale: f32, batch: usize, scores_stride: usize) -> bool {
+        let (mut a_q, mut a_kc, mut a_vc, mut a_o, mut a_s) =
+            (q.ptr(), kc.ptr(), vc.ptr(), out.ptr(), scores.ptr());
+        let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd, mut a_ss) =
+            (pos0 as i32, n_head as i32, n_kv as i32, hd as i32, scores_stride as i32);
+        let mut a_scale = scale;
+        let mut args = [
+            Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_kc), Self::arg_ptr(&mut a_vc),
+            Self::arg_ptr(&mut a_o), Self::arg_ptr(&mut a_s), Self::arg_i32(&mut a_pos),
+            Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd),
+            Self::arg_f32(&mut a_scale), Self::arg_i32(&mut a_ss),
+        ];
+        self.launch_2d("attn_batch", n_head as u32, batch as u32, 128, &mut args)
     }
 
     /// y = W x through the dp4a path: quantize the activation to Q8 once, then
@@ -1428,6 +1590,132 @@ impl Cuda {
         }
     }
 
+    /// Y[batch, rows] = X[batch, cols] * W^T for a quantized weight matrix.
+    /// The row's weights are loaded into shared memory once, then reused by
+    /// every token in the batch (the same weight-reuse trick as ggml's mmq).
+    /// Returns false for dtypes without a batch kernel; the caller falls back
+    /// to per-token GEMV in that case.
+    pub fn gemv_dev_batch(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+        x: &DevBuf,
+        y: &DevBuf,
+        batch: usize,
+    ) -> bool {
+        if batch == 0 || batch > 4096 {
+            return false;
+        }
+        let (kname, block_bytes) = match kernel_name_batch(dtype) {
+            Some(v) => v,
+            None => return false,
+        };
+        let func = match self.kernels.get(kname) {
+            Some(f) => *f,
+            None => return false,
+        };
+        let qf = match self.kernels.get("quantize_q8_batch") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let nblocks = match quant::nbytes(dtype, cols) {
+            Ok(n) => n / block_bytes,
+            Err(_) => return false,
+        };
+        let nb32 = cols / 32;
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if !self.ensure_batch_scratch(&mut s, batch * cols, batch * nb32) {
+            return false;
+        }
+        // 1. quantize all batch activations in one launch
+        let mut a_x = x.ptr();
+        let mut a_q = s.bq8;
+        let mut a_d = s.bq8d;
+        let mut a_n = cols as i32;
+        let mut a_nv = batch as i32;
+        let mut qargs = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_d),
+            Self::arg_i32(&mut a_n),
+            Self::arg_i32(&mut a_nv),
+        ];
+        let qblocks = (batch * nb32) as u32;
+        let qgrid = ((qblocks + 3) / 4).max(1);
+        unsafe {
+            if cu_launch(
+                qf, qgrid, 1, 1, 128, 1, 1, 0,
+                std::ptr::null_mut(), qargs.as_mut_ptr(), std::ptr::null_mut(),
+            ) != 0 {
+                return false;
+            }
+        }
+        // 2. weight cache (same key as the single-token path)
+        let mut cache = match self.tensors.lock() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if !cache.contains_key(name) {
+            let ptr = match self.upload_raw(bytes) {
+                Some(p) => p,
+                None => return false,
+            };
+            cache.insert(
+                name.to_string(),
+                DevTensor {
+                    ptr,
+                    rows,
+                    cols,
+                    kind: Kind::Quant,
+                    row_bytes: bytes.len() / rows.max(1),
+                    nblocks,
+                },
+            );
+        }
+        let w = match cache.get(name) {
+            Some(w) if w.rows == rows && w.cols == cols => w,
+            _ => return false,
+        };
+        // Dynamic shared memory: row bytes (aligned) + one float per warp.
+        let shared = ((w.row_bytes + 3) & !3) + 4 * 4;
+        let mut a_w = w.ptr;
+        let mut a_q8 = s.bq8;
+        let mut a_q8d = s.bq8d;
+        let mut a_y = y.ptr();
+        let mut a_rows = rows as i32;
+        let mut a_cols = cols as i32;
+        let mut a_batch = batch as i32;
+        let mut a_rb = w.row_bytes as i32;
+        let mut a_nb = w.nblocks as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rows),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_batch),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+        ];
+        unsafe {
+            cu_launch(
+                func, rows.max(1) as u32, 1, 1, 128, 1, 1, shared as u32,
+                std::ptr::null_mut(), args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
     /// y = W x with both activation buffers on the device (no host round trip).
     #[allow(clippy::too_many_arguments)]
     pub fn gemv_dev(
@@ -1546,6 +1834,22 @@ impl DevBuf {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Non-owning view into a slice of another device buffer. Lets the
+    /// prefill path reuse every single-token kernel at a token offset without
+    /// duplicating their launch glue.
+    pub fn view(ptr: *mut c_void, bytes: usize) -> Self {
+        Self {
+            ptr,
+            bytes,
+            free: noop_free,
+            used: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+
+unsafe extern "C" fn noop_free(_: *mut c_void) -> i32 {
+    0
 }
 
 impl Drop for DevBuf {
@@ -1569,7 +1873,7 @@ impl Drop for Cuda {
             }
         }
         if let Ok(s) = self.scratch.lock() {
-            for p in [s.x, s.y, s.x16] {
+            for p in [s.x, s.y, s.x16, s.q8, s.q8d, s.q8s, s.bq8, s.bq8d] {
                 if !p.is_null() {
                     unsafe { (self.free)(p) };
                 }
@@ -1659,7 +1963,7 @@ mod tests {
         let d_kn = cu.alloc_buf(k_new.len() * 4).unwrap();
         let d_vn = cu.alloc_buf(v_new.len() * 4).unwrap();
         let d_out = cu.alloc_buf(nh * hd * 4).unwrap();
-        let d_scores = cu.alloc_buf(ctx * 4).unwrap();
+        let d_scores = cu.alloc_buf(nh * ctx * 4).unwrap();
         assert!(cu.upload(&d_kc, &kc_host));
         assert!(cu.upload(&d_vc, &vc_host));
         assert!(cu.upload(&d_q, &q_host));
@@ -1667,7 +1971,7 @@ mod tests {
         assert!(cu.upload(&d_vn, &v_new));
         assert!(cu.kv_store_dev(&d_kn, &d_vn, &d_kc, &d_vc, pos, nkv, hd));
         let scale = 1.0 / (hd as f32).sqrt();
-        assert!(cu.attn_dev(&d_q, &d_kc, &d_vc, &d_out, &d_scores, pos, nh, nkv, hd, scale));
+        assert!(cu.attn_dev(&d_q, &d_kc, &d_vc, &d_out, &d_scores, pos, nh, nkv, hd, scale, ctx));
         assert!(cu.sync_dev());
         let mut out = vec![0f32; nh * hd];
         assert!(cu.download(&d_out, &mut out));
@@ -1746,7 +2050,7 @@ mod tests {
         let d_vn = cu.alloc_buf(v_new.len() * 4).unwrap();
         let d_q = cu.alloc_buf(q_host.len() * 4).unwrap();
         let d_out = cu.alloc_buf(nh * hd * 4).unwrap();
-        let d_scores = cu.alloc_buf(ctx * 4).unwrap();
+        let d_scores = cu.alloc_buf(nh * ctx * 4).unwrap();
         assert!(cu.upload(&d_kn, &k_new));
         assert!(cu.upload(&d_vn, &v_new));
         assert!(cu.upload(&d_q, &q_host));
@@ -1760,7 +2064,7 @@ mod tests {
         ));
         let scale = 1.0 / (hd as f32).sqrt();
         assert!(cu.attn_int8_dev(
-            &d_q, &d_k8, &d_v8, &d_ks, &d_vs, &d_out, &d_scores, pos, nh, nkv, hd, scale
+            &d_q, &d_k8, &d_v8, &d_ks, &d_vs, &d_out, &d_scores, pos, nh, nkv, hd, scale, ctx
         ));
         assert!(cu.sync_dev());
         let mut out = vec![0f32; nh * hd];
@@ -1904,6 +2208,116 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Batched GEMV must reproduce the per-token integer path for every
+    /// token in the batch - this is the correctness gate for prefill reuse.
+    #[test]
+    fn dp4a_batch_matches_sequential() {
+        let Some(cu) = Cuda::load() else {
+            return;
+        };
+        if !cu.device_ready() {
+            return;
+        }
+        let cols = 512usize;
+        let rows = 2048usize;
+        let batch = 4usize;
+        let mut seed = 991u32;
+        let dtype = quant::GGML_TYPE_Q4_K;
+        let per_row = quant::nbytes(dtype, cols).unwrap();
+        let mut data = vec![0u8; per_row * rows];
+        for b in data.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = seed as u8;
+        }
+        let one = half::f16::from_f32(0.02).to_le_bytes();
+        for blk in data.chunks_mut(144) {
+            blk[..2].copy_from_slice(&one);
+            blk[2..4].copy_from_slice(&one);
+        }
+        let x: Vec<f32> = (0..batch * cols)
+            .map(|i| (i as f32 * 0.017).sin())
+            .collect();
+        let d_x = cu.alloc_buf(batch * cols * 4).unwrap();
+        let d_y = cu.alloc_buf(batch * rows * 4).unwrap();
+        assert!(cu.upload(&d_x, &x));
+        assert!(cu.gemv_dev_batch("batch.q4_k", rows, cols, dtype, &data, &d_x, &d_y, batch));
+        assert!(cu.sync_dev());
+        let mut got = vec![0f32; batch * rows];
+        assert!(cu.download(&d_y, &mut got));
+        for t in 0..batch {
+            let act = quant::quantize_act(&x[t * cols..(t + 1) * cols]);
+            for r in 0..4 {
+                let want = quant::dot_q8(dtype, &data[r * per_row..(r + 1) * per_row], &act)
+                    .unwrap();
+                let v = got[t * rows + r];
+                let rel = (v - want).abs() / want.abs().max(1.0);
+                eprintln!("DBG batch t{t} r{r}: gpu={v} cpu_int={want} rel={rel}");
+                assert!(rel < 1e-3, "batch token {t} row {r} mismatch");
+            }
+        }
+    }
+
+    /// attn_batch must reproduce attn_dev with identical inputs (batch=1).
+    #[test]
+    fn attn_batch_matches_single() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        let (nh, nkv, hd, ctx) = (8usize, 2usize, 32usize, 16usize);
+        let pos = 7usize;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let kc: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.05).sin()).collect();
+        let vc: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.07).cos()).collect();
+        let q: Vec<f32> = (0..nh * hd).map(|i| (i as f32 * 0.11).sin()).collect();
+        let d_k = cu.alloc_buf(kc.len() * 4).unwrap();
+        let d_v = cu.alloc_buf(vc.len() * 4).unwrap();
+        let d_q = cu.alloc_buf(q.len() * 4).unwrap();
+        let d_o1 = cu.alloc_buf(q.len() * 4).unwrap();
+        let d_o2 = cu.alloc_buf(q.len() * 4).unwrap();
+        let d_s1 = cu.alloc_buf(nh * ctx * 4).unwrap();
+        let d_s2 = cu.alloc_buf(nh * ctx * 4).unwrap();
+        assert!(cu.upload(&d_k, &kc));
+        assert!(cu.upload(&d_v, &vc));
+        assert!(cu.upload(&d_q, &q));
+        assert!(cu.attn_dev(&d_q, &d_k, &d_v, &d_o1, &d_s1, pos, nh, nkv, hd, scale, ctx));
+        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o2, &d_s2, pos, nh, nkv, hd, scale, 1, ctx));
+        assert!(cu.sync_dev());
+        let mut o1 = vec![0f32; q.len()];
+        let mut o2 = vec![0f32; q.len()];
+        assert!(cu.download(&d_o1, &mut o1));
+        assert!(cu.download(&d_o2, &mut o2));
+        let mut cpu = vec![0f32; q.len()];
+        for h in 0..nh {
+            let kvh = h / (nh / nkv);
+            let mut sc = vec![0f32; pos + 1];
+            for pp in 0..=pos {
+                let mut s = 0.0f32;
+                for i in 0..hd {
+                    s += q[h * hd + i] * kc[(pp * nkv + kvh) * hd + i];
+                }
+                sc[pp] = s * scale;
+            }
+            let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            for v in sc.iter_mut() { *v = (*v - mx).exp(); }
+            let sum: f32 = sc.iter().sum();
+            for i in 0..hd {
+                let mut a = 0.0f32;
+                for pp in 0..=pos { a += sc[pp] * vc[(pp * nkv + kvh) * hd + i]; }
+                cpu[h * hd + i] = a / sum;
+            }
+        }
+        let mut s2 = vec![0f32; nh * ctx];
+        assert!(cu.download(&d_s2, &mut s2));
+        eprintln!("DBG sp head0={:?} s1 head0={:?}", &s2[..8], &s2[16..24]);
+        eprintln!("DBG cpu[0]={} o1[0]={} o2[0]={}", cpu[0], o1[0], o2[0]);
+        let mut worst = 0.0f32;
+        for i in 0..o1.len() { worst = worst.max((o1[i] - cpu[i]).abs()); }
+        eprintln!("DBG attn_dev vs cpu worst={worst}");
+        let mut worst = 0.0f32;
+        for i in 0..o1.len() { worst = worst.max((o2[i] - cpu[i]).abs()); }
+        eprintln!("DBG attn_batch vs cpu worst={worst}");
+        assert!(worst < 1e-3, "attn_batch mismatch {worst}");
     }
 
     /// Every registered GEMV kernel must reproduce the CPU dequant+dot path.
