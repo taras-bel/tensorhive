@@ -502,6 +502,14 @@ extern "C" __global__ void gemv_q8_0_q8(const unsigned char *__restrict__ w,
 }
 
 
+// Convert a device f32 vector to f16 on the GPU, so batched GEMM never has to
+// round-trip activations through the host (that copy is a full sync).
+extern "C" __global__ void f32_to_f16(const float *__restrict__ x,
+                                      __half *__restrict__ y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2half(x[i]);
+}
+
 // ---------------------------------------------------------------------------
 // Batched GEMV for prompt prefill. The per-token kernels above read the whole
 // weight matrix from VRAM for every token. During prefill we have many tokens

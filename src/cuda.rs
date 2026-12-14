@@ -82,6 +82,13 @@ const CUBLAS_GEMM_DEFAULT: i32 = -1;
 /// the launch cost more than the row dot product itself.
 const MIN_ELEMS: usize = 1 << 20;
 
+pub static ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ELEM_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CONV_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CONV_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static GEMM_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static GEMM_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
 
 /// Debug switches are read once: std::env::var takes a lock and scans the
@@ -127,6 +134,8 @@ struct Scratch {
     q8d: *mut c_void,
     q8s: *mut c_void,
     bq8: *mut c_void,
+    bf16: *mut c_void,
+    cap_bf16: usize,
     bq8d: *mut c_void,
     cap_bq: usize,
     cap_x: usize,
@@ -153,6 +162,9 @@ pub struct Cuda {
     budget: usize,
     used: std::sync::Arc<AtomicUsize>,
     tensors: Mutex<HashMap<String, DevTensor>>,
+    /// f16 copies for tensor-core prefill, kept apart from the quantized
+    /// cache so a prefill does not evict the weights decode needs.
+    tensors_f16: Mutex<HashMap<String, DevTensor>>,
     scratch: Mutex<Scratch>,
     pub device_count: i32,
     pub ptx_ready: bool,
@@ -422,6 +434,7 @@ impl Cuda {
                             "gemv_q8_0_q8",
                             "gemv_q4_k_q8",
                             "gemv_q6_k_q8",
+                            "f32_to_f16",
                             "quantize_q8_batch",
                             "gemv_q8_0_batch",
                             "gemv_q4_k_batch",
@@ -467,6 +480,7 @@ impl Cuda {
                 budget,
                 used: std::sync::Arc::new(AtomicUsize::new(0)),
                 tensors: Mutex::new(HashMap::new()),
+                tensors_f16: Mutex::new(HashMap::new()),
                 scratch: Mutex::new(Scratch {
                     x: std::ptr::null_mut(),
                     y: std::ptr::null_mut(),
@@ -475,6 +489,8 @@ impl Cuda {
                     q8d: std::ptr::null_mut(),
                     q8s: std::ptr::null_mut(),
                     bq8: std::ptr::null_mut(),
+                    bf16: std::ptr::null_mut(),
+                    cap_bf16: 0,
                     bq8d: std::ptr::null_mut(),
                     cap_bq: 0,
                     cap_x: 0,
@@ -484,6 +500,12 @@ impl Cuda {
                 ptx_ready,
             })
         }
+    }
+
+    /// True once any f16 weight copy is resident (the dequantization cost
+    /// has already been paid in this process).
+    pub fn f16_cached(&self) -> bool {
+        self.tensors_f16.lock().map(|m| !m.is_empty()).unwrap_or(false)
     }
 
     /// True when the PTX module and all kernels loaded.
@@ -1369,7 +1391,10 @@ impl Cuda {
             Self::arg_ptr(&mut a_x), Self::arg_ptr(&mut a_w), Self::arg_ptr(&mut a_o),
             Self::arg_i32(&mut a_n), Self::arg_f32(&mut a_eps),
         ];
-        self.launch_2d("rmsnorm_batch", 1, batch as u32, 256, &mut args)
+        let t = std::time::Instant::now();
+        let r = self.launch_2d("rmsnorm_batch", 1, batch as u32, 256, &mut args);
+        ELEM_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
     }
 
     pub fn add_batch(&self, x: &DevBuf, y: &DevBuf, n: usize, batch: usize) -> bool {
@@ -1433,7 +1458,10 @@ impl Cuda {
             Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd),
             Self::arg_f32(&mut a_scale), Self::arg_i32(&mut a_ss),
         ];
-        self.launch_2d("attn_batch", n_head as u32, batch as u32, 128, &mut args)
+        let t = std::time::Instant::now();
+        let r = self.launch_2d("attn_batch", n_head as u32, batch as u32, 128, &mut args);
+        ATTN_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
     }
 
     /// y = W x through the dp4a path: quantize the activation to Q8 once, then
@@ -1572,21 +1600,49 @@ impl Cuda {
             None => return false,
         };
 
-        // Download the batch of activations, convert to f16 on the host.
-        let mut xv = vec![0f32; batch * cols];
-        if !self.download(x, &mut xv) {
-            return false;
-        }
-        let x16: Vec<f16> = xv.into_iter().map(f16::from_f32).collect();
-        let dx = match self.alloc_buf(x16.len() * 2) {
-            Some(b) => b,
+        // Convert the whole batch to f16 on the device. Round-tripping through
+        // the host here would force a full sync before every GEMM.
+        let conv = match self.kernels.get("f32_to_f16") {
+            Some(f) => *f,
             None => return false,
         };
-        if !self.upload_bytes(&dx, unsafe {
-            std::slice::from_raw_parts(x16.as_ptr() as *const u8, x16.len() * 2)
-        }) {
-            return false;
+        let launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if s.cap_bf16 < batch * cols {
+            if !s.bf16.is_null() {
+                unsafe { (self.free)(s.bf16) };
+            }
+            s.bf16 = match self.alloc(batch * cols * 2) {
+                Some(p) => p,
+                None => return false,
+            };
+            s.cap_bf16 = batch * cols;
         }
+        let dx = s.bf16;
+        let mut a_x = x.ptr();
+        let mut a_dx = dx;
+        let mut a_n = (batch * cols) as i32;
+        let mut cargs = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_dx),
+            Self::arg_i32(&mut a_n),
+        ];
+        let grid = ((batch * cols + 255) / 256) as u32;
+        unsafe {
+            if launch(conv, grid, 1, 1, 256, 1, 1, 0,
+                std::ptr::null_mut(), cargs.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+                return false;
+            }
+        }
+        let t_gemm = std::time::Instant::now();
+        let ph = dbg_flag("TENSORHIVE_PHASE");
+        if ph { unsafe { (self.sync)() }; }
         let alpha = 1.0f32;
         let beta = 0.0f32;
         // Y row-major [batch, rows] == column-major [rows, batch].
@@ -1605,7 +1661,7 @@ impl Cuda {
                 w_ptr,
                 CUDA_R_16F,
                 cols as i32,
-                dx.ptr(),
+                dx,
                 CUDA_R_16F,
                 cols as i32,
                 &beta as *const f32 as *const c_void,
@@ -1616,6 +1672,12 @@ impl Cuda {
                 CUBLAS_GEMM_DEFAULT,
             )
         };
+        if ph {
+            unsafe { (self.sync)() };
+            eprintln!("[gemm] {name} n{batch} {:.2} ms", t_gemm.elapsed().as_secs_f64()*1000.0);
+        }
+        GEMM_NS.fetch_add(t_gemm.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        GEMM_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         rc == 0
     }
 
@@ -1631,7 +1693,10 @@ impl Cuda {
         bytes: &[u8],
         want: Kind,
     ) -> Option<DevTensor> {
-        let mut cache = self.tensors.lock().ok()?;
+        let mut cache = match want {
+            Kind::F16 => self.tensors_f16.lock().ok()?,
+            Kind::Quant => self.tensors.lock().ok()?,
+        };
         if let Some(w) = cache.get(name) {
             if w.kind == want && w.rows == rows && w.cols == cols {
                 return Some(*w);
@@ -1640,7 +1705,11 @@ impl Cuda {
         let (ptr, row_bytes, nblocks) = match want {
             Kind::F16 => {
                 let n = rows.checked_mul(cols)?;
-                (self.upload_f16(bytes, dtype, n)?, cols * 2, 0)
+                let t0 = std::time::Instant::now();
+                let ptr = self.upload_f16(bytes, dtype, n)?;
+                CONV_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                CONV_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (ptr, cols * 2, 0)
             }
             Kind::Quant => {
                 let rb = bytes.len() / rows.max(1);
@@ -1922,8 +1991,13 @@ impl Drop for Cuda {
                 unsafe { (self.free)(t.ptr) };
             }
         }
+        if let Ok(mut cache) = self.tensors_f16.lock() {
+            for (_, t) in cache.drain() {
+                unsafe { (self.free)(t.ptr) };
+            }
+        }
         if let Ok(s) = self.scratch.lock() {
-            for p in [s.x, s.y, s.x16, s.q8, s.q8d, s.q8s, s.bq8, s.bq8d] {
+            for p in [s.x, s.y, s.x16, s.q8, s.q8d, s.q8s, s.bq8, s.bq8d, s.bf16] {
                 if !p.is_null() {
                     unsafe { (self.free)(p) };
                 }

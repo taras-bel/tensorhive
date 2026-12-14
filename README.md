@@ -66,15 +66,17 @@ Vulkan backend, same GGUF files, greedy settings:
 | Qwen2.5-Coder-7B Q4_K_M | CPU (24 threads) | 10.8 | 2.6 | 4.2x slower |
 | Devstral-Small-2 24B Q4_K_M | GPU | 13.6 | ~7 | 1.9x slower |
 
-Prompt processing (prefill) uses a layer-major batched path: weights are
-dequantized to f16 once and the whole prompt batch goes through cuBLAS GEMM
-(tensor cores), while norm/RoPE/KV/attention/silu/residual are launched once
-per layer instead of once per token. On a 121-token prompt this runs at
-~136-189 tok/s (0.6-0.9 s) versus ~5 tok/s for the old token-by-token path
-and ~28-30 tok/s for the integer dp4a batch path. Greedy output was verified
-identical to the per-token path on five prompts (f16 rounding shifts logits
-by ~0.1 but not the chosen token). `TENSORHIVE_NO_PREFILL_F16` selects the
-exact integer path and `TENSORHIVE_NO_BATCH_PREFILL` the old sequential one.
+Prompt processing (prefill) uses a layer-major batched path: norm/RoPE/KV/
+attention/silu/residual are launched once per layer instead of once per token,
+and each weight matrix is applied to the whole batch. Two matmul paths are
+available: the exact integer dp4a batch GEMV, and cuBLAS f16 GEMM on tensor
+cores with fp32 accumulation. The f16 path needs a one-time dequantization of
+the weights (~5 s on the 7B), so it is used only for prompts of 256+ tokens
+(`TENSORHIVE_F16_MIN_BATCH`); on a 961-token prompt it runs at ~471 tok/s
+(2.0 s total) versus ~31 tok/s for dp4a. Greedy output was verified identical
+to the per-token path on five prompts (f16 rounding shifts logits by ~0.1 but
+not the chosen token). `TENSORHIVE_NO_PREFILL_F16` forces the exact integer
+path and `TENSORHIVE_NO_BATCH_PREFILL` the old sequential one.
 The remaining gap to llama.cpp (~3,870 tok/s) is that attention is still
 O(ctx) per token rather than flash-attention, and weights are dequantized to
 f16 rather than using native 4-bit MMA.

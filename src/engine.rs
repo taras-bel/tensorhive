@@ -975,11 +975,38 @@ impl Engine {
         let data = self.model.gguf.tensor_bytes(t)?;
         // MoE routing is a discrete top-k: f16 rounding can flip which
         // experts are selected, so keep the exact integer path there.
+        // Dequantizing the weights to f16 costs a few seconds once per
+        // process, so only pay it when the batch is long enough to earn it back.
+        let min_batch: usize = std::env::var("TENSORHIVE_F16_MIN_BATCH")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         if !self.model.cfg.is_moe()
+            && (batch >= min_batch || cu.f16_cached())
             && std::env::var("TENSORHIVE_NO_PREFILL_F16").is_err()
-            && cu.gemm_dev_batch(name, rows, cols, t.dtype, data, x, y, batch)
         {
-            return Ok(());
+            // cuBLAS falls off a performance cliff for N above ~128 on these
+            // tall-skinny shapes, so feed it chunks that stay in the fast
+            // regime. Chunks are independent rows of the same GEMM.
+            let chunk = 128usize;
+            let mut all = true;
+            let mut c = 0usize;
+            while c < batch {
+                let n = (batch - c).min(chunk);
+                let xv = DevBuf::view(
+                    (x.ptr() as usize + c * cols * 4) as *mut std::ffi::c_void, n * cols * 4);
+                let yv = DevBuf::view(
+                    (y.ptr() as usize + c * rows * 4) as *mut std::ffi::c_void, n * rows * 4);
+                if !cu.gemm_dev_batch(name, rows, cols, t.dtype, data, &xv, &yv, n) {
+                    all = false;
+                    break;
+                }
+                c += n;
+            }
+            if crate::cuda::debug_enabled() {
+                eprintln!("[gemm-f16] {name} b{batch} ok={all}");
+            }
+            if all {
+                return Ok(());
+            }
         }
         if cu.gemv_dev_batch(name, rows, cols, t.dtype, data, x, y, batch) {
             return Ok(());
@@ -1035,6 +1062,24 @@ impl Engine {
         }
     }
 
+    /// Prefill the prompt in chunks that stay in the fast cuBLAS regime.
+    /// The KV cache carries across chunks, so attention is still causal over
+    /// the whole prompt; only the per-launch batch size is bounded.
+    fn prefill_batched(&mut self, prompt: &[u32]) -> Result<Vec<f32>> {
+        let chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(256usize).max(1);
+        let mut logits = Vec::new();
+        let dbg = std::env::var("TENSORHIVE_PHASE").is_ok();
+        for part in prompt.chunks(chunk) {
+            let t0 = std::time::Instant::now();
+            logits = self.forward_batch(part)?;
+            if dbg {
+                eprintln!("[chunk] {} tok at pos {} took {:.1} ms", part.len(), self.pos - part.len(), t0.elapsed().as_secs_f64()*1000.0);
+            }
+        }
+        Ok(logits)
+    }
+
     /// Prefill a whole prompt in one layer-major sweep. Q/K/V and FFN GEMVs
     /// reuse each weight row across all tokens; attention still runs one token
     /// at a time because it is causal over the KV cache. Only the last token's
@@ -1088,11 +1133,14 @@ impl Engine {
                 let emb = model.embedding(*tok)?;
                 cu.upload(&FwdBatch::at(&b.x, t, es), &emb);
             }
+            let phase = std::env::var("TENSORHIVE_PHASE").is_ok();
             for l in 0..cfg.n_layer {
+                let tl = std::time::Instant::now();
                 cu.rmsnorm_batch(&b.x, &f.attn_norm[l], &b.norm, es, batch, cfg.eps);
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_q.weight"), &b.norm, &b.q, batch)?;
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_k.weight"), &b.norm, &b.k, batch)?;
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_v.weight"), &b.norm, &b.v, batch)?;
+                if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 qkv {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
                 if f.q_bias[l].is_some() || f.k_bias[l].is_some() || f.v_bias[l].is_some()
                     || f.q_norm[l].is_some() || f.k_norm[l].is_some()
                 {
@@ -1159,9 +1207,12 @@ impl Engine {
                         );
                     }
                 }
+                if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 attn {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_output.weight"), &b.attn, &b.o, batch)?;
                 cu.add_batch(&b.x, &b.o, es, batch);
+                if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 attnadd {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
                 cu.rmsnorm_batch(&b.x, &f.ffn_norm[l], &b.norm, es, batch, cfg.eps);
+                if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 ffnnorm {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
                 if moe_ffn {
                     // Experts still live in the CPU tier: pull the whole batch
                     // of normalized activations out once and load each routed
@@ -1179,10 +1230,24 @@ impl Engine {
                 } else {
                     self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_gate.weight"), &b.norm, &b.gate, batch)?;
                     self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_up.weight"), &b.norm, &b.up, batch)?;
+                    if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 gateup {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
                     cu.silu_mul_batch(&b.gate, &b.up, &b.act, cfg.n_ff, batch);
                     self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_down.weight"), &b.act, &b.ff, batch)?;
                 }
                 cu.add_batch(&b.x, &b.ff, es, batch);
+                if phase { cu.sync_dev(); if l==0 { eprintln!("[phase] l0 down {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
+            }
+            if std::env::var("TENSORHIVE_TIME_FWD").is_ok() {
+                let ns = crate::cuda::GEMM_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let calls = crate::cuda::GEMM_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let an = crate::cuda::ATTN_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let en = crate::cuda::ELEM_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let cn = crate::cuda::CONV_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let cc = crate::cuda::CONV_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let gn = crate::cuda::GEMM_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let gc = crate::cuda::GEMM_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("[prefill] gemm {:.1} ms in {gc} calls, convert {:.1} ms in {cc} calls, attn {:.1} ms, rmsnorm {:.1} ms",
+                    gn as f64 / 1e6, cn as f64 / 1e6, an as f64 / 1e6, en as f64 / 1e6);
             }
             // Only the final token's logits matter for sampling.
             let last = batch - 1;
@@ -1217,7 +1282,7 @@ impl Engine {
         let start = Instant::now();
         let mut stats = GenStats::default();
         stats.prompt_tokens = prompt.len();
-        let mut logits = match self.forward_batch(prompt) {
+        let mut logits = match self.prefill_batched(prompt) {
             Ok(l) => l,
             Err(_) => {
                 // Dtype/model without a batch kernel: the failure happens
@@ -1291,7 +1356,7 @@ impl Engine {
         let start = Instant::now();
         let mut stats = GenStats::default();
         stats.prompt_tokens = prompt.len();
-        let mut logits = match self.forward_batch(prompt) {
+        let mut logits = match self.prefill_batched(prompt) {
             Ok(l) => l,
             Err(_) => {
                 // Dtype/model without a batch kernel: the failure happens
