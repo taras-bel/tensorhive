@@ -133,7 +133,7 @@ impl Model {
         }
     }
 
-    /// Refuse to run architectures whose forward pass is not implemented,
+    /// Refuse to run architectures whose forward pass this engine lacks,
     /// naming exactly what is missing instead of failing on a random tensor.
     pub fn check_runnable(&self) -> Result<()> {
         if self.cfg.arch == "qwen4exp" {
