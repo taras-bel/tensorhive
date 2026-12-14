@@ -9,6 +9,9 @@ use crate::tier::ExpertTier;
 use anyhow::{bail, Result};
 use std::time::Instant;
 
+/// Stack buffer bound for int8 KV dequantization in the attention hot loop.
+const MAX_HEAD_DIM: usize = 512;
+
 struct KvLayer {
     int8: bool,
     n_kv: usize,
@@ -66,6 +69,9 @@ impl KvLayer {
         }
     }
 
+    /// Convenience accessor kept for tests and future backends; the hot loop
+    /// uses `dot_k`/`add_v` instead.
+    #[allow(dead_code)]
     fn read(&self, pos: usize, head: usize) -> (Vec<f32>, Vec<f32>) {
         let off = pos * self.n_kv * self.hd + head * self.hd;
         if self.int8 {
@@ -79,6 +85,43 @@ impl KvLayer {
                 self.k[off..off + self.hd].to_vec(),
                 self.v[off..off + self.hd].to_vec(),
             )
+        }
+    }
+
+    /// q . k(pos, head) without allocating: the attention loop calls this for
+    /// every past position of every head, so a Vec per call dominated CPU time.
+    fn dot_k(&self, pos: usize, head: usize, q: &[f32]) -> f32 {
+        let off = pos * self.n_kv * self.hd + head * self.hd;
+        if self.int8 {
+            let s = self.ks[pos * self.n_kv + head];
+            let mut buf = [0f32; MAX_HEAD_DIM];
+            let hd = self.hd.min(MAX_HEAD_DIM);
+            for i in 0..hd {
+                buf[i] = self.k8[off + i] as f32 * s;
+            }
+            crate::simd::dot(&buf[..hd], &q[..hd])
+        } else {
+            crate::simd::dot(&self.k[off..off + self.hd], q)
+        }
+    }
+
+    /// out += w * v(pos, head), allocation-free.
+    fn add_v(&self, pos: usize, head: usize, w: f32, out: &mut [f32]) {
+        let off = pos * self.n_kv * self.hd + head * self.hd;
+        if self.int8 {
+            let s = self.vs[pos * self.n_kv + head];
+            let hd = self.hd.min(MAX_HEAD_DIM);
+            let mut buf = [0f32; MAX_HEAD_DIM];
+            for i in 0..hd {
+                buf[i] = self.v8[off + i] as f32 * s;
+            }
+            for i in 0..hd {
+                out[i] += w * buf[i];
+            }
+        } else {
+            for i in 0..self.hd {
+                out[i] += w * self.v[off + i];
+            }
         }
     }
 
@@ -107,7 +150,7 @@ pub struct GenStats {
 }
 
 pub struct Engine {
-    pub model: Model,
+    pub model: std::sync::Arc<Model>,
     pub ctx: usize,
     pub pos: usize,
     kv: Vec<KvLayer>,
@@ -119,9 +162,22 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(model: Model, ctx: usize, int8_kv: bool, cache_mb: usize) -> Result<Self> {
+        Self::new_shared(std::sync::Arc::new(model), ctx, int8_kv, cache_mb)
+    }
+
+    /// Build an engine on a model shared with other engines (server pool).
+    /// Sharing matters on GPU: the f16 weight cache lives in `Model`, so N
+    /// parallel engines do not allocate N copies of the VRAM footprint.
+    pub fn new_shared(
+        model: std::sync::Arc<Model>,
+        ctx: usize,
+        int8_kv: bool,
+        cache_mb: usize,
+    ) -> Result<Self> {
         if ctx == 0 {
             bail!("context size must be > 0");
         }
+        model.check_runnable()?;
         let hd = model.cfg.head_dim();
         let n_kv = model.cfg.n_head_kv;
         let kv = (0..model.cfg.n_layer)
@@ -263,27 +319,23 @@ impl Engine {
 
             let mut attn = vec![0f32; cfg.n_embd];
             let kv_group = cfg.n_head / cfg.n_head_kv;
-            for h in 0..cfg.n_head {
+            let kv = &self.kv[l];
+            let pos = self.pos;
+            // Heads are independent; parallelize over them and keep each
+            // head's output slice private (no allocation inside the loops).
+            use rayon::prelude::*;
+            attn.par_chunks_mut(hd).enumerate().for_each(|(h, out)| {
                 let kvh = h / kv_group;
                 let qh = &q[h * hd..(h + 1) * hd];
-                let mut scores = Vec::with_capacity(self.pos + 1);
-                for p in 0..=self.pos {
-                    let (kp, _) = self.kv[l].read(p, kvh);
-                    let mut s = 0f32;
-                    for i in 0..hd {
-                        s += qh[i] * kp[i];
-                    }
-                    scores.push(s * scale);
+                let mut scores = vec![0f32; pos + 1];
+                for (p, s) in scores.iter_mut().enumerate() {
+                    *s = kv.dot_k(p, kvh, qh) * scale;
                 }
                 softmax(&mut scores);
-                for p in 0..=self.pos {
-                    let (_, vp) = self.kv[l].read(p, kvh);
-                    let w = scores[p];
-                    for i in 0..hd {
-                        attn[h * hd + i] += w * vp[i];
-                    }
+                for (p, w) in scores.iter().enumerate() {
+                    kv.add_v(p, kvh, *w, out);
                 }
-            }
+            });
             let o = self.model.matvec(&format!("blk.{l}.attn_output.weight"), &attn)?;
             for i in 0..cfg.n_embd {
                 x[i] += o[i];
@@ -463,25 +515,17 @@ impl Engine {
 }
 
 fn matvec_dense(m: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
-    let mut out = vec![0f32; rows];
-    for r in 0..rows {
-        let mut s = 0f64;
-        let row = &m[r * cols..(r + 1) * cols];
-        for i in 0..cols {
-            s += row[i] as f64 * x[i] as f64;
-        }
-        out[r] = s as f32;
-    }
-    out
+    use rayon::prelude::*;
+    (0..rows)
+        .into_par_iter()
+        .map(|r| crate::simd::dot(&m[r * cols..(r + 1) * cols], x))
+        .collect()
 }
 
 fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let n = x.len();
-    let mut sum = 0f64;
-    for v in x {
-        sum += (*v as f64) * (*v as f64);
-    }
-    let scale = 1.0 / ((sum / n as f64) as f32 + eps).sqrt();
+    let sum = crate::simd::sum_sq(x);
+    let scale = 1.0 / ((sum / n as f32) + eps).sqrt();
     x.iter().enumerate().map(|(i, v)| v * scale * w[i]).collect()
 }
 

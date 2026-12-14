@@ -1,7 +1,12 @@
+pub mod cuda;
 pub mod engine;
 pub mod gguf;
+pub mod gpu;
 pub mod model;
+pub mod npu;
+pub mod opencl;
 pub mod quant;
 pub mod sample;
+pub mod simd;
 pub mod tier;
 pub mod tokenizer;

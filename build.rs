@@ -1,0 +1,145 @@
+// build.rs — compile the optional CUDA GEMV kernels to PTX.
+//
+// The crate must build everywhere (CI, phones, machines without CUDA), so a
+// missing nvcc only means an empty PTX file: cuda.rs then uses the cuBLAS f16
+// path or the CPU. The generated PTX is included in the binary.
+//
+// On Windows nvcc needs cl.exe from MSVC on PATH. We locate the newest MSVC
+// toolchain through vswhere, prepend its bin directory and invoke nvcc
+// directly, so the caller does not need a developer prompt.
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn msvc_bin() -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let vswhere = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe";
+    if Path::new(vswhere).exists() {
+        if let Ok(out) = Command::new(vswhere)
+            .args([
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !p.is_empty() {
+                    roots.push(PathBuf::from(p));
+                }
+            }
+        }
+    }
+    roots.push(PathBuf::from(
+        r"C:\Program Files\Microsoft Visual Studio\2022\Community",
+    ));
+    roots.push(PathBuf::from(
+        r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools",
+    ));
+    for root in roots {
+        let tools = root.join("VC").join("Tools").join("MSVC");
+        let Ok(rd) = std::fs::read_dir(&tools) else {
+            continue;
+        };
+        let mut versions: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        versions.sort();
+        versions.reverse();
+        for v in versions {
+            let bin = v.join("bin").join("Hostx64").join("x64");
+            if bin.join("cl.exe").exists() {
+                return Some(bin);
+            }
+        }
+    }
+    None
+}
+
+fn toolkit_nvcc() -> Option<PathBuf> {
+    // Prefer the oldest installed toolkit: PTX is forward compatible, so a
+    // PTX ISA emitted by an older nvcc loads on newer drivers, never vice versa.
+    let roots = if cfg!(windows) {
+        vec![PathBuf::from(
+            r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA",
+        )]
+    } else {
+        vec![PathBuf::from("/usr/local")]
+    };
+    let mut found: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let nvcc = if cfg!(windows) {
+                p.join("bin").join("nvcc.exe")
+            } else {
+                p.join("bin").join("nvcc")
+            };
+            if nvcc.exists() {
+                found.push(nvcc);
+            }
+        }
+    }
+    found.sort();
+    found.into_iter().next()
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=src/cuda/kernels.cu");
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let dst = out.join("kernels.ptx");
+    let src = PathBuf::from("src/cuda/kernels.cu");
+    let nvcc = env::var("NVCC")
+        .map(PathBuf::from)
+        .ok()
+        .filter(|p| p.exists())
+        .or_else(toolkit_nvcc)
+        .unwrap_or_else(|| PathBuf::from("nvcc"));
+
+    // compute_80 PTX JITs on Ampere, Ada, Hopper and Blackwell alike.
+    let mut cmd = Command::new(&nvcc);
+    cmd.args([
+        "-ptx",
+        "-arch=compute_80",
+        "-O3",
+        "--std=c++14",
+        "-o",
+        &dst.to_string_lossy(),
+        &src.to_string_lossy(),
+    ]);
+    #[cfg(windows)]
+    {
+        if let Some(bin) = msvc_bin() {
+            let cur = env::var("PATH").unwrap_or_default();
+            cmd.env("PATH", format!("{};{cur}", bin.display()));
+        }
+    }
+
+    let ok = match cmd.output() {
+        Ok(o) => {
+            if !o.status.success() {
+                let mut msg = String::from_utf8_lossy(&o.stderr).to_string();
+                msg.push_str(&String::from_utf8_lossy(&o.stdout));
+                let err: String = msg
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                println!("cargo:warning=nvcc failed; CUDA kernels disabled: {err}");
+            }
+            o.status.success()
+        }
+        Err(_) => false,
+    };
+    if !ok {
+        std::fs::write(&dst, b"").expect("writing empty ptx");
+    }
+}

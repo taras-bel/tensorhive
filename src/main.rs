@@ -63,8 +63,8 @@ enum Cmd {
         /// Expert hot-cache budget in MB (0 = dequantize every time)
         #[arg(long = "expert-cache-mb", default_value_t = 512)]
         expert_cache_mb: usize,
-        /// Read-ahead dense layers (0 = off)
-        #[arg(long, default_value_t = 1)]
+        /// Read-ahead dense layers (0 = off; useful when weights are on SSD)
+        #[arg(long, default_value_t = 0)]
         prefetch: usize,
         /// Do not prepend the tokenizer BOS token
         #[arg(long = "no-bos")]
@@ -72,6 +72,9 @@ enum Cmd {
         /// Print only the completion (no prompt echo)
         #[arg(long)]
         quiet: bool,
+        /// Compute device: auto, cpu, cuda, opencl, npu
+        #[arg(long, default_value = "auto")]
+        device: String,
     },
     /// Measure tokens/s on a prompt
     Bench {
@@ -87,7 +90,7 @@ enum Cmd {
         threads: usize,
         #[arg(long = "expert-cache-mb", default_value_t = 512)]
         expert_cache_mb: usize,
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 0)]
         prefetch: usize,
         #[arg(long)]
         kv_int8: bool,
@@ -98,6 +101,9 @@ enum Cmd {
         draft_n: usize,
         #[arg(long = "draft-k", default_value_t = 4)]
         draft_k: usize,
+        /// Compute device: auto, cpu, cuda, opencl, npu
+        #[arg(long, default_value = "auto")]
+        device: String,
     },
     /// Encode text and print token ids (debug)
     Tokens {
@@ -128,6 +134,30 @@ enum Cmd {
         /// Prompt template: plain, chatml, llama2 (qwen is an alias of chatml)
         #[arg(long, default_value = "plain")]
         chat_template: String,
+        /// Compute device: auto, cpu, cuda, opencl
+        #[arg(long, default_value = "auto")]
+        device: String,
+    },
+    /// List available compute backends (CPU, CUDA, OpenCL, NPU)
+    Devices,
+    /// Run an OpenVINO IR model on the Intel NPU (or CPU/GPU fallback)
+    Npu {
+        /// OpenVINO model directory (IR .xml + .bin)
+        #[arg(short, long)]
+        model: PathBuf,
+        #[arg(short, long, default_value = "Hello")]
+        prompt: String,
+        #[arg(short = 'n', long, default_value_t = 64)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temp: f32,
+        #[arg(long, default_value_t = 0.95)]
+        top_p: f32,
+        /// OpenVINO device: NPU, GPU, CPU
+        #[arg(long, default_value = "NPU")]
+        target: String,
+        #[arg(long = "max-prompt-len", default_value_t = 512)]
+        max_prompt_len: usize,
     },
 }
 
@@ -163,6 +193,7 @@ fn main() -> Result<()> {
             prefetch,
             no_bos,
             quiet,
+            device,
         } => {
             init_threads(threads);
             generate(
@@ -186,13 +217,36 @@ fn main() -> Result<()> {
                 prefetch,
                 !no_bos,
                 quiet,
+                &device,
             )
         }
-        Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, prefetch, kv_int8, speculative, draft_n, draft_k } => {
+        Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, prefetch, kv_int8, speculative, draft_n, draft_k, device } => {
             init_threads(threads);
-            bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative, draft_n, draft_k)
+            bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative, draft_n, draft_k, &device)
         }
         Cmd::Tokens { model, text } => tokens(&model, &text),
+        Cmd::Devices => devices(),
+        Cmd::Npu {
+            model,
+            prompt,
+            max_tokens,
+            temp,
+            top_p,
+            target,
+            max_prompt_len,
+        } => {
+            println!("[+] openvino device {target}: {}", model.display());
+            tensorhive::npu::generate(
+                &model,
+                &prompt,
+                max_tokens,
+                temp,
+                top_p,
+                &target,
+                max_prompt_len,
+                false,
+            )
+        }
         Cmd::Serve {
             model,
             host,
@@ -203,6 +257,7 @@ fn main() -> Result<()> {
             threads,
             parallel,
             chat_template,
+            device,
         } => {
             init_threads(threads);
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -217,6 +272,7 @@ fn main() -> Result<()> {
                 expert_cache_mb,
                 parallel.max(1),
                 &chat_template,
+                &device,
             ))
         }
     }
@@ -291,8 +347,10 @@ fn generate(
     prefetch: usize,
     bos: bool,
     quiet: bool,
+    device: &str,
 ) -> Result<()> {
-    let model = Model::open(path).context("loading model")?;
+    let dev = tensorhive::gpu::Device::parse(device)?;
+    let model = Model::open_device(path, dev).context("loading model")?;
     let mut ids = model.tok.encode(prompt);
     if bos {
         if let Some(b) = model.tok.bos {
@@ -305,12 +363,13 @@ fn generate(
     let mut eng = Engine::new(model, ctx, kv_int8, expert_cache_mb)?;
     eng.set_prefetch(prefetch);
     eprintln!(
-        "[*] {} | prompt {} tok | ctx {} | kv {} | expert cache {} MB",
+        "[*] {} | prompt {} tok | ctx {} | kv {} | expert cache {} MB | device {}",
         path.display(),
         ids.len(),
         ctx,
         if kv_int8 { "int8" } else { "f32" },
-        expert_cache_mb
+        expert_cache_mb,
+        eng.model.device_description()
     );
     if !quiet {
         print!("{}", prompt);
@@ -366,8 +425,10 @@ fn bench(
     speculative: bool,
     draft_n: usize,
     draft_k: usize,
+    device: &str,
 ) -> Result<()> {
-    let model = Model::open(path)?;
+    let dev = tensorhive::gpu::Device::parse(device)?;
+    let model = Model::open_device(path, dev)?;
     let mut ids = model.tok.encode(prompt);
     if let Some(b) = model.tok.bos {
         ids.insert(0, b);
@@ -390,7 +451,7 @@ fn bench(
     };
     let wall = t0.elapsed().as_secs_f64();
     println!(
-        "tokens={} prompt={} wall={:.2}s gen={:.2} tok/s total={:.2} tok/s kv={:.1}MB hits={} misses={} draft={}/{}",
+        "tokens={} prompt={} wall={:.2}s gen={:.2} tok/s total={:.2} tok/s kv={:.1}MB hits={} misses={} draft={}/{} device={}",
         stats.generated,
         stats.prompt_tokens,
         wall,
@@ -400,7 +461,8 @@ fn bench(
         stats.tier_hits,
         stats.tier_misses,
         stats.draft_accepted,
-        stats.draft_proposed
+        stats.draft_proposed,
+        eng.model.device_description()
     );
     Ok(())
 }
@@ -412,6 +474,53 @@ fn tokens(path: &PathBuf, text: &str) -> Result<()> {
     println!("{ids:?}");
     println!("{}", tok.decode(&ids));
     Ok(())
+}
+
+/// Probe every backend and report what this machine can actually use.
+fn devices() -> Result<()> {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    println!("cpu    : {} ({} lanes) simd={}", std::env::consts::ARCH, cores, simd_lanes());
+    match tensorhive::cuda::Cuda::load() {
+        Some(c) => println!(
+            "cuda   : ready, {} device(s), {} MB VRAM, budget {} MB",
+            c.device_count,
+            c.total_mb(),
+            c.vram_mb().1
+        ),
+        None => println!("cuda   : unavailable (no driver/toolkit or TENSORHIVE_CUDA=0)"),
+    }
+    match tensorhive::opencl::OpenCl::load() {
+        Some(o) => println!(
+            "opencl : ready, {} ({} MB VRAM, budget {} MB)",
+            o.device_name,
+            o.total_mb,
+            o.vram_mb().1
+        ),
+        None => println!("opencl : unavailable (no OpenCL runtime or TENSORHIVE_OPENCL=0)"),
+    }
+    println!("npu    : {}", tensorhive::npu::probe());
+    Ok(())
+}
+
+fn simd_lanes() -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    {
+        "neon"
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            "avx2+fma"
+        } else {
+            "scalar"
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        "scalar"
+    }
 }
 
 /// Emit only complete UTF-8 from a byte stream (tokens may split a codepoint).
@@ -481,18 +590,23 @@ async fn serve(
     expert_cache_mb: usize,
     parallel: usize,
     template: &str,
+    device: &str,
 ) -> Result<()> {
     use axum::routing::{get, post};
+    let dev = tensorhive::gpu::Device::parse(device)?;
+    // One model, N engines: the GPU weight cache and the mmap are shared, so
+    // --parallel does not multiply the VRAM footprint.
+    let model = std::sync::Arc::new(Model::open_device(path, dev).context("loading model")?);
     let mut engines = Vec::with_capacity(parallel);
     for _ in 0..parallel {
-        let model = Model::open(path).context("loading model")?;
-        engines.push(std::sync::Mutex::new(Engine::new(
-            model,
+        engines.push(std::sync::Mutex::new(Engine::new_shared(
+            model.clone(),
             ctx,
             kv_int8,
             expert_cache_mb,
         )?));
     }
+    println!("[+] device: {}", model.device_description());
     let pool = std::sync::Arc::new(Pool {
         engines,
         free: std::sync::Mutex::new((0..parallel).collect()),

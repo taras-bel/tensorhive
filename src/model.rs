@@ -1,6 +1,7 @@
 // model.rs — GGUF model configuration, tensor table and quantized matvec.
 
 use crate::gguf::{Gguf, TensorInfo};
+use crate::gpu::{Device, Gpu};
 use crate::quant;
 use crate::tokenizer::Tokenizer;
 use anyhow::{bail, Context, Result};
@@ -22,6 +23,9 @@ pub struct Config {
     pub rope_theta: f32,
     pub eps: f32,
     pub vocab: usize,
+    /// Explicit head sizes when they differ from n_embd/n_head (Qwen4, MLA).
+    pub key_len: Option<usize>,
+    pub value_len: Option<usize>,
 }
 
 impl Config {
@@ -35,7 +39,12 @@ impl Config {
         let n_embd = get("embedding_length").context("missing embedding_length")? as usize;
         let n_head = get("attention.head_count").context("missing attention.head_count")? as usize;
         let n_head_kv = get("attention.head_count_kv").unwrap_or(n_head as u64) as usize;
-        let n_ff = get("feed_forward_length").context("missing feed_forward_length")? as usize;
+        // Some architectures have no dense FFN (pure MoE) or use a different
+        // key; fall back instead of refusing to load metadata.
+        let n_ff = get("feed_forward_length")
+            .or_else(|| get("expert_shared_feed_forward_length"))
+            .or_else(|| get("expert_feed_forward_length"))
+            .context("missing feed_forward_length")? as usize;
         let n_expert = get("expert_count").unwrap_or(0) as usize;
         let n_expert_used = get("expert_used_count").unwrap_or(0) as usize;
         let expert_ff = get("expert_feed_forward_length").unwrap_or(n_ff as u64) as usize;
@@ -43,6 +52,8 @@ impl Config {
         let eps = g
             .get_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
             .unwrap_or(1e-5);
+        let key_len = get("attention.key_length").map(|v| v as usize);
+        let value_len = get("attention.value_length").map(|v| v as usize);
         // vocab from token_embd dims [n_embd, vocab]
         let emb = g.tensor("token_embd.weight").context("missing token_embd.weight")?;
         let vocab = *emb.dims.get(1).context("token_embd has no vocab dim")? as usize;
@@ -59,11 +70,13 @@ impl Config {
             rope_theta,
             eps,
             vocab,
+            key_len,
+            value_len,
         })
     }
 
     pub fn head_dim(&self) -> usize {
-        self.n_embd / self.n_head
+        self.key_len.unwrap_or(self.n_embd / self.n_head)
     }
     pub fn is_moe(&self) -> bool {
         self.n_expert > 0 && self.n_expert_used > 0
@@ -80,12 +93,19 @@ pub struct Model {
     pub gguf: Gguf,
     pub cfg: Config,
     pub tok: Tokenizer,
+    pub gpu: Option<Gpu>,
     tensors: HashMap<String, TensorInfo>,
     small: HashMap<String, Vec<f32>>,
 }
 
 impl Model {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_device(path, Device::Cpu)
+    }
+
+    /// Open a model and optionally bring up CUDA/OpenCL for its large matvecs.
+    pub fn open_device(path: &Path, device: Device) -> Result<Self> {
+        let gpu = Gpu::create(device);
         let gguf = Gguf::open(path)?;
         let cfg = Config::from_gguf(&gguf)?;
         let tok = Tokenizer::from_gguf(&gguf)?;
@@ -103,7 +123,27 @@ impl Model {
                 }
             }
         }
-        Ok(Self { gguf, cfg, tok, tensors, small })
+        Ok(Self { gguf, cfg, tok, gpu, tensors, small })
+    }
+
+    pub fn device_description(&self) -> String {
+        match &self.gpu {
+            Some(g) => g.description(),
+            None => "cpu".to_string(),
+        }
+    }
+
+    /// Refuse to run architectures whose forward pass is not implemented,
+    /// naming exactly what is missing instead of failing on a random tensor.
+    pub fn check_runnable(&self) -> Result<()> {
+        if self.cfg.arch == "qwen4exp" {
+            bail!(
+                "Qwen4 (qwen4exp) combines hybrid SSM/GDN layers, QSA compressed \
+                 attention, hyper-connections and PLE n-gram embeddings; this engine \
+                 can read and inspect the GGUF but does not implement that forward pass"
+            );
+        }
+        Ok(())
     }
 
     pub fn tensor(&self, name: &str) -> Result<&TensorInfo> {
@@ -121,6 +161,9 @@ impl Model {
     }
 
     /// y = W x for a tensor shaped [cols, rows...].
+    ///
+    /// The accelerator path (if enabled) keeps f16 copies of large matrices in
+    /// VRAM; on any GPU failure this falls back to the SIMD CPU row kernel.
     pub fn matvec(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
         let t = self.tensor(name)?;
         let cols = t.dims[0] as usize;
@@ -130,10 +173,22 @@ impl Model {
         let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
         let rb = quant::nbytes(t.dtype, cols)?;
         let data = self.gguf.tensor_bytes(t)?;
-        (0..rows)
+        if let Some(gpu) = &self.gpu {
+            if let Some(y) = gpu.matvec(name, rows, cols, t.dtype, data, x) {
+                return Ok(y);
+            }
+        }
+        let bs = quant::block_size(t.dtype).unwrap_or(1).max(1);
+        Ok((0..rows)
             .into_par_iter()
-            .map(|r| quant::dot(t.dtype, &data[r * rb..(r + 1) * rb], x))
-            .collect()
+            .map_init(
+                || vec![0f32; bs],
+                |buf, r| {
+                    quant::dot_buf(t.dtype, &data[r * rb..(r + 1) * rb], x, buf)
+                        .unwrap_or(0.0)
+                },
+            )
+            .collect())
     }
 
     /// Embedding row for a token.

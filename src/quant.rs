@@ -21,6 +21,8 @@ pub const GGML_TYPE_Q4_K: u32 = 12;
 pub const GGML_TYPE_Q5_K: u32 = 13;
 pub const GGML_TYPE_Q6_K: u32 = 14;
 pub const GGML_TYPE_Q8_K: u32 = 15;
+pub const GGML_TYPE_IQ4_NL: u32 = 20;
+pub const GGML_TYPE_BF16: u32 = 30;
 
 pub fn type_name(t: u32) -> &'static str {
     match t {
@@ -38,6 +40,8 @@ pub fn type_name(t: u32) -> &'static str {
         GGML_TYPE_Q5_K => "Q5_K",
         GGML_TYPE_Q6_K => "Q6_K",
         GGML_TYPE_Q8_K => "Q8_K",
+        GGML_TYPE_IQ4_NL => "IQ4_NL",
+        GGML_TYPE_BF16 => "BF16",
         _ => "unsupported",
     }
 }
@@ -49,6 +53,8 @@ pub fn block_size(t: u32) -> Option<usize> {
         | GGML_TYPE_Q8_0 | GGML_TYPE_Q8_1 => 32,
         GGML_TYPE_Q2_K | GGML_TYPE_Q3_K | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K
         | GGML_TYPE_Q6_K | GGML_TYPE_Q8_K => 256,
+        GGML_TYPE_IQ4_NL => 32,
+        GGML_TYPE_BF16 => 1,
         _ => return None,
     })
 }
@@ -69,6 +75,8 @@ pub fn type_size(t: u32) -> Option<usize> {
         GGML_TYPE_Q5_K => 176,
         GGML_TYPE_Q6_K => 210,
         GGML_TYPE_Q8_K => 292,
+        GGML_TYPE_IQ4_NL => 18,
+        GGML_TYPE_BF16 => 2,
         _ => return None,
     })
 }
@@ -319,6 +327,24 @@ fn dequant_block(t: u32, b: &[u8], out: &mut [f32]) {
                 out[i] = d * (b[4 + i] as i8) as f32;
             }
         }
+        GGML_TYPE_IQ4_NL => {
+            // llama.cpp kvalues_iq4nl: non-uniform 4-bit grid.
+            const GRID: [i8; 16] = [
+                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+            ];
+            let d = f16_at(b, 0);
+            let qs = &b[2..18];
+            for j in 0..16 {
+                out[j] = d * GRID[(qs[j] & 0x0F) as usize] as f32;
+                out[j + 16] = d * GRID[(qs[j] >> 4) as usize] as f32;
+            }
+        }
+        GGML_TYPE_BF16 => {
+            for (i, o) in out.iter_mut().enumerate() {
+                let bits = u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]) as u32;
+                *o = f32::from_bits(bits << 16);
+            }
+        }
         _ => {}
     }
 }
@@ -345,6 +371,17 @@ pub fn dequant(t: u32, bytes: &[u8], out: &mut [f32]) -> Result<()> {
 
 /// Dot product of a quantized row and an f32 vector.
 pub fn dot(t: u32, bytes: &[u8], x: &[f32]) -> Result<f32> {
+    let mut block = vec![0f32; block_size(t).unwrap_or(1)];
+    dot_buf(t, bytes, x, &mut block)
+}
+
+/// Dot product reusing a caller-provided dequantization buffer.
+///
+/// The matvec loop calls this once per output row, so the per-row allocation
+/// (and the 64-bit scalar inner loop) was the main CPU bottleneck. The
+/// per-block accumulation stays f64; the inner 32/256-value product runs
+/// through `simd::dot` (NEON on ARM, AVX2/FMA on x86 when available).
+pub fn dot_buf(t: u32, bytes: &[u8], x: &[f32], block: &mut [f32]) -> Result<f32> {
     let bs = block_size(t).ok_or_else(|| anyhow::anyhow!("unsupported tensor type {t}"))?;
     let ts = type_size(t).unwrap();
     if x.len() % bs != 0 {
@@ -354,16 +391,74 @@ pub fn dot(t: u32, bytes: &[u8], x: &[f32]) -> Result<f32> {
     if bytes.len() < need {
         bail!("tensor data is truncated");
     }
-    let mut block = vec![0f32; bs];
+    if block.len() < bs {
+        bail!("dequantization buffer too small ({} < {bs})", block.len());
+    }
     let mut sum = 0f64;
     for (bi, xchunk) in x.chunks(bs).enumerate() {
         let src = &bytes[bi * ts..(bi + 1) * ts];
         dequant_block(t, src, &mut block[..bs]);
-        for i in 0..bs {
-            sum += block[i] as f64 * xchunk[i] as f64;
-        }
+        sum += crate::simd::dot(&block[..bs], xchunk) as f64;
     }
     Ok(sum as f32)
+}
+
+/// Dequantize a whole tensor into f32 in parallel (OpenCL weight upload).
+pub fn dequant_par(t: u32, bytes: &[u8], out: &mut [f32]) -> Result<()> {
+    use rayon::prelude::*;
+    let bs = block_size(t).ok_or_else(|| anyhow::anyhow!("unsupported tensor type {t}"))?;
+    let ts = type_size(t).unwrap();
+    if out.len() % bs != 0 {
+        bail!("output length is not a multiple of the block size");
+    }
+    let need = out.len() / bs * ts;
+    if bytes.len() < need {
+        bail!("tensor data is truncated ({} < {})", bytes.len(), need);
+    }
+    let blocks_per_chunk = 1024usize;
+    out.par_chunks_mut(bs * blocks_per_chunk)
+        .enumerate()
+        .for_each(|(ci, chunk)| {
+            let first = ci * blocks_per_chunk;
+            for (i, piece) in chunk.chunks_mut(bs).enumerate() {
+                let bi = first + i;
+                dequant_block(t, &bytes[bi * ts..(bi + 1) * ts], piece);
+            }
+        });
+    Ok(())
+}
+
+/// Dequantize a whole tensor into f16, in parallel, for device upload.
+///
+/// Rows are independent blocks, so the work splits perfectly across cores.
+/// This is what feeds the CUDA/OpenCL weight cache; it never mutates the mmap.
+pub fn dequant_to_f16_par(t: u32, bytes: &[u8], out: &mut [f16]) -> Result<()> {
+    use rayon::prelude::*;
+    let bs = block_size(t).ok_or_else(|| anyhow::anyhow!("unsupported tensor type {t}"))?;
+    let ts = type_size(t).unwrap();
+    if out.len() % bs != 0 {
+        bail!("output length is not a multiple of the block size");
+    }
+    let need = out.len() / bs * ts;
+    if bytes.len() < need {
+        bail!("tensor data is truncated ({} < {})", bytes.len(), need);
+    }
+    let blocks_per_chunk = 1024usize;
+    let chunk_vals = bs * blocks_per_chunk;
+    out.par_chunks_mut(chunk_vals)
+        .enumerate()
+        .for_each(|(ci, chunk)| {
+            let mut tmp = vec![0f32; bs];
+            let first_block = ci * blocks_per_chunk;
+            for (i, piece) in chunk.chunks_mut(bs).enumerate() {
+                let bi = first_block + i;
+                dequant_block(t, &bytes[bi * ts..(bi + 1) * ts], &mut tmp);
+                for (o, v) in piece.iter_mut().zip(tmp.iter()) {
+                    *o = f16::from_f32(*v);
+                }
+            }
+        });
+    Ok(())
 }
 
 #[cfg(test)]

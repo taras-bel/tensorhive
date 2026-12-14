@@ -1,0 +1,303 @@
+// kernels.cu — quantized GEMV kernels for the optional CUDA backend.
+//
+// One warp per output row, and inside a row all 32 lanes cooperate on the same
+// 256-value block, so lane l reads byte l of a contiguous group: fully
+// coalesced 32-byte transactions instead of one lane striding 144 bytes per
+// block. Each lane keeps its own accumulator across blocks and the warp reduces
+// once at the end of the row.
+//
+// Weights stay in VRAM in their GGML quantized form, so the engine avoids any
+// dequantize/upload step and the memory traffic per token is the compressed
+// model size, not 2x or 4x of it.
+//
+// The dequantization below is a direct port of src/quant.rs (which is itself
+// validated against llama.cpp's ggml-quants.c), so both backends agree.
+//
+// Compiled to PTX by build.rs when nvcc is available; loaded at runtime through
+// the driver API. Without nvcc the file is not used and the engine falls back to
+// the cuBLAS f16 path or the CPU.
+
+#include <cuda_fp16.h>
+
+__device__ __forceinline__ float h2f(const unsigned char *p) {
+    return __half2float(*reinterpret_cast<const __half *>(p));
+}
+
+__device__ __forceinline__ float warp_reduce(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+#define ROW_WARP_INIT                                                          \
+    const int warp = threadIdx.x >> 5;                                         \
+    const int lane = threadIdx.x & 31;                                         \
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + warp;              \
+    if (row >= rows) return;                                                   \
+    const unsigned char *rp = w + row * (long)row_bytes;                       \
+    float acc = 0.0f;
+
+#define ROW_WARP_DONE                                                          \
+    acc = warp_reduce(acc);                                                    \
+    if (lane == 0) y[row] = acc;
+
+// F32/F16: contiguous reads, warp-per-row with lane striding is already coalesced.
+extern "C" __global__ void gemv_f32(const unsigned char *__restrict__ w,
+                                    const float *__restrict__ x,
+                                    float *__restrict__ y, int rows, int cols,
+                                    int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    const float *rowp = reinterpret_cast<const float *>(w + row * (long)row_bytes);
+    for (int i = lane; i < cols; i += 32) acc += rowp[i] * x[i];
+    ROW_WARP_DONE
+}
+
+extern "C" __global__ void gemv_f16(const unsigned char *__restrict__ w,
+                                    const float *__restrict__ x,
+                                    float *__restrict__ y, int rows, int cols,
+                                    int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    for (int i = lane; i < cols; i += 32)
+        acc += h2f(rp + (long)i * 2) * x[i];
+    ROW_WARP_DONE
+}
+
+// Q4_0: 16 nibble bytes per 32 values; lane l reads qs[l % 16].
+extern "C" __global__ void gemv_q4_0(const unsigned char *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int rows, int cols,
+                                     int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 18;
+        const float d = h2f(blk);
+        const unsigned char q = blk[2 + (lane & 15)];
+        const int v = (lane < 16) ? (q & 0x0F) : (q >> 4);
+        acc += d * ((float)v - 8.0f) * x[b * 32 + lane];
+    }
+    ROW_WARP_DONE
+}
+
+// Q8_0: 32 int8 values per block, lane l reads qs[l].
+extern "C" __global__ void gemv_q8_0(const unsigned char *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int rows, int cols,
+                                     int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char q = reinterpret_cast<const signed char *>(blk + 2)[lane];
+        acc += d * (float)q * x[b * 32 + lane];
+    }
+    ROW_WARP_DONE
+}
+
+// Q8_K: 256 int8 values, lane l handles positions l, 32+l, ..., 224+l.
+extern "C" __global__ void gemv_q8_k(const unsigned char *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int rows, int cols,
+                                     int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 292;
+        const float d = *reinterpret_cast<const float *>(blk);
+        const signed char *qs = reinterpret_cast<const signed char *>(blk + 4);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int p = i * 32 + lane;
+            acc += d * (float)qs[p] * x[b * 256 + p];
+        }
+    }
+    ROW_WARP_DONE
+}
+
+__device__ __forceinline__ void scale_min_k4(int j, const unsigned char *q,
+                                             int &d, int &m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// Q4_K: 8 sub-blocks of 32 values; sub-block s reads qs[(s/2)*32 + lane].
+extern "C" __global__ void gemv_q4_k(const unsigned char *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int rows, int cols,
+                                     int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 144;
+        const float d = h2f(blk);
+        const float mn = h2f(blk + 2);
+        const unsigned char *scales = blk + 4;
+        const unsigned char *qs = blk + 16;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            int sc, m;
+            scale_min_k4(s, scales, sc, m);
+            const unsigned char q = qs[(s >> 1) * 32 + lane];
+            const int v = (s & 1) ? (q >> 4) : (q & 0xF);
+            acc += (d * (float)sc * (float)v - mn * (float)m) *
+                   x[b * 256 + s * 32 + lane];
+        }
+    }
+    ROW_WARP_DONE
+}
+
+// Q5_K: like Q4_K plus the 5th bit from qh[lane], mask 1 << s.
+extern "C" __global__ void gemv_q5_k(const unsigned char *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int rows, int cols,
+                                     int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 176;
+        const float d = h2f(blk);
+        const float mn = h2f(blk + 2);
+        const unsigned char *scales = blk + 4;
+        const unsigned char *qh = blk + 16;
+        const unsigned char *qs = blk + 48;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            int sc, m;
+            scale_min_k4(s, scales, sc, m);
+            const unsigned char q = qs[(s >> 1) * 32 + lane];
+            int v = (s & 1) ? (q >> 4) : (q & 0xF);
+            if (qh[lane] & (1 << s)) v += 16;
+            acc += (d * (float)sc * (float)v - mn * (float)m) *
+                   x[b * 256 + s * 32 + lane];
+        }
+    }
+    ROW_WARP_DONE
+}
+
+// Q6_K: lane l produces 8 values per block (4 per 128-value half).
+extern "C" __global__ void gemv_q6_k(const unsigned char *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int rows, int cols,
+                                     int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 210;
+        const float d = h2f(blk + 208);
+        const unsigned char *ql = blk;
+        const unsigned char *qh = blk + 128;
+        const signed char *sc = reinterpret_cast<const signed char *>(blk + 192);
+        const int is = lane / 16;
+#pragma unroll
+        for (int n = 0; n < 256; n += 128) {
+            const int o = n / 2;
+            const int oh = n / 4;
+            const int os = n / 16;
+            const int q1 = (int)((ql[o + lane] & 0xF) | (((qh[oh + lane] >> 0) & 3) << 4)) - 32;
+            const int q2 = (int)((ql[o + lane + 32] & 0xF) | (((qh[oh + lane] >> 2) & 3) << 4)) - 32;
+            const int q3 = (int)((ql[o + lane] >> 4) | (((qh[oh + lane] >> 4) & 3) << 4)) - 32;
+            const int q4 = (int)((ql[o + lane + 32] >> 4) | (((qh[oh + lane] >> 6) & 3) << 4)) - 32;
+            acc += d * (float)sc[os + is] * (float)q1 * x[b * 256 + n + lane];
+            acc += d * (float)sc[os + is + 2] * (float)q2 * x[b * 256 + n + lane + 32];
+            acc += d * (float)sc[os + is + 4] * (float)q3 * x[b * 256 + n + lane + 64];
+            acc += d * (float)sc[os + is + 6] * (float)q4 * x[b * 256 + n + lane + 96];
+        }
+    }
+    ROW_WARP_DONE
+}
+
+// Q2_K: warp-per-row block striding (rare type, kept for completeness).
+extern "C" __global__ void gemv_q2_k(const unsigned char *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int rows, int cols,
+                                     int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    for (int b = lane; b < nblocks; b += 32) {
+        const unsigned char *blk = rp + (long)b * 84;
+        const float d = h2f(blk + 80);
+        const float dmin = h2f(blk + 82);
+        const unsigned char *scales = blk;
+        const unsigned char *base = blk + 16;
+        const float *xb = x + b * 256;
+        int is = 0;
+#pragma unroll
+        for (int n = 0; n < 256; n += 128) {
+            const unsigned char *q = base + n / 4;
+            int pos = n;
+            int shift = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float dl = d * (float)(scales[is] & 0xF);
+                float ml = dmin * (float)(scales[is] >> 4);
+                is += 1;
+                for (int l = 0; l < 16; ++l)
+                    acc += (dl * (float)((q[l] >> shift) & 3) - ml) * xb[pos + l];
+                pos += 16;
+                dl = d * (float)(scales[is] & 0xF);
+                ml = dmin * (float)(scales[is] >> 4);
+                is += 1;
+                for (int l = 0; l < 16; ++l)
+                    acc += (dl * (float)((q[l + 16] >> shift) & 3) - ml) *
+                           xb[pos + l];
+                pos += 16;
+                shift += 2;
+            }
+        }
+    }
+    ROW_WARP_DONE
+}
+
+// Q3_K: warp-per-row block striding.
+extern "C" __global__ void gemv_q3_k(const unsigned char *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int rows, int cols,
+                                     int row_bytes, int nblocks) {
+    ROW_WARP_INIT
+    for (int b = lane; b < nblocks; b += 32) {
+        const unsigned char *blk = rp + (long)b * 110;
+        const float d = h2f(blk + 108);
+        const unsigned char *hmask = blk;
+        const unsigned char *qs = blk + 32;
+        const unsigned char *raw = blk + 96;
+        int sc[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            int low = (j < 8) ? (raw[j] & 0xF) : (raw[j - 8] >> 4);
+            int high = (raw[8 + j % 4] >> (2 * (j / 4))) & 3;
+            sc[j] = (low | (high << 4)) - 32;
+        }
+        const float *xb = x + b * 256;
+        int is = 0;
+        unsigned char m = 1;
+#pragma unroll
+        for (int n = 0; n < 256; n += 128) {
+            const unsigned char *q = qs + n / 4;
+            int pos = n;
+            int shift = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float dl = d * (float)sc[is];
+                is += 1;
+                for (int l = 0; l < 16; ++l) {
+                    int v = (int)((q[l] >> shift) & 3) -
+                            ((hmask[l] & m) != 0 ? 0 : 4);
+                    acc += dl * (float)v * xb[pos + l];
+                }
+                pos += 16;
+                dl = d * (float)sc[is];
+                is += 1;
+                for (int l = 0; l < 16; ++l) {
+                    int v = (int)((q[l + 16] >> shift) & 3) -
+                            ((hmask[l + 16] & m) != 0 ? 0 : 4);
+                    acc += dl * (float)v * xb[pos + l];
+                }
+                pos += 16;
+                shift += 2;
+                m <<= 1;
+            }
+        }
+    }
+    ROW_WARP_DONE
+}
