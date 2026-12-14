@@ -1,0 +1,9 @@
+# Build artifacts
+/target/
+*.exe
+*.pdb
+*.gguf
+
+# Local verification harness and artifacts (not published)
+verify.ps1
+*.part

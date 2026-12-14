@@ -1,0 +1,104 @@
+// tier.rs — expert hot-cache with SSD-backed cold weights.
+//
+// The GGUF file is mmap'd, so untouched expert tensors live in the page cache
+// or on disk. This cache keeps dequantized expert FFNs in RAM up to a budget
+// and asks the OS to read ahead (madvise WILLNEED) before a miss.
+
+use crate::model::Model;
+use anyhow::Result;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+pub struct ExpertWeights {
+    pub gate: Vec<f32>, // [expert_ff x n_embd]
+    pub up: Vec<f32>,   // [expert_ff x n_embd]
+    pub down: Vec<f32>, // [n_embd x expert_ff]
+    pub bytes: usize,
+}
+
+#[derive(Default)]
+pub struct TierStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub prefetched_bytes: u64,
+}
+
+pub struct ExpertTier {
+    budget: usize,
+    used: usize,
+    cache: HashMap<(usize, usize), Arc<ExpertWeights>>,
+    order: VecDeque<(usize, usize)>,
+    pub stats: TierStats,
+}
+
+impl ExpertTier {
+    pub fn new(budget_mb: usize) -> Self {
+        Self {
+            budget: budget_mb.saturating_mul(1024 * 1024),
+            used: 0,
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+            stats: TierStats::default(),
+        }
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        self.used
+    }
+
+    fn gate_name(layer: usize) -> String {
+        format!("blk.{layer}.ffn_gate_exps.weight")
+    }
+    fn up_name(layer: usize) -> String {
+        format!("blk.{layer}.ffn_up_exps.weight")
+    }
+    fn down_name(layer: usize) -> String {
+        format!("blk.{layer}.ffn_down_exps.weight")
+    }
+
+    pub fn get_or_load(&mut self, model: &Model, layer: usize, expert: usize) -> Result<Arc<ExpertWeights>> {
+        if let Some(w) = self.cache.get(&(layer, expert)) {
+            self.stats.hits += 1;
+            if let Some(pos) = self.order.iter().position(|k| *k == (layer, expert)) {
+                self.order.remove(pos);
+            }
+            self.order.push_back((layer, expert));
+            return Ok(w.clone());
+        }
+        self.stats.misses += 1;
+        let gate_t = Self::gate_name(layer);
+        let up_t = Self::up_name(layer);
+        let down_t = Self::down_name(layer);
+        // Read-ahead from SSD/page cache before dequantizing.
+        for name in [&gate_t, &up_t, &down_t] {
+            if let Ok((off, len)) = model.expert_byte_range(name, expert) {
+                model.gguf.advise_range(model.tensor(name)?, off, len);
+                self.stats.prefetched_bytes += len;
+            }
+        }
+        let gate = model.expert_matrix(&gate_t, expert)?;
+        let up = model.expert_matrix(&up_t, expert)?;
+        let down = model.expert_matrix(&down_t, expert)?;
+        let bytes = (gate.len() + up.len() + down.len()) * 4;
+        let w = Arc::new(ExpertWeights { gate, up, down, bytes });
+        if self.budget == 0 || w.bytes > self.budget {
+            return Ok(w);
+        }
+        while self.used + w.bytes > self.budget {
+            match self.order.pop_front() {
+                Some(k) => {
+                    if let Some(old) = self.cache.remove(&k) {
+                        self.used = self.used.saturating_sub(old.bytes);
+                        self.stats.evictions += 1;
+                    }
+                }
+                None => break,
+            }
+        }
+        self.cache.insert((layer, expert), w.clone());
+        self.order.push_back((layer, expert));
+        self.used += w.bytes;
+        Ok(w)
+    }
+}

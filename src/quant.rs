@@ -1,0 +1,223 @@
+// quant.rs — GGML tensor types used by GGUF models.
+//
+// Only the classic block formats are implemented (F32/F16/Q4/Q5/Q8).
+// K-quants/IQ-quants are rejected with a clear message instead of producing
+// silent garbage.
+
+use anyhow::{bail, Result};
+use half::f16;
+
+pub const GGML_TYPE_F32: u32 = 0;
+pub const GGML_TYPE_F16: u32 = 1;
+pub const GGML_TYPE_Q4_0: u32 = 2;
+pub const GGML_TYPE_Q4_1: u32 = 3;
+pub const GGML_TYPE_Q5_0: u32 = 6;
+pub const GGML_TYPE_Q5_1: u32 = 7;
+pub const GGML_TYPE_Q8_0: u32 = 8;
+pub const GGML_TYPE_Q8_1: u32 = 9;
+
+pub fn type_name(t: u32) -> &'static str {
+    match t {
+        GGML_TYPE_F32 => "F32",
+        GGML_TYPE_F16 => "F16",
+        GGML_TYPE_Q4_0 => "Q4_0",
+        GGML_TYPE_Q4_1 => "Q4_1",
+        GGML_TYPE_Q5_0 => "Q5_0",
+        GGML_TYPE_Q5_1 => "Q5_1",
+        GGML_TYPE_Q8_0 => "Q8_0",
+        GGML_TYPE_Q8_1 => "Q8_1",
+        _ => "unsupported",
+    }
+}
+
+pub fn block_size(t: u32) -> Option<usize> {
+    Some(match t {
+        GGML_TYPE_F32 | GGML_TYPE_F16 => 1,
+        GGML_TYPE_Q4_0 | GGML_TYPE_Q4_1 | GGML_TYPE_Q5_0 | GGML_TYPE_Q5_1
+        | GGML_TYPE_Q8_0 | GGML_TYPE_Q8_1 => 32,
+        _ => return None,
+    })
+}
+
+pub fn type_size(t: u32) -> Option<usize> {
+    Some(match t {
+        GGML_TYPE_F32 => 4,
+        GGML_TYPE_F16 => 2,
+        GGML_TYPE_Q4_0 => 18,
+        GGML_TYPE_Q4_1 => 20,
+        GGML_TYPE_Q5_0 => 22,
+        GGML_TYPE_Q5_1 => 24,
+        GGML_TYPE_Q8_0 => 34,
+        GGML_TYPE_Q8_1 => 40,
+        _ => return None,
+    })
+}
+
+/// Bytes occupied by `n` values of type `t` (n must be a multiple of the
+/// block size for block formats).
+pub fn nbytes(t: u32, n: usize) -> Result<usize> {
+    let bs = block_size(t).ok_or_else(|| anyhow::anyhow!("unsupported tensor type {t}"))?;
+    if n % bs != 0 {
+        bail!("value count {n} is not a multiple of block size {bs} for {}", type_name(t));
+    }
+    Ok(n / bs * type_size(t).unwrap())
+}
+
+fn f16_at(b: &[u8], off: usize) -> f32 {
+    f16::from_bits(u16::from_le_bytes([b[off], b[off + 1]])).to_f32()
+}
+
+fn dequant_block(t: u32, b: &[u8], out: &mut [f32]) {
+    match t {
+        GGML_TYPE_F32 => {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = f32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+            }
+        }
+        GGML_TYPE_F16 => {
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = f16_at(b, i * 2);
+            }
+        }
+        GGML_TYPE_Q8_0 => {
+            let d = f16_at(b, 0);
+            for i in 0..32 {
+                *out.get_mut(i).unwrap() = d * (b[2 + i] as i8) as f32;
+            }
+        }
+        GGML_TYPE_Q8_1 => {
+            let d = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            for i in 0..32 {
+                *out.get_mut(i).unwrap() = d * (b[8 + i] as i8) as f32;
+            }
+        }
+        GGML_TYPE_Q4_0 => {
+            let d = f16_at(b, 0);
+            let qs = &b[2..18];
+            for j in 0..16 {
+                out[j] = d * ((qs[j] & 0x0F) as f32 - 8.0);
+                out[j + 16] = d * ((qs[j] >> 4) as f32 - 8.0);
+            }
+        }
+        GGML_TYPE_Q4_1 => {
+            let d = f16_at(b, 0);
+            let m = f16_at(b, 2);
+            let qs = &b[4..20];
+            for j in 0..16 {
+                out[j] = d * (qs[j] & 0x0F) as f32 + m;
+                out[j + 16] = d * (qs[j] >> 4) as f32 + m;
+            }
+        }
+        GGML_TYPE_Q5_0 => {
+            let d = f16_at(b, 0);
+            let qh = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+            let qs = &b[6..22];
+            for j in 0..16 {
+                let lo = ((qs[j] & 0x0F) as u32) | (((qh >> j) & 1) << 4);
+                let hi = ((qs[j] >> 4) as u32) | (((qh >> (j + 16)) & 1) << 4);
+                out[j] = d * (lo as f32 - 16.0);
+                out[j + 16] = d * (hi as f32 - 16.0);
+            }
+        }
+        GGML_TYPE_Q5_1 => {
+            let d = f16_at(b, 0);
+            let m = f16_at(b, 2);
+            let qh = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            let qs = &b[8..24];
+            for j in 0..16 {
+                let lo = ((qs[j] & 0x0F) as u32) | (((qh >> j) & 1) << 4);
+                let hi = ((qs[j] >> 4) as u32) | (((qh >> (j + 16)) & 1) << 4);
+                out[j] = d * lo as f32 + m;
+                out[j + 16] = d * hi as f32 + m;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Dequantize `n` values into `out` (which must have length n).
+pub fn dequant(t: u32, bytes: &[u8], out: &mut [f32]) -> Result<()> {
+    let bs = block_size(t).ok_or_else(|| anyhow::anyhow!("unsupported tensor type {t}"))?;
+    let ts = type_size(t).unwrap();
+    if out.len() % bs != 0 {
+        bail!("output length is not a multiple of the block size");
+    }
+    let need = out.len() / bs * ts;
+    if bytes.len() < need {
+        bail!("tensor data is truncated ({} < {})", bytes.len(), need);
+    }
+    let mut block = [0f32; 32];
+    for (bi, chunk) in out.chunks_mut(bs).enumerate() {
+        let src = &bytes[bi * ts..(bi + 1) * ts];
+        dequant_block(t, src, &mut block[..bs]);
+        chunk.copy_from_slice(&block[..bs]);
+    }
+    Ok(())
+}
+
+/// Dot product of a quantized row and an f32 vector.
+pub fn dot(t: u32, bytes: &[u8], x: &[f32]) -> Result<f32> {
+    let bs = block_size(t).ok_or_else(|| anyhow::anyhow!("unsupported tensor type {t}"))?;
+    let ts = type_size(t).unwrap();
+    if x.len() % bs != 0 {
+        bail!("vector length is not a multiple of the block size");
+    }
+    let need = x.len() / bs * ts;
+    if bytes.len() < need {
+        bail!("tensor data is truncated");
+    }
+    let mut block = [0f32; 32];
+    let mut sum = 0f64;
+    for (bi, xchunk) in x.chunks(bs).enumerate() {
+        let src = &bytes[bi * ts..(bi + 1) * ts];
+        dequant_block(t, src, &mut block[..bs]);
+        for i in 0..bs {
+            sum += block[i] as f64 * xchunk[i] as f64;
+        }
+    }
+    Ok(sum as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q4_0_roundtrip_values() {
+        // d=0.5, nibbles: element0=0, element16=15, others 8 => 0
+        let mut b = vec![0u8; 18];
+        let d = f16::from_f32(0.5).to_bits().to_le_bytes();
+        b[0] = d[0];
+        b[1] = d[1];
+        b[2] = 0x00; // low 0, high 0
+        b[3] = 0x8F; // low 15, high 8
+        let mut out = vec![0f32; 32];
+        dequant(GGML_TYPE_Q4_0, &b, &mut out).unwrap();
+        assert!((out[0] + 4.0).abs() < 1e-6); // low nibble 0 => (0-8)*0.5
+        assert!((out[16] + 4.0).abs() < 1e-6); // high nibble of qs[0] = 0
+        assert!((out[1] - 3.5).abs() < 1e-6); // low nibble 15 => (15-8)*0.5
+        assert!((out[17] - 0.0).abs() < 1e-6); // high nibble 8 => 0
+        assert!((out[2] + 4.0).abs() < 1e-6); // untouched low nibble 0
+    }
+
+    #[test]
+    fn q8_0_dot() {
+        let mut b = vec![0u8; 34];
+        let d = f16::from_f32(0.25).to_bits().to_le_bytes();
+        b[0] = d[0];
+        b[1] = d[1];
+        for i in 0..32 {
+            b[2 + i] = (i as i8 - 16) as u8;
+        }
+        let x = vec![1f32; 32];
+        let got = dot(GGML_TYPE_Q8_0, &b, &x).unwrap();
+        let expected: f32 = (0..32).map(|i| 0.25 * (i as f32 - 16.0)).sum();
+        assert!((got - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rejects_unknown_types() {
+        assert!(nbytes(999, 32).is_err());
+        assert!(dequant(999, &[], &mut [0f32; 32]).is_err());
+    }
+}

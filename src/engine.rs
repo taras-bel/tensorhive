@@ -1,0 +1,442 @@
+// engine.rs — transformer forward pass (Llama/Qwen-style, dense or MoE).
+//
+// Weights are read from the mmap on demand; expert FFNs are optionally cached
+// in RAM by tier.rs (SSD is the cold tier).
+
+use crate::model::Model;
+use crate::sample::{GenParams, Sampler};
+use crate::tier::ExpertTier;
+use anyhow::{bail, Result};
+use std::time::Instant;
+
+struct KvLayer {
+    int8: bool,
+    n_kv: usize,
+    hd: usize,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    k8: Vec<i8>,
+    v8: Vec<i8>,
+    ks: Vec<f32>,
+    vs: Vec<f32>,
+}
+
+impl KvLayer {
+    fn new(n_kv: usize, hd: usize, cap: usize, int8: bool) -> Self {
+        let n = n_kv * hd;
+        Self {
+            int8,
+            n_kv,
+            hd,
+            k: if int8 { Vec::new() } else { vec![0.0; cap * n] },
+            v: if int8 { Vec::new() } else { vec![0.0; cap * n] },
+            k8: if int8 { vec![0; cap * n] } else { Vec::new() },
+            v8: if int8 { vec![0; cap * n] } else { Vec::new() },
+            ks: if int8 { vec![1.0; cap * n_kv] } else { Vec::new() },
+            vs: if int8 { vec![1.0; cap * n_kv] } else { Vec::new() },
+        }
+    }
+
+    fn quantize(src: &[f32]) -> (Vec<i8>, f32) {
+        let max = src.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let scale = if max > 0.0 { max / 127.0 } else { 1.0 };
+        let q = src
+            .iter()
+            .map(|x| (x / scale).round().clamp(-127.0, 127.0) as i8)
+            .collect();
+        (q, scale)
+    }
+
+    fn put(&mut self, pos: usize, k: &[f32], v: &[f32]) {
+        let n = self.n_kv * self.hd;
+        let base = pos * n;
+        if self.int8 {
+            for h in 0..self.n_kv {
+                let (q, s) = Self::quantize(&k[h * self.hd..(h + 1) * self.hd]);
+                let off = base + h * self.hd;
+                self.k8[off..off + self.hd].copy_from_slice(&q);
+                self.ks[pos * self.n_kv + h] = s;
+                let (q, s) = Self::quantize(&v[h * self.hd..(h + 1) * self.hd]);
+                self.v8[off..off + self.hd].copy_from_slice(&q);
+                self.vs[pos * self.n_kv + h] = s;
+            }
+        } else {
+            self.k[base..base + n].copy_from_slice(k);
+            self.v[base..base + n].copy_from_slice(v);
+        }
+    }
+
+    fn read(&self, pos: usize, head: usize) -> (Vec<f32>, Vec<f32>) {
+        let off = pos * self.n_kv * self.hd + head * self.hd;
+        if self.int8 {
+            let sk = self.ks[pos * self.n_kv + head];
+            let sv = self.vs[pos * self.n_kv + head];
+            let k = self.k8[off..off + self.hd].iter().map(|q| *q as f32 * sk).collect();
+            let v = self.v8[off..off + self.hd].iter().map(|q| *q as f32 * sv).collect();
+            (k, v)
+        } else {
+            (
+                self.k[off..off + self.hd].to_vec(),
+                self.v[off..off + self.hd].to_vec(),
+            )
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        if self.int8 {
+            self.k8.len() + self.v8.len() + (self.ks.len() + self.vs.len()) * 4
+        } else {
+            (self.k.len() + self.v.len()) * 4
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct GenStats {
+    pub prompt_tokens: usize,
+    pub generated: usize,
+    pub elapsed_ms: u128,
+    pub tier_hits: u64,
+    pub tier_misses: u64,
+    pub tier_evictions: u64,
+    pub prefetched_bytes: u64,
+    pub kv_bytes: usize,
+}
+
+pub struct Engine {
+    pub model: Model,
+    pub ctx: usize,
+    pub pos: usize,
+    kv: Vec<KvLayer>,
+    tier: ExpertTier,
+    int8_kv: bool,
+}
+
+impl Engine {
+    pub fn new(model: Model, ctx: usize, int8_kv: bool, cache_mb: usize) -> Result<Self> {
+        if ctx == 0 {
+            bail!("context size must be > 0");
+        }
+        let hd = model.cfg.head_dim();
+        let n_kv = model.cfg.n_head_kv;
+        let kv = (0..model.cfg.n_layer)
+            .map(|_| KvLayer::new(n_kv, hd, ctx, int8_kv))
+            .collect();
+        Ok(Self {
+            model,
+            ctx,
+            pos: 0,
+            kv,
+            tier: ExpertTier::new(cache_mb),
+            int8_kv,
+        })
+    }
+
+    pub fn kv_bytes(&self) -> usize {
+        self.kv.iter().map(|l| l.bytes()).sum()
+    }
+
+    /// Reset position and KV cache for a new request (server mode).
+    pub fn reset(&mut self) {
+        let hd = self.model.cfg.head_dim();
+        let n_kv = self.model.cfg.n_head_kv;
+        for l in &mut self.kv {
+            *l = KvLayer::new(n_kv, hd, self.ctx, self.int8_kv);
+        }
+        self.pos = 0;
+    }
+
+    pub fn tier_hits(&self) -> u64 {
+        self.tier.stats.hits
+    }
+    pub fn tier_misses(&self) -> u64 {
+        self.tier.stats.misses
+    }
+    pub fn prefetched_bytes(&self) -> u64 {
+        self.tier.stats.prefetched_bytes
+    }
+
+    fn linear(&self, name: &str, x: &[f32], bias: Option<&str>) -> Result<Vec<f32>> {
+        let mut out = self.model.matvec(name, x)?;
+        if let Some(b) = bias {
+            if let Some(bias) = self.model.small(b) {
+                for (o, b) in out.iter_mut().zip(bias.iter()) {
+                    *o += *b;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn dense_ffn(&self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
+        let gate = self.model.matvec(&format!("blk.{l}.ffn_gate.weight"), x)?;
+        let up = self.model.matvec(&format!("blk.{l}.ffn_up.weight"), x)?;
+        let mut act = vec![0f32; gate.len()];
+        for i in 0..gate.len() {
+            act[i] = silu(gate[i]) * up[i];
+        }
+        self.model.matvec(&format!("blk.{l}.ffn_down.weight"), &act)
+    }
+
+    fn moe_ffn(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
+        let cfg = self.model.cfg.clone();
+        let router = self.model.matvec(&format!("blk.{l}.ffn_gate_inp.weight"), x)?;
+        let mut probs = router.clone();
+        softmax(&mut probs);
+        let k = cfg.n_expert_used.min(cfg.n_expert);
+        let mut order: Vec<usize> = (0..probs.len()).collect();
+        order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
+        order.truncate(k);
+        let norm: f32 = order.iter().map(|&e| probs[e]).sum::<f32>().max(1e-9);
+        let mut out = vec![0f32; cfg.n_embd];
+        for e in order {
+            let weight = probs[e] / norm;
+            let w = self.tier.get_or_load(&self.model, l, e)?;
+            let gate = matvec_dense(&w.gate, cfg.expert_ff, cfg.n_embd, x);
+            let up = matvec_dense(&w.up, cfg.expert_ff, cfg.n_embd, x);
+            let mut act = vec![0f32; cfg.expert_ff];
+            for i in 0..cfg.expert_ff {
+                act[i] = silu(gate[i]) * up[i];
+            }
+            let down = matvec_dense(&w.down, cfg.n_embd, cfg.expert_ff, &act);
+            for i in 0..cfg.n_embd {
+                out[i] += weight * down[i];
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run one token through the model, returning next-token logits.
+    pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
+        if self.pos >= self.ctx {
+            bail!("context exhausted ({} tokens)", self.ctx);
+        }
+        let cfg = self.model.cfg.clone();
+        let hd = cfg.head_dim();
+        let mut x = self.model.embedding(token)?;
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        for l in 0..cfg.n_layer {
+            let attn_norm = self
+                .model
+                .small(&format!("blk.{l}.attn_norm.weight"))
+                .ok_or_else(|| anyhow::anyhow!("missing attn_norm for layer {l}"))?;
+            let norm = rmsnorm(&x, attn_norm, cfg.eps);
+            let q = self.linear(
+                &format!("blk.{l}.attn_q.weight"),
+                &norm,
+                Some(&format!("blk.{l}.attn_q.bias")),
+            )?;
+            let k = self.linear(
+                &format!("blk.{l}.attn_k.weight"),
+                &norm,
+                Some(&format!("blk.{l}.attn_k.bias")),
+            )?;
+            let v = self.linear(
+                &format!("blk.{l}.attn_v.weight"),
+                &norm,
+                Some(&format!("blk.{l}.attn_v.bias")),
+            )?;
+            let mut q = q;
+            let mut k = k;
+            rope(&mut q, cfg.n_head, hd, self.pos, cfg.rope_theta);
+            rope(&mut k, cfg.n_head_kv, hd, self.pos, cfg.rope_theta);
+            self.kv[l].put(self.pos, &k, &v);
+
+            let mut attn = vec![0f32; cfg.n_embd];
+            let kv_group = cfg.n_head / cfg.n_head_kv;
+            for h in 0..cfg.n_head {
+                let kvh = h / kv_group;
+                let qh = &q[h * hd..(h + 1) * hd];
+                let mut scores = Vec::with_capacity(self.pos + 1);
+                for p in 0..=self.pos {
+                    let (kp, _) = self.kv[l].read(p, kvh);
+                    let mut s = 0f32;
+                    for i in 0..hd {
+                        s += qh[i] * kp[i];
+                    }
+                    scores.push(s * scale);
+                }
+                softmax(&mut scores);
+                for p in 0..=self.pos {
+                    let (_, vp) = self.kv[l].read(p, kvh);
+                    let w = scores[p];
+                    for i in 0..hd {
+                        attn[h * hd + i] += w * vp[i];
+                    }
+                }
+            }
+            let o = self.model.matvec(&format!("blk.{l}.attn_output.weight"), &attn)?;
+            for i in 0..cfg.n_embd {
+                x[i] += o[i];
+            }
+
+            let ffn_norm = self
+                .model
+                .small(&format!("blk.{l}.ffn_norm.weight"))
+                .ok_or_else(|| anyhow::anyhow!("missing ffn_norm for layer {l}"))?;
+            let h = rmsnorm(&x, ffn_norm, cfg.eps);
+            let ff = if cfg.is_moe() && self.model.has(&format!("blk.{l}.ffn_gate_exps.weight")) {
+                self.moe_ffn(l, &h)?
+            } else {
+                self.dense_ffn(l, &h)?
+            };
+            for i in 0..cfg.n_embd {
+                x[i] += ff[i];
+            }
+        }
+        self.pos += 1;
+
+        let out_norm = self
+            .model
+            .small("output_norm.weight")
+            .ok_or_else(|| anyhow::anyhow!("missing output_norm.weight"))?;
+        let x = rmsnorm(&x, out_norm, cfg.eps);
+        if self.model.has("output.weight") {
+            self.model.matvec("output.weight", &x)
+        } else {
+            self.model.matvec("token_embd.weight", &x)
+        }
+    }
+
+    /// Prefill + sample. `on_token` receives (id, decoded_piece).
+    pub fn generate<F: FnMut(u32, &[u8])>(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        mut on_token: F,
+    ) -> Result<GenStats> {
+        let start = Instant::now();
+        let mut stats = GenStats::default();
+        stats.prompt_tokens = prompt.len();
+        let mut logits = Vec::new();
+        for &t in prompt {
+            logits = self.forward(t)?;
+        }
+        if logits.is_empty() {
+            bail!("empty prompt");
+        }
+        let mut sampler = Sampler::new(params.seed);
+        let mut history: Vec<u32> = prompt.to_vec();
+        let eos = self.model.tok.eos;
+        for _ in 0..params.max_tokens {
+            let next = sampler.sample(&logits, params, &history);
+            history.push(next);
+            let piece = self.model.tok.decode_bytes(&[next]);
+            on_token(next, &piece);
+            stats.generated += 1;
+            if Some(next) == eos {
+                break;
+            }
+            logits = self.forward(next)?;
+        }
+        stats.elapsed_ms = start.elapsed().as_millis();
+        stats.tier_hits = self.tier.stats.hits;
+        stats.tier_misses = self.tier.stats.misses;
+        stats.tier_evictions = self.tier.stats.evictions;
+        stats.prefetched_bytes = self.tier.stats.prefetched_bytes;
+        stats.kv_bytes = self.kv_bytes();
+        Ok(stats)
+    }
+
+    /// Forward a single token and return the top-1 prediction (for tests).
+    pub fn predict_next(&mut self, token: u32) -> Result<u32> {
+        let logits = self.forward(token)?;
+        Ok(logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0))
+    }
+}
+
+fn matvec_dense(m: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
+    let mut out = vec![0f32; rows];
+    for r in 0..rows {
+        let mut s = 0f64;
+        let row = &m[r * cols..(r + 1) * cols];
+        for i in 0..cols {
+            s += row[i] as f64 * x[i] as f64;
+        }
+        out[r] = s as f32;
+    }
+    out
+}
+
+fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let n = x.len();
+    let mut sum = 0f64;
+    for v in x {
+        sum += (*v as f64) * (*v as f64);
+    }
+    let scale = 1.0 / ((sum / n as f64) as f32 + eps).sqrt();
+    x.iter().enumerate().map(|(i, v)| v * scale * w[i]).collect()
+}
+
+fn rope(v: &mut [f32], heads: usize, hd: usize, pos: usize, theta: f32) {
+    for h in 0..heads {
+        let base = h * hd;
+        for i in 0..hd / 2 {
+            let freq = 1.0 / theta.powf(2.0 * i as f32 / hd as f32);
+            let angle = pos as f32 * freq;
+            let (s, c) = angle.sin_cos();
+            let x0 = v[base + i];
+            let x1 = v[base + i + hd / 2];
+            v[base + i] = x0 * c - x1 * s;
+            v[base + i + hd / 2] = x0 * s + x1 * c;
+        }
+    }
+}
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+fn softmax(v: &mut [f32]) {
+    let max = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0f32;
+    for x in v.iter_mut() {
+        *x = (*x - max).exp();
+        sum += *x;
+    }
+    if sum > 0.0 {
+        for x in v.iter_mut() {
+            *x /= sum;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rmsnorm_scales_and_weights() {
+        let x = [3.0, 4.0];
+        let w = [1.0, 1.0];
+        let y = rmsnorm(&x, &w, 0.0);
+        // rms = sqrt((9+16)/2) = sqrt(12.5); y = x/rms
+        let rms = (12.5f32).sqrt();
+        assert!((y[0] - 3.0 / rms).abs() < 1e-5);
+        assert!((y[1] - 4.0 / rms).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rope_preserves_norm() {
+        let hd = 8;
+        let mut v: Vec<f32> = (0..hd).map(|i| i as f32 + 1.0).collect();
+        rope(&mut v, 1, hd, 7, 10000.0);
+        let n0: f32 = (1..=8).map(|i| (i as f32) * (i as f32)).sum();
+        let n1: f32 = v.iter().map(|x| x * x).sum();
+        assert!((n0 - n1).abs() < 1e-3);
+    }
+
+    #[test]
+    fn softmax_sums_to_one() {
+        let mut v = [1.0, 2.0, 3.0];
+        softmax(&mut v);
+        let s: f32 = v.iter().sum();
+        assert!((s - 1.0).abs() < 1e-6);
+    }
+}

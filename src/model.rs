@@ -1,0 +1,195 @@
+// model.rs — GGUF model configuration, tensor table and quantized matvec.
+
+use crate::gguf::{Gguf, TensorInfo};
+use crate::quant;
+use crate::tokenizer::Tokenizer;
+use anyhow::{bail, Context, Result};
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub arch: String,
+    pub n_layer: usize,
+    pub n_embd: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub n_ff: usize,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    pub expert_ff: usize,
+    pub rope_theta: f32,
+    pub eps: f32,
+    pub vocab: usize,
+}
+
+impl Config {
+    fn from_gguf(g: &Gguf) -> Result<Self> {
+        let arch = g
+            .get_str("general.architecture")
+            .unwrap_or("llama")
+            .to_string();
+        let get = |k: &str| -> Option<u64> { g.get_u64(&format!("{arch}.{k}")) };
+        let n_layer = get("block_count").context("missing block_count")? as usize;
+        let n_embd = get("embedding_length").context("missing embedding_length")? as usize;
+        let n_head = get("attention.head_count").context("missing attention.head_count")? as usize;
+        let n_head_kv = get("attention.head_count_kv").unwrap_or(n_head as u64) as usize;
+        let n_ff = get("feed_forward_length").context("missing feed_forward_length")? as usize;
+        let n_expert = get("expert_count").unwrap_or(0) as usize;
+        let n_expert_used = get("expert_used_count").unwrap_or(0) as usize;
+        let expert_ff = get("expert_feed_forward_length").unwrap_or(n_ff as u64) as usize;
+        let rope_theta = get("rope.freq_base").unwrap_or(10_000) as f32;
+        let eps = g
+            .get_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
+            .unwrap_or(1e-5);
+        // vocab from token_embd dims [n_embd, vocab]
+        let emb = g.tensor("token_embd.weight").context("missing token_embd.weight")?;
+        let vocab = *emb.dims.get(1).context("token_embd has no vocab dim")? as usize;
+        Ok(Self {
+            arch,
+            n_layer,
+            n_embd,
+            n_head,
+            n_head_kv,
+            n_ff,
+            n_expert,
+            n_expert_used,
+            expert_ff,
+            rope_theta,
+            eps,
+            vocab,
+        })
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.n_embd / self.n_head
+    }
+    pub fn is_moe(&self) -> bool {
+        self.n_expert > 0 && self.n_expert_used > 0
+    }
+    pub fn params_estimate(&self, tensors: &[TensorInfo]) -> u64 {
+        tensors
+            .iter()
+            .map(|t| t.dims.iter().product::<u64>())
+            .sum()
+    }
+}
+
+pub struct Model {
+    pub gguf: Gguf,
+    pub cfg: Config,
+    pub tok: Tokenizer,
+    tensors: HashMap<String, TensorInfo>,
+    small: HashMap<String, Vec<f32>>,
+}
+
+impl Model {
+    pub fn open(path: &Path) -> Result<Self> {
+        let gguf = Gguf::open(path)?;
+        let cfg = Config::from_gguf(&gguf)?;
+        let tok = Tokenizer::from_gguf(&gguf)?;
+        let tensors: HashMap<String, TensorInfo> = gguf
+            .tensors
+            .iter()
+            .map(|t| (t.name.clone(), t.clone()))
+            .collect();
+        let mut small = HashMap::new();
+        for t in gguf.tensors.iter() {
+            // Cache 1-D vectors (norms, biases) and the small MoE router.
+            if t.dims.len() == 1 && t.dims[0] as usize <= 1_000_000 {
+                if let Ok(v) = gguf.tensor_f32(t) {
+                    small.insert(t.name.clone(), v);
+                }
+            }
+        }
+        Ok(Self { gguf, cfg, tok, tensors, small })
+    }
+
+    pub fn tensor(&self, name: &str) -> Result<&TensorInfo> {
+        self.tensors
+            .get(name)
+            .with_context(|| format!("missing tensor {name}"))
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    pub fn small(&self, name: &str) -> Option<&[f32]> {
+        self.small.get(name).map(|v| v.as_slice())
+    }
+
+    /// y = W x for a tensor shaped [cols, rows...].
+    pub fn matvec(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
+        let t = self.tensor(name)?;
+        let cols = t.dims[0] as usize;
+        if x.len() != cols {
+            bail!("{name}: expected input {cols}, got {}", x.len());
+        }
+        let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+        let rb = quant::nbytes(t.dtype, cols)?;
+        let data = self.gguf.tensor_bytes(t)?;
+        (0..rows)
+            .into_par_iter()
+            .map(|r| quant::dot(t.dtype, &data[r * rb..(r + 1) * rb], x))
+            .collect()
+    }
+
+    /// Embedding row for a token.
+    pub fn embedding(&self, token: u32) -> Result<Vec<f32>> {
+        let t = self.tensor("token_embd.weight")?;
+        let cols = t.dims[0] as usize;
+        let vocab = t.dims[1] as usize;
+        let tok = token as usize;
+        if tok >= vocab {
+            bail!("token {token} out of range ({vocab})");
+        }
+        let rb = quant::nbytes(t.dtype, cols)?;
+        let data = self.gguf.tensor_bytes(t)?;
+        let mut out = vec![0f32; cols];
+        quant::dequant(t.dtype, &data[tok * rb..(tok + 1) * rb], &mut out)?;
+        Ok(out)
+    }
+
+    /// One expert matrix from a 3-D tensor [cols, rows, experts].
+    pub fn expert_matrix(&self, name: &str, expert: usize) -> Result<Vec<f32>> {
+        let t = self.tensor(name)?;
+        if t.dims.len() != 3 {
+            bail!("{name}: expected 3-D tensor");
+        }
+        let cols = t.dims[0] as usize;
+        let rows = t.dims[1] as usize;
+        let experts = t.dims[2] as usize;
+        if expert >= experts {
+            bail!("{name}: expert {expert} out of range");
+        }
+        let per = cols * rows;
+        let bytes = quant::nbytes(t.dtype, per)?;
+        let data = self.gguf.tensor_bytes(t)?;
+        let mut out = vec![0f32; per];
+        quant::dequant(
+            t.dtype,
+            &data[expert * bytes..(expert + 1) * bytes],
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    pub fn expert_byte_range(&self, name: &str, expert: usize) -> Result<(u64, u64)> {
+        let t = self.tensor(name)?;
+        let per = t.dims[0] as usize * t.dims[1] as usize;
+        let bytes = quant::nbytes(t.dtype, per)? as u64;
+        Ok((expert as u64 * bytes, bytes))
+    }
+
+    pub fn weight_types(&self) -> Vec<(String, usize)> {
+        let mut m: HashMap<String, usize> = HashMap::new();
+        for t in &self.gguf.tensors {
+            *m.entry(quant::type_name(t.dtype).to_string()).or_default() += 1;
+        }
+        let mut v: Vec<_> = m.into_iter().collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    }
+}
