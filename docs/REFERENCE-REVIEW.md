@@ -601,12 +601,12 @@ prefill с переиспользованием весов (30x), cuBLAS f16 GEM
 GPU-де-квантизация в f16, раздельные кэши f16/квант, батчизация экспертов MoE
 в пределах промпта (~3.8x на Qwen1.5-MoE), dp4a-ядра Q4_K/Q6_K/Q8_0,
 выровненные загрузки весов, **fused residual add + RMSNorm**, **32-битные
-загрузки Q8-активаций** (decode p50 24.5 -> 19.8 мс), **flash-attention
-prefill-ядро** (`attn_flash`: на слое 0 в движке совпадает с покадровым
-attention до 3.6e-7, но это эквивалентный, а не бит-в-бит алгоритм - за 32
-слоя микропогрешность нелинейно усиливается, поэтому он opt-in через
-`TENSORHIVE_FLASH_ATTN`: 961-токенный prefill 1.07 с против 1.45 с) и **исправленный баг softmax в
-`attn_batch`** (двойная редукция суммы занижала выход при pos >= 32).
+загрузки Q8-активаций** (decode p50 24.5 -> 19.8 мс), **CUDA graph декода** (p50 19.3 -> 15.4 мс),
+**tensor-core attention** (strided-batched cuBLAS f16 GEMMs для QK^T и PV +
+одно causal-softmax ядро; ctx=2048/batch=512 1.04 мс против 5.18 мс у flash)
+с выбором пути по объёму работы (`TENSORHIVE_ATTN`), **flash-attention
+prefill-ядро** (`attn_flash`) и **исправленный баг softmax в `attn_batch`**
+(двойная редукция суммы занижала выход при pos >= 32).
 
 Приоритет переноса идей (по ожидаемому выигрышу):
 1. Flash-attention для prefill (llama.cpp `fattn-mma-f16`, TensorRT-LLM FMHA).
