@@ -576,7 +576,7 @@ impl KernelTuning {
         };
         Self {
             min_batch_f16: num("TENSORHIVE_F16_MIN_BATCH", 64),
-            q8_min_batch: num("TENSORHIVE_Q8_MIN_BATCH", 384),
+            q8_min_batch: num("TENSORHIVE_Q8_MIN_BATCH", 16),
             no_q8: std::env::var("TENSORHIVE_NO_Q8_GEMM").is_ok(),
             no_prefill_f16: std::env::var("TENSORHIVE_NO_PREFILL_F16").is_ok(),
             no_dp4a: std::env::var("TENSORHIVE_NO_DP4A").is_ok(),
