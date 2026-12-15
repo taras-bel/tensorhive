@@ -417,7 +417,7 @@ pub fn has_int_path(t: u32) -> bool {
     matches!(
         t,
         GGML_TYPE_Q4_0 | GGML_TYPE_Q8_0 | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K | GGML_TYPE_Q6_K
-        | GGML_TYPE_Q2_K
+        | GGML_TYPE_Q2_K | GGML_TYPE_Q3_K
     )
 }
 
@@ -588,6 +588,86 @@ unsafe fn dot_q8_avx2(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
                 let w: &[i8] = std::slice::from_raw_parts(blk[2..34].as_ptr() as *const i8, 32);
                 let q8 = &act.qs[bi * 32..bi * 32 + 32];
                 acc += d as f64 * act.d[bi] as f64 * dot32_i8_i8(w, q8) as f64;
+            }
+        }
+        GGML_TYPE_Q3_K => {
+            // 110 bytes per 256 values: hmask[32] | qs[64] | scales[12] | d f16.
+            // Same positional layout as Q2_K; values are 2-bit plus a sign bit
+            // in hmask: v = q2 + 4*bit - 4, so the maddubs input is the unsigned
+            // u = q2 + 4*bit in 0..7 and the uniform -4 bias corrects through
+            // the per-32 activation sums. Scales are signed (offset -32).
+            if act.qs.len() < (bytes.len() / 110) * 256 {
+                return dot_q8_scalar(t, bytes, act);
+            }
+            use std::arch::x86_64::*;
+            let m3 = _mm256_set1_epi8(0x03);
+            let four = _mm256_set1_epi8(4);
+            for (bi, blk) in bytes.chunks_exact(110).enumerate() {
+                let d = f16_at(blk, 108) as f64;
+                let hm = &blk[0..32];
+                let qs = &blk[32..96];
+                let scales_raw = &blk[96..108];
+                let mut sc = [0i32; 16];
+                for j in 0..16 {
+                    let low = if j < 8 {
+                        (scales_raw[j] & 0xF) as i32
+                    } else {
+                        (scales_raw[j - 8] >> 4) as i32
+                    };
+                    let high = ((scales_raw[8 + j % 4] >> (2 * (j / 4))) & 3) as i32;
+                    sc[j] = (low | (high << 4)) - 32;
+                }
+                let raw0 = _mm256_loadu_si256(qs[0..32].as_ptr() as *const __m256i);
+                let raw1 = _mm256_loadu_si256(qs[32..64].as_ptr() as *const __m256i);
+                let mut vacc = _mm256_setzero_ps();
+                let mut corr = 0f64;
+                for c in 0..8usize {
+                    let h = c / 4;
+                    let it = c % 4;
+                    let shift = 2 * it as i32;
+                    let raw = if h == 0 { raw0 } else { raw1 };
+                    let w2 = match shift {
+                        0 => raw,
+                        2 => _mm256_srli_epi16(raw, 2),
+                        4 => _mm256_srli_epi16(raw, 4),
+                        _ => _mm256_srli_epi16(raw, 6),
+                    };
+                    let w2 = _mm256_and_si256(w2, m3);
+                    // hmask byte index: positions within the 32-byte group map
+                    // directly; the bit tested is `it` within the half, offset
+                    // by 4 per half (m doubles per iteration across both halves
+                    // in the scalar reference).
+                    let mbit = _mm256_set1_epi8((1u8 << (it + 4 * h)) as i8);
+                    // The same 32 hmask bytes serve both halves; only the
+                    // tested bit differs (it + 4*h).
+                    let hmv = _mm256_loadu_si256(hm[0..32].as_ptr() as *const __m256i);
+                    let tst = _mm256_and_si256(hmv, mbit);
+                    let is_clear = _mm256_cmpeq_epi8(tst, _mm256_setzero_si256());
+                    let add4 = _mm256_andnot_si256(is_clear, four);
+                    let w = _mm256_add_epi8(w2, add4);
+                    let q8 = &act.qs[bi * 256 + c * 32..bi * 256 + c * 32 + 32];
+                    let qv = _mm256_loadu_si256(q8.as_ptr() as *const __m256i);
+                    let p16 = _mm256_maddubs_epi16(w, qv);
+                    let p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+                    // Two 16-value groups per chunk: scales 2c and 2c+1, same
+                    // 128-bit lane split as Q2_K.
+                    let sc0 = sc[2 * c] as f32;
+                    let sc1 = sc[2 * c + 1] as f32;
+                    let dx = act.d[bi * 8 + c] as f64;
+                    let scv = _mm256_insertf128_ps(
+                        _mm256_castps128_ps256(_mm_set1_ps(sc0)),
+                        _mm_set1_ps(sc1),
+                        1,
+                    );
+                    let scf = _mm256_mul_ps(scv, _mm256_set1_ps((d * dx) as f32));
+                    let pf = _mm256_cvtepi32_ps(p32);
+                    vacc = _mm256_fmadd_ps(pf, scf, vacc);
+                    // Uniform -4 bias correction per 16-value group.
+                    corr -= 4.0 * d * dx
+                        * (sc0 as f64 * act.sum16[bi * 16 + 2 * c] as f64
+                            + sc1 as f64 * act.sum16[bi * 16 + 2 * c + 1] as f64);
+                }
+                acc += hsum_ps(vacc) as f64 + corr;
             }
         }
         GGML_TYPE_Q4_K => {
@@ -947,6 +1027,7 @@ mod tests {
             GGML_TYPE_Q5_K,
             GGML_TYPE_Q6_K,
             GGML_TYPE_Q2_K,
+            GGML_TYPE_Q3_K,
         ];
         let x: Vec<f32> = (0..512).map(|i| (i as f32 * 0.05).sin()).collect();
         let act = quantize_act(&x);
@@ -969,6 +1050,9 @@ mod tests {
                 if t == GGML_TYPE_Q2_K {
                     blk[80..82].copy_from_slice(&one);
                     blk[82..84].copy_from_slice(&one);
+                }
+                if t == GGML_TYPE_Q3_K {
+                    blk[108..110].copy_from_slice(&one);
                 }
             }
             let mut buf = vec![0f32; block_size(t).unwrap()];

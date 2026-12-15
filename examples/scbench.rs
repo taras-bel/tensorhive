@@ -34,6 +34,6 @@ fn run(t: u32, cols: usize, rows: usize, threads: usize, label: &str) {
 fn main() {
     run(12, 6144, 16384, 16, "q4k-big");
     run(12, 6144, 16384, 24, "q4k-big");
-    run(10, 6144, 16384, 16, "q2k-big");
     run(10, 6144, 16384, 24, "q2k-big");
+    run(11, 6144, 16384, 24, "q3k-big");
 }
