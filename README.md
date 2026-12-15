@@ -204,6 +204,21 @@ layer instead of being copied into RAM as f32.
     concurrent requests decode together as one batched forward per step, and
     streaming responses keep working per request.
 
+
+### MoE tiering: Mixtral-8x22B (141B) on 64 GB RAM + 24 GB VRAM
+
+`dolphin-mixtral-8x22b` Q4_K_M (85.6 GB) runs fully tiered: attention in VRAM,
+experts split between a frequency-admitted VRAM hot-cache (their whole FFN then
+runs on GPU), zero-copy mmap reads through the OS page cache, and the SSD as the
+last tier. Measured decode: **0.03 -> 0.19 tok/s** over the original copy tier.
+
+Honest ceiling: on this machine the RAID volume saturates at ~2 GB/s while the
+Q4_K_M expert working set is 78 GB — larger than RAM — so per-token expert
+traffic is disk-bound no matter the caching policy. Usable interactive speed
+(2-5+ tok/s) requires a quantization whose experts fit in RAM (e.g. Q2_K at
+~52 GB total); the engine already supports Q2_K dequantization and the tiering
+machinery benefits unchanged. See `docs/OPTIMIZATION.md` for the full analysis.
+
 ## Usage
 
 ```powershell
