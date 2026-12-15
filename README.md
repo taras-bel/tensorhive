@@ -65,6 +65,18 @@ in competitor engines:
 - **CPU kernels**: hand-written AVX2+FMA (x86_64) and NEON (aarch64, i.e.
   phones) dot products with runtime dispatch; the quantized row kernel avoids
   per-row allocation and runs f32 lanes with f64 block accumulation.
+- **Tiled batch GEMM engine** (`src/tiled.rs`, a port of llama.cpp's tiled
+  matmul design): for prefill batches, Q2_K/Q3_K expert and dense weights are
+  unpacked **once per tile** into u8 256x256 blocks and multiplied by a 16x16
+  register-tile microkernel instead of re-decoding every weight row per token.
+  On AVX-VNNI machines (Arrow Lake, Zen 5) the kernel uses `dpbusd` with
+  weights pre-scaled at unpack time (`code*scale <= 45` fits u8 for Q2_K), so
+  the inner loop carries no scale arithmetic at all; Q3_K uses a dpbusd/mullo
+  hybrid. Machine calibration on a Core Ultra 9 285HX: 58.5 GMAC/s per core,
+  ~1.1 TMAC/s across 24 cores for the pure kernel; production paths measure
+  ~450-520 GMAC/s (memory/driver bound, not ALU bound). Numerics validated
+  bit-exact against the row kernels and end-to-end (greedy batch output ==
+  sequential greedy output).
 
 ### Measured on a laptop RTX 5090 (24 GB) + Core Ultra 9 285HX, 64 GB RAM
 
@@ -78,6 +90,7 @@ Vulkan backend, same GGUF files, greedy settings:
 | Qwen2.5-Coder-7B Q4_K_M | GPU | 68.1-97 | ~65-100 tok/s (p50 10-16 ms) | 4.2 GB resident in VRAM |
 | Qwen2.5-Coder-7B Q4_K_M | CPU (24 threads) | 10.8 | 2.6 | 4.2x slower |
 | Devstral-Small-2 24B Q4_K_M | GPU | 13.6 | ~7 | 1.9x slower |
+| Mixtral-8x22B Q2_K (tiered) | hybrid | 2.8 (real `llama-cli`) | 0.75-0.85 decode / **8.2 prefill** | disk-bound, see tiering section |
 
 Decode captures one step into a CUDA graph and replays it (dense models;
 `TENSORHIVE_NO_CUDA_GRAPH` disables it), which removes the per-kernel launch
@@ -117,10 +130,14 @@ llama.cpp (~3,240 tok/s at 512 tokens) is that we carry one byte per weight
 
 For MoE models the attention/dense projections are batched on the GPU and each
 routed expert is loaded once per layer and reused by every token that selected
-it, instead of being read again for each token. f16 GEMM is disabled for MoE
+it, instead of being read again for each token. Expert FFNs in the batch use
+the tiled GEMM engine over expert-grouped tokens. f16 GEMM is disabled for MoE
 because its rounding can flip a discrete top-k routing decision. On
 Qwen1.5-MoE-A2.7B Q4_K_M an 86-token prefill takes ~7 s instead of ~26 s
-(~3.8x), with token-identical greedy output.
+(~3.8x), with token-identical greedy output. The batched prefill path is on by
+default for K-quant models whose projection dtypes are covered (Q2_K-Q6_K,
+Q8_0, F16/F32); greedy output was verified token-identical to the sequential
+path. `TENSORHIVE_NO_BATCH_PREFILL` forces sequential.
 
 **Continuous batching** (server): one engine and one paged KV pool serve all
 requests. Every active request holds a block table and a length; each decode
@@ -181,14 +198,18 @@ layer instead of being copied into RAM as f32.
   is verified end-to-end on CPU; loading GGUF files directly on the NPU is
   blocked by the OpenVINO GGUF frontend's dynamic shapes, which the NPU plugin
   rejects (use an IR export with static shapes).
-- **Expert tiering**: experts are cached in their **packed GGML form** (a Q4
-  expert is ~8x smaller than its f32 copy) in an LRU cache up to
-  `--expert-cache-mb`; misses advise the OS (`madvise(WILLNEED)` /
-  `PrefetchVirtualMemory`) before reading the expert slice from the mmap.
-  All routed experts are prefetched before a layer computes, then their FFNs
-  run in parallel (one rayon task per expert), dequantizing on the fly with
-  the Q8 integer path where available. Hit/miss/eviction/prefetch counters are
-  printed after generation.
+- **Expert tiering**: three-tier expert placement — a frequency-admitted VRAM
+  hot-cache (whole expert FFN runs on GPU, hysteresis + decay admission so a
+  rare expert cannot evict a hot one), a RAM copy tier with pressure-adaptive
+  eviction, and the model file itself read with parallel positioned reads
+  instead of demand paging. Experts are cached in their **packed GGML form** (a
+  Q4 expert is ~8x smaller than its f32 copy); misses previously advised the OS
+  (`madvise(WILLNEED)` / `PrefetchVirtualMemory`), now superseded by direct
+  parallel reads where the disk is the bottleneck. All routed experts are
+  resolved before a layer computes, then their FFNs run as one flat row-parallel
+  pool (no nested rayon barriers), dequantizing on the fly with the Q8 integer
+  path or the tiled VNNI GEMM in batches. Hit/miss/eviction counters are printed
+  after generation; `TENSORHIVE_TOKEN_TRACE=1` prints per-token tier state.
   Dense layers can be read ahead with `--prefetch N` (default 0; useful when
   weights live on SSD, counterproductive once they are in the page cache).
 - **Speculative decoding**: `--speculative` (greedy only) drafts tokens from
@@ -205,19 +226,44 @@ layer instead of being copied into RAM as f32.
     streaming responses keep working per request.
 
 
-### MoE tiering: Mixtral-8x22B (141B) on 64 GB RAM + 24 GB VRAM
+### MoE tiering: Mixtral-8x22B (141B) Q2_K on 64 GB RAM + 24 GB VRAM
 
-`dolphin-mixtral-8x22b` Q4_K_M (85.6 GB) runs fully tiered: attention in VRAM,
-experts split between a frequency-admitted VRAM hot-cache (their whole FFN then
-runs on GPU), zero-copy mmap reads through the OS page cache, and the SSD as the
-last tier. Measured decode: **0.03 -> 0.19 tok/s** over the original copy tier.
+`dolphin-mixtral-8x22b` Q2_K (52.1 GB — larger than free RAM) runs fully tiered
+and is the most-developed path in the engine:
 
-Honest ceiling: on this machine the RAID volume saturates at ~2 GB/s while the
-Q4_K_M expert working set is 78 GB — larger than RAM — so per-token expert
-traffic is disk-bound no matter the caching policy. Usable interactive speed
-(2-5+ tok/s) requires a quantization whose experts fit in RAM (e.g. Q2_K at
-~52 GB total); the engine already supports Q2_K dequantization and the tiering
-machinery benefits unchanged. See `docs/OPTIMIZATION.md` for the full analysis.
+- **Dense/attention** weights live in VRAM (~3.3 GB), attention and routers run
+  on the GPU.
+- **Expert VRAM hot-cache** (`TENSORHIVE_EXPERT_GPU_MB`, default 16384):
+  frequency-admitted with hysteresis and decay; cached experts run their whole
+  FFN on the GPU. At 15.4 GB resident it covers ~35-40% of routing decisions.
+- **RAM tier** (`TENSORHIVE_EXPERT_RAM_MB`): anonymous copies admitted on miss,
+  shared with the VRAM upload worker, with **pressure-adaptive eviction** —
+  the tier shrinks itself when free RAM drops below 5 GiB instead of pushing
+  the host into swap (measured: the pagefile otherwise peaks at 27 GB).
+- **SSD tier**: misses are read with **parallel positioned file reads**
+  (measured 13.1 GB/s vs 6.9 GB/s for mmap demand paging on the test NVMe),
+  8 MiB chunks across several streams per expert to keep the queue deep;
+  `FILE_FLAG_NO_BUFFERING` was tried and reverted — bypassing the file cache
+  forfeits cross-token expert reuse and measured slower.
+
+Measured end-to-end (270-token prompt / greedy story generation):
+
+| Phase | Speed | Notes |
+|---|---|---|
+| Prefill | **8.2 tok/s** | tiled VNNI GEMM, batch path on by default for K-quants |
+| Decode | **0.75-0.85 tok/s** | disk-bound; was 0.5 before parallel reads, 0.19 originally |
+
+Honest ceiling: Mixtral's routing is nearly uniform (445 of 448 layer/expert
+keys active, top-100 keys cover only 36% of routing mass), so cache hit rates
+are capacity-bound, not policy-bound. Decode is ~90% disk reads (measured
+load:compute = 96.6s:10.3s), so the machine's physical ceiling is ~1.6 tok/s
+even at full 13 GB/s — statistical prefetch does not pay (routing predictability
+38.7% vs 25% random). `TENSORHIVE_TOPK_DECODE=1` halves expert traffic by
+routing to a single expert per layer with renormalized weight — opt-in because
+it changes model quality. Interactive speed on this machine ultimately needs
+either a smaller-resident quant or MTP-style speculative decoding; see
+`AGENTS.md` for the full machine calibration. `TENSORHIVE_TOKEN_TRACE=1` and
+`TENSORHIVE_MOE_PROF=1` print per-token and per-phase tier telemetry.
 
 ## Usage
 
