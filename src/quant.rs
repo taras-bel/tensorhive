@@ -725,11 +725,12 @@ unsafe fn dot_q8_avx2(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
                 // so the horizontal reduction happens once per block.
                 let mut vacc = _mm256_setzero_ps();
                 let mut corr = 0f64;
+                let raw0 = _mm256_loadu_si256(blk[16..48].as_ptr() as *const __m256i);
+                let raw1 = _mm256_loadu_si256(blk[48..80].as_ptr() as *const __m256i);
                 for c in 0..8usize {
                     let h = c / 4;
                     let shift = 2 * (c % 4) as i32;
-                    let qptr = blk[16 + 32 * h..16 + 32 * h + 32].as_ptr() as *const __m256i;
-                    let raw = _mm256_loadu_si256(qptr);
+                    let raw = if h == 0 { raw0 } else { raw1 };
                     let w = match shift {
                         0 => raw,
                         2 => _mm256_srli_epi16(raw, 2),

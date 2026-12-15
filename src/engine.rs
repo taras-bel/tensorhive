@@ -742,6 +742,9 @@ pub struct GpuExpertCache {
     pub scratch_cpu: Option<DevBuf>,
     pub hits: u64,
     pub misses: u64,
+    /// Bytes of one routed expert (gate+up+down); derived from the model, not
+    /// hardcoded - Q2_K experts are ~100 MB where Q4_K_M's are ~174 MB.
+    expert_bytes: usize,
 }
 
 // SAFETY: the raw device pointers in entries are only ever used from the
@@ -760,6 +763,7 @@ impl GpuExpertCache {
             scratch_cpu: None,
             hits: 0,
             misses: 0,
+            expert_bytes: 0,
         }
     }
 }
@@ -1277,7 +1281,16 @@ impl Engine {
                         .map(|(k, _)| cache.seen.get(k).copied().unwrap_or(0))
                         .min()
                         .unwrap_or(0);
-                    let worth = cache.entries.len() < (cache.budget / (174 * 1024 * 1024)).max(1)
+                    if cache.expert_bytes == 0 {
+                        if let Ok((_dt, _c, _r, gb)) = self
+                            .model
+                            .expert_matrix_raw(&format!("blk.{l}.ffn_gate_exps.weight"), e)
+                        {
+                            // gate/up/down share the element count.
+                            cache.expert_bytes = gb.len() * 3;
+                        }
+                    }
+                    let worth = cache.entries.len() < (cache.budget / cache.expert_bytes.max(1)).max(1)
                         && cache.used < cache.budget * 9 / 10;
                     if worth || seen_count >= coldest_seen + 2 {
                         let t_u = std::time::Instant::now();

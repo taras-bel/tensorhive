@@ -772,4 +772,35 @@ mod tests {
         assert_eq!(t.stats.prefetch_useful, 2);
         assert_eq!(t.stats.prefetch_wasted, 1);
     }
+
+    #[test]
+    fn zc_matvec_q2k_matches_copy_path() {
+        // Q2_K experts are the target for RAM-resident MoE: the zero-copy
+        // matvec must agree with the copy-backed one byte for byte.
+        use crate::quant;
+        let cols = 512usize;
+        let rows = 64usize;
+        let rb = quant::nbytes(quant::GGML_TYPE_Q2_K, cols).unwrap();
+        let mut data = vec![0u8; rb * rows];
+        let mut seed = 7u32;
+        for b in data.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = seed as u8;
+        }
+        // Finite scales: d/dmin live at bytes 80..84 of each 84-byte block.
+        let one = half::f16::from_f32(0.02).to_le_bytes();
+        for blk in data.chunks_mut(84) {
+            blk[80..82].copy_from_slice(&one);
+            blk[82..84].copy_from_slice(&one);
+        }
+        let zc = QuantMatrixZc::from_slice(quant::GGML_TYPE_Q2_K, rows, cols, &data);
+        let cp = QuantMatrix { dtype: quant::GGML_TYPE_Q2_K, rows, cols, data: data.clone() };
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.013).sin()).collect();
+        let zr = zc.matvec(&x).unwrap();
+        let cr = cp.matvec(&x).unwrap();
+        for i in 0..rows {
+            let d = (zr[i] - cr[i]).abs();
+            assert!(d <= cr[i].abs().max(1.0) * 1e-3 + 1e-4, "row {i}: zc {} vs copy {}", zr[i], cr[i]);
+        }
+    }
 }
