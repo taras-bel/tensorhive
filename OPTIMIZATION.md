@@ -53,3 +53,39 @@ paths для len>1 групп имеют shape-вариативность по p
 Флаг --speculative остаётся opt-in. В bench добавлена честная метрика
 (honest tok/s = реальные токены / decode wall) — старая decode_tps считала
 итерации и вводила в заблуждение для спекулятивного режима.
+
+## 2026-04: Prefill — int8-KV attention fix, q8-пороги, фикс краха (коммиты 3f1b58c, 59a9e1d)
+
+Два коммита, подтверждённые замерами:
+
+1. **int8-KV prefill attention через gather-dequant** (3f1b58c): раньше int8-KV prefill
+   гонял примитивное serial-PV ядро для любых групп (~0.5 TFLOPS, attention = 54%
+   времени prefill при chunk 512). Новый kernel kv_gather_int8 деuantизирует кэш
+   в тот же fp32 scratch layout что kv_gather_paged — дальше общий tensor-core
+   cuBLAS/flash путь. 512-чанк: 283-315ms -> ~180ms (паритет с fp32-KV).
+   Decode-группы gl=1 остаются на прямом paged-int8 ядре битово неизменно.
+   Попутно: тихий fallback prefill->sequential теперь логирует ошибку —
+   маскировал причины и стоил часов отладки (OOM-каскад ниже тоже так скрывался).
+
+2. **q8_min_batch 384 -> 16** (59a9e1d): чанки 64-383 шли через f16 cuBLAS путь,
+   который строит fp16-реплики всех весов (~2x размера int8-реплик). На 24GB карте
+   реплики+KV+workspace исчерпывали VRAM, allocation failures каскадились —
+   decode после prefill падал с "GPU GEMV failed for blk.0.attn_q.weight".
+   Любой промпт чуть длиннее границы чанка крашил decode. q8-путь на tail-чанке 285:
+   225-229ms против 776-892ms у f16 (+ краш). f16 остаётся только fallback для
+   dtype, не покрытых q8-конвертером. Decode batch<16 — bitwise-exact batchv3,
+   numerics continuous batching не изменились. verify.ps1 PASS, 54/54.
+
+Факты для будущих оптимизаторов prefill:
+- Attention cost квадратичен, и within-chunk половина прямоугольника gl×gl всегда
+  wasted (causal): меньшие чанки тратят меньше attention-FLOPs, но чаще перечитывают
+  веса. Замер на 4205-tok промпте: chunk512 быстрее 2048/8192 — дефолт 512 разумен.
+- **Термальное насыщение доминирует длинные prefill**: прогоны подряд деградируют
+  2.5x (3780ms -> 9712ms тот же конфиг). Sustained prefill throughput на этом
+  ноутбуке ~1100->400 tok/s по мере прогрева — burst-цифры 2000+ tok/s честны
+  только для холодного старта. Все сравнения — только interleaved.
+- q8 GEMM эффективность ~20-60 TFLOPS против теоретических сотен — следующий
+  большой кандидат, но power-cap 175W ограничивает реальный потолок.
+- batchv3 НЕ масштабируется на mid-batch (41-285): warp-per-row inner-loop структура
+  теряет bandwidth катастрофически (~30 GB/s) — это ОК, т.к. q8 покрывает этот
+  диапазон, но если q8 недоступен (dtype) — mid-batch остаётся медленным.
