@@ -152,6 +152,9 @@ pub struct Gguf {
     /// opened as a single logical model with tensors tagged by shard.
     maps: Vec<Mmap>,
     data_starts: Vec<usize>,
+    /// Source file per shard, for direct positioned reads that bypass the
+    /// demand-paged mmap path (measurably faster for cold streaming).
+    shard_files: Vec<std::path::PathBuf>,
 }
 
 /// Split `model-00002-of-00003.gguf` into ("model", 2, 3).
@@ -272,7 +275,7 @@ impl Gguf {
             maps.push(map);
         }
         let data_start = data_starts[0];
-        Ok(Self { version, metadata, tensors, data_start, maps, data_starts })
+        Ok(Self { version, metadata, tensors, data_start, maps, data_starts, shard_files: shard_paths })
     }
 
     pub fn get(&self, key: &str) -> Option<&MetaValue> {
@@ -299,6 +302,16 @@ impl Gguf {
     /// Immutable view of a shard mapping for page-warming workers.
     pub fn map_slice(&self, shard: usize) -> Option<&[u8]> {
         self.maps.get(shard).map(|m| &m[..])
+    }
+
+    /// Path of a shard file for direct positioned reads.
+    pub fn shard_path(&self, shard: usize) -> Option<&std::path::Path> {
+        self.shard_files.get(shard).map(|p| p.as_path())
+    }
+
+    /// Path of the primary shard.
+    pub fn primary_path(&self) -> &std::path::Path {
+        &self.shard_files[0]
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {

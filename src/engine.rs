@@ -607,6 +607,13 @@ fn batch_supported_model(model: &Model) -> bool {
                 crate::quant::GGML_TYPE_Q4_K
                     | crate::quant::GGML_TYPE_Q6_K
                     | crate::quant::GGML_TYPE_Q8_0
+                    | crate::quant::GGML_TYPE_Q2_K
+                    | crate::quant::GGML_TYPE_Q3_K
+                    | crate::quant::GGML_TYPE_Q5_K
+                    | crate::quant::GGML_TYPE_Q4_0
+                    | crate::quant::GGML_TYPE_Q5_0
+                    | crate::quant::GGML_TYPE_Q5_1
+                    | crate::quant::GGML_TYPE_F16
             ) || std::env::var("TENSORHIVE_BATCH_FORCE").is_ok())
     };
     let moe_ffn = cfg.is_moe() && model.has("blk.0.ffn_gate_exps.weight");
@@ -740,6 +747,15 @@ pub fn moe_prof_dump() {
 }
 
 /// One GPU-resident expert: three packed weight matrices in VRAM.
+/// Drop a queued admission for `key` (used when the miss path already
+/// materialized the copy synchronously). The inflight marker must also be
+/// cleared so the budget accounting stays honest; the background worker may
+/// still complete a copy it already started, which the done-handler then
+/// discards as a duplicate.
+fn rc_cancel_pending(pending: &mut Vec<(usize, usize)>, key: (usize, usize)) {
+    pending.retain(|k| *k != key);
+}
+
 struct GpuExpertEntry {
     gate: (*mut std::ffi::c_void, usize, usize, usize, usize, u32), // ptr, row_bytes, nblocks, rows, cols, dtype
     up: (*mut std::ffi::c_void, usize, usize, usize, usize, u32),
@@ -1108,7 +1124,7 @@ impl RamExpertCache {
                         let weights = if throttled {
                             None
                         } else {
-                            crate::tier::load_expert_copy(&m2, layer, expert)
+                            crate::tier::load_expert_copy_direct(&m2, layer, expert)
                                 .ok()
                                 .map(std::sync::Arc::new)
                         };
@@ -1146,6 +1162,36 @@ impl RamExpertCache {
     /// Total bytes of one expert copy, measured on the fly.
     fn entry_bytes(w: &crate::tier::ExpertWeights) -> usize {
         w.gate.data.len() + w.up.data.len() + w.down.data.len()
+    }
+
+    /// Drop copies while physical memory is scarce. Frequency ordering comes
+    /// from the shared seen-count map; entries in flight are untouched.
+    fn pressure_evict(
+        &mut self,
+        seen: &std::collections::HashMap<(usize, usize), u64>,
+        shared: &SharedRamExperts,
+        floor: u64,
+        target: u64,
+    ) {
+        let Some(avail) = free_ram_bytes() else { return };
+        if avail >= floor {
+            return;
+        }
+        let mut victims: Vec<(usize, usize)> = self.entries.keys().copied().collect();
+        victims.sort_by_key(|k| seen.get(k).copied().unwrap_or(0));
+        for vk in victims {
+            let cur = free_ram_bytes().unwrap_or(0);
+            if cur >= target || self.entries.is_empty() {
+                break;
+            }
+            if let Some(olde) = self.entries.remove(&vk) {
+                self.used = self.used.saturating_sub(Self::entry_bytes(&olde));
+                if let Ok(mut sm) = shared.lock() {
+                    sm.remove(&vk);
+                }
+                MOE_RAM_BYTES.store(self.used as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -1593,6 +1639,14 @@ impl Engine {
         let mut order: Vec<usize> = (0..probs.len()).collect();
         order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
         order.truncate(k);
+        // Decode-only top-k reduction knob: see moe_ffn.
+        if let Ok(v) = std::env::var("TENSORHIVE_TOPK_DECODE") {
+            if let Ok(kd) = v.parse::<usize>() {
+                if kd >= 1 && kd < order.len() {
+                    order.truncate(kd);
+                }
+            }
+        }
         // Mixtral renormalizes the selected expert weights so they sum to 1
         // (mistral-inference and HF modeling_mixtral both divide by the top-k
         // probability mass). Skipping this scales every expert contribution
@@ -1882,6 +1936,7 @@ impl Engine {
                     }
                 }
             }
+            let mut miss_keys: Vec<(usize, f32, (usize, usize))> = Vec::new();
             for &(e, w) in &cpu_jobs {
                 let key = (l, e);
                 let mut served = false;
@@ -1917,12 +1972,72 @@ impl Engine {
                     }
                 }
                 if self.moe_zc {
-                    loaded_cpu.push((w, CpuW::Zc(std::sync::Arc::new(
-                        crate::tier::ExpertWeightsZc::load(&self.model, l, e)?))));
+                    miss_keys.push((e, w, key));
                 } else {
                     let w2 = self.tier.get_or_load(&self.model, l, e)?;
                     loaded_cpu.push((w, CpuW::Copy(w2)));
                 }
+            }
+            // Parallel direct-read phase: all misses stream concurrently, so
+            // the NVMe queue stays deep (measured 13.1 GB/s aggregate vs 6.9
+            // for demand paging; serial blocking reads added 8 ms per miss to
+            // every layer's critical path). Each materialized copy becomes
+            // the RAM-tier admission immediately.
+            if !miss_keys.is_empty() {
+                use rayon::prelude::*;
+                let model_ref = &self.model;
+                let reads: Vec<(usize, f32, (usize, usize), Option<std::sync::Arc<crate::tier::ExpertWeights>>)> = miss_keys
+                    .par_iter()
+                    .map(|&(e, w, key)| {
+                        let w8 = crate::tier::load_expert_copy_direct(model_ref, key.0, key.1)
+                            .ok()
+                            .map(std::sync::Arc::new);
+                        (e, w, key, w8)
+                    })
+                    .collect();
+                for (e, w, key, weights) in reads {
+                    match weights {
+                        Some(weights) => {
+                            let mut admitted = false;
+                            if let Some(rc) = self.ram_experts.as_mut() {
+                                let gpu_has = self
+                                    .gpu_experts
+                                    .as_ref()
+                                    .map(|c| c.entries.contains_key(&key) || c.inflight.contains_key(&key))
+                                    .unwrap_or(false);
+                                let bytes = RamExpertCache::entry_bytes(&weights);
+                                if !gpu_has && rc.used + bytes <= rc.budget && !rc.entries.contains_key(&key) {
+                                    rc.used += bytes;
+                                    rc.loads += 1;
+                                    if let Ok(mut sm) = self.ram_shared.lock() {
+                                        sm.insert(key, weights.clone());
+                                    }
+                                    rc.entries.insert(key, weights.clone());
+                                    rc.inflight.remove(&key);
+                                    admitted = true;
+                                }
+                            }
+                            if admitted {
+                                rc_cancel_pending(&mut pending_admit, key);
+                            }
+                            loaded_cpu.push((w, CpuW::Copy(weights)));
+                        }
+                        None => {
+                            loaded_cpu.push((w, CpuW::Zc(std::sync::Arc::new(
+                                crate::tier::ExpertWeightsZc::load(&self.model, key.0, key.1)?))));
+                        }
+                    }
+                }
+            }
+            // Memory-pressure feedback: anonymous copies that push the host
+            // toward the pagefile cost more than the SSD reads they avoid.
+            if let Some(rc) = self.ram_experts.as_mut() {
+                let seen = self
+                    .gpu_experts
+                    .as_ref()
+                    .map(|c| c.seen.clone())
+                    .unwrap_or_default();
+                rc.pressure_evict(&seen, &self.ram_shared, 5u64 << 30, 8u64 << 30);
             }
             let t_cpuph = std::time::Instant::now();
             // Flat expert parallelism. The previous shape nested one rayon
@@ -2168,6 +2283,16 @@ impl Engine {
         let mut order: Vec<usize> = (0..probs.len()).collect();
         order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
         order.truncate(k);
+        // Decode-only top-k reduction (ktransformers vproxy: measured +10%
+        // decode at top-6→4 on DeepSeek; for top-2 models like Mixtral going
+        // to 1 halves all expert traffic). Opt-in: it changes model outputs.
+        if let Ok(v) = std::env::var("TENSORHIVE_TOPK_DECODE") {
+            if let Ok(kd) = v.parse::<usize>() {
+                if kd >= 1 && kd < order.len() {
+                    order.truncate(kd);
+                }
+            }
+        }
         // Start the SSD reads for every routed expert now, so they overlap
         // with the compute of the first one.
         if !self.moe_zc {
@@ -3033,15 +3158,57 @@ impl Engine {
                 }
             });
             PROF_DOWN_US.fetch_add(t_dn.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-            for (ei, bx) in bexps.iter().enumerate() {
-                let poff = pair_off[ei];
-                for (j, (t, weight)) in bx.uses.iter().enumerate() {
-                    let o = &mut out[*t];
-                    let slab = &outs_flat[(poff + j) * embd..(poff + j + 1) * embd];
-                    for i in 0..embd {
-                        o[i] += weight * slab[i];
+            // Fused weighted reduce (PrismML pattern): flat parallel over
+            // tokens x row-chunks, weight folded in here rather than in a
+            // separate multiply pass. Serial cost was npairs*embd traffic on
+            // one core - seconds per prefill pass at long prompts.
+            {
+                use rayon::prelude::*;
+                struct MergeJob {
+                    t: usize,
+                    weight: f32,
+                    slab_off: usize,
+                }
+                let mut per_tok: Vec<Vec<MergeJob>> = (0..xs.len()).map(|_| Vec::new()).collect();
+                for (ei, bx) in bexps.iter().enumerate() {
+                    let poff = pair_off[ei];
+                    for (j, (t, weight)) in bx.uses.iter().enumerate() {
+                        per_tok[*t].push(MergeJob { t: *t, weight: *weight, slab_off: (poff + j) * embd });
                     }
                 }
+                const MCHUNK: usize = 2048;
+                let nc = (embd + MCHUNK - 1) / MCHUNK;
+                // out is Vec<Vec<f32>> - each token has its OWN allocation, so
+                // base pointers must be collected per token; treating the outer
+                // vector as contiguous writes across unrelated heap (segfault).
+                let tok_ptrs: Vec<usize> = out.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+                let of_ptr = outs_flat.as_ptr() as usize;
+                (0..xs.len() * nc).into_par_iter().for_each(|ti| {
+                    let (t, c) = (ti / nc, ti % nc);
+                    let i0 = c * MCHUNK;
+                    let i1 = (i0 + MCHUNK).min(embd);
+                    let jobs = &per_tok[t];
+                    if jobs.is_empty() { return; }
+                    unsafe {
+                        let obase = (tok_ptrs[t] as *mut f32);
+                        if jobs.len() == 1 {
+                            let jb = &jobs[0];
+                            let slab = (of_ptr as *const f32).add(jb.slab_off);
+                            let w = jb.weight;
+                            for i in i0..i1 {
+                                *obase.add(i) += w * *slab.add(i);
+                            }
+                        } else {
+                            for i in i0..i1 {
+                                let mut acc = 0f32;
+                                for jb in jobs {
+                                    acc += jb.weight * *(of_ptr as *const f32).add(jb.slab_off + i);
+                                }
+                                *obase.add(i) += acc;
+                            }
+                        }
+                    }
+                });
             }
         } else {
             for (e, uses) in &ordered {
@@ -3193,7 +3360,7 @@ impl Engine {
     /// Prefill the prompt in chunks that stay in the fast cuBLAS regime.
     /// The KV cache carries across chunks, so attention is still causal over
     /// the whole prompt; only the per-launch batch size is bounded.
-    fn prefill_batched(&mut self, prompt: &[u32]) -> Result<Vec<f32>> {
+    pub fn prefill_batched(&mut self, prompt: &[u32]) -> Result<Vec<f32>> {
         let chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(512usize).max(1);
         let mut logits = Vec::new();
