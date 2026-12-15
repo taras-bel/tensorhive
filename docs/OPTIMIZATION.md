@@ -1057,3 +1057,52 @@ per-kernel timeline профилировки (nsys/nvprof или CUDA events в 
 overheads. Расхождение mixed-vs-single batch=1 в interleaved-замере —
 артефакт 3 движков в одном процессе (VRAM pressure), в чистом замере они на
 паритете (~11.2ms оба).
+
+
+## 2026-04: MoE tiering для Mixtral-8x22B — VRAM/RAM frequency cache, физические потолки (незакоммиченное → коммит)
+
+### Что построено
+
+Mixtral-8x22B (141B, 85.6GB Q4_K_M): attention на GPU, 8 экспертов top-2 на слой × 56 слоёв.
+Экспертный трафик — 19.5GB на токен при полном промахе — главная и единственная ось битвы.
+
+1. **Zero-copy expert path** (`TENSORHIVE_MOE_ZC`, теперь дефолт): matvec прямо из mmap,
+   без копирования в tier-кэш. 0.03 → 0.07 tok/s.
+2. **VRAM hot-expert cache** (`TENSORHIVE_EXPERT_GPU_MB`, дефолт 8GB): три матрицы эксперта
+   в VRAM, весь FFN-chain на GPU (dp4a gemv + silu_mul + axpy-fusion, 5 ядер на эксперта).
+   Frequency-hysteresis admission (seen≥3 + margin над холоднейшим резидентом) — убил
+   upload-churn (105s → 3.4s за 20 токенов). Без hysteresis LRU вытеснял экспертов раньше
+   повторного использования — upload-шторм съедал весь выигрыш.
+3. **RAM frequency cache** (`TENSORHIVE_EXPERT_RAM_MB`): pinned копии в RAM, admission
+   после прогрева страниц compute-проходом. ВНИМАНИЕ: при seen≥2 churn повторился —
+   admission cost конкурирует за ту же память/диск.
+4. Пинning роутеров/norms в RAM при загрузке — router cost 77ms/слой → 0.16ms/слой.
+5. Частотная инструментация: `[moe-freq]` coverage, `[moe-cpu]` гистограмма времени,
+   `[moe-ram]` статистика.
+
+### Честные измерения (interleaved, ctx 2048)
+
+| Конфигурация | tok/s | Примечание |
+|---|---|---|
+| baseline copy-tier 512MB | 0.03 | каждый expert load — промах |
+| zc mmap | 0.07 | load 0.02s, но 77ms/слой router |
+| zc + router pinning | 0.13-0.19 | disk-cold reads доминируют |
+| + VRAM cache 8GB hysteresis | ~0.19 | upload 3.4s, gpu-hit 23-74% |
+| + RAM cache churn | 0.05 | admission storm — хуже |
+
+### Физический потолок — почему это конец для Q4_K_M на этом железе
+
+- **Диск измерен насыщенным: 99% util при 2063 MB/s во время генерации**
+- Рабочее множество экспертов 78GB против ~45-50GB доступной RAM — thrashing неизбежен
+- Частотное распределение плоское: покрытие 80% uses требует 236 экспертов (41GB),
+  95% — 354 (62GB). Кэширование имеет жёсткий предел.
+- Steady-state disk traffic floor: ~2-4GB/токен даже при идеальном кэше → 1-2s/токен
+  минимум. Измеренные 5-7s/токен — в 3-5x от потолка, но потолок сам — 0.5-1 tok/s максимум.
+
+### Реальный путь к usable speed (2-5+ tok/s)
+
+Переквантование в ~52GB (Q2_K): весь рабочий набор влезает в RAM, disk traffic → 0.
+Compute floor: 112 uses × ~70MB при 35GB/s parallel ≈ 220ms/токен + VRAM-tier.
+- Q2_K dequant поддерживается движком (CPU float path, verified bit-exact vs reference)
+- gemv_q2_k/gemv_q3_k ядра существуют в kernels.cu (float path)
+- Для VRAM-cache chains нужен dp4a-вариант gemv_q2_k_q8 — TODO

@@ -588,6 +588,8 @@ impl Cuda {
                             "kv_store_paged_int8_batch",
                             "kv_gather_paged",
                             "kv_gather_int8",
+                            "axpy_inplace",
+                            "fill_zero",
                             "attn_paged_batch",
                             "attn_paged_int8_batch",
                             "attn_batch",
@@ -1425,6 +1427,251 @@ impl Cuda {
             ) == 0
         }
     }
+
+    /// Integer GEMV against a raw device weight pointer (expert cache path).
+    /// Same kernel selection as gemv_dev_dp4a but the weight is already
+    /// resident — the caller owns its lifetime.
+    pub fn gemv_dev_dp4a_raw(
+        &self,
+        wptr: *mut c_void,
+        row_bytes: usize,
+        nblocks: usize,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        x: &DevBuf,
+        y: &DevBuf,
+    ) -> bool {
+        let (kname, block_bytes) = match kernel_name_q8(dtype) {
+            Some(v) => v,
+            None => {
+                // Types without a q8-activation kernel (Q2_K, Q3_K, Q5_K…)
+                // still run in the expert cache: fall back to the plain
+                // float-input gemv on the same raw pointer.
+                return self.gemv_dev_raw_float(wptr, rows, cols, dtype, x, y);
+            }
+        };
+        let func = match self.kernels.get(kname) {
+            Some(f) => *f,
+            None => return false,
+        };
+        let qf = match self.kernels.get("quantize_q8") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let _ = block_bytes;
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if !self.ensure_scratch(&mut s, cols, rows) {
+            return false;
+        }
+        let mut a_x = x.ptr();
+        let mut a_q = s.q8;
+        let mut a_d = s.q8d;
+        let mut a_s = s.q8s;
+        let mut a_n = cols as i32;
+        let mut qargs = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_d),
+            Self::arg_ptr(&mut a_s),
+            Self::arg_i32(&mut a_n),
+        ];
+        let qwarps = (cols / 32) as u32;
+        let qgrid = ((qwarps + 3) / 4).max(1);
+        unsafe {
+            if cu_launch(
+                qf, qgrid, 1, 1, 128, 1, 1, 0,
+                self.stream, qargs.as_mut_ptr(), std::ptr::null_mut(),
+            ) != 0 {
+                return false;
+            }
+        }
+        let v2name = match dtype {
+            t if t == quant::GGML_TYPE_Q4_K && row_bytes % 16 == 0 && cols % 256 == 0 => {
+                Some("gemv_q4_k_q8v2")
+            }
+            t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => Some("gemv_q6_k_q8v2"),
+            _ => None,
+        };
+        let v2func = v2name.and_then(|n| self.kernels.get(n)).copied();
+        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let (launch_func, grid, block) = if std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() {
+            if let Some(f) = v2func {
+                (f, ((rows + 3) / 4).max(1) as u32, 128)
+            } else {
+                (func, rows.max(1) as u32, warps * 32)
+            }
+        } else {
+            (func, rows.max(1) as u32, warps * 32)
+        };
+        let mut a_w = wptr;
+        let mut a_q8 = s.q8;
+        let mut a_q8d = s.q8d;
+        let mut a_y = y.ptr();
+        let mut a_rows = rows as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rows),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+        ];
+        drop(s);
+        unsafe {
+            cu_launch(
+                launch_func, grid, 1, 1, block, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+    /// y += a*x on device.
+    pub fn axpy_dev(&self, y: &DevBuf, x: &DevBuf, a: f32, n: usize) -> bool {
+        let f = match self.kernels.get("axpy_inplace") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut a_y = y.ptr();
+        let mut a_x = x.ptr();
+        let mut a_a = a;
+        let mut a_n = n as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_y),
+            Self::arg_ptr(&mut a_x),
+            Self::arg_f32(&mut a_a),
+            Self::arg_i32(&mut a_n),
+        ];
+        unsafe {
+            launch(f, ((n + 255) / 256) as u32, 1, 1, 256, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut()) == 0
+        }
+    }
+
+    /// Zero a device f32 buffer.
+    pub fn fill_zero_dev(&self, y: &DevBuf, n: usize) -> bool {
+        let f = match self.kernels.get("fill_zero") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut a_y = y.ptr();
+        let mut a_n = n as i32;
+        let mut args = [Self::arg_ptr(&mut a_y), Self::arg_i32(&mut a_n)];
+        unsafe {
+            launch(f, ((n + 255) / 256) as u32, 1, 1, 256, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut()) == 0
+        }
+    }
+
+    /// Upload raw bytes into a fresh device allocation WITHOUT touching the
+    /// weight-cache budget (expert cache manages its own accounting).
+    /// Returns the raw pointer; ownership passes to the caller.
+    pub fn upload_raw_unmanaged(&self, bytes: &[u8]) -> Option<*mut c_void> {
+        let ptr = self.alloc(bytes.len())?;
+        let rc = unsafe {
+            (self.memcpy)(
+                ptr,
+                bytes.as_ptr() as *const c_void,
+                bytes.len(),
+                CUDA_MEMCPY_HOST_TO_DEVICE,
+            )
+        };
+        if rc != 0 {
+            unsafe { (self.free)(ptr) };
+            return None;
+        }
+        Some(ptr)
+    }
+
+    /// Raw-pointer float-input GEMV for quant types that have no q8 kernel.
+    /// The activation stays in f32; the kernel dequantizes weights inline.
+    pub fn gemv_dev_raw_float(
+        &self,
+        wptr: *mut c_void,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        x: &DevBuf,
+        y: &DevBuf,
+    ) -> bool {
+        let (kname, block_bytes) = match kernel_name(dtype) {
+            Some(v) => v,
+            None => return false,
+        };
+        let func = match self.kernels.get(kname) {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let row_bytes = match quant::nbytes(dtype, cols) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let nblocks = row_bytes / block_bytes.max(1);
+        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let grid = if is_splitk(kname) {
+            rows as u32
+        } else {
+            ((rows as u32) + warps - 1) / warps
+        };
+        let mut a_w = wptr;
+        let mut a_x = x.ptr();
+        let mut a_y = y.ptr();
+        let mut a_rows = rows as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let args = [
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rows),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+        ];
+        let mut args = args;
+        unsafe {
+            cu_launch(
+                func, grid, 1, 1, warps * 32, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+    /// Free a pointer from upload_raw_unmanaged.
+    pub fn free_raw(&self, ptr: *mut c_void) {
+        if !ptr.is_null() {
+            unsafe { (self.free)(ptr) };
+        }
+    }
+
+    /// silu(gate) * up elementwise into out — pub wrapper already exists as
+    /// silu_mul_dev; this re-exports nothing, kept for clarity of the expert
+    /// chain call sites.
 
     fn launch(
         &self,

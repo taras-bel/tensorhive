@@ -630,6 +630,161 @@ fn batch_supported_model(model: &Model) -> bool {
     }
 }
 
+
+/// MoE phase profiling counters (ns), env-gated by TENSORHIVE_MOE_PROF.
+pub static MOE_T_ROUTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_T_LOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_T_COMPUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_T_ATTN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_T_UPLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_GPU_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_GPU_MISS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_FREQ: std::sync::Mutex<Option<std::collections::HashMap<(usize, usize), u64>>> =
+    std::sync::Mutex::new(None);
+pub static MOE_RAM_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_RAM_ADMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_RAM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn moe_ram_dump() {
+    use std::sync::atomic::Ordering;
+    let h = MOE_RAM_HIT.swap(0, Ordering::Relaxed);
+    let a = MOE_RAM_ADMIT.swap(0, Ordering::Relaxed);
+    let bytes = MOE_RAM_BYTES.load(Ordering::Relaxed);
+    if h + a > 0 {
+        eprintln!("[moe-ram] hits {h} admissions {a} resident {:.1} GB", bytes as f64 / 1e9);
+    }
+}
+/// CPU expert compute time histogram in ms buckets: [0-10), [10-30), [30-60), [60+).
+pub static MOE_CPU_BUCKETS: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+pub fn moe_cpu_dump() {
+    use std::sync::atomic::Ordering;
+    let b: Vec<u64> = MOE_CPU_BUCKETS.iter().map(|a| a.swap(0, Ordering::Relaxed)).collect();
+    let n: u64 = b.iter().sum();
+    if n > 0 {
+        eprintln!("[moe-cpu] experts {n}: <10ms {} 10-30ms {} 30-60ms {} 60ms+ {}", b[0], b[1], b[2], b[3]);
+    }
+}
+
+pub fn moe_freq_dump() {
+    let Ok(mut g) = MOE_FREQ.lock() else { return; };
+    let Some(freq) = g.take() else { return; };
+    if freq.is_empty() { return; }
+    let mut counts: Vec<u64> = freq.values().copied().collect();
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    let total: u64 = counts.iter().sum();
+    let mut cum = 0u64;
+    let mut cov = Vec::new();
+    for frac in [0.5f64, 0.8, 0.9, 0.95, 0.99] {
+        let target = (total as f64 * frac) as u64;
+        let mut n = 0usize;
+        let mut c = 0u64;
+        for &v in &counts {
+            if c >= target { break; }
+            c += v;
+            n += 1;
+        }
+        cov.push(format!("{:.0}%:{}", frac * 100.0, n));
+        let _ = &mut cum;
+    }
+    eprintln!(
+        "[moe-freq] distinct {} uses {} | coverage experts-needed {}",
+        counts.len(),
+        total,
+        cov.join(" ")
+    );
+}
+
+pub fn moe_prof_dump() {
+    use std::sync::atomic::Ordering;
+    let r = MOE_T_ROUTER.swap(0, Ordering::Relaxed) as f64 / 1e9;
+    let l = MOE_T_LOAD.swap(0, Ordering::Relaxed) as f64 / 1e9;
+    let c = MOE_T_COMPUTE.swap(0, Ordering::Relaxed) as f64 / 1e9;
+    let a = MOE_T_ATTN.swap(0, Ordering::Relaxed) as f64 / 1e9;
+    let u = MOE_T_UPLOAD.swap(0, Ordering::Relaxed) as f64 / 1e9;
+    let gh = MOE_GPU_HIT.swap(0, Ordering::Relaxed);
+    let gm = MOE_GPU_MISS.swap(0, Ordering::Relaxed);
+    let n = MOE_CALLS.swap(0, Ordering::Relaxed);
+    if n > 0 {
+        eprintln!("[moe-prof] layers {n}: router {r:.2}s load {l:.2}s compute {c:.2}s upload {u:.2}s | gpu-hit {gh} cpu {gm} | attn-side {a:.2}s");
+    }
+}
+
+/// One GPU-resident expert: three packed weight matrices in VRAM.
+struct GpuExpertEntry {
+    gate: (*mut std::ffi::c_void, usize, usize, usize, usize, u32), // ptr, row_bytes, nblocks, rows, cols, dtype
+    up: (*mut std::ffi::c_void, usize, usize, usize, usize, u32),
+    down: (*mut std::ffi::c_void, usize, usize, usize, usize, u32),
+    bytes: usize,
+    last_use: u64,
+    uses: u64,
+}
+
+/// Frequency-aware hot-expert cache in VRAM. Hits cost ~0.35 ms of GPU time
+/// instead of ~3-50 ms of CPU/IO work, and the whole expert FFN then runs
+/// without a host roundtrip. Admission is gated on a repeat sighting: a
+/// one-off expert is not worth 7 ms of PCIe upload.
+pub struct GpuExpertCache {
+    entries: std::collections::HashMap<(usize, usize), GpuExpertEntry>,
+    used: usize,
+    budget: usize,
+    seen: std::collections::HashMap<(usize, usize), u64>,
+    clock: u64,
+    /// Scratch: per-expert down-projection output before the scaled axpy.
+    pub scratch_down: Option<DevBuf>,
+    /// Scratch: upload slot for the combined CPU-expert output.
+    pub scratch_cpu: Option<DevBuf>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+// SAFETY: the raw device pointers in entries are only ever used from the
+// thread that owns the engine; CUDA allocations are process-wide resources.
+unsafe impl Send for GpuExpertCache {}
+
+impl GpuExpertCache {
+    fn new(budget_mb: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            used: 0,
+            budget: budget_mb * 1024 * 1024,
+            seen: std::collections::HashMap::new(),
+            clock: 0,
+            scratch_down: None,
+            scratch_cpu: None,
+            hits: 0,
+            misses: 0,
+        }
+    }
+}
+
+/// RAM-pinned expert copy: bytes owned, immune to page-cache eviction.
+pub struct RamExpertCache {
+    entries: std::collections::HashMap<(usize, usize), std::sync::Arc<crate::tier::ExpertWeights>>,
+    used: usize,
+    budget: usize,
+    pub hits: u64,
+    pub loads: u64,
+}
+
+impl RamExpertCache {
+    fn new(budget_mb: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            used: 0,
+            budget: budget_mb * 1024 * 1024,
+            hits: 0,
+            loads: 0,
+        }
+    }
+}
+
 pub struct Engine {
     /// Device buffers must drop before the model that owns the CUDA library,
     /// so this field is declared first (Rust drops fields in order).
@@ -660,6 +815,15 @@ pub struct Engine {
     kv: Vec<KvLayer>,
     tier: ExpertTier,
     int8_kv: bool,
+    /// Zero-copy MoE mode: expert matvecs read the mmap directly and the OS
+    /// page cache is the only expert cache (TENSORHIVE_MOE_ZC).
+    moe_zc: bool,
+    /// VRAM hot-expert cache (TENSORHIVE_EXPERT_GPU_MB, default 8 GiB).
+    gpu_experts: Option<GpuExpertCache>,
+    /// RAM-pinned warm-expert cache with frequency admission
+    /// (TENSORHIVE_EXPERT_RAM_MB, default 28 GiB).
+    ram_experts: Option<RamExpertCache>,
+    warmpool: Option<crate::tier::WarmPool>,
     /// Capture the decode step into a CUDA graph (dense models only).
     cuda_graph: bool,
     /// Snapshot of kernel-selection env flags (read once at construction).
@@ -737,6 +901,7 @@ impl Engine {
         let mut tier = ExpertTier::new(cache_mb);
         // Start the background expert loader so prefetch overlaps with compute.
         tier.attach_model(model.clone());
+        let model_for_warm = model.clone();
         let tuning = KernelTuning::from_env();
         let batch_ok = batch_supported_model(&model);
         Ok({
@@ -760,6 +925,22 @@ impl Engine {
                 kv: Vec::new(),
                 tier,
                 int8_kv,
+                moe_zc: std::env::var("TENSORHIVE_MOE_ZC").is_ok() || std::env::var("TENSORHIVE_MOE_COPY").is_err(),
+                gpu_experts: {
+                    let mb = std::env::var("TENSORHIVE_EXPERT_GPU_MB")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(8192usize);
+                    if mb > 0 { Some(GpuExpertCache::new(mb)) } else { None }
+                },
+                ram_experts: {
+                    let mb = std::env::var("TENSORHIVE_EXPERT_RAM_MB")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
+                    if mb > 0 { Some(RamExpertCache::new(mb)) } else { None }
+                },
+                warmpool: if std::env::var("TENSORHIVE_MOE_ZC").is_ok() || std::env::var("TENSORHIVE_MOE_COPY").is_err() {
+                    Some(crate::tier::WarmPool::spawn(model_for_warm, 4))
+                } else {
+                    None
+                },
                 cuda_graph: true,
                 tuning,
                 batch_ok,
@@ -935,16 +1116,374 @@ impl Engine {
         self.model.matvec(&format!("blk.{l}.ffn_down.weight"), &act)
     }
 
-    fn moe_ffn(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
+
+    /// Upload an expert's three matrices into the VRAM cache (evicting LRU
+    /// as needed). Returns false when the upload fails — the caller then
+    /// computes this expert on the CPU instead.
+    fn gpu_expert_admit(
+        cache: &mut GpuExpertCache,
+        cu: &crate::cuda::Cuda,
+        model: &std::sync::Arc<Model>,
+        layer: usize,
+        expert: usize,
+    ) -> bool {
+        let mut mats = Vec::with_capacity(3);
+        let mut total = 0usize;
+        for name in [
+            format!("blk.{layer}.ffn_gate_exps.weight"),
+            format!("blk.{layer}.ffn_up_exps.weight"),
+            format!("blk.{layer}.ffn_down_exps.weight"),
+        ] {
+            let Ok((dt, cols, rows, bytes)) = model.expert_matrix_raw(&name, expert) else {
+                return false;
+            };
+            let rb = match crate::quant::nbytes(dt, cols) {
+                Ok(v) => v,
+                Err(_) => return false,
+            };
+            let Some(ptr) = cu.upload_raw_unmanaged(bytes) else {
+                for (p, _, _, _, _, _) in mats.drain(..) {
+                    cu.free_raw(p);
+                }
+                return false;
+            };
+            total += bytes.len();
+            let nb = rb / crate::quant::type_size(dt).unwrap_or(1).max(1);
+            mats.push((ptr, rb, nb, rows, cols, dt));
+        }
+        while cache.used + total > cache.budget && !cache.entries.is_empty() {
+            // Frequency-first eviction using the global sighting counts:
+            // an expert that proved its reuse keeps its VRAM; cold entries
+            // are evicted before hot ones regardless of admission order.
+            let victim = cache
+                .entries
+                .iter()
+                .min_by_key(|(k, e)| (cache.seen.get(*k).copied().unwrap_or(0), e.last_use))
+                .map(|(k, _)| *k);
+            let Some(vk) = victim else { break; };
+            if let Some(old) = cache.entries.remove(&vk) {
+                cu.free_raw(old.gate.0);
+                cu.free_raw(old.up.0);
+                cu.free_raw(old.down.0);
+                cache.used = cache.used.saturating_sub(old.bytes);
+            }
+        }
+        if cache.used + total > cache.budget {
+            for (p, _, _, _, _, _) in &mats {
+                cu.free_raw(*p);
+            }
+            return false;
+        }
+        cache.entries.insert(
+            (layer, expert),
+            GpuExpertEntry {
+                gate: mats[0],
+                up: mats[1],
+                down: mats[2],
+                bytes: total,
+                last_use: cache.clock,
+                uses: 0,
+            },
+        );
+        cache.used += total;
+        true
+    }
+
+    /// Mixed MoE FFN: VRAM-cached experts run their whole chain on the GPU,
+    /// the rest compute on the CPU tier concurrently. The scaled results
+    /// accumulate in f.ff on device; the caller adds f.x += f.ff.
+    fn moe_ffn_mixed(
+        &mut self,
+        cu: &crate::cuda::Cuda,
+        f: &mut FwdState,
+        l: usize,
+        h: &[f32],
+    ) -> Result<()> {
         let cfg = self.model.cfg.clone();
-        let router = self.model.matvec(&format!("blk.{l}.ffn_gate_inp.weight"), x)?;
+        let prof = std::env::var("TENSORHIVE_MOE_PROF").is_ok();
+        let t_r = std::time::Instant::now();
+        let router = self.model.matvec_small(&format!("blk.{l}.ffn_gate_inp.weight"), h)?;
+        if prof {
+            MOE_T_ROUTER.fetch_add(t_r.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            MOE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut probs = router;
+        softmax(&mut probs);
+        let k = cfg.n_expert_used.min(cfg.n_expert);
+        let mut order: Vec<usize> = (0..probs.len()).collect();
+        order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
+        order.truncate(k);
+        self.tier.observe(l, &order);
+        if self.moe_zc {
+            // Warm the whole pipeline: current layer's picks (the race between
+            // the warmer and the compute fault still saves seek time), the
+            // predictor's guess for the next few layers, and — near the end of
+            // the token — the first layers of the NEXT token, whose experts
+            // correlate with this token's.
+            let mut warmset: Vec<usize> = order.clone();
+            for e in self.tier.predict(l, 8, 0.3) {
+                if !warmset.contains(&e) { warmset.push(e); }
+            }
+            self.warm_experts(l, &warmset);
+            for ahead in 1..=4usize {
+                let nl = (l + ahead) % cfg.n_layer;
+                let nw = self.tier.predict(nl, 4, 0.22);
+                if !nw.is_empty() {
+                    self.warm_experts(nl, &nw);
+                }
+            }
+        }
+        let embd = cfg.n_embd;
+        if self.gpu_experts.is_none() {
+            let ff = self.moe_ffn(l, h)?;
+            if !cu.upload(&f.ff, &ff) {
+                bail!("expert result upload failed at layer {l}");
+            }
+            return Ok(());
+        }
+        let mut cpu_jobs: Vec<(usize, f32)> = Vec::new();
+        let mut gpu_keys: Vec<(usize, f32)> = Vec::new();
+        {
+            let cache = self.gpu_experts.as_mut().unwrap();
+            if cache.scratch_down.is_none() {
+                let alloc = |n: usize| -> Result<DevBuf> {
+                    cu.alloc_buf(n * 4).ok_or_else(|| anyhow::anyhow!("expert scratch alloc failed"))
+                };
+                cache.scratch_down = Some(alloc(embd)?);
+                cache.scratch_cpu = Some(alloc(embd)?);
+            }
+            cache.clock += 1;
+            for &e in &order {
+                let key = (l, e);
+                let seen_count = cache.seen.get(&key).copied().unwrap_or(0) + 1;
+                cache.seen.insert(key, seen_count);
+                if prof {
+                    if let Ok(mut g) = MOE_FREQ.lock() {
+                        *g.get_or_insert_with(std::collections::HashMap::new).entry(key).or_insert(0) += 1;
+                    }
+                }
+                let resident = cache.entries.contains_key(&key);
+                let mut use_gpu = resident;
+                if !resident && seen_count >= 3 {
+                    // Hysteresis: only displace a resident when the candidate
+                    // is clearly hotter — otherwise medium-temperature experts
+                    // churn the cache paying upload cost they never earn back.
+                    let coldest_seen = cache
+                        .entries
+                        .iter()
+                        .map(|(k, _)| cache.seen.get(k).copied().unwrap_or(0))
+                        .min()
+                        .unwrap_or(0);
+                    let worth = cache.entries.len() < (cache.budget / (174 * 1024 * 1024)).max(1)
+                        && cache.used < cache.budget * 9 / 10;
+                    if worth || seen_count >= coldest_seen + 2 {
+                        let t_u = std::time::Instant::now();
+                        if Self::gpu_expert_admit(cache, cu, &self.model, l, e) {
+                            use_gpu = true;
+                        }
+                        if prof {
+                            MOE_T_UPLOAD.fetch_add(t_u.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+                if use_gpu {
+                    if let Some(ent) = cache.entries.get_mut(&key) {
+                        ent.last_use = cache.clock;
+                        ent.uses += 1;
+                    }
+                    cache.hits += 1;
+                    gpu_keys.push((e, probs[e]));
+                    if prof {
+                        MOE_GPU_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                } else {
+                    cpu_jobs.push((e, probs[e]));
+                    cache.misses += 1;
+                    if prof {
+                        MOE_GPU_MISS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        if !cu.fill_zero_dev(&f.ff, embd) {
+            bail!("expert accumulator zeroing failed at layer {l}");
+        }
+        // GPU chains enqueue first; they drain while the CPU computes below.
+        for &(e, w) in &gpu_keys {
+            let cache = self.gpu_experts.as_ref().unwrap();
+            let ent = cache.entries.get(&(l, e)).unwrap();
+            let (gp, grb, gnb, gr, gc, gdt) = ent.gate;
+            let (up, urb, unb, ur, uc, udt) = ent.up;
+            let (dp, drb, dnb, dr, dc, ddt) = ent.down;
+            let sd = cache.scratch_down.as_ref().unwrap();
+            let ok = cu.gemv_dev_dp4a_raw(gp, grb, gnb, gr, gc, gdt, &f.norm, &f.gate)
+                && cu.gemv_dev_dp4a_raw(up, urb, unb, ur, uc, udt, &f.norm, &f.up)
+                && cu.silu_mul_dev(&f.gate, &f.up, &f.act, gr)
+                && cu.gemv_dev_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &f.act, sd)
+                && cu.axpy_dev(&f.ff, sd, w, embd);
+            if !ok {
+                bail!("gpu expert chain failed at layer {l}");
+            }
+        }
+        // CPU experts compute on host threads while the GPU stream drains.
+        let mut cpu_out = vec![0f32; embd];
+        if !cpu_jobs.is_empty() {
+            use rayon::prelude::*;
+            // Weights load sequentially on this thread (the tier needs &mut);
+            // the matvecs then fan out across the pool without locking.
+            enum CpuW {
+                Zc(std::sync::Arc<crate::tier::ExpertWeightsZc>),
+                Copy(std::sync::Arc<crate::tier::ExpertWeights>),
+            }
+            let mut loaded_cpu = Vec::with_capacity(cpu_jobs.len());
+            let mut admit_jobs: Vec<usize> = Vec::new();
+            for &(e, w) in &cpu_jobs {
+                let key = (l, e);
+                let mut served = false;
+                if let Some(rc) = self.ram_experts.as_mut() {
+                    if let Some(ew) = rc.entries.get(&key) {
+                        rc.hits += 1;
+                        MOE_RAM_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        loaded_cpu.push((w, CpuW::Copy(ew.clone())));
+                        served = true;
+                    }
+                }
+                if served {
+                    continue;
+                }
+                let seen_count = self
+                    .gpu_experts
+                    .as_ref()
+                    .and_then(|c| c.seen.get(&key).copied())
+                    .unwrap_or(0);
+                if seen_count >= 5 {
+                    admit_jobs.push(e);
+                }
+                if self.moe_zc {
+                    loaded_cpu.push((w, CpuW::Zc(std::sync::Arc::new(
+                        crate::tier::ExpertWeightsZc::load(&self.model, l, e)?))));
+                } else {
+                    let w2 = self.tier.get_or_load(&self.model, l, e)?;
+                    loaded_cpu.push((w, CpuW::Copy(w2)));
+                }
+            }
+            let parts: Result<Vec<(f32, Vec<f32>)>> = loaded_cpu
+                .par_iter()
+                .map(|(w, cw)| {
+                    let t_e = std::time::Instant::now();
+                    let r: Result<(f32, Vec<f32>)> = (|| {
+                    let (gate, up) = match cw {
+                        CpuW::Zc(zw) => (zw.gate.matvec(h)?, zw.up.matvec(h)?),
+                        CpuW::Copy(w2) => (w2.gate.matvec(h)?, w2.up.matvec(h)?),
+                    };
+                    let mut act = vec![0f32; gate.len()];
+                    for i in 0..gate.len() {
+                        act[i] = silu(gate[i]) * up[i];
+                    }
+                    let down = match cw {
+                        CpuW::Zc(zw) => zw.down.matvec(&act)?,
+                        CpuW::Copy(w2) => w2.down.matvec(&act)?,
+                    };
+                    Ok((*w, down))
+                    })();
+                    let ms = t_e.elapsed().as_secs_f64() * 1000.0;
+                    let bi = if ms < 10.0 { 0 } else if ms < 30.0 { 1 } else if ms < 60.0 { 2 } else { 3 };
+                    MOE_CPU_BUCKETS[bi].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    r
+                })
+                .collect();
+            for (w, down) in parts? {
+                for i in 0..embd {
+                    cpu_out[i] += w * down[i];
+                }
+            }
+            // Admission copies piggyback on warm pages: the compute pass just
+            // faulted the expert in, so the memcpy is RAM-speed, not a stall.
+            if !admit_jobs.is_empty() {
+                if let Some(rc) = self.ram_experts.as_mut() {
+                    for e in admit_jobs {
+                        let key = (l, e);
+                        if rc.entries.contains_key(&key) {
+                            continue;
+                        }
+                        let Ok(ew) = crate::tier::load_expert_copy(&self.model, l, e) else {
+                            continue;
+                        };
+                        let bytes = ew.gate.data.len() + ew.up.data.len() + ew.down.data.len();
+                        while rc.used + bytes > rc.budget && !rc.entries.is_empty() {
+                            let victim = rc
+                                .entries
+                                .keys()
+                                .min_by_key(|k| {
+                                    self.gpu_experts
+                                        .as_ref()
+                                        .and_then(|c| c.seen.get(*k).copied())
+                                        .unwrap_or(0)
+                                })
+                                .copied();
+                            let Some(vk) = victim else { break; };
+                            if let Some(olde) = rc.entries.remove(&vk) {
+                                rc.used = rc.used.saturating_sub(
+                                    olde.gate.data.len() + olde.up.data.len() + olde.down.data.len(),
+                                );
+                            }
+                        }
+                        if rc.used + bytes <= rc.budget {
+                            rc.used += bytes;
+                            rc.loads += 1;
+                            MOE_RAM_ADMIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            MOE_RAM_BYTES.store(rc.used as u64, std::sync::atomic::Ordering::Relaxed);
+                            rc.entries.insert(key, std::sync::Arc::new(ew));
+                        }
+                    }
+                }
+            }
+        }
+        if cpu_jobs.is_empty() {
+            return Ok(());
+        }
+        let cache = self.gpu_experts.as_ref().unwrap();
+        let scpu = cache.scratch_cpu.as_ref().unwrap();
+        if !cu.upload(scpu, &cpu_out) {
+            bail!("cpu expert upload failed at layer {l}");
+        }
+        if !cu.add_dev(&f.ff, scpu, embd) {
+            bail!("cpu expert accumulate failed at layer {l}");
+        }
+        Ok(())
+    }
+
+    /// Queue page warming for the given experts of a layer (zero-copy mode).
+    fn warm_experts(&self, l: usize, experts: &[usize]) {
+        let Some(pool) = &self.warmpool else { return; };
+        for &e in experts {
+            for name in [
+                format!("blk.{l}.ffn_gate_exps.weight"),
+                format!("blk.{l}.ffn_up_exps.weight"),
+                format!("blk.{l}.ffn_down_exps.weight"),
+            ] {
+                if let (Ok((off, len)), Ok(t)) =
+                    (self.model.expert_byte_range(&name, e), self.model.tensor(&name))
+                {
+                    let (shard, start, len) = self.model.gguf.abs_range(t, off, len);
+                    pool.warm(shard, start, len);
+                }
+            }
+        }
+    }
+
+    fn moe_ffn(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
+        let prof = std::env::var("TENSORHIVE_MOE_PROF").is_ok();
+        let t0 = std::time::Instant::now();
+        let cfg = self.model.cfg.clone();
+        let router = self.model.matvec_small(&format!("blk.{l}.ffn_gate_inp.weight"), x)?;
         let mut probs = router.clone();
         softmax(&mut probs);
         let k = cfg.n_expert_used.min(cfg.n_expert);
         // Predictive read-ahead: experts this layer is likely to pick, learned
         // from transitions out of the previous MoE layer's routing.
         let predicted = self.tier.predict(l, 8, 0.3);
-        if !predicted.is_empty() {
+        if !predicted.is_empty() && !self.moe_zc {
             self.tier.prefetch_experts(&self.model, l, &predicted);
         }
         let mut order: Vec<usize> = (0..probs.len()).collect();
@@ -952,7 +1491,9 @@ impl Engine {
         order.truncate(k);
         // Start the SSD reads for every routed expert now, so they overlap
         // with the compute of the first one.
-        self.tier.prefetch_experts(&self.model, l, &order);
+        if !self.moe_zc {
+            self.tier.prefetch_experts(&self.model, l, &order);
+        }
         self.tier.note_prefetch_result(&predicted, &order);
         self.tier.observe(l, &order);
         // llama.cpp passes norm_w = false for qwen2moe: the softmax weights are
@@ -968,6 +1509,69 @@ impl Engine {
             let per = t.dims[0] as usize * t.dims[1] as usize;
             3 * crate::quant::nbytes(t.dtype, per).unwrap_or(per * 4)
         };
+        if prof {
+            MOE_T_ROUTER.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let t1 = std::time::Instant::now();
+        // Zero-copy mode: compute straight from the mmap; the OS page cache is
+        // the only expert cache, doubling effective capacity vs the copy tier.
+        if self.moe_zc {
+            let mut warmset: Vec<usize> = order.clone();
+            for e in self.tier.predict(l, 8, 0.3) {
+                if !warmset.contains(&e) { warmset.push(e); }
+            }
+            self.warm_experts(l, &warmset);
+            // Look ahead: warm the next layers' likely experts while this
+            // layer computes. Layer transitions are the stable part of MoE
+            // routing; even a 50% hit rate halves the demand-page stalls.
+            for ahead in 1..=2usize {
+                let nl = l + ahead;
+                if nl < cfg.n_layer {
+                    let next_warm = self.tier.predict(nl, 4, 0.25);
+                    if !next_warm.is_empty() {
+                        self.warm_experts(nl, &next_warm);
+                    }
+                }
+            }
+            let loaded: Result<Vec<(f32, std::sync::Arc<crate::tier::ExpertWeightsZc>)>> = order
+                .iter()
+                .map(|&e| {
+                    let w = crate::tier::ExpertWeightsZc::load(&self.model, l, e)?;
+                    Ok((probs[e] / norm, std::sync::Arc::new(w)))
+                })
+                .collect();
+            let loaded = loaded?;
+            if prof {
+                MOE_T_LOAD.fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let t2 = std::time::Instant::now();
+            use rayon::prelude::*;
+            let parts: Result<Vec<(f32, Vec<f32>)>> = loaded
+                .par_iter()
+                .map(|(weight, w)| {
+                    let gate = w.gate.matvec(x)?;
+                    let up = w.up.matvec(x)?;
+                    let mut act = vec![0f32; gate.len()];
+                    for i in 0..gate.len() {
+                        act[i] = silu(gate[i]) * up[i];
+                    }
+                    let down = w.down.matvec(&act)?;
+                    Ok((*weight, down))
+                })
+                .collect();
+            let parts = parts?;
+            if prof {
+                MOE_T_COMPUTE.fetch_add(t2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                MOE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let mut out = vec![0f32; cfg.n_embd];
+            for (weight, down) in parts {
+                for i in 0..cfg.n_embd {
+                    out[i] += weight * down[i];
+                }
+            }
+            return Ok(out);
+        }
         self.tier.begin_batch(order.len(), est);
         let loaded: Result<Vec<(f32, std::sync::Arc<crate::tier::ExpertWeights>)>> = order
             .iter()
@@ -975,6 +1579,10 @@ impl Engine {
             .collect();
         self.tier.end_batch();
         let loaded = loaded?;
+        if prof {
+            MOE_T_LOAD.fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let t2 = std::time::Instant::now();
         use rayon::prelude::*;
         let parts: Result<Vec<(f32, Vec<f32>)>> = loaded
             .par_iter()
@@ -992,6 +1600,10 @@ impl Engine {
             })
             .collect();
         let parts = parts?;
+        if prof {
+            MOE_T_COMPUTE.fetch_add(t2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            MOE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut out = vec![0f32; cfg.n_embd];
         for (weight, down) in parts {
             for i in 0..cfg.n_embd {
@@ -1304,16 +1916,14 @@ impl Engine {
                     bail!("rmsnorm_add kernel failed at layer {l}");
                 }
                 if cfg.is_moe() && model.has(&format!("blk.{l}.ffn_gate_exps.weight")) {
-                    // Experts live in the CPU tier (RAM/SSD), so this layer
-                    // hands the activation over and takes the result back.
+                    // Hot experts run their whole FFN on the GPU from the VRAM
+                    // cache; the rest falls back to the CPU tier. GPU chains
+                    // enqueue first so CPU compute overlaps them.
                     let mut h = vec![0f32; cfg.n_embd];
                     if !cu.download(&f.norm, &mut h) {
                         bail!("activation download failed at layer {l}");
                     }
-                    let ff = self.moe_ffn(l, &h)?;
-                    if !cu.upload(&f.ff, &ff) {
-                        bail!("expert result upload failed at layer {l}");
-                    }
+                    self.moe_ffn_mixed(cu, &mut f, l, &h)?;
                     if !cu.add_dev(&f.x, &f.ff, cfg.n_embd) {
                         bail!("expert residual add failed at layer {l}");
                     }

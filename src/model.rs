@@ -148,7 +148,13 @@ impl Model {
         let mut small = HashMap::new();
         for t in gguf.tensors.iter() {
             // Cache 1-D vectors (norms, biases) and the small MoE router.
-            if t.dims.len() == 1 && t.dims[0] as usize <= 1_000_000 {
+            // Routers are 2-D but tiny (n_expert x embd); on a tiered model
+            // they are read every layer of every token, and demand-paging
+            // them back in costs far more than the few MB of RAM they need.
+            let elems: u64 = t.dims.iter().product();
+            let cacheable = (t.dims.len() == 1 && t.dims[0] as usize <= 1_000_000)
+                || (t.dims.len() == 2 && elems <= 1_000_000 && t.name.contains("ffn_gate_inp"));
+            if cacheable {
                 if let Ok(v) = gguf.tensor_f32(t) {
                     small.insert(t.name.clone(), v);
                 }
@@ -229,6 +235,24 @@ impl Model {
     /// both devices work on one matvec (the share is a work partition, not a
     /// hardware utilization setting). On any GPU failure this falls back to
     /// the SIMD CPU row kernel.
+        /// Matvec against the cached small tensors (router weights, norms).
+    /// Falls back to the mmap path for anything not cached.
+    pub fn matvec_small(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
+        if let Some(w) = self.small.get(name) {
+            let t = self.tensor(name)?;
+            let cols = t.dims[0] as usize;
+            let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+            if x.len() == cols && w.len() == rows * cols {
+                use rayon::prelude::*;
+                return Ok((0..rows)
+                    .into_par_iter()
+                    .map(|r| crate::simd::dot(&w[r * cols..(r + 1) * cols], x))
+                    .collect());
+            }
+        }
+        self.matvec(name, x)
+    }
+
     pub fn matvec(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
         let t = self.tensor(name)?;
         let cols = t.dims[0] as usize;

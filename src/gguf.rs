@@ -291,6 +291,16 @@ impl Gguf {
         self.metadata.get(key).and_then(|v| v.as_array())
     }
 
+    /// Absolute byte range of a tensor region within its shard mapping.
+    pub fn abs_range(&self, t: &TensorInfo, byte_off: u64, byte_len: u64) -> (usize, u64, u64) {
+        (t.shard, self.data_starts[t.shard] as u64 + t.offset + byte_off, byte_len)
+    }
+
+    /// Immutable view of a shard mapping for page-warming workers.
+    pub fn map_slice(&self, shard: usize) -> Option<&[u8]> {
+        self.maps.get(shard).map(|m| &m[..])
+    }
+
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
     }

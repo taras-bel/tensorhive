@@ -1338,6 +1338,20 @@ extern "C" __global__ void add_batch_inplace(float *__restrict__ x,
     if (i < (long)(blockIdx.y + 1) * n) x[i] += y[i];
 }
 
+// y += a * x — accumulate a scaled expert output into the residual stream.
+extern "C" __global__ void axpy_inplace(float *__restrict__ y,
+                                        const float *__restrict__ x,
+                                        float a, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += a * x[i];
+}
+
+// zero-fill a float buffer.
+extern "C" __global__ void fill_zero(float *__restrict__ y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = 0.0f;
+}
+
 extern "C" __global__ void silu_mul_batch(const float *__restrict__ g,
                                           const float *__restrict__ u,
                                           float *__restrict__ o, int n) {

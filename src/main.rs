@@ -615,6 +615,10 @@ fn generate(
     }
     std::io::stdout().flush().ok();
     println!();
+    tensorhive::engine::moe_prof_dump();
+    tensorhive::engine::moe_freq_dump();
+    tensorhive::engine::moe_cpu_dump();
+    tensorhive::engine::moe_ram_dump();;
     let secs = stats.elapsed_ms as f64 / 1000.0;
     eprintln!(
         "[+] {} tokens in {:.2}s ({:.2} tok/s) | kv {:.1} MB | experts hit {} miss {} evict {} | expert read-ahead {:.1} MB | layer prefetch {:.1} MB",

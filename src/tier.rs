@@ -131,6 +131,105 @@ pub struct ExpertWeights {
     pub bytes: usize,
 }
 
+/// Zero-copy expert matrix: a typed view straight into the GGUF mmap.
+///
+/// The copy-cache duplicated every hot expert in anonymous memory while the
+/// same pages also sat in the OS page cache, halving the effective capacity
+/// of a 64 GB host tier for an 82 GB model. The mapping is immutable for the
+/// lifetime of the process and the engine never drops the model before its
+/// experts, so the raw pointer is sound here; `model` inside
+/// [`ExpertWeightsZc`] additionally pins the mapping in the type system.
+pub struct QuantMatrixZc {
+    pub dtype: u32,
+    pub rows: usize,
+    pub cols: usize,
+    ptr: *const u8,
+    pub len: usize,
+}
+
+// SAFETY: the pointer refers to an immutable memory mapping shared read-only.
+unsafe impl Send for QuantMatrixZc {}
+unsafe impl Sync for QuantMatrixZc {}
+
+impl QuantMatrixZc {
+    pub fn from_slice(dtype: u32, rows: usize, cols: usize, data: &[u8]) -> Self {
+        Self { dtype, rows, cols, ptr: data.as_ptr(), len: data.len() }
+    }
+    fn data(&self) -> &[u8] {
+        // SAFETY: ptr/len come from a live immutable mmap slice (see type docs).
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+    /// y = M x — same math as [`QuantMatrix::matvec`], reading the mapping
+    /// in place. Pages stream straight from the page cache/SSD into the
+    /// compute kernel without an intermediate copy.
+    pub fn matvec(&self, x: &[f32]) -> Result<Vec<f32>> {
+        let bs = quant::block_size(self.dtype).unwrap_or(1).max(1);
+        if x.len() != self.cols {
+            anyhow::bail!(
+                "expert matvec: expected {} inputs, got {}",
+                self.cols,
+                x.len()
+            );
+        }
+        let rb = quant::nbytes(self.dtype, self.cols)?;
+        let data = self.data();
+        let int_act = if quant::has_int_path(self.dtype) && x.len() % 32 == 0 {
+            Some(quant::quantize_act(x))
+        } else {
+            None
+        };
+        let out: Result<Vec<f32>> = (0..self.rows)
+            .into_par_iter()
+            .map_init(
+                || vec![0f32; bs],
+                |buf, r| {
+                    let row = &data[r * rb..(r + 1) * rb];
+                    match &int_act {
+                        Some(act) => quant::dot_q8(self.dtype, row, act),
+                        None => quant::dot_buf(self.dtype, row, x, buf),
+                    }
+                },
+            )
+            .collect();
+        out
+    }
+}
+
+/// Zero-copy expert triple backed directly by the GGUF mmap.
+pub struct ExpertWeightsZc {
+    pub gate: QuantMatrixZc,
+    pub up: QuantMatrixZc,
+    pub down: QuantMatrixZc,
+    pub bytes: usize,
+    /// Keeps the mapping alive as long as any compute uses these views.
+    #[allow(dead_code)]
+    model: Arc<Model>,
+}
+
+impl ExpertWeightsZc {
+    pub fn load(model: &Arc<Model>, layer: usize, expert: usize) -> Result<Self> {
+        let (gd, gc, gr, gb) =
+            model.expert_matrix_raw(&format!("blk.{layer}.ffn_gate_exps.weight"), expert)?;
+        let (ud, uc, ur, ub) =
+            model.expert_matrix_raw(&format!("blk.{layer}.ffn_up_exps.weight"), expert)?;
+        let (dd, dc, dr, db) =
+            model.expert_matrix_raw(&format!("blk.{layer}.ffn_down_exps.weight"), expert)?;
+        let bytes = gb.len() + ub.len() + db.len();
+        let (gate, up, down) = unsafe {
+            // SAFETY: extending the slice lifetimes to the struct is sound
+            // because `model` is stored inside the struct and the mapping is
+            // immutable; no slice can outlive the Arc that pins it.
+            (
+                QuantMatrixZc::from_slice(gd, gr, gc, std::mem::transmute::<&[u8], &'static [u8]>(gb)),
+                QuantMatrixZc::from_slice(ud, ur, uc, std::mem::transmute::<&[u8], &'static [u8]>(ub)),
+                QuantMatrixZc::from_slice(dd, dr, dc, std::mem::transmute::<&[u8], &'static [u8]>(db)),
+            )
+        };
+        Ok(Self { gate, up, down, bytes, model: model.clone() })
+    }
+}
+
+
 /// Expert bytes copied out of the mmap by the prefetch worker, ready to be
 /// turned into `ExpertWeights` without touching the mapping again.
 pub struct RawExpert {
@@ -171,6 +270,12 @@ impl RawExpert {
             bytes,
         }
     }
+}
+
+/// Owned RAM copy of one expert's three matrices (used by the engine's
+/// frequency-admission cache).
+pub fn load_expert_copy(model: &Model, layer: usize, expert: usize) -> Result<ExpertWeights> {
+    Ok(load_raw(model, layer, expert)?.into_weights())
 }
 
 fn load_raw(model: &Model, layer: usize, expert: usize) -> Result<RawExpert> {
@@ -297,6 +402,68 @@ impl PrefetchWorker {
 
     fn loaded(&self) -> u64 {
         self.loaded.load(Ordering::Relaxed)
+    }
+}
+
+/// Page-warming pool: touches one byte per 4K page of an expert's byte
+/// ranges so the pages stream in from SSD with queue depth, without copying
+/// anything out of the mapping. Several threads keep the RAID queue full —
+/// a single sequential reader cannot saturate striped SSDs.
+pub struct WarmPool {
+    txs: Vec<mpsc::Sender<(u64, u64, usize)>>, // (shard-relative start, len, shard)
+    next: std::sync::atomic::AtomicUsize,
+    pub warmed_bytes: Arc<AtomicU64>,
+}
+
+impl WarmPool {
+    pub fn spawn(model: Arc<Model>, threads: usize) -> Self {
+        let mut txs = Vec::new();
+        let warmed = Arc::new(AtomicU64::new(0));
+        for _ in 0..threads.max(1) {
+            let (tx, rx) = mpsc::channel::<(u64, u64, usize)>();
+            let m2 = model.clone();
+            let w2 = warmed.clone();
+            std::thread::Builder::new()
+                .name("tensorhive-expert-warm".into())
+                .spawn(move || {
+                    // A bulk-copy scratch: memcpy through the mapping in 1 MiB
+                    // chunks so the memory manager sees a dense sequential
+                    // pattern and issues large clustered readaheads, instead of
+                    // sparse one-touch-per-page faults that serialize on disk.
+                    let mut scratch = vec![0u8; 1024 * 1024];
+                    while let Ok((start, len, shard)) = rx.recv() {
+                        let Some(map) = m2.gguf.map_slice(shard) else { continue; };
+                        let beg = (start as usize).min(map.len());
+                        let end = ((start + len) as usize).min(map.len());
+                        if beg >= end { continue; }
+                        let mut p = beg;
+                        while p < end {
+                            let n = (end - p).min(scratch.len());
+                            // SAFETY: source range is inside the live mapping.
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    map.as_ptr().add(p),
+                                    scratch.as_mut_ptr(),
+                                    n,
+                                );
+                            }
+                            std::hint::black_box(scratch[0]);
+                            p += n;
+                        }
+                        w2.fetch_add((end - beg) as u64, Ordering::Relaxed);
+                    }
+                })
+                .ok();
+            txs.push(tx);
+        }
+        Self { txs, next: std::sync::atomic::AtomicUsize::new(0), warmed_bytes: warmed }
+    }
+
+    /// Queue warming of `len` bytes starting at `start` in `shard`.
+    pub fn warm(&self, shard: usize, start: u64, len: u64) {
+        if self.txs.is_empty() { return; }
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.txs.len();
+        let _ = self.txs[i].send((start, len, shard));
     }
 }
 
