@@ -374,6 +374,42 @@ impl Gguf {
         }
     }
 
+    /// Advise the OS that a byte range of the mmap is no longer needed:
+    /// the pages are dropped from memory and simply re-fault from the file
+    /// if touched again. This is the memory-pressure valve of the tiered
+    /// expert design — once an expert is uploaded to VRAM or copied into
+    /// the RAM tier, its mmap bytes are dead weight that would otherwise
+    /// sit in the working set forever on a model this close to RAM size.
+    pub fn discard_range(&self, shard: usize, byte_start: u64, byte_len: u64) {
+        let Some(map) = self.maps.get(shard) else {
+            return;
+        };
+        // Round outward to whole pages; a neighbour expert's edge page
+        // re-faults for free, while an unaligned call would fail outright.
+        let page = 4096u64;
+        let start = byte_start & !(page - 1);
+        let end = ((byte_start + byte_len) + page - 1) & !(page - 1);
+        let end = end.min(map.len() as u64);
+        if start >= end {
+            return;
+        }
+        let ptr = unsafe { map.as_ptr().add(start as usize) };
+        let len = (end - start) as usize;
+        #[cfg(unix)]
+        unsafe {
+            libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_DONTNEED);
+        }
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Memory::DiscardVirtualMemory;
+            let _ = DiscardVirtualMemory(ptr as *mut std::ffi::c_void, len);
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (ptr, len);
+        }
+    }
+
     pub fn file_size(&self) -> usize {
         self.maps.iter().map(|m| m.len()).sum()
     }

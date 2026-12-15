@@ -751,6 +751,9 @@ fn bench(
         stats.draft_accepted,
         stats.draft_proposed
     );
+    tensorhive::engine::moe_prof_dump();
+    tensorhive::engine::moe_cpu_dump();
+    tensorhive::engine::moe_ram_dump();
     if json {
         println!(
             "{}",

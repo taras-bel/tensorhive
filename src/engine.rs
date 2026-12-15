@@ -817,6 +817,7 @@ impl GpuExpertCache {
                 let mut mats = Vec::with_capacity(3);
                 let mut total = 0usize;
                 let mut ok = true;
+                let mut ranges = Vec::with_capacity(3);
                 for name in [
                     format!("blk.{layer}.ffn_gate_exps.weight"),
                     format!("blk.{layer}.ffn_up_exps.weight"),
@@ -841,6 +842,20 @@ impl GpuExpertCache {
                     total += bytes.len();
                     let nb = rb / crate::quant::type_size(dt).unwrap_or(1).max(1);
                     mats.push((ptr, rb, nb, rows, cols, dt));
+                    if let (Ok((off, len)), Ok(t)) =
+                        (model.expert_byte_range(&name, expert), model.tensor(&name))
+                    {
+                        ranges.push(model.gguf.abs_range(t, off, len));
+                    }
+                }
+                if ok {
+                    // The device copy is the only copy now: drop the source
+                    // pages so a VRAM-resident expert costs zero RAM. Without
+                    // this the whole 15 GB VRAM tier also sat in the page
+                    // cache and pushed the host into constant trimming.
+                    for (shard, start, len) in ranges.drain(..) {
+                        model.gguf.discard_range(shard, start, len);
+                    }
                 }
                 if !ok {
                     for (p, _, _, _, _, _) in mats.drain(..) {
@@ -866,12 +881,29 @@ impl GpuExpertCache {
 }
 
 /// RAM-pinned expert copy: bytes owned, immune to page-cache eviction.
+/// Admission is asynchronous for the same reason as the VRAM cache: a 100 MB
+/// memcpy out of a cold mmap costs tens of milliseconds of disk time, and on
+/// the decode critical path that stall multiplies by every expert of every
+/// layer. Two workers overlap page-faulting so the NVMe stays saturated
+/// during warmup.
 pub struct RamExpertCache {
     entries: std::collections::HashMap<(usize, usize), std::sync::Arc<crate::tier::ExpertWeights>>,
     used: usize,
     budget: usize,
     pub hits: u64,
     pub loads: u64,
+    /// Keys with a copy currently in flight on a worker thread.
+    inflight: std::collections::HashMap<(usize, usize), usize>,
+    admit_txs: Vec<std::sync::mpsc::Sender<(usize, usize)>>,
+    done_rx: Option<std::sync::mpsc::Receiver<RamAdmitDone>>,
+    rr: usize,
+}
+
+/// Result of a completed background RAM copy.
+pub struct RamAdmitDone {
+    key: (usize, usize),
+    /// None when the worker dropped the admission under memory pressure.
+    weights: Option<std::sync::Arc<crate::tier::ExpertWeights>>,
 }
 
 impl RamExpertCache {
@@ -882,7 +914,104 @@ impl RamExpertCache {
             budget: budget_mb * 1024 * 1024,
             hits: 0,
             loads: 0,
+            inflight: std::collections::HashMap::new(),
+            admit_txs: Vec::new(),
+            done_rx: None,
+            rr: 0,
         }
+    }
+
+    /// Spawn the background copy workers. Each owns a clone of the model Arc
+    /// and performs the mmap read + owned-copy memcpy off the decode path.
+    fn spawn_worker(&mut self, model: std::sync::Arc<Model>, n_workers: usize) {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<RamAdmitDone>();
+        self.done_rx = Some(done_rx);
+        for _ in 0..n_workers.max(1) {
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
+            self.admit_txs.push(tx);
+            let m2 = model.clone();
+            let dtx = done_tx.clone();
+            std::thread::Builder::new()
+                .name("tensorhive-ram-admit".into())
+                .spawn(move || {
+                    while let Ok((layer, expert)) = rx.recv() {
+                        // Memory-pressure throttle: the copy duplicates bytes
+                        // the page cache already holds until Windows trims the
+                        // mmap side, so admitting into a low-memory host turns
+                        // the warmup transient into swap thrashing. Drop the
+                        // admission when squeezed; the next routing of this
+                        // expert simply re-requests it.
+                        let throttled = matches!(free_ram_bytes(), Some(avail) if avail < 6u64 << 30);
+                        let weights = if throttled {
+                            None
+                        } else {
+                            crate::tier::load_expert_copy(&m2, layer, expert)
+                                .ok()
+                                .map(std::sync::Arc::new)
+                        };
+                        if weights.is_some() {
+                            // The owned copy replaces the mmap pages: drop
+                            // them so the RAM tier does not double-pay memory
+                            // for every expert it pins.
+                            for name in [
+                                format!("blk.{layer}.ffn_gate_exps.weight"),
+                                format!("blk.{layer}.ffn_up_exps.weight"),
+                                format!("blk.{layer}.ffn_down_exps.weight"),
+                            ] {
+                                if let (Ok((off, len)), Ok(t)) = (
+                                    m2.expert_byte_range(&name, expert),
+                                    m2.tensor(&name),
+                                ) {
+                                    let (shard, start, len) = m2.gguf.abs_range(t, off, len);
+                                    m2.gguf.discard_range(shard, start, len);
+                                }
+                            }
+                        }
+                        let done = RamAdmitDone {
+                            key: (layer, expert),
+                            weights,
+                        };
+                        if dtx.send(done).is_err() {
+                            return;
+                        }
+                    }
+                })
+                .ok();
+        }
+    }
+
+    /// Total bytes of one expert copy, measured on the fly.
+    fn entry_bytes(w: &crate::tier::ExpertWeights) -> usize {
+        w.gate.data.len() + w.up.data.len() + w.down.data.len()
+    }
+}
+
+/// Free physical memory in bytes, or None when the OS does not say. Used to
+/// size the RAM tier so the cache cannot push the host into swap.
+fn free_ram_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut st = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 {
+            return Some(st.ullAvailPhys as u64);
+        }
+        None
+    }
+    #[cfg(unix)]
+    {
+        let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
+        if unsafe { libc::sysinfo(&mut info) } == 0 {
+            return Some(info.freeram as u64 * info.mem_unit as u64);
+        }
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
     }
 }
 
@@ -1037,9 +1166,22 @@ impl Engine {
                     if mb > 0 { Some(GpuExpertCache::new(mb)) } else { None }
                 },
                 ram_experts: {
-                    let mb = std::env::var("TENSORHIVE_EXPERT_RAM_MB")
-                        .ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
-                    if mb > 0 { Some(RamExpertCache::new(mb)) } else { None }
+                    // The RAM tier turns the expert working set into owned
+                    // copies immune to page-cache eviction; combined with the
+                    // VRAM tier the whole MoE fits memory-resident on a 64 GB
+                    // host, so no expert read ever touches the SSD twice.
+                    // Default 28 GiB, capped so at least 8 GiB of physical
+                    // memory stays free for the OS and the page cache.
+                    let mut mb = std::env::var("TENSORHIVE_EXPERT_RAM_MB")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(28672usize);
+                    if let Some(free) = free_ram_bytes() {
+                        let reserve = 8u64 << 30;
+                        let cap_mb = free.saturating_sub(reserve) / (1 << 20);
+                        if (mb as u64) > cap_mb {
+                            mb = cap_mb as usize;
+                        }
+                    }
+                    if mb > 256 { Some(RamExpertCache::new(mb)) } else { None }
                 },
                 warmpool: if std::env::var("TENSORHIVE_MOE_ZC").is_ok() || std::env::var("TENSORHIVE_MOE_COPY").is_err() {
                     Some(crate::tier::WarmPool::spawn(model_for_warm, 4))
@@ -1067,6 +1209,9 @@ impl Engine {
                 if let Some(cache) = eng.gpu_experts.as_mut() {
                     cache.spawn_worker(eng.model.clone());
                 }
+            }
+            if let Some(rc) = eng.ram_experts.as_mut() {
+                rc.spawn_worker(eng.model.clone(), 2);
             }
             eng
         })
@@ -1472,7 +1617,52 @@ impl Engine {
                 Copy(std::sync::Arc<crate::tier::ExpertWeights>),
             }
             let mut loaded_cpu = Vec::with_capacity(cpu_jobs.len());
-            let mut admit_jobs: Vec<usize> = Vec::new();
+            let mut pending_admit: Vec<(usize, usize)> = Vec::new();
+            // Land completed background RAM copies first. Eviction is
+            // frequency-first (the coldest expert rarely reheats before the
+            // cache would rather hold a warmer one); with a budget covering
+            // the non-GPU working set it should essentially never fire.
+            if let Some(rc) = self.ram_experts.as_mut() {
+                if let Some(rx) = rc.done_rx.as_ref() {
+                    let mut done: Vec<RamAdmitDone> = Vec::new();
+                    while let Ok(d) = rx.try_recv() {
+                        done.push(d);
+                    }
+                    for d in done {
+                        rc.inflight.remove(&d.key);
+                        let Some(weights) = d.weights else { continue; };
+                        let bytes = RamExpertCache::entry_bytes(&weights);
+                        while rc.used + bytes > rc.budget && !rc.entries.is_empty() {
+                            let victim = rc
+                                .entries
+                                .keys()
+                                .min_by_key(|k| {
+                                    self.gpu_experts
+                                        .as_ref()
+                                        .and_then(|c| c.seen.get(*k).copied())
+                                        .unwrap_or(0)
+                                })
+                                .copied();
+                            let Some(vk) = victim else { break; };
+                            if vk == d.key {
+                                break;
+                            }
+                            if let Some(olde) = rc.entries.remove(&vk) {
+                                rc.used = rc
+                                    .used
+                                    .saturating_sub(RamExpertCache::entry_bytes(&olde));
+                            }
+                        }
+                        if rc.used + bytes <= rc.budget {
+                            rc.used += bytes;
+                            rc.loads += 1;
+                            MOE_RAM_ADMIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            MOE_RAM_BYTES.store(rc.used as u64, std::sync::atomic::Ordering::Relaxed);
+                            rc.entries.insert(d.key, weights);
+                        }
+                    }
+                }
+            }
             for &(e, w) in &cpu_jobs {
                 let key = (l, e);
                 let mut served = false;
@@ -1487,13 +1677,25 @@ impl Engine {
                 if served {
                     continue;
                 }
-                let seen_count = self
-                    .gpu_experts
-                    .as_ref()
-                    .and_then(|c| c.seen.get(&key).copied())
-                    .unwrap_or(0);
-                if seen_count >= 5 {
-                    admit_jobs.push(e);
+                // Not resident: compute zero-copy off the mmap this once and
+                // remember the key for a background copy. The admission is
+                // queued AFTER the compute pass below: the matvec just faulted
+                // every page of this expert into the page cache, so the copy
+                // is a RAM-speed memcpy instead of a second disk read racing
+                // the compute it is supposed to help.
+                if let Some(rc) = self.ram_experts.as_mut() {
+                    let gpu_has = self
+                        .gpu_experts
+                        .as_ref()
+                        .map(|c| c.entries.contains_key(&key) || c.inflight.contains_key(&key))
+                        .unwrap_or(false);
+                    let inflight_bytes: usize = rc.inflight.values().sum();
+                    let est = 100 * 1024 * 1024usize;
+                    let has_room = rc.used + inflight_bytes + est <= rc.budget;
+                    if !gpu_has && has_room && !rc.inflight.contains_key(&key) && !rc.admit_txs.is_empty() {
+                        pending_admit.push(key);
+                        rc.inflight.insert(key, est);
+                    }
                 }
                 if self.moe_zc {
                     loaded_cpu.push((w, CpuW::Zc(std::sync::Arc::new(
@@ -1533,43 +1735,19 @@ impl Engine {
                     cpu_out[i] += w * down[i];
                 }
             }
-            // Admission copies piggyback on warm pages: the compute pass just
-            // faulted the expert in, so the memcpy is RAM-speed, not a stall.
-            if !admit_jobs.is_empty() {
+            // Compute is done: every admitted expert's pages are warm in the
+            // page cache, so the worker's copy is a pure RAM memcpy.
+            if !pending_admit.is_empty() {
                 if let Some(rc) = self.ram_experts.as_mut() {
-                    for e in admit_jobs {
-                        let key = (l, e);
-                        if rc.entries.contains_key(&key) {
+                    for key in pending_admit {
+                        if rc.admit_txs.is_empty() {
+                            rc.inflight.remove(&key);
                             continue;
                         }
-                        let Ok(ew) = crate::tier::load_expert_copy(&self.model, l, e) else {
-                            continue;
-                        };
-                        let bytes = ew.gate.data.len() + ew.up.data.len() + ew.down.data.len();
-                        while rc.used + bytes > rc.budget && !rc.entries.is_empty() {
-                            let victim = rc
-                                .entries
-                                .keys()
-                                .min_by_key(|k| {
-                                    self.gpu_experts
-                                        .as_ref()
-                                        .and_then(|c| c.seen.get(*k).copied())
-                                        .unwrap_or(0)
-                                })
-                                .copied();
-                            let Some(vk) = victim else { break; };
-                            if let Some(olde) = rc.entries.remove(&vk) {
-                                rc.used = rc.used.saturating_sub(
-                                    olde.gate.data.len() + olde.up.data.len() + olde.down.data.len(),
-                                );
-                            }
-                        }
-                        if rc.used + bytes <= rc.budget {
-                            rc.used += bytes;
-                            rc.loads += 1;
-                            MOE_RAM_ADMIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            MOE_RAM_BYTES.store(rc.used as u64, std::sync::atomic::Ordering::Relaxed);
-                            rc.entries.insert(key, std::sync::Arc::new(ew));
+                        let tx = &rc.admit_txs[rc.rr % rc.admit_txs.len()];
+                        rc.rr = rc.rr.wrapping_add(1);
+                        if tx.send(key).is_err() {
+                            rc.inflight.remove(&key);
                         }
                     }
                 }
@@ -3280,6 +3458,27 @@ impl Engine {
             logits = self.forward(next)?;
             let busy = token_start.elapsed();
             stats.token_ms.push(busy.as_secs_f32() * 1000.0);
+            if std::env::var("TENSORHIVE_TOKEN_TRACE").is_ok() {
+                if let Some(c) = self.gpu_experts.as_ref() {
+                    let (ram_res, ram_infl) = self
+                        .ram_experts
+                        .as_ref()
+                        .map(|rc| (rc.entries.len(), rc.inflight.len()))
+                        .unwrap_or((0, 0));
+                    let avail = free_ram_bytes().map(|b| b as f64 / (1u64 << 30) as f64).unwrap_or(0.0);
+                    eprintln!(
+                        "[tok] pos {} {:.0}ms gpu-hit {} cpu {} resident {:.1}GB ram-e {} infl {} avail {:.1}GB",
+                        self.pos,
+                        busy.as_secs_f32() * 1000.0,
+                        c.hits,
+                        c.misses,
+                        c.used as f64 / 1e9,
+                        ram_res,
+                        ram_infl,
+                        avail
+                    );
+                }
+            }
             crate::sample::apply_util_cap(params.util_cap, busy);
         }
         let tail = stopf.flush();
