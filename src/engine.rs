@@ -1214,7 +1214,10 @@ impl Engine {
         order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
         order.truncate(k);
         self.tier.observe(l, &order);
-        if self.moe_zc {
+        // Warming is counterproductive when the disk is saturated (measured: 0.09 tok/s
+        // with warming vs 0.125 without): prefetching cannot create bandwidth, it only
+        // spends it on mispredicted experts. Opt-in via TENSORHIVE_MOE_WARM.
+        if self.moe_zc && std::env::var("TENSORHIVE_MOE_WARM").is_ok() {
             // Warm the whole pipeline: current layer's picks (the race between
             // the warmer and the compute fault still saves seek time), the
             // predictor's guess for the next few layers, and — near the end of

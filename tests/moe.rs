@@ -211,6 +211,9 @@ fn synthetic_moe_forward_and_tier() {
     let path = dir.path().join("moe.gguf");
     std::fs::write(&path, build_model()).unwrap();
 
+    // This test exercises the copy-tier cache (hit/miss accounting); the zero-copy
+    // path bypasses it by design, so force the tiered path here.
+    unsafe { std::env::set_var("TENSORHIVE_MOE_COPY", "1") };
     let model = Model::open(&path).unwrap();
     assert_eq!(model.cfg.n_expert, 4);
     assert_eq!(model.cfg.n_expert_used, 2);
