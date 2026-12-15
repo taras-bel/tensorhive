@@ -1160,6 +1160,8 @@ extern "C" __global__ void gemv_q4_k_batchv3(const unsigned char *__restrict__ w
 }
 
 
+
+
 // q6k batchv2: same warp-per-token structure, but q6k superblocks stay 2-byte
 // aligned even in shared memory (210-byte stride), so the loads keep the
 // 2-byte assembly of the single-token kernel, preserving bit identity.

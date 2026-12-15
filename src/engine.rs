@@ -2834,6 +2834,46 @@ mod tests {
                 let med = v[v.len() / 2];
                 eprintln!("DBG interleaved batch={batch}: p50 {med:.2} ms/step min {:.2} ({:.1} tok/s)", v[0], *batch as f64 * 1000.0 / med);
             }
+            // fused-vs-unfused: separate engines, because the kernels are
+            // baked into each engine's captured graph at warmup time.
+            let mut pair: Vec<Engine> = Vec::new();
+            let mut pair_seqs: Vec<Vec<SeqKv>> = Vec::new();
+            for fused in [true, false] {
+                if fused { unsafe { std::env::remove_var("TENSORHIVE_NO_FUSED_FFN") }; }
+                else { unsafe { std::env::set_var("TENSORHIVE_NO_FUSED_FFN", "1") }; }
+                let mut e = Engine::new_batched(model.clone(), 256, 4, false, 0).unwrap();
+                let mut seqs: Vec<SeqKv> = Vec::new();
+                for _ in 0..2usize {
+                    let mut k = e.alloc_seq();
+                    e.grow_seq(&mut k, ids.len() + 64).unwrap();
+                    let _ = e.prefill_seq(&mut k, &ids).unwrap();
+                    seqs.push(k);
+                }
+                for _ in 0..5 {
+                    let rows: Vec<BatchRow> = seqs.iter().map(|k| BatchRow { token: 100, pos: k.len, table: &k.table }).collect();
+                    let lr: Vec<usize> = (0..2).collect();
+                    let _ = e.forward_mixed(&rows, &lr).unwrap();
+                    for k in seqs.iter_mut() { k.len += 1; }
+                }
+                pair.push(e);
+                pair_seqs.push(seqs);
+            }
+            unsafe { std::env::remove_var("TENSORHIVE_NO_FUSED_FFN") };
+            let mut res: Vec<Vec<f64>> = vec![Vec::new(), Vec::new()];
+            for _round in 0..16 {
+                for (pi, e) in pair.iter_mut().enumerate() {
+                    let seqs = &mut pair_seqs[pi];
+                    let t0 = std::time::Instant::now();
+                    let rows: Vec<BatchRow> = seqs.iter().map(|k| BatchRow { token: 100, pos: k.len, table: &k.table }).collect();
+                    let lr: Vec<usize> = (0..2).collect();
+                    let _ = e.forward_mixed(&rows, &lr).unwrap();
+                    for k in seqs.iter_mut() { k.len += 1; }
+                    res[pi].push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            for v in res.iter_mut() { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); }
+            eprintln!("DBG fused-ab b2: fused p50 {:.2} min {:.2} | unfused p50 {:.2} min {:.2}",
+                res[0][res[0].len()/2], res[0][0], res[1][res[1].len()/2], res[1][0]);
         }
         for graph in [false, true] {
             let mut eng = Engine::new_shared(model.clone(), 256, false, 0).unwrap();
