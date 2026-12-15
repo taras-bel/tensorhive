@@ -385,8 +385,164 @@ fn load_raw(model: &Model, layer: usize, expert: usize) -> Result<RawExpert> {
 /// when the file cannot be opened.
 fn load_raw_direct(model: &Model, layer: usize, expert: usize) -> Result<RawExpert> {
     use std::io::{Read, Seek, SeekFrom};
+    /// Aligned-owned buffer for unbuffered IO (4 KiB alignment required).
+    struct AlignedBuf {
+        ptr: *mut u8,
+        len: usize,
+        layout: std::alloc::Layout,
+    }
+    impl AlignedBuf {
+        fn new(len: usize) -> Option<Self> {
+            let layout = std::alloc::Layout::from_size_align(len.max(1), 4096).ok()?;
+            let ptr = unsafe { std::alloc::alloc(layout) };
+            if ptr.is_null() {
+                return None;
+            }
+            Some(Self { ptr, len, layout })
+        }
+        fn as_slice(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+    impl Drop for AlignedBuf {
+        fn drop(&mut self) {
+            unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+        }
+    }
+    unsafe impl Send for AlignedBuf {}
+
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    fn open_nobuf(path: &std::path::Path) -> Option<std::fs::File> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_GENERIC_READ, FILE_SHARE_READ,
+            OPEN_EXISTING,
+        };
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_NO_BUFFERING,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return None;
+        }
+        use std::os::windows::io::FromRawHandle;
+        Some(unsafe { std::fs::File::from_raw_handle(h as _) })
+    }
+
+    /// Unbuffered parallel read: rounds the range out to 4 KiB sectors, reads
+    /// aligned chunks with several streams, copies the exact subrange out.
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    fn read_range_nobuf(path: &std::path::Path, start: u64, len: u64) -> Option<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        const CHUNK: u64 = 8 << 20;
+        let astart = start & !4095u64;
+        let aend = (start + len + 4095) & !4095u64;
+        let alen = aend - astart;
+        let mut buf = AlignedBuf::new(alen as usize)?;
+        let baddr = buf.ptr as usize;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let nchunk = ((alen + CHUNK - 1) / CHUNK) as usize;
+        let ok = std::sync::atomic::AtomicUsize::new(0);
+        let nthreads = nchunk.min(6).max(1);
+        std::thread::scope(|s| {
+            for _ in 0..nthreads {
+                s.spawn(|| {
+                    let mut f = match open_nobuf(path) {
+                        Some(f) => f,
+                        None => return,
+                    };
+                    loop {
+                        let ci = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if ci >= nchunk {
+                            break;
+                        }
+                        let off = astart + ci as u64 * CHUNK;
+                        let clen = ((alen - ci as u64 * CHUNK).min(CHUNK)) as usize;
+                        // unbuffered IO demands sector-multiple lengths too
+                        let clen_al = (clen + 4095) & !4095;
+                        if clen_al > alen as usize - ci * CHUNK as usize {
+                            // tail chunk is already sector-rounded by construction
+                        }
+                        let clen = clen.min(alen as usize - ci * CHUNK as usize);
+                        if f.seek(SeekFrom::Start(off)).is_err() {
+                            return;
+                        }
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut((baddr as *mut u8).add(ci * CHUNK as usize), clen)
+                        };
+                        if f.read_exact(dst).is_err() {
+                            return;
+                        }
+                        ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        if ok.load(std::sync::atomic::Ordering::Relaxed) != nchunk {
+            return None;
+        }
+        let skip = (start - astart) as usize;
+        Some(buf.as_slice()[skip..skip + len as usize].to_vec())
+    }
+
+    // Read one byte range with chunked parallel streams: several concurrent
+    // 8 MiB reads keep the NVMe queue deep where a single stream plateaus.
+    fn read_range_parallel(path: &std::path::Path, start: u64, len: u64) -> Option<Vec<u8>> {
+        // NB: FILE_FLAG_NO_BUFFERING was tried here and reverted — bypassing the
+        // file cache forfeits expert reuse across tokens and the aligned-copy
+        // adds ~11 ms/expert of memcpy; measured 2800-3500 vs 1150-1400 ms/tok.
+        const CHUNK: u64 = 8 << 20;
+        let nthreads = ((len + CHUNK - 1) / CHUNK).min(4).max(1) as usize;
+        let mut buf = vec![0u8; len as usize];
+        let baddr = buf.as_mut_ptr() as usize;
+        let ok = std::sync::atomic::AtomicUsize::new(0);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let nchunk = ((len + CHUNK - 1) / CHUNK) as usize;
+        std::thread::scope(|s| {
+            for _ in 0..nthreads {
+                s.spawn(|| {
+                    let mut f = match std::fs::File::open(path) {
+                        Ok(f) => f,
+                        Err(_) => return,
+                    };
+                    loop {
+                        let ci = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if ci >= nchunk {
+                            break;
+                        }
+                        let off = start + ci as u64 * CHUNK;
+                        let clen = (len - ci as u64 * CHUNK).min(CHUNK) as usize;
+                        if f.seek(SeekFrom::Start(off)).is_err() {
+                            return;
+                        }
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut((baddr as *mut u8).add(ci * CHUNK as usize), clen)
+                        };
+                        if f.read_exact(dst).is_err() {
+                            return;
+                        }
+                        ok.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        if ok.load(std::sync::atomic::Ordering::Relaxed) == nchunk {
+            Some(buf)
+        } else {
+            None
+        }
+    }
     let mut mats = Vec::with_capacity(3);
-    let mut opened: std::collections::HashMap<usize, std::fs::File> = std::collections::HashMap::new();
     let mut all_direct = true;
     for name in [
         format!("blk.{layer}.ffn_gate_exps.weight"),
@@ -401,17 +557,8 @@ fn load_raw_direct(model: &Model, layer: usize, expert: usize) -> Result<RawExpe
             if rlen == 0 || rlen != db.len() as u64 {
                 return None;
             }
-            let f = opened.entry(shard).or_insert_with(|| {
-                model
-                    .gguf
-                    .shard_path(shard)
-                    .and_then(|p| std::fs::File::open(p).ok())
-                    .unwrap_or_else(|| std::fs::File::open(model.gguf.primary_path()).expect("gguf open"))
-            });
-            f.seek(SeekFrom::Start(start)).ok()?;
-            let mut buf = vec![0u8; rlen as usize];
-            f.read_exact(&mut buf).ok()?;
-            Some(buf)
+            let path = model.gguf.shard_path(shard)?;
+            read_range_parallel(path, start, rlen)
         })();
         if direct.is_none() {
             all_direct = false;
