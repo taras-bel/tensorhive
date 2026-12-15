@@ -251,6 +251,15 @@ struct FwdBatch {
     _arena: DevBuf,
     /// Row capacity; a call may use any prefix of it.
     cap: usize,
+    /// CUDA graphs of decode-only mixed steps, keyed by batch size. The
+    /// captured kernels point at this workspace's arena, so the cache must
+    /// die with it; the tuple is (weight generation, executable handle).
+    mixed_graphs: std::collections::HashMap<usize, (u64, usize)>,
+    /// Consecutive capture-eligible steps per (batch, weight generation):
+    /// capture only once the weight cache has settled.
+    mixed_warm: std::collections::HashMap<(usize, u64), u32>,
+    /// Capture failure latch: a failed capture is not retried.
+    mixed_graph_failed: bool,
 }
 
 impl FwdBatch {
@@ -307,6 +316,9 @@ impl FwdBatch {
             x, norm, q, k, v, attn, o, gate, up, act, ff, scores, probs,
             _arena: arena,
             cap,
+            mixed_graphs: std::collections::HashMap::new(),
+            mixed_warm: std::collections::HashMap::new(),
+            mixed_graph_failed: false,
         })
     }
 
@@ -1455,8 +1467,13 @@ impl Engine {
         // experts are selected, so keep the exact integer path there.
         // Dequantizing the weights to f16 costs a few seconds once per
         // process, so only pay it when the batch is long enough to earn it back.
+        // f16/cuBLAS wins only when the batch is large enough to be
+        // compute-bound (prefill chunks); at decode-sized batches the weight
+        // traffic dominates and the f16 replica is 4x the bytes of the
+        // quantized original, so the integer batch GEMV is always faster
+        // there regardless of whether the replica already exists.
         let dense = !self.model.cfg.is_moe()
-            && (batch >= self.tuning.min_batch_f16 || cu.f16_cached() || self.prefer_f16)
+            && batch >= self.tuning.min_batch_f16
             && !self.tuning.no_prefill_f16;
         let q8_batch = self.tuning.q8_min_batch;
         // Int8 tensor cores win only on large batches (their tile is 128x256);
@@ -1787,7 +1804,7 @@ impl Engine {
                 self.slots,
                 cap,
             );
-        let b = match self.fwd_batch.take() {
+        let mut b = match self.fwd_batch.take() {
             Some(b) if b.cap >= batch && !keep => b,
             old => {
                 drop(old);
@@ -1812,38 +1829,9 @@ impl Engine {
             if !cu.upload_bytes(&f.pos_multi, &pos_bytes) {
                 bail!("positions upload failed");
             }
-            // Block tables: a single shared table (one sequence) needs one
-            // row with stride 0; a mixed batch uploads one padded row per
-            // token. Both live in the same device buffer.
-            let same_table = rows.iter().all(|r| r.table == rows[0].table);
-            let table_stride: usize;
-            if same_table {
-                table_stride = 0;
-                let mut flat = vec![0i32; max_blocks];
-                for (k, &blk) in rows[0].table.iter().enumerate().take(max_blocks) {
-                    flat[k] = blk as i32;
-                }
-                let bytes: Vec<u8> = flat.iter().flat_map(|v| v.to_le_bytes()).collect();
-                if !cu.upload_bytes(&f.tbl_multi, &bytes) {
-                    bail!("block table upload failed");
-                }
-            } else {
-                let stride = rows.iter().map(|r| r.table.len()).max().unwrap_or(1).max(1);
-                table_stride = stride;
-                let mut flat = vec![0i32; batch * stride];
-                for (row, r) in rows.iter().enumerate() {
-                    for (k, &blk) in r.table.iter().enumerate().take(stride) {
-                        flat[row * stride + k] = blk as i32;
-                    }
-                }
-                let bytes: Vec<u8> = flat.iter().flat_map(|v| v.to_le_bytes()).collect();
-                if !cu.upload_bytes(&f.tbl_multi, &bytes) {
-                    bail!("block table upload failed");
-                }
-            }
             // Contiguous runs of rows sharing a table with consecutive
-            // positions can use the tiled prefill attention kernels over a
-            // gathered contiguous copy; single rows use the paged kernel.
+            // positions are prefill chunks of one sequence; a step where
+            // every group is a single row is a pure decode batch.
             let mut groups: Vec<(usize, usize)> = Vec::new();
             let mut gi = 0usize;
             while gi < batch {
@@ -1857,6 +1845,87 @@ impl Engine {
                 groups.push((gi, gj - gi));
                 gi = gj;
             }
+            let dec_only = groups.iter().all(|&(_, gl)| gl == 1)
+                && logit_rows.len() == batch
+                && logit_rows.iter().enumerate().all(|(i, &r)| r == i);
+            let graph_mode = self.cuda_graph
+                && !self.tuning.no_cuda_graph
+                && !moe_ffn
+                && dec_only
+                && batch <= self.slots
+                && batch <= f.cap_l
+                && std::env::var("TENSORHIVE_NO_MIXED_GRAPH").is_err()
+                && cu.graphs_available();
+            // Block tables: a single shared table (one sequence) needs one
+            // row with stride 0; a mixed batch uploads one padded row per
+            // token. Both live in the same device buffer. Graph-captured
+            // decode steps need a shape that never changes, so they always
+            // use the fully padded layout.
+            let same_table = rows.iter().all(|r| r.table == rows[0].table) && !graph_mode;
+            let table_stride: usize;
+            if same_table {
+                table_stride = 0;
+                let mut flat = vec![0i32; max_blocks];
+                for (k, &blk) in rows[0].table.iter().enumerate().take(max_blocks) {
+                    flat[k] = blk as i32;
+                }
+                let bytes: Vec<u8> = flat.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if !cu.upload_bytes(&f.tbl_multi, &bytes) {
+                    bail!("block table upload failed");
+                }
+            } else {
+                let stride = if graph_mode {
+                    max_blocks
+                } else {
+                    rows.iter().map(|r| r.table.len()).max().unwrap_or(1).max(1)
+                };
+                table_stride = stride;
+                let mut flat = vec![0i32; batch * stride];
+                for (row, r) in rows.iter().enumerate() {
+                    for (k, &blk) in r.table.iter().enumerate().take(stride) {
+                        flat[row * stride + k] = blk as i32;
+                    }
+                }
+                let bytes: Vec<u8> = flat.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if !cu.upload_bytes(&f.tbl_multi, &bytes) {
+                    bail!("block table upload failed");
+                }
+            }
+            // Decode-only steps with a captured graph skip every per-layer
+            // launch: positions and block tables were uploaded above into
+            // the same device buffers the graph reads, so one replay runs
+            // the whole transformer plus the LM head.
+            if graph_mode {
+                let gen = cu.weight_generation();
+                let valid = b.mixed_graphs.get(&batch).copied();
+                match valid {
+                    Some((ggen, exec)) if ggen == gen => {
+                        if cu.launch_graph(exec) {
+                            if !cu.sync_dev() {
+                                bail!("GPU sync failed");
+                            }
+                            let vocab = cfg.vocab;
+                            let yl = FwdBatch::at_rows(&f.logit_y, 0, batch, vocab);
+                            let mut flat = vec![0f32; batch * vocab];
+                            if !cu.download(&yl, &mut flat) {
+                                bail!("GPU logits download failed");
+                            }
+                            let out: Vec<Vec<f32>> = (0..batch)
+                                .map(|k| flat[k * vocab..(k + 1) * vocab].to_vec())
+                                .collect();
+                            return Ok(out);
+                        }
+                        b.mixed_graphs.remove(&batch);
+                        b.mixed_graph_failed = true;
+                    }
+                    Some((_, _)) => {
+                        // Weights moved since the capture: the baked pointers
+                        // are stale, rebuild on the next step.
+                        b.mixed_graphs.remove(&batch);
+                    }
+                    None => {}
+                }
+            }
             // Device view of the block table belonging to `row`.
             let table_of = |row: usize| -> DevBuf {
                 if table_stride == 0 {
@@ -1869,6 +1938,34 @@ impl Engine {
                 }
             };
             let phase = self.tuning.phase;
+            // Decode-only graph capture: the first eligible step of a batch
+            // size runs eagerly (warming the weight cache); once the weight
+            // generation is stable across two steps the whole transformer is
+            // captured. Any capture failure re-runs the step eagerly, so a
+            // broken graph never corrupts output.
+            let wgen0 = cu.weight_generation();
+            let want_capture = graph_mode
+                && !b.mixed_graph_failed
+                && !b.mixed_graphs.contains_key(&batch)
+                && {
+                    let cnt = b.mixed_warm.entry((batch, wgen0)).or_insert(0);
+                    *cnt += 1;
+                    *cnt >= 2
+                };
+            let mut capture_retry = false;
+            let mut first = true;
+            loop {
+            let mut capturing = false;
+            let mut guard = None;
+            if want_capture && first {
+                guard = Some(cu.capture_lock());
+                if cu.begin_capture() {
+                    capturing = true;
+                } else {
+                    b.mixed_graph_failed = true;
+                }
+            }
+            first = false;
             for l in 0..cfg.n_layer {
                 let tl = std::time::Instant::now();
                 if !cu.rmsnorm_batch(&b.x, &f.attn_norm[l], &b.norm, es, batch, cfg.eps) {
@@ -2067,6 +2164,30 @@ impl Engine {
                 if !cu.gemv_dev_batch(head, rows_h, cols, tt.dtype, data, &xl, &yl, n) {
                     bail!("head GEMV failed");
                 }
+                if capturing {
+                    // The captured launches have not executed: instantiate
+                    // and replay. On any failure the step is re-run eagerly
+                    // from the top; re-execution is idempotent because every
+                    // kernel writes deterministic device buffers.
+                    match cu.end_capture_instantiate() {
+                        Some(exec) => {
+                            b.mixed_graphs.insert(batch, (cu.weight_generation(), exec));
+                            if !cu.launch_graph(exec) {
+                                b.mixed_graphs.remove(&batch);
+                                b.mixed_graph_failed = true;
+                                capture_retry = true;
+                            }
+                        }
+                        None => {
+                            b.mixed_graph_failed = true;
+                            capture_retry = true;
+                        }
+                    }
+                    capturing = false;
+                }
+                if capture_retry {
+                    break;
+                }
                 if !cu.sync_dev() {
                     bail!("GPU sync failed");
                 }
@@ -2079,7 +2200,13 @@ impl Engine {
                 }
                 done += n;
             }
-            Ok(out)
+            drop(guard);
+            if capture_retry {
+                capture_retry = false;
+                continue;
+            }
+            break Ok(out);
+            }
         })();
         self.fwd = Some(f);
         self.fwd_batch = Some(b);
@@ -2642,7 +2769,7 @@ mod tests {
         let dev = crate::gpu::Device::parse("cuda").unwrap();
         let model = std::sync::Arc::new(crate::model::Model::open_device_shares(path, dev, 1.0, 0.82).unwrap());
         let mut eng = Engine::new_batched(model.clone(), 256, 4, false, 0).unwrap();
-        eng.set_prefer_f16(true);
+        if std::env::var("TENSORHIVE_PROBE_F16").is_ok() { eng.set_prefer_f16(true); }
         let ids = model.tok.encode("The capital of France is");
         for batch in [1usize, 2, 4] {
             let mut seqs: Vec<SeqKv> = Vec::new();
@@ -2652,16 +2779,18 @@ mod tests {
                 let _ = eng.prefill_seq(&mut k, &ids).unwrap();
                 seqs.push(k);
             }
-            let t0 = std::time::Instant::now();
-            for _ in 0..20 {
+            let step = |eng: &mut Engine, seqs: &mut Vec<SeqKv>| {
                 let rows: Vec<BatchRow> = seqs.iter()
                     .map(|k| BatchRow { token: 100, pos: k.len, table: &k.table })
                     .collect();
                 let lr: Vec<usize> = (0..batch).collect();
                 let _ = eng.forward_mixed(&rows, &lr).unwrap();
                 for k in seqs.iter_mut() { k.len += 1; }
-            }
-            let ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+            };
+            for _ in 0..6 { step(&mut eng, &mut seqs); }
+            let t0 = std::time::Instant::now();
+            for _ in 0..30 { step(&mut eng, &mut seqs); }
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / 30.0;
             eprintln!("DBG mixed batch={batch}: {ms:.2} ms/step ({:.1} tok/s)", batch as f64 * 1000.0 / ms);
             for mut k in seqs { eng.free_seq(&mut k); }
         }

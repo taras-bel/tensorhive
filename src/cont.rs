@@ -544,8 +544,47 @@ mod tests {
     /// A continuous batch of two requests must produce the same tokens as
     /// running both sequentially, and must actually batch them.
     #[test]
+    fn continuous_batch_graph_matches_eager() {
+        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(path) = model_path() else { return; };
+        let Ok(dev) = Device::parse("cuda") else { return; };
+        let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
+        let model = Arc::new(model);
+        let prompts = ["The capital of France is", "The capital of Japan is"];
+        let params = GenParams { max_tokens: 24, temperature: 0.0, seed: 7, ..Default::default() };
+        let run = |graphs: bool| -> Vec<String> {
+            if graphs {
+                unsafe { std::env::remove_var("TENSORHIVE_NO_MIXED_GRAPH") };
+            } else {
+                unsafe { std::env::set_var("TENSORHIVE_NO_MIXED_GRAPH", "1") };
+            }
+            let engine = Engine::new_batched(model.clone(), 256, 2, false, 0).unwrap();
+            let mut cont = ContEngine::new(engine);
+            let mut outs = Vec::new();
+            for p in prompts {
+                let ids = encode(&model, p);
+                let (sink, out) = collect();
+                cont.submit(ContRequest::new(ids, params.clone(), sink));
+                outs.push(out);
+            }
+            cont.run_until_idle().unwrap();
+            outs.iter()
+                .map(|out| out.lock().unwrap().0.clone())
+                .collect()
+        };
+        let eager = run(false);
+        let graphed = run(true);
+        assert_eq!(graphed, eager, "graph replay diverged from eager continuous batching");
+    }
+
+    #[test]
     fn continuous_batch_matches_sequential() {
         let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Prefill numerics must match the sibling test's integer path:
+        // batched f16/cuBLAS prefill diverges from single-token decode at
+        // fp tie-breaks, which is numerics noise, not batching error.
+        unsafe { std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1") };
+        unsafe { std::env::set_var("TENSORHIVE_ATTN", "batch") };
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
