@@ -2795,6 +2795,46 @@ mod tests {
             for mut k in seqs { eng.free_seq(&mut k); }
         }
         drop(eng);
+        // Interleaved batch scaling: one engine per batch size, stepped in
+        // round-robin so thermal state hits every batch size equally.
+        {
+            let mut engines: Vec<(usize, Engine, Vec<SeqKv>)> = Vec::new();
+            for &batch in &[1usize, 2, 4] {
+                let mut e = Engine::new_batched(model.clone(), 256, 4, false, 0).unwrap();
+                let mut seqs: Vec<SeqKv> = Vec::new();
+                for _ in 0..batch {
+                    let mut k = e.alloc_seq();
+                    e.grow_seq(&mut k, ids.len() + 64).unwrap();
+                    let _ = e.prefill_seq(&mut k, &ids).unwrap();
+                    seqs.push(k);
+                }
+                // warm: trigger capture
+                for _ in 0..5 {
+                    let rows: Vec<BatchRow> = seqs.iter().map(|k| BatchRow { token: 100, pos: k.len, table: &k.table }).collect();
+                    let lr: Vec<usize> = (0..batch).collect();
+                    let _ = e.forward_mixed(&rows, &lr).unwrap();
+                    for k in seqs.iter_mut() { k.len += 1; }
+                }
+                engines.push((batch, e, seqs));
+            }
+            let mut times: Vec<Vec<f64>> = vec![Vec::new(); engines.len()];
+            for _round in 0..12 {
+                for (ei, (batch, e, seqs)) in engines.iter_mut().enumerate() {
+                    let t0 = std::time::Instant::now();
+                    let rows: Vec<BatchRow> = seqs.iter().map(|k| BatchRow { token: 100, pos: k.len, table: &k.table }).collect();
+                    let lr: Vec<usize> = (0..*batch).collect();
+                    let _ = e.forward_mixed(&rows, &lr).unwrap();
+                    for k in seqs.iter_mut() { k.len += 1; }
+                    times[ei].push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            for (ei, (batch, _, _)) in engines.iter().enumerate() {
+                let mut v = times[ei].clone();
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let med = v[v.len() / 2];
+                eprintln!("DBG interleaved batch={batch}: p50 {med:.2} ms/step min {:.2} ({:.1} tok/s)", v[0], *batch as f64 * 1000.0 / med);
+            }
+        }
         for graph in [false, true] {
             let mut eng = Engine::new_shared(model.clone(), 256, false, 0).unwrap();
             eng.set_cuda_graph(graph);

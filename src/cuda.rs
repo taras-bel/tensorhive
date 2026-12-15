@@ -556,7 +556,9 @@ impl Cuda {
                             "gemv_q4_k_batch",
                             "gemv_q6_k_batch",
                             "gemv_q4_k_batchv2",
+                            "gemv_q4_k_batchv3",
                             "gemv_q6_k_batchv2",
+                            "gemv_q6_k_batchv3",
                             "rmsnorm_batch",
                             "add_batch_inplace",
                             "add_bias_batch",
@@ -2759,8 +2761,11 @@ impl Cuda {
         // shared memory with vectorized copies. Fall back to the split-k
         // kernels when the shape does not qualify or the kernel is missing.
         let v2name = match dtype {
-            t if t == quant::GGML_TYPE_Q4_K && cols % 256 == 0 => Some("gemv_q4_k_batchv2"),
-            t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => Some("gemv_q6_k_batchv2"),
+            // batchv3 is bitwise identical to the single-token kernel (same
+            // per-token fp32 order) but decodes each compressed weight once
+            // per row instead of once per token.
+            t if t == quant::GGML_TYPE_Q4_K && cols % 256 == 0 => Some("gemv_q4_k_batchv3"),
+            t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => Some("gemv_q6_k_batchv3"),
             _ => None,
         };
         let fallback = match self.kernels.get(kname) {
@@ -2772,6 +2777,9 @@ impl Cuda {
         } else {
             fallback
         };
+        let v3 = func != fallback
+            && std::env::var("TENSORHIVE_NO_GEMV_V2").is_err()
+            && (v2name == Some("gemv_q4_k_batchv3") || v2name == Some("gemv_q6_k_batchv3"));
         let qf = match self.kernels.get("quantize_q8_batch") {
             Some(f) => *f,
             None => return false,
@@ -2863,9 +2871,16 @@ impl Cuda {
             Self::arg_i32(&mut a_rb),
             Self::arg_i32(&mut a_nb),
         ];
+        // batchv3 is warp-per-row (4 rows per 128-thread block) and needs no
+        // shared staging; the shared-memory kernels use one block per row.
+        let (grid, shm) = if v3 {
+            ((rows as u32 + 3) / 4, 0u32)
+        } else {
+            (rows.max(1) as u32, shared as u32)
+        };
         unsafe {
             cu_launch(
-                func, rows.max(1) as u32, 1, 1, 128, 1, 1, shared as u32,
+                func, grid, 1, 1, 128, 1, 1, shm,
                 self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
             ) == 0
         }
