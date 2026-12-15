@@ -761,6 +761,11 @@ pub struct GpuExpertCache {
     expert_bytes: usize,
     /// Keys with an upload currently in flight on the worker thread.
     inflight: std::collections::HashMap<(usize, usize), usize>,
+    /// Latches once the cache first fills: the initial land-grab is over and
+    /// every further admission must clear the strict hysteresis bar. Without
+    /// this the evict-below-90%/admit-up-to-100% band flaps open after every
+    /// eviction and first-seen one-off experts endlessly churn the cache.
+    filled: bool,
     admit_tx: Option<std::sync::mpsc::Sender<(usize, usize)>>,
     done_rx: Option<std::sync::mpsc::Receiver<AdmitDone>>,
 }
@@ -801,6 +806,7 @@ impl GpuExpertCache {
             misses: 0,
             expert_bytes: 0,
             inflight: std::collections::HashMap::new(),
+            filled: false,
             admit_tx: None,
             done_rx: None,
         }
@@ -1533,6 +1539,7 @@ impl Engine {
     ) -> Result<()> {
         let cfg = self.model.cfg.clone();
         let prof = std::env::var("TENSORHIVE_MOE_PROF").is_ok();
+        let t_mixed = std::time::Instant::now();
         let t_r = std::time::Instant::now();
         let router = self.model.matvec_small(&format!("blk.{l}.ffn_gate_inp.weight"), h)?;
         if l == 0 && std::env::var("TENSORHIVE_DEBUG_ROUTER").is_ok() {
@@ -1649,6 +1656,9 @@ impl Engine {
                     if d.failed {
                         continue;
                     }
+                    if cache.used + d.bytes > cache.budget * 9 / 10 {
+                        cache.filled = true;
+                    }
                     while cache.used + d.bytes > cache.budget * 9 / 10 && !cache.entries.is_empty() {
                         let victim = cache
                             .entries
@@ -1662,6 +1672,14 @@ impl Engine {
                             cu.free_raw(old.up.0);
                             cu.free_raw(old.down.0);
                             cache.used = cache.used.saturating_sub(old.bytes);
+                            // An evicted expert keeps nothing of its frequency:
+                            // otherwise its stale seen count instantly clears
+                            // the hysteresis bar and it ping-pongs straight
+                            // back in, evicting another victim whose own stale
+                            // count does the same — the measured 25-admissions-
+                            // per-token churn that cost as much bandwidth as
+                            // the compute itself.
+                            cache.seen.remove(&vk);
                         }
                     }
                     if cache.used + d.bytes <= cache.budget {
@@ -1715,7 +1733,8 @@ impl Engine {
                     // expert computes on the CPU as before.
                     let inflight_bytes: usize = cache.inflight.values().sum();
                     let cap = (cache.budget / cache.expert_bytes.max(1)).max(1);
-                    let has_room = cache.entries.len() + cache.inflight.len() < cap
+                    let has_room = !cache.filled
+                        && cache.entries.len() + cache.inflight.len() < cap
                         && cache.used + inflight_bytes < cache.budget * 9 / 10;
                     let coldest_seen = cache
                         .entries
@@ -1723,8 +1742,12 @@ impl Engine {
                         .map(|(k, _)| cache.seen.get(k).copied().unwrap_or(0))
                         .min()
                         .unwrap_or(0);
+                    // Steady state: displacement must be clearly profitable —
+                    // the candidate pays a 100 MB upload, so it has to be both
+                    // absolutely proven (6+ sightings) and decisively hotter
+                    // than the coldest resident it would evict.
                     if cache.inflight.len() < 24
-                        && (has_room || (seen_count >= 3 && seen_count >= coldest_seen + 2))
+                        && (has_room || (seen_count >= 6 && seen_count >= coldest_seen + 3))
                     {
                         cache.inflight.insert(key, cache.expert_bytes);
                         gpu_pending.push(key);
@@ -1875,6 +1898,95 @@ impl Engine {
                     loaded_cpu.push((w, CpuW::Copy(w2)));
                 }
             }
+            let t_cpuph = std::time::Instant::now();
+            // Flat expert parallelism. The previous shape nested one rayon
+            // pool inside another (experts outside, matrix rows inside) with
+            // three phase barriers per expert, and half the cores idled —
+            // measured 45% utilization, i.e. 28 of the 52 GB/s the kernels
+            // sustain. Here every row of every expert is one flat task in a
+            // single pool: gate and up dots for a row plus its silu-mul are
+            // fused, so the only barrier in the layer is the one between the
+            // two matrix phases.
+            struct EMat<'a> {
+                w: f32,
+                gate: (u32, usize, usize, &'a [u8]),
+                up: (u32, usize, usize, &'a [u8]),
+                down: (u32, usize, usize, &'a [u8]),
+            }
+            let mut emats: Vec<EMat> = Vec::with_capacity(loaded_cpu.len());
+            let mut flat_ok = true;
+            for (w, cw) in &loaded_cpu {
+                let (g, u, d) = match cw {
+                    CpuW::Zc(zw) => (
+                        (zw.gate.dtype, zw.gate.rows, zw.gate.cols, zw.gate.data_slice()),
+                        (zw.up.dtype, zw.up.rows, zw.up.cols, zw.up.data_slice()),
+                        (zw.down.dtype, zw.down.rows, zw.down.cols, zw.down.data_slice()),
+                    ),
+                    CpuW::Copy(w2) => (
+                        (w2.gate.dtype, w2.gate.rows, w2.gate.cols, w2.gate.data.as_slice()),
+                        (w2.up.dtype, w2.up.rows, w2.up.cols, w2.up.data.as_slice()),
+                        (w2.down.dtype, w2.down.rows, w2.down.cols, w2.down.data.as_slice()),
+                    ),
+                };
+                let sup = |t: u32| t == crate::quant::GGML_TYPE_Q2_K || t == crate::quant::GGML_TYPE_Q3_K;
+                if !sup(g.0) || !sup(u.0) || !sup(d.0) || g.2 % 256 != 0 || d.2 % 256 != 0 {
+                    flat_ok = false;
+                    break;
+                }
+                emats.push(EMat { w: *w, gate: g, up: u, down: d });
+            }
+            if flat_ok && !emats.is_empty() {
+                let nexp = emats.len();
+                let ffn = emats[0].gate.1;
+                let q8h = crate::quant::quantize_act_k256(h);
+                let rowdot = |m: (u32, usize, usize, &[u8]), r: usize, act: &crate::quant::Q8ActK| -> f32 {
+                    let rb = crate::quant::nbytes(m.0, m.2).unwrap_or(0);
+                    let row = &m.3[r * rb..(r + 1) * rb];
+                    if m.0 == crate::quant::GGML_TYPE_Q2_K {
+                        crate::quant::dot_q2k_q8k(row, act)
+                    } else {
+                        crate::quant::dot_q3k_q8k(row, act)
+                    }
+                };
+                let mut acts_flat = vec![0f32; nexp * ffn];
+                let acts_ptr = acts_flat.as_mut_ptr() as usize;
+                (0..nexp * ffn).into_par_iter().for_each(|i| {
+                    let (e, r) = (i / ffn, i % ffn);
+                    let em = &emats[e];
+                    let g = rowdot(em.gate, r, &q8h);
+                    let u = rowdot(em.up, r, &q8h);
+                    unsafe {
+                        (acts_ptr as *mut f32).add(i).write(silu(g) * u);
+                    }
+                });
+                // down-proj: one quantized activation per expert, then a flat
+                // parallel pass over (expert, embd-row) writing per-expert
+                // output slabs; the weighted merge is a trivial serial sweep.
+                let q8acts: Vec<crate::quant::Q8ActK> = (0..nexp)
+                    .map(|e| crate::quant::quantize_act_k256(&acts_flat[e * ffn..(e + 1) * ffn]))
+                    .collect();
+                let mut outs_flat = vec![0f32; nexp * embd];
+                let outs_ptr = outs_flat.as_mut_ptr() as usize;
+                (0..nexp * embd).into_par_iter().for_each(|i| {
+                    let (e, r) = (i / embd, i % embd);
+                    let em = &emats[e];
+                    let v = rowdot(em.down, r, &q8acts[e]);
+                    unsafe {
+                        (outs_ptr as *mut f32).add(i).write(v);
+                    }
+                });
+                for e in 0..nexp {
+                    let w = emats[e].w;
+                    for i in 0..embd {
+                        cpu_out[i] += w * outs_flat[e * embd + i];
+                    }
+                }
+                let ms = t_cpuph.elapsed().as_secs_f64() * 1000.0 / nexp as f64;
+                let bi = if ms < 10.0 { 0 } else if ms < 30.0 { 1 } else if ms < 60.0 { 2 } else { 3 };
+                for _ in 0..nexp {
+                    MOE_CPU_BUCKETS[bi].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else {
             let parts: Result<Vec<(f32, Vec<f32>)>> = loaded_cpu
                 .par_iter()
                 .map(|(w, cw)| {
@@ -1904,6 +2016,10 @@ impl Engine {
                 for i in 0..embd {
                     cpu_out[i] += w * down[i];
                 }
+            }
+            }
+            if prof {
+                MOE_T_COMPUTE.fetch_add(t_cpuph.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             // Compute is done: the candidate experts' pages are warm in the
             // page cache, so the upload worker copies at RAM speed instead
@@ -1946,6 +2062,9 @@ impl Engine {
         }
         if !cu.add_dev(&f.ff, scpu, embd) {
             bail!("cpu expert accumulate failed at layer {l}");
+        }
+        if prof {
+            MOE_T_LOAD.fetch_add(t_mixed.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(())
     }

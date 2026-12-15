@@ -171,6 +171,11 @@ impl QuantMatrixZc {
     pub fn from_slice(dtype: u32, rows: usize, cols: usize, data: &[u8]) -> Self {
         Self { dtype, rows, cols, ptr: data.as_ptr(), len: data.len() }
     }
+    /// Public read-only view of the mapped matrix bytes (for the flat
+    /// expert compute, which indexes rows directly).
+    pub fn data_slice(&self) -> &[u8] {
+        self.data()
+    }
     fn data(&self) -> &[u8] {
         // SAFETY: ptr/len come from a live immutable mmap slice (see type docs).
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }

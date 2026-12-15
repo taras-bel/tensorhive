@@ -1,0 +1,72 @@
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[tok] pos 7 1240ms gpu-hit 168 cpu 616 resident 15.4GB ginfl 0 greq 145 ram-e 99 infl 0 avail 0.6GB
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[tok] pos 7 409ms gpu-hit 560 cpu 1008 resident 15.4GB ginfl 0 greq 196 ram-e 99 infl 1 avail 1.2GB
+[tok] pos 8 688ms gpu-hit 610 cpu 1070 resident 15.4GB ginfl 0 greq 199 ram-e 99 infl 2 avail 0.8GB
+[tok] pos 9 968ms gpu-hit 648 cpu 1144 resident 15.4GB ginfl 0 greq 199 ram-e 99 infl 2 avail 0.8GB
+[tok] pos 10 784ms gpu-hit 696 cpu 1208 resident 15.4GB ginfl 1 greq 204 ram-e 99 infl 1 avail 0.8GB
+[tok] pos 11 1006ms gpu-hit 740 cpu 1276 resident 15.4GB ginfl 0 greq 209 ram-e 99 infl 1 avail 0.8GB
+[tok] pos 12 430ms gpu-hit 789 cpu 1339 resident 15.4GB ginfl 1 greq 217 ram-e 99 infl 1 avail 0.9GB
+[tok] pos 13 352ms gpu-hit 838 cpu 1402 resident 15.4GB ginfl 0 greq 219 ram-e 99 infl 1 avail 0.8GB
+[tok] pos 14 735ms gpu-hit 891 cpu 1461 resident 15.4GB ginfl 0 greq 222 ram-e 99 infl 2 avail 0.8GB
+[tok] pos 15 578ms gpu-hit 934 cpu 1530 resident 15.4GB ginfl 0 greq 222 ram-e 99 infl 2 avail 0.6GB
+[tok] pos 16 352ms gpu-hit 986 cpu 1590 resident 15.4GB ginfl 0 greq 224 ram-e 99 infl 1 avail 0.8GB
+[tok] pos 17 378ms gpu-hit 1026 cpu 1662 resident 15.4GB ginfl 0 greq 225 ram-e 99 infl 1 avail 0.6GB
+[tok] pos 18 619ms gpu-hit 1084 cpu 1716 resident 15.4GB ginfl 0 greq 226 ram-e 99 infl 1 avail 0.6GB
+[tok] pos 19 368ms gpu-hit 1135 cpu 1777 resident 15.4GB ginfl 0 greq 226 ram-e 99 infl 0 avail 0.4GB
+[tok] pos 20 347ms gpu-hit 1189 cpu 1835 resident 15.4GB ginfl 0 greq 228 ram-e 99 infl 1 avail 0.4GB
+[tok] pos 21 339ms gpu-hit 1244 cpu 1892 resident 15.4GB ginfl 0 greq 230 ram-e 99 infl 1 avail 0.5GB
+[tok] pos 22 422ms gpu-hit 1289 cpu 1959 resident 15.4GB ginfl 0 greq 231 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 23 387ms gpu-hit 1330 cpu 2030 resident 15.4GB ginfl 0 greq 233 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 24 365ms gpu-hit 1384 cpu 2088 resident 15.4GB ginfl 0 greq 235 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 25 381ms gpu-hit 1428 cpu 2156 resident 15.4GB ginfl 1 greq 236 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 26 431ms gpu-hit 1465 cpu 2231 resident 15.4GB ginfl 1 greq 237 ram-e 99 infl 0 avail 0.3GB
+[tok] pos 27 343ms gpu-hit 1501 cpu 2307 resident 15.4GB ginfl 0 greq 240 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 28 434ms gpu-hit 1542 cpu 2378 resident 15.4GB ginfl 0 greq 244 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 29 306ms gpu-hit 1581 cpu 2451 resident 15.4GB ginfl 0 greq 244 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 30 308ms gpu-hit 1629 cpu 2515 resident 15.4GB ginfl 0 greq 245 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 31 318ms gpu-hit 1671 cpu 2585 resident 15.4GB ginfl 0 greq 248 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 32 469ms gpu-hit 1730 cpu 2638 resident 15.4GB ginfl 0 greq 251 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 33 322ms gpu-hit 1766 cpu 2714 resident 15.4GB ginfl 0 greq 251 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 34 316ms gpu-hit 1808 cpu 2784 resident 15.4GB ginfl 0 greq 256 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 35 329ms gpu-hit 1855 cpu 2849 resident 15.4GB ginfl 1 greq 260 ram-e 99 infl 1 avail 0.4GB
+[tok] pos 36 351ms gpu-hit 1908 cpu 2908 resident 15.4GB ginfl 0 greq 260 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 37 331ms gpu-hit 1958 cpu 2970 resident 15.4GB ginfl 0 greq 262 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 38 357ms gpu-hit 2012 cpu 3028 resident 15.4GB ginfl 0 greq 269 ram-e 99 infl 1 avail 0.4GB
+[tok] pos 39 367ms gpu-hit 2069 cpu 3083 resident 15.4GB ginfl 0 greq 269 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 40 327ms gpu-hit 2125 cpu 3139 resident 15.4GB ginfl 0 greq 269 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 41 373ms gpu-hit 2178 cpu 3198 resident 15.4GB ginfl 0 greq 270 ram-e 99 infl 0 avail 0.3GB
+[tok] pos 42 343ms gpu-hit 2205 cpu 3283 resident 15.4GB ginfl 0 greq 271 ram-e 99 infl 0 avail 0.3GB
+[tok] pos 43 297ms gpu-hit 2250 cpu 3350 resident 15.4GB ginfl 1 greq 272 ram-e 99 infl 0 avail 0.3GB
+[tok] pos 44 325ms gpu-hit 2291 cpu 3421 resident 15.4GB ginfl 0 greq 272 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 45 311ms gpu-hit 2337 cpu 3487 resident 15.4GB ginfl 0 greq 273 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 46 316ms gpu-hit 2390 cpu 3546 resident 15.4GB ginfl 0 greq 273 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 47 306ms gpu-hit 2436 cpu 3612 resident 15.4GB ginfl 0 greq 273 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 48 333ms gpu-hit 2492 cpu 3668 resident 15.4GB ginfl 0 greq 274 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 49 308ms gpu-hit 2537 cpu 3735 resident 15.4GB ginfl 0 greq 274 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 50 321ms gpu-hit 2585 cpu 3799 resident 15.4GB ginfl 0 greq 275 ram-e 99 infl 0 avail 0.4GB
+[tok] pos 51 343ms gpu-hit 2631 cpu 3865 resident 15.4GB ginfl 0 greq 278 ram-e 99 infl 2 avail 0.4GB
+[tok] pos 52 323ms gpu-hit 2681 cpu 3927 resident 15.4GB ginfl 0 greq 278 ram-e 99 infl 0 avail 0.4GB
+[tok] pos 53 313ms gpu-hit 2727 cpu 3993 resident 15.4GB ginfl 0 greq 278 ram-e 99 infl 2 avail 0.4GB
+[tok] pos 54 326ms gpu-hit 2777 cpu 4055 resident 15.4GB ginfl 0 greq 281 ram-e 99 infl 2 avail 0.4GB
+[tok] pos 55 353ms gpu-hit 2825 cpu 4119 resident 15.4GB ginfl 0 greq 281 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 56 344ms gpu-hit 2882 cpu 4174 resident 15.4GB ginfl 1 greq 282 ram-e 99 infl 0 avail 0.4GB
+[tok] pos 57 369ms gpu-hit 2930 cpu 4238 resident 15.4GB ginfl 0 greq 284 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 58 328ms gpu-hit 2985 cpu 4295 resident 15.4GB ginfl 0 greq 284 ram-e 99 infl 1 avail 0.3GB
+[tok] pos 59 296ms gpu-hit 3027 cpu 4365 resident 15.4GB ginfl 0 greq 284 ram-e 99 infl 1 avail 0.4GB
+[tok] pos 60 318ms gpu-hit 3076 cpu 4428 resident 15.4GB ginfl 0 greq 289 ram-e 99 infl 0 avail 0.4GB
+[tok] pos 61 329ms gpu-hit 3125 cpu 4491 resident 15.4GB ginfl 0 greq 289 ram-e 99 infl 1 avail 0.4GB
+[tok] pos 62 342ms gpu-hit 3164 cpu 4564 resident 15.4GB ginfl 0 greq 290 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 63 373ms gpu-hit 3199 cpu 4641 resident 15.4GB ginfl 0 greq 293 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 64 333ms gpu-hit 3243 cpu 4709 resident 15.4GB ginfl 0 greq 295 ram-e 99 infl 2 avail 0.3GB
+[tok] pos 65 352ms gpu-hit 3296 cpu 4768 resident 15.4GB ginfl 0 greq 296 ram-e 99 infl 1 avail 0.4GB
+[tok] pos 66 339ms gpu-hit 3355 cpu 4821 resident 15.4GB ginfl 0 greq 296 ram-e 99 infl 0 avail 0.4GB
+[tok] pos 67 314ms gpu-hit 3390 cpu 4898 resident 15.4GB ginfl 0 greq 299 ram-e 99 infl 2 avail 0.4GB
+[tok] pos 68 313ms gpu-hit 3431 cpu 4969 resident 15.4GB ginfl 1 greq 301 ram-e 99 infl 0 avail 0.4GB
+[tok] pos 69 330ms gpu-hit 3470 cpu 5042 resident 15.4GB ginfl 0 greq 303 ram-e 99 infl 0 avail 0.3GB
+[tok] pos 70 321ms gpu-hit 3510 cpu 5114 resident 15.4GB ginfl 0 greq 304 ram-e 99 infl 2 avail 0.3GB
+honest: 64 generated in decode-wall 25.12s = 2.5 tok/s (64 iterations)
+prefill: 6 tok in 2147ms = 2.8 tok/s | decode: 64 tok = 2.55 tok/s | wall 27.27s | kv 224.0MB | device cuda (1 devices, 24462 MB VRAM, 225 tensors resident, 3149 MB used)
+latency p50=343.4ms p95=735.3ms first=408.9ms | experts hit 0 miss 0 evict 0 | gpu-hit 3510 cpu 5114 vram 15.4 GB | predicted useful 0 wasted 0 | draft 0/0
+[moe-cpu] experts 5114: <10ms 4490 10-30ms 245 30-60ms 313 60ms+ 66
+[moe-ram] hits 1076 admissions 99 resident 10.8 GB

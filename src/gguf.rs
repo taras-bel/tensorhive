@@ -381,6 +381,13 @@ impl Gguf {
     /// the RAM tier, its mmap bytes are dead weight that would otherwise
     /// sit in the working set forever on a model this close to RAM size.
     pub fn discard_range(&self, shard: usize, byte_start: u64, byte_len: u64) {
+        // Gated behind an env var: each unlock walks thousands of page
+        // table entries and the resulting TLB shootdowns stall every
+        // compute core, which measured slower overall than the trimmer
+        // pressure it relieved. Kept for experimentation.
+        if std::env::var("TENSORHIVE_UNLOCK_DISCARD").is_err() {
+            return;
+        }
         let Some(map) = self.maps.get(shard) else {
             return;
         };
@@ -401,8 +408,39 @@ impl Gguf {
         }
         #[cfg(windows)]
         unsafe {
-            use windows_sys::Win32::System::Memory::DiscardVirtualMemory;
-            let _ = DiscardVirtualMemory(ptr as *mut std::ffi::c_void, len);
+            use windows_sys::Win32::System::Memory::VirtualUnlock;
+            // VirtualUnlock is the only Windows primitive that drops
+            // file-backed pages from the process working set: the pages
+            // revert to the standby list (still valid, counted available)
+            // instead of being force-reloaded on the next reference.
+            // DiscardVirtualMemory cannot do this job at all — it fails
+            // with ERROR_USER_MAPPED_FILE on any file-backed view. The
+            // ERROR_NOT_LOCKED return below is expected and harmless: the
+            // unlock side effect applies regardless.
+            let r = VirtualUnlock(ptr as *mut std::ffi::c_void, len);
+            if std::env::var("TENSORHIVE_DISCARD_TRACE").is_ok() {
+                use std::sync::atomic::AtomicU64 as A64;
+                static N: A64 = A64::new(0);
+                static BYTES: A64 = A64::new(0);
+                static FAILS: A64 = A64::new(0);
+                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                BYTES.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+                if r == 0 {
+                    let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if e != 158 {
+                        FAILS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                let n = N.load(std::sync::atomic::Ordering::Relaxed);
+                if n % 30 == 1 {
+                    eprintln!(
+                        "[discard] calls {} ok-bytes {:.1}GB fails {}",
+                        n,
+                        BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9,
+                        FAILS.load(std::sync::atomic::Ordering::Relaxed)
+                    );
+                }
+            }
         }
         #[cfg(not(any(unix, windows)))]
         {
