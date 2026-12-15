@@ -1616,3 +1616,65 @@ pub fn dot_q3k_q8k(bytes: &[u8], act: &Q8ActK) -> f32 {
     }
     acc as f32
 }
+
+
+// ---------------------------------------------------------------------------
+// Repacked row-interleaved q2_K layout and tiled batch GEMM.
+//
+// Port of llama.cpp's block_q2_Kx8 / ggml_gemm_q2_K_8x8_q8_K: eight rows are
+// interleaved so that one SIMD register spans the same column chunk of all
+// eight rows. The vectorization dimension becomes the ROW dimension, which
+// eliminates every shuffle_epi8 and horizontal reduction of the row-wise
+// kernel — the bottleneck that caps it at ~17 GMAC/s/core while the pure
+// madd chain sustains 133. This is how llama.cpp reaches 44 tok/s CPU
+// prefill on this machine; our batch expert path measured 4.4.
+// ---------------------------------------------------------------------------
+
+/// Bytes per interleaved superblock tile: d/dmin fp16 x8, scales 128, qs 512.
+pub const Q2K_X8_TILE: usize = 32 + 128 + 512;
+
+/// Repack `nrows` consecutive q2_K rows (must be a multiple of 8) of `cols`
+/// columns into x8-interleaved tiles. Output tile order: row-group major,
+/// then superblock index within the row.
+pub fn repack_q2k_x8(data: &[u8], nrows: usize, cols: usize) -> Vec<u8> {
+    assert_eq!(nrows % 8, 0);
+    assert_eq!(cols % 256, 0);
+    let nb = cols / 256; // superblocks per row
+    let rb = 84 * nb; // bytes per row
+    assert_eq!(data.len(), nrows * rb);
+    let mut out = vec![0u8; nrows * rb]; // same total size, rearranged
+    for rg in 0..nrows / 8 {
+        for x in 0..nb {
+            // gather the 8 source superblocks: row r, superblock x
+            let tile = rg * nb * Q2K_X8_TILE + x * Q2K_X8_TILE;
+            // d / dmin: fp16 at offset 80/82 of each 84-byte block
+            for i in 0..8 {
+                let sb = (rg * 8 + i) * rb + x * 84;
+                out[tile + i * 2] = data[sb + 80];
+                out[tile + i * 2 + 1] = data[sb + 81];
+                out[tile + 16 + i * 2] = data[sb + 82];
+                out[tile + 16 + i * 2 + 1] = data[sb + 83];
+            }
+            // scales: out.scales[i] = in[src1].scales[src2]
+            //   src1 = (i % 16) / 2, src2 = (i / 16) * 2 + (i % 2)
+            for i in 0..128 {
+                let src1 = (i % 16) / 2;
+                let src2 = (i / 16) * 2 + (i % 2);
+                let sb = (rg * 8 + src1) * rb + x * 84;
+                out[tile + 32 + i] = data[sb + src2];
+            }
+            // qs: interleave 8 bytes at a time rotating across rows.
+            // end = QK_K*2/8 = 64 iterations over the 512 output bytes
+            let qs_out = tile + 32 + 128;
+            for i in 0..64 {
+                let src_id = i % 8;
+                let src_offset = (i / 8) * 8;
+                let sb = (rg * 8 + src_id) * rb + x * 84 + 16;
+                out[qs_out + i * 8..qs_out + i * 8 + 8]
+                    .copy_from_slice(&data[sb + src_offset..sb + src_offset + 8]);
+            }
+        }
+    }
+    out
+
+}
