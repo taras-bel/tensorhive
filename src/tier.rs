@@ -193,6 +193,50 @@ impl QuantMatrixZc {
             .collect();
         out
     }
+
+    /// Batched variant sharing the weight-stream across activations: rows are
+    /// a few KB, so after the first activation's pass they are cache-resident
+    /// and the remaining activations cost compute only - the RAM bandwidth of
+    /// the expert bytes is spent once instead of k times.
+    pub fn matvec_multi(&self, xs: &[&[f32]]) -> Result<Vec<Vec<f32>>> {
+        let bs = quant::block_size(self.dtype).unwrap_or(1).max(1);
+        let rb = quant::nbytes(self.dtype, self.cols)?;
+        let data = self.data();
+        let int_acts: Vec<Option<quant::Q8Act>> = xs
+            .iter()
+            .map(|x| {
+                if quant::has_int_path(self.dtype) && x.len() % 32 == 0 {
+                    Some(quant::quantize_act(x))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let ntok = xs.len();
+        let per_row: Result<Vec<Vec<f32>>> = (0..self.rows)
+            .into_par_iter()
+            .map(|r| {
+                let row = &data[r * rb..(r + 1) * rb];
+                let mut vals = Vec::with_capacity(ntok);
+                let mut buf = vec![0f32; bs];
+                for t in 0..ntok {
+                    vals.push(match &int_acts[t] {
+                        Some(act) => quant::dot_q8(self.dtype, row, act)?,
+                        None => quant::dot_buf(self.dtype, row, xs[t], &mut buf)?,
+                    });
+                }
+                Ok(vals)
+            })
+            .collect();
+        let per_row = per_row?;
+        let mut out = vec![vec![0f32; self.rows]; ntok];
+        for (r, vals) in per_row.iter().enumerate() {
+            for t in 0..ntok {
+                out[t][r] = vals[t];
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Zero-copy expert triple backed directly by the GGUF mmap.

@@ -1106,3 +1106,79 @@ Compute floor: 112 uses × ~70MB при 35GB/s parallel ≈ 220ms/токен + V
 - Q2_K dequant поддерживается движком (CPU float path, verified bit-exact vs reference)
 - gemv_q2_k/gemv_q3_k ядра существуют в kernels.cu (float path)
 - Для VRAM-cache chains нужен dp4a-вариант gemv_q2_k_q8 — TODO
+
+## 14. Mixtral-8x22B tiering: measured physics and the Q2_K pivot (Dec 15)
+
+### The disk wall (Q4_K_M, 85.6GB)
+
+dolphin-2.9.2-mixtral-8x22b Q4_K_M: 56 layers, 8 experts/layer top-2,
+174.38MiB per expert, 78.12GB of routed expert bytes total. Progression:
+
+| stage | tok/s |
+|---|---|
+| baseline copy-tier (512MB cache) | 0.03 |
+| zero-copy mmap experts | 0.07 |
+| + router pinning, frequency-hysteresis VRAM cache, warming OFF | 0.10-0.19 |
+
+The ceiling is physical, not architectural: during decode the disk sits at
+99% utilization streaming ~2GB/s (measured sequential maximum 1.93-2.15GB/s
+on this RAID0). Expert traffic is ~19.5GB/token theoretical minimum, and
+78GB of experts cannot fit in ~48GB of free RAM - page-cache thrashing is
+inherent at this size. Measured disk traffic ~15GB/token (some VRAM/page
+cache hits), hence ~7-9s/token no matter what caching policy is applied.
+
+Frequency analysis of routing (`[moe-freq]`): ~428-441 distinct experts
+touched per 20 tokens; 50% coverage needs ~100 experts, 80% needs ~230
+(40GB), 99% needs ~400. Caching has a hard ceiling - the heavy hitters are
+few, the tail is long.
+
+Things measured and rejected:
+- **Expert prefetching/warming is counterproductive when the disk is
+  saturated.** Interleaved A/B: warming ON 0.09 tok/s vs OFF 0.125 tok/s.
+  Prefetch cannot create bandwidth; it only spends it on mispredictions.
+  The transition predictor is trained on adjacent layers, so lookahead
+  beyond layer+1 is noise by construction. Now opt-in (TENSORHIVE_MOE_WARM).
+- **Explicit RAM pinning of hot experts** (frequency admission): no
+  capacity added - pinned bytes subtract from the OS page cache 1:1, and
+  admission copies compete for the same saturated disk. Worse in practice.
+- llama.cpp calibration on the same box: also couldn't finish 16 tokens
+  in 5+ minutes. TensorHive is at the hardware floor for this quant, not
+  above it.
+
+### SIMD kernels: the compute ceiling, not memory, was the binding constraint
+
+Microbenchmarks showed parallel expert matvec capped at ~20GB/s for BOTH
+cache-resident and RAM-resident working sets - i.e. compute-bound. The
+"avx2" dot path was scalar unpacking feeding one SIMD multiply.
+
+True AVX2 kernels (nibble extraction in SIMD, maddubs/madd integer dots,
+lane-wise fp accumulation, one horizontal reduction per block):
+
+| kernel | before | after |
+|---|---|---|
+| q4k single-thread | 1.9 GB/s | 6.2 GB/s |
+| q4k parallel RAM-resident | 20.7 GB/s | 75.6 GB/s (3.6x) |
+| q2k parallel RAM-resident | (float fallback) | ~30 GB/s, ~100G vals/s |
+
+q2k note: per-BYTE throughput is lower than q4k because the same values
+are packed in half the bytes; per-VALUE throughput (~100G vals/s) is what
+matters and both kernels are within ~30% of each other. Machine-wide the
+limit is SIMD op throughput, not memory bandwidth. Thermal noise on this
+laptop is ±20% across repeated runs - microbenchmark validation below
+that scale is meaningless here.
+
+### The Q2_K pivot
+
+Q2_K quant of the same model: 52GB total, experts ~45GB - fits in the
+~48GB free RAM, so the disk leaves the decode loop entirely. Projected
+expert compute: 33.8G weight-values/token at ~100G vals/s -> ~340ms/token
+before attention/overheads, i.e. ~2.5-3 tok/s vs 0.1 at Q4.
+
+Enabling work landed: q2k int8-activation dot path (AVX2), GPU gemv q2k
+fallback wiring, model-derived expert sizing in the VRAM cache admission,
+synthetic end-to-end q2k MoE test, zc matvec validation.
+
+Open risks at arrival: RAM fit is tight (48.4 free vs ~45 needed);
+prefill streams most experts through RAM once per prompt (inherent);
+thermal throttling degrades sustained throughput below burst numbers.
+

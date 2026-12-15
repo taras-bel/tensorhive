@@ -2046,25 +2046,42 @@ impl Engine {
             }
             routes.push(picked);
         }
-        let predicted = self.tier.predict(l, 8, 0.3);
-        if !predicted.is_empty() {
-            self.tier.prefetch_experts(&self.model, l, &predicted);
+        if !self.moe_zc {
+            let predicted = self.tier.predict(l, 8, 0.3);
+            if !predicted.is_empty() {
+                self.tier.prefetch_experts(&self.model, l, &predicted);
+            }
+            self.tier.prefetch_experts(&self.model, l, &all_experts);
+            self.tier.note_prefetch_result(&predicted, &all_experts);
         }
-        self.tier.prefetch_experts(&self.model, l, &all_experts);
-        self.tier.note_prefetch_result(&predicted, &all_experts);
         self.tier.observe(l, &all_experts);
-        let est = {
-            let t = self.model.tensor(&format!("blk.{l}.ffn_gate_exps.weight"))?;
-            let per = t.dims[0] as usize * t.dims[1] as usize;
-            3 * crate::quant::nbytes(t.dtype, per).unwrap_or(per * 4)
-        };
-        self.tier.begin_batch(all_experts.len(), est);
-        let mut loaded = Vec::new();
-        for e in all_experts {
-            let w = self.tier.get_or_load(&self.model, l, e)?;
-            loaded.push((e, w));
+        // Zero-copy mode reads experts straight from the mmap: in the
+        // RAM-resident regime (Q2_K) copy-tier duplicates the entire 45GB
+        // expert set in anonymous memory on first touch, which does not fit
+        // and thrashes. The mapping already IS the cache.
+        enum BW {
+            Zc(std::sync::Arc<crate::tier::ExpertWeightsZc>),
+            Copy(std::sync::Arc<crate::tier::ExpertWeights>),
         }
-        self.tier.end_batch();
+        let mut loaded: Vec<(usize, BW)> = Vec::new();
+        if self.moe_zc {
+            for e in all_experts {
+                let w = crate::tier::ExpertWeightsZc::load(&self.model, l, e)?;
+                loaded.push((e, BW::Zc(std::sync::Arc::new(w))));
+            }
+        } else {
+            let est = {
+                let t = self.model.tensor(&format!("blk.{l}.ffn_gate_exps.weight"))?;
+                let per = t.dims[0] as usize * t.dims[1] as usize;
+                3 * crate::quant::nbytes(t.dtype, per).unwrap_or(per * 4)
+            };
+            self.tier.begin_batch(all_experts.len(), est);
+            for e in all_experts {
+                let w = self.tier.get_or_load(&self.model, l, e)?;
+                loaded.push((e, BW::Copy(w)));
+            }
+            self.tier.end_batch();
+        }
         // Group routes by expert: an expert picked by k tokens decodes each
         // weight row once and applies it to all k activations.
         let mut by_expert: std::collections::HashMap<usize, Vec<(usize, f32)>> =
@@ -2079,11 +2096,13 @@ impl Engine {
             let w = loaded
                 .iter()
                 .find(|(id, _)| *id == e)
-                .map(|(_, w)| w.clone())
+                .map(|(_, w)| w)
                 .ok_or_else(|| anyhow::anyhow!("expert {e} missing after load"))?;
             let acts: Vec<&[f32]> = uses.iter().map(|(t, _)| xs[*t].as_slice()).collect();
-            let gates = w.gate.matvec_multi(&acts)?;
-            let ups = w.up.matvec_multi(&acts)?;
+            let (gates, ups) = match &w {
+                BW::Zc(zw) => (zw.gate.matvec_multi(&acts)?, zw.up.matvec_multi(&acts)?),
+                BW::Copy(cw) => (cw.gate.matvec_multi(&acts)?, cw.up.matvec_multi(&acts)?),
+            };
             let actives: Vec<Vec<f32>> = gates
                 .iter()
                 .zip(ups.iter())
@@ -2096,7 +2115,10 @@ impl Engine {
                 })
                 .collect();
             let act_refs: Vec<&[f32]> = actives.iter().map(|a| a.as_slice()).collect();
-            let downs = w.down.matvec_multi(&act_refs)?;
+            let downs = match &w {
+                BW::Zc(zw) => zw.down.matvec_multi(&act_refs)?,
+                BW::Copy(cw) => cw.down.matvec_multi(&act_refs)?,
+            };
             for (i, (t, weight)) in uses.iter().enumerate() {
                 let o = &mut out[*t];
                 for d in 0..cfg.n_embd {

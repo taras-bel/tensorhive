@@ -296,9 +296,10 @@ fn synthetic_moe_forward_and_tier() {
 
 #[test]
 fn synthetic_moe_q2k_end_to_end() {
-    // Q2_K quantized experts through the whole engine: GGUF load, tiered
-    // expert compute (copy-tier forced for accounting), logits finite.
-    unsafe { std::env::set_var("TENSORHIVE_MOE_COPY", "1") };
+    // Q2_K quantized experts through the whole engine on the zero-copy path
+    // (the production configuration for RAM-resident MoE): GGUF load, mmap
+    // expert compute in both single and batched prefill forwards.
+    unsafe { std::env::remove_var("TENSORHIVE_MOE_COPY") };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("moe_q2k.gguf");
     std::fs::write(&path, build_model_typed(256, 256, 10)).unwrap();
@@ -312,5 +313,16 @@ fn synthetic_moe_q2k_end_to_end() {
     let _ = eng.forward(4).unwrap();
     let logits2 = eng.forward(5).unwrap();
     assert!(logits2.iter().all(|x| x.is_finite()));
+
+    // Batched prefill exercises moe_ffn_batch on the zero-copy path.
+    let mut eng = Engine::new(Model::open(&path).unwrap(), 64, true, 0).unwrap();
+    let stats = eng
+        .generate(
+            &[1, 3, 4],
+            &GenParams { max_tokens: 2, temperature: 0.0, ..Default::default() },
+            |_, _| {},
+        )
+        .unwrap();
+    assert!(stats.generated >= 1);
 }
 
