@@ -304,6 +304,87 @@ pub unsafe fn microtile_q2k_vnni(
     }
 }
 
+/// VNNI-hybrid microtile for q3_K: weights are plain unsigned codes (0..7),
+/// dpbusd produces raw per-lane dots which are scaled per-subblock-pair before
+/// accumulation. Replaces maddubs+madd+add (4 ops/col/32B) with dpbusd+mullo+add (3).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "avxvnni")]
+pub unsafe fn microtile_q3k_vnni(
+    ws: &WsTiled,
+    q1base: *const i8,
+    q1stride: usize,
+    bsbase: *const i32,
+    d1base: *const f32,
+    i0: usize,
+    j0: usize,
+    buf: *mut f32,
+    buf_stride: usize,
+    ntoks: usize,
+) {
+    use std::arch::x86_64::*;
+    const NB: usize = 16;
+    for i in 0..MICRO {
+        let ar = i0 + i;
+        let d0 = ws.d0[ar];
+        let dmin0 = ws.dmin0[ar];
+        let q0 = ws.q0.as_ptr().add(ar * TILE_K);
+        let scales_row = ws.wscales.as_ptr().add(ar * NB);
+        let mins_row = ws.wmins.as_ptr().add(ar * NB);
+        let mut g = 0usize;
+        while g < MICRO {
+            if j0 + g >= ntoks {
+                break;
+            }
+            let mut q1_ptr: [*const i8; 8] = [std::ptr::null(); 8];
+            for t in 0..8 {
+                q1_ptr[t] = q1base.add((j0 + g + t) * q1stride);
+            }
+            let mut s2 = _mm256_setzero_si256();
+            let mut acc: [__m256i; 8] = [_mm256_setzero_si256(); 8];
+            let mut sp = 0usize;
+            while sp < NB {
+                let w32 = _mm256_loadu_si256(q0.add(sp * 16) as *const __m256i);
+                // lanes 0-3 = subblock sp, lanes 4-7 = subblock sp+1
+                let scv = _mm256_set_m128i(
+                    _mm_set1_epi32(*scales_row.add(sp + 1)),
+                    _mm_set1_epi32(*scales_row.add(sp)),
+                );
+                for t in 0..8 {
+                    let q1_32 = _mm256_loadu_si256(q1_ptr[t].add(sp * 16) as *const __m256i);
+                    let raw = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w32, q1_32);
+                    acc[t] = _mm256_add_epi32(acc[t], _mm256_mullo_epi32(raw, scv));
+                }
+                let bsums0_v = _mm256_loadu_si256(bsbase.add(sp * MAXT + j0 + g) as *const __m256i);
+                let bsums1_v = _mm256_loadu_si256(bsbase.add((sp + 1) * MAXT + j0 + g) as *const __m256i);
+                s2 = _mm256_add_epi32(
+                    s2,
+                    _mm256_add_epi32(
+                        _mm256_mullo_epi32(bsums0_v, _mm256_set1_epi32(*mins_row.add(sp))),
+                        _mm256_mullo_epi32(bsums1_v, _mm256_set1_epi32(*mins_row.add(sp + 1))),
+                    ),
+                );
+                sp += 2;
+            }
+            let ab = _mm256_hadd_epi32(acc[0], acc[1]);
+            let cd = _mm256_hadd_epi32(acc[2], acc[3]);
+            let ef = _mm256_hadd_epi32(acc[4], acc[5]);
+            let gh = _mm256_hadd_epi32(acc[6], acc[7]);
+            let abcd = _mm256_hadd_epi32(ab, cd);
+            let efgh = _mm256_hadd_epi32(ef, gh);
+            let lo = _mm256_permute2x128_si256(abcd, efgh, 0x20);
+            let hi = _mm256_permute2x128_si256(abcd, efgh, 0x31);
+            let s1_vec = _mm256_add_epi32(lo, hi);
+            let src1_d_vec = _mm256_loadu_ps(d1base.add(j0 + g));
+            let mut res_vec = _mm256_mul_ps(_mm256_set1_ps(d0), _mm256_cvtepi32_ps(s1_vec));
+            res_vec = _mm256_fnmadd_ps(_mm256_set1_ps(dmin0), _mm256_cvtepi32_ps(s2), res_vec);
+            let buf_ptr = buf.add(ar * buf_stride + j0 + g);
+            let current = _mm256_loadu_ps(buf_ptr);
+            _mm256_storeu_ps(buf_ptr, _mm256_fmadd_ps(res_vec, src1_d_vec, current));
+            g += 8;
+        }
+    }
+}
+
 /// Multiply each tile byte by its subblock scale (vnni pre-scaling).
 /// q layout: 256 elements in element order; subblock = e/16.
 fn prescale_q2k_tile(q: &mut [u8], scales: &[i32]) {
@@ -543,7 +624,7 @@ pub unsafe fn gemm_tiled_sh(
     out_stride: usize,
     q3k: bool,
 ) {
-    let vnni = !q3k && vnni_available();
+    let vnni = vnni_available();
     let nrows = r1 - r0;
     let ntoks = at.ntoks;
     let k = at.k;
@@ -597,27 +678,12 @@ pub unsafe fn gemm_tiled_sh(
                         ((a1 >> 4) & KM2) | (((a2 >> 6) & KM1) << 4),
                     ];
                     let sb8: &[i8] = unsafe { std::slice::from_raw_parts(dec.as_ptr() as *const i8, 16) };
-                    if vnni {
-                        // biased pre-scaled weights: byte = (code-4)*scale + 128.
-                        // (code-4) in [-4,3], scale in [-32,31] -> w' in [-128,124], +128 -> [0,252].
-                        // dpbusd then accumulates sum w'a + 128*sum_a over the slab; the constant
-                        // 128*sum_a correction rides the existing mins channel with mins=128, dmin=d.
-                        for sb in 0..16 {
-                            let sc = sb8[sb] as i32 - 32;
-                            ws.wscales[r * 16 + sb] = sc;
-                            ws.wmins[r * 16 + sb] = 128;
-                            let bias = (128 - 4 * sc) as i32;
-                            for e in 0..16 {
-                                let idx = sb * 16 + e;
-                                q[idx] = (q[idx] as i32 * sc + bias) as u8;
-                            }
-                        }
-                    } else {
-                        for sb in 0..16 {
-                            let sc = sb8[sb] as i32 - 32;
-                            ws.wscales[r * 16 + sb] = sc;
-                            ws.wmins[r * 16 + sb] = 4 * sc;
-                        }
+                    // plain unsigned codes; scales signed; mins carry 4*scale so the
+                    // (code-4) debias correction rides the standard min channel.
+                    for sb in 0..16 {
+                        let sc = sb8[sb] as i32 - 32;
+                        ws.wscales[r * 16 + sb] = sc;
+                        ws.wmins[r * 16 + sb] = 4 * sc;
                     }
                 } else {
                     ws.d0[r] = f16_to_f32(rd_u16(blk, 80));
@@ -647,7 +713,13 @@ pub unsafe fn gemm_tiled_sh(
             let d1base = at.d.as_ptr().add(kblk * MAXT);
             for j0 in (0..npad).step_by(MICRO) {
                 for i0 in (0..nrows).step_by(MICRO) {
-                    if vnni {
+                    if q3k {
+                        if vnni {
+                            microtile_q3k_vnni(ws, q1base, k, bsbase, d1base, i0, j0, accp, MAXT, ntoks);
+                        } else {
+                            microtile_q2k_avx2(ws, q1base, k, bsbase, d1base, i0, j0, accp, MAXT, ntoks);
+                        }
+                    } else if vnni {
                         microtile_q2k_vnni(ws, q1base, k, bsbase, d1base, i0, j0, accp, MAXT, ntoks);
                     } else {
                         microtile_q2k_avx2(ws, q1base, k, bsbase, d1base, i0, j0, accp, MAXT, ntoks);

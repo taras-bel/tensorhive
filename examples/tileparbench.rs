@@ -41,7 +41,7 @@ fn main() {
         .collect();
 
     use rayon::prelude::*;
-    const ROWCHUNK: usize = 128;
+    const ROWCHUNK: usize = 64;
     let rows_total = embd; let kdim = ffn; let nchunk = rows_total / ROWCHUNK;
 
     // warm pass (page-in) then timed passes
