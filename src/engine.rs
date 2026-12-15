@@ -3392,16 +3392,19 @@ fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
 }
 
 fn rope(v: &mut [f32], heads: usize, hd: usize, pos: usize, theta: f32) {
+    // GGML_ROPE_TYPE_NORMAL (llama arch in llama.cpp): consecutive pairs
+    // (2j, 2j+1) rotated with freq theta^(-2j/hd). GGUF q/k weights are
+    // permuted at conversion time so this reproduces HF's rotate_half.
     for h in 0..heads {
         let base = h * hd;
-        for i in 0..hd / 2 {
-            let freq = 1.0 / theta.powf(2.0 * i as f32 / hd as f32);
+        for j in 0..hd / 2 {
+            let freq = 1.0 / theta.powf(2.0 * j as f32 / hd as f32);
             let angle = pos as f32 * freq;
             let (s, c) = angle.sin_cos();
-            let x0 = v[base + i];
-            let x1 = v[base + i + hd / 2];
-            v[base + i] = x0 * c - x1 * s;
-            v[base + i + hd / 2] = x0 * s + x1 * c;
+            let x0 = v[base + 2 * j];
+            let x1 = v[base + 2 * j + 1];
+            v[base + 2 * j] = x0 * c - x1 * s;
+            v[base + 2 * j + 1] = x0 * s + x1 * c;
         }
     }
 }

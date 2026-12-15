@@ -1379,10 +1379,10 @@ extern "C" __global__ void rope_batch(float *__restrict__ q, float *__restrict__
         const float angle = (float)(pos0 + t) * freq;
         float s, c;
         sincosf(angle, &s, &c);
-        const float x0 = v[i];
-        const float x1 = v[i + half];
-        v[i] = x0 * c - x1 * s;
-        v[i + half] = x0 * s + x1 * c;
+        const float x0 = v[2 * i];
+        const float x1 = v[2 * i + 1];
+        v[2 * i] = x0 * c - x1 * s;
+        v[2 * i + 1] = x0 * s + x1 * c;
     }
 }
 
@@ -1539,10 +1539,10 @@ extern "C" __global__ void rope(float *__restrict__ q, float *__restrict__ k,
         const float angle = (float)pos * freq;
         float s, c;
         sincosf(angle, &s, &c);
-        const float x0 = v[i];
-        const float x1 = v[i + half];
-        v[i] = x0 * c - x1 * s;
-        v[i + half] = x0 * s + x1 * c;
+        const float x0 = v[2 * i];
+        const float x1 = v[2 * i + 1];
+        v[2 * i] = x0 * c - x1 * s;
+        v[2 * i + 1] = x0 * s + x1 * c;
     }
 }
 
@@ -2081,10 +2081,10 @@ extern "C" __global__ void rope_batch_pos(float *__restrict__ q,
         const float angle = (float)pos * freq;
         float s, c;
         sincosf(angle, &s, &c);
-        const float x0 = v[i];
-        const float x1 = v[i + half];
-        v[i] = x0 * c - x1 * s;
-        v[i + half] = x0 * s + x1 * c;
+        const float x0 = v[2 * i];
+        const float x1 = v[2 * i + 1];
+        v[2 * i] = x0 * c - x1 * s;
+        v[2 * i + 1] = x0 * s + x1 * c;
     }
 }
 
