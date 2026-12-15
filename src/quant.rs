@@ -381,6 +381,9 @@ pub struct Q8Act {
     pub qs: Vec<i8>,
     /// Sum of `qs` per block (needed for the min/zero-point terms).
     pub sum: Vec<i32>,
+    /// Sum of `qs` per 16-value half-block (Q2_K min terms). Precomputed once
+    /// per activation instead of inside every row's inner loop.
+    pub sum16: Vec<i32>,
 }
 
 /// Quantize an f32 activation vector into 32-value Q8 blocks.
@@ -389,20 +392,24 @@ pub fn quantize_act(x: &[f32]) -> Q8Act {
     let mut d = Vec::with_capacity(nblocks);
     let mut qs = vec![0i8; nblocks * 32];
     let mut sum = Vec::with_capacity(nblocks);
+    let mut sum16 = Vec::with_capacity(nblocks * 2);
     for b in 0..nblocks {
         let src = &x[b * 32..(b + 1) * 32];
         let mx = src.iter().fold(0f32, |m, v| m.max(v.abs()));
         let scale = if mx > 0.0 { mx / 127.0 } else { 1.0 };
         let mut acc = 0i32;
+        let mut acc16 = [0i32; 2];
         for i in 0..32 {
             let q = (src[i] / scale).round().clamp(-127.0, 127.0) as i8;
             qs[b * 32 + i] = q;
             acc += q as i32;
+            acc16[i / 16] += q as i32;
         }
         d.push(scale);
         sum.push(acc);
+        sum16.extend_from_slice(&acc16);
     }
-    Q8Act { d, qs, sum }
+    Q8Act { d, qs, sum, sum16 }
 }
 
 /// Whether an integer dot path exists for this tensor type.
@@ -410,6 +417,7 @@ pub fn has_int_path(t: u32) -> bool {
     matches!(
         t,
         GGML_TYPE_Q4_0 | GGML_TYPE_Q8_0 | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K | GGML_TYPE_Q6_K
+        | GGML_TYPE_Q2_K
     )
 }
 
@@ -421,6 +429,29 @@ unsafe fn hsum_epi32(p32: std::arch::x86_64::__m256i) -> i32 {
     let hi = _mm256_extracti128_si256(p32, 1);
     let s = _mm_add_epi32(lo, hi);
     let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b01_00_11_10));
+    let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b00_01_00_01));
+    _mm_cvtsi128_si32(s)
+}
+
+/// Horizontal sum of eight f32 lanes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn hsum_ps(v: std::arch::x86_64::__m256) -> f32 {
+    use std::arch::x86_64::*;
+    let lo = _mm256_castps256_ps128(v);
+    let hi = _mm256_extractf128_ps(v, 1);
+    let s = _mm_add_ps(lo, hi);
+    let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    let s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    _mm_cvtss_f32(s)
+}
+
+/// Horizontal sum of four i32 lanes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn hsum128_epi32(v: std::arch::x86_64::__m128i) -> i32 {
+    use std::arch::x86_64::*;
+    let s = _mm_add_epi32(v, _mm_shuffle_epi32(v, 0b01_00_11_10));
     let s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0b00_01_00_01));
     _mm_cvtsi128_si32(s)
 }
@@ -559,8 +590,47 @@ unsafe fn dot_q8_avx2(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
                 acc += d as f64 * act.d[bi] as f64 * dot32_i8_i8(w, q8) as f64;
             }
         }
-        GGML_TYPE_Q4_K | GGML_TYPE_Q5_K => {
-            let ts = if t == GGML_TYPE_Q4_K { 144 } else { 176 };
+        GGML_TYPE_Q4_K => {
+            if act.qs.len() < (bytes.len() / 144) * 256 {
+                return dot_q8_scalar(t, bytes, act);
+            }
+            use std::arch::x86_64::*;
+            let m4mask = _mm256_set1_epi8(0x0F);
+            for (bi, blk) in bytes.chunks_exact(144).enumerate() {
+                let d = f16_at(blk, 0) as f64;
+                let mn = f16_at(blk, 2) as f64;
+                let scales = &blk[4..16];
+                let qs = &blk[16..144];
+                // Integer accumulation of scale*dot per 4-position lane; the
+                // horizontal reduction happens once per block. Lane values are
+                // bounded by 4*15*127*63*8 = 3.8M, far inside i32.
+                let mut vacc = _mm256_setzero_ps();
+                let mut corr = 0f64;
+                for pair in 0..4usize {
+                    let v = _mm256_loadu_si256(qs[pair * 32..pair * 32 + 32].as_ptr() as *const __m256i);
+                    let wlo = _mm256_and_si256(v, m4mask);
+                    let whi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m4mask);
+                    for (w, s) in [(wlo, 2 * pair), (whi, 2 * pair + 1)] {
+                        let q8 = &act.qs[bi * 256 + s * 32..bi * 256 + s * 32 + 32];
+                        let qv = _mm256_loadu_si256(q8.as_ptr() as *const __m256i);
+                        let p16 = _mm256_maddubs_epi16(w, qv);
+                        let p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+                        let (sc, m) = scale_min_k4(s, scales);
+                        let dx = act.d[bi * 8 + s] as f64;
+                        // Mixed accumulation: integer dot scaled in fp, but the
+                        // horizontal sum deferred by accumulating lane-wise in
+                        // fp via cvt - values are exact in f32 (< 2^24).
+                        let scf = _mm256_set1_ps((d * dx * sc as f64) as f32);
+                        let pf = _mm256_cvtepi32_ps(p32);
+                        vacc = _mm256_add_ps(vacc, _mm256_mul_ps(pf, scf));
+                        corr -= mn * m as f64 * dx * act.sum[bi * 8 + s] as f64;
+                    }
+                }
+                acc += hsum_ps(vacc) as f64 + corr;
+            }
+        }
+        GGML_TYPE_Q5_K => {
+            let ts = 176;
             if act.qs.len() < (bytes.len() / ts) * 256 {
                 return dot_q8_scalar(t, bytes, act);
             }
@@ -630,6 +700,65 @@ unsafe fn dot_q8_avx2(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
                         acc += d as f64 * dxg as f64 * part as f64;
                     }
                 }
+            }
+        }
+        GGML_TYPE_Q2_K => {
+            // 84 bytes per 256 values: scales[16] | qs[64] | d f16 | dmin f16.
+            // Positions 0..127 come from qs[0..32], positions 128..255 from
+            // qs[32..64]; each 32-byte half is reused at shifts 0/2/4/6. Group
+            // j (16 values at pos 16j) takes scales[j]; chunk c (32 activations)
+            // aligns with groups 2c/2c+1, which share one shift and 32
+            // contiguous quant bytes - and the group split is exactly the
+            // 128-bit lane split after madd.
+            if act.qs.len() < (bytes.len() / 84) * 256 {
+                return dot_q8_scalar(t, bytes, act);
+            }
+            use std::arch::x86_64::*;
+            let m3 = _mm256_set1_epi8(0x03);
+            for (bi, blk) in bytes.chunks_exact(84).enumerate() {
+                let d = f16_at(blk, 80) as f64;
+                let dmin = f16_at(blk, 82) as f64;
+                let scales = &blk[0..16];
+                let q8 = &act.qs[bi * 256..bi * 256 + 256];
+                // Lane-wise fp accumulation: the scale vector carries group 2c's
+                // scale in the low 128 lanes and group 2c+1's in the high lanes,
+                // so the horizontal reduction happens once per block.
+                let mut vacc = _mm256_setzero_ps();
+                let mut corr = 0f64;
+                for c in 0..8usize {
+                    let h = c / 4;
+                    let shift = 2 * (c % 4) as i32;
+                    let qptr = blk[16 + 32 * h..16 + 32 * h + 32].as_ptr() as *const __m256i;
+                    let raw = _mm256_loadu_si256(qptr);
+                    let w = match shift {
+                        0 => raw,
+                        2 => _mm256_srli_epi16(raw, 2),
+                        4 => _mm256_srli_epi16(raw, 4),
+                        _ => _mm256_srli_epi16(raw, 6),
+                    };
+                    let w = _mm256_and_si256(w, m3);
+                    let q8c = &q8[c * 32..c * 32 + 32];
+                    let qv = _mm256_loadu_si256(q8c.as_ptr() as *const __m256i);
+                    let p16 = _mm256_maddubs_epi16(w, qv);
+                    let p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+                    let sc0 = (scales[2 * c] & 0xF) as f32;
+                    let m0 = (scales[2 * c] >> 4) as i32;
+                    let sc1 = (scales[2 * c + 1] & 0xF) as f32;
+                    let m1 = (scales[2 * c + 1] >> 4) as i32;
+                    let dx = act.d[bi * 8 + c] as f64;
+                    let scv = _mm256_insertf128_ps(
+                        _mm256_castps128_ps256(_mm_set1_ps(sc0)),
+                        _mm_set1_ps(sc1),
+                        1,
+                    );
+                    let scf = _mm256_mul_ps(scv, _mm256_set1_ps((d * dx) as f32));
+                    let pf = _mm256_cvtepi32_ps(p32);
+                    vacc = _mm256_add_ps(vacc, _mm256_mul_ps(pf, scf));
+                    corr -= dmin * dx
+                        * (m0 as f64 * act.sum16[bi * 16 + 2 * c] as f64
+                            + m1 as f64 * act.sum16[bi * 16 + 2 * c + 1] as f64);
+                }
+                acc += hsum_ps(vacc) as f64 + corr;
             }
         }
         _ => return dot_q8_scalar(t, bytes, act),
@@ -816,6 +945,7 @@ mod tests {
             GGML_TYPE_Q4_K,
             GGML_TYPE_Q5_K,
             GGML_TYPE_Q6_K,
+            GGML_TYPE_Q2_K,
         ];
         let x: Vec<f32> = (0..512).map(|i| (i as f32 * 0.05).sin()).collect();
         let act = quantize_act(&x);
@@ -834,6 +964,10 @@ mod tests {
                 blk[..2].copy_from_slice(&one);
                 if t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K {
                     blk[2..4].copy_from_slice(&one);
+                }
+                if t == GGML_TYPE_Q2_K {
+                    blk[80..82].copy_from_slice(&one);
+                    blk[82..84].copy_from_slice(&one);
                 }
             }
             let mut buf = vec![0f32; block_size(t).unwrap()];
