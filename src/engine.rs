@@ -602,12 +602,12 @@ fn batch_supported_model(model: &Model) -> bool {
     let cfg = &model.cfg;
     let supported = |t: &crate::gguf::TensorInfo| {
         t.dims.len() >= 2
-            && matches!(
+            && (matches!(
                 t.dtype,
                 crate::quant::GGML_TYPE_Q4_K
                     | crate::quant::GGML_TYPE_Q6_K
                     | crate::quant::GGML_TYPE_Q8_0
-            )
+            ) || std::env::var("TENSORHIVE_BATCH_FORCE").is_ok())
     };
     let moe_ffn = cfg.is_moe() && model.has("blk.0.ffn_gate_exps.weight");
     for l in 0..cfg.n_layer {
@@ -2797,37 +2797,179 @@ impl Engine {
             }
         }
         let mut out: Vec<Vec<f32>> = xs.iter().map(|_| vec![0f32; cfg.n_embd]).collect();
-        for (e, uses) in by_expert {
+        // Flat batch expert compute. The previous shape looped experts
+        // serially with a rayon pool inside each matvec: cold page-in of the
+        // union ran one expert at a time (shallow disk queue) and cores idled
+        // at the per-expert barriers. Here every (expert, row-chunk) is one
+        // flat task; each weight row is read once and applied to every token
+        // routed to that expert, which is the whole point of batching — the
+        // weight traffic is paid once per chunk, not once per token.
+        struct BExp {
+            uses: Vec<(usize, f32)>,
+            gate: (u32, usize, usize),
+            up: (u32, usize, usize),
+            down: (u32, usize, usize),
+        }
+        let mut flat_ok = !by_expert.is_empty();
+        let mut ordered: Vec<(usize, Vec<(usize, f32)>)> = by_expert.into_iter().collect();
+        ordered.sort_by_key(|(e, _)| *e);
+        let mut bexps: Vec<BExp> = Vec::new();
+        for (e, uses) in &ordered {
             let w = loaded
                 .iter()
-                .find(|(id, _)| *id == e)
+                .find(|(id, _)| *id == *e)
                 .map(|(_, w)| w)
                 .ok_or_else(|| anyhow::anyhow!("expert {e} missing after load"))?;
-            let acts: Vec<&[f32]> = uses.iter().map(|(t, _)| xs[*t].as_slice()).collect();
-            let (gates, ups) = match &w {
-                BW::Zc(zw) => (zw.gate.matvec_multi(&acts)?, zw.up.matvec_multi(&acts)?),
-                BW::Copy(cw) => (cw.gate.matvec_multi(&acts)?, cw.up.matvec_multi(&acts)?),
+            let (g, u, d) = match &w {
+                BW::Zc(zw) => (
+                    (zw.gate.dtype, zw.gate.rows, zw.gate.cols),
+                    (zw.up.dtype, zw.up.rows, zw.up.cols),
+                    (zw.down.dtype, zw.down.rows, zw.down.cols),
+                ),
+                BW::Copy(cw) => (
+                    (cw.gate.dtype, cw.gate.rows, cw.gate.cols),
+                    (cw.up.dtype, cw.up.rows, cw.up.cols),
+                    (cw.down.dtype, cw.down.rows, cw.down.cols),
+                ),
             };
-            let actives: Vec<Vec<f32>> = gates
-                .iter()
-                .zip(ups.iter())
-                .map(|(g, u)| {
-                    let mut a = vec![0f32; g.len()];
-                    for i in 0..g.len() {
-                        a[i] = silu(g[i]) * u[i];
+            let sup = |t: u32| t == crate::quant::GGML_TYPE_Q2_K || t == crate::quant::GGML_TYPE_Q3_K;
+            if !sup(g.0) || !sup(u.0) || !sup(d.0) || g.2 % 256 != 0 || d.2 % 256 != 0 {
+                flat_ok = false;
+                break;
+            }
+            bexps.push(BExp { uses: uses.clone(), gate: g, up: u, down: d });
+        }
+        if flat_ok {
+            use rayon::prelude::*;
+            let mut bases: Vec<(usize, usize, usize)> = Vec::with_capacity(bexps.len());
+            for (ei, _) in bexps.iter().enumerate() {
+                let e = ordered[ei].0;
+                let w = loaded
+                    .iter()
+                    .find(|(id, _)| *id == e)
+                    .map(|(_, w)| w)
+                    .unwrap();
+                let (gp, up, dp) = match &w {
+                    BW::Zc(zw) => (
+                        zw.gate.data_slice().as_ptr() as usize,
+                        zw.up.data_slice().as_ptr() as usize,
+                        zw.down.data_slice().as_ptr() as usize,
+                    ),
+                    BW::Copy(cw) => (
+                        cw.gate.data.as_slice().as_ptr() as usize,
+                        cw.up.data.as_slice().as_ptr() as usize,
+                        cw.down.data.as_slice().as_ptr() as usize,
+                    ),
+                };
+                bases.push((gp, up, dp));
+            }
+            // Quantize each token's input once per layer; all experts share it.
+            let q8xs: Vec<crate::quant::Q8ActK> = xs.iter().map(|x| crate::quant::quantize_act_k256(x)).collect();
+            let mut pair_off: Vec<usize> = Vec::with_capacity(bexps.len());
+            let mut npairs = 0usize;
+            for bx in &bexps {
+                pair_off.push(npairs);
+                npairs += bx.uses.len();
+            }
+            let ffn = bexps[0].gate.1;
+            let embd = cfg.n_embd;
+            let mut acts_flat = vec![0f32; npairs * ffn];
+            let acts_ptr = acts_flat.as_mut_ptr() as usize;
+            const ROWCHUNK: usize = 64;
+            let nchunk1 = (ffn + ROWCHUNK - 1) / ROWCHUNK;
+            let nexp = bexps.len();
+            let rowdot = |base: usize, m: (u32, usize, usize), r: usize, act: &crate::quant::Q8ActK| -> f32 {
+                let rb = crate::quant::nbytes(m.0, m.2).unwrap_or(0);
+                let row = unsafe { std::slice::from_raw_parts((base as *const u8).add(r * rb), rb) };
+                if m.0 == crate::quant::GGML_TYPE_Q2_K {
+                    crate::quant::dot_q2k_q8k(row, act)
+                } else {
+                    crate::quant::dot_q3k_q8k(row, act)
+                }
+            };
+            (0..nexp * nchunk1).into_par_iter().for_each(|ci| {
+                let (ei, c) = (ci / nchunk1, ci % nchunk1);
+                let bx = &bexps[ei];
+                let (gb, ub) = (bases[ei].0, bases[ei].1);
+                let r0 = c * ROWCHUNK;
+                let r1 = (r0 + ROWCHUNK).min(ffn);
+                let poff = pair_off[ei];
+                for r in r0..r1 {
+                    for (j, (t, _)) in bx.uses.iter().enumerate() {
+                        let g = rowdot(gb, bx.gate, r, &q8xs[*t]);
+                        let u = rowdot(ub, bx.up, r, &q8xs[*t]);
+                        unsafe {
+                            (acts_ptr as *mut f32).add((poff + j) * ffn + r).write(silu(g) * u);
+                        }
                     }
-                    a
-                })
+                }
+            });
+            let q8acts: Vec<crate::quant::Q8ActK> = (0..npairs)
+                .into_par_iter()
+                .map(|p| crate::quant::quantize_act_k256(&acts_flat[p * ffn..(p + 1) * ffn]))
                 .collect();
-            let act_refs: Vec<&[f32]> = actives.iter().map(|a| a.as_slice()).collect();
-            let downs = match &w {
-                BW::Zc(zw) => zw.down.matvec_multi(&act_refs)?,
-                BW::Copy(cw) => cw.down.matvec_multi(&act_refs)?,
-            };
-            for (i, (t, weight)) in uses.iter().enumerate() {
-                let o = &mut out[*t];
-                for d in 0..cfg.n_embd {
-                    o[d] += weight * downs[i][d];
+            let mut outs_flat = vec![0f32; npairs * embd];
+            let outs_ptr = outs_flat.as_mut_ptr() as usize;
+            let nchunk2 = (embd + ROWCHUNK - 1) / ROWCHUNK;
+            (0..nexp * nchunk2).into_par_iter().for_each(|ci| {
+                let ei = ci / nchunk2;
+                let bx = &bexps[ei];
+                let db = bases[ei].2;
+                let r0 = (ci % nchunk2) * ROWCHUNK;
+                let r1 = (r0 + ROWCHUNK).min(embd);
+                let poff = pair_off[ei];
+                for r in r0..r1 {
+                    for (j, _) in bx.uses.iter().enumerate() {
+                        let v = rowdot(db, bx.down, r, &q8acts[poff + j]);
+                        unsafe {
+                            (outs_ptr as *mut f32).add((poff + j) * embd + r).write(v);
+                        }
+                    }
+                }
+            });
+            for (ei, bx) in bexps.iter().enumerate() {
+                let poff = pair_off[ei];
+                for (j, (t, weight)) in bx.uses.iter().enumerate() {
+                    let o = &mut out[*t];
+                    let slab = &outs_flat[(poff + j) * embd..(poff + j + 1) * embd];
+                    for i in 0..embd {
+                        o[i] += weight * slab[i];
+                    }
+                }
+            }
+        } else {
+            for (e, uses) in &ordered {
+                let w = loaded
+                    .iter()
+                    .find(|(id, _)| *id == *e)
+                    .map(|(_, w)| w)
+                    .ok_or_else(|| anyhow::anyhow!("expert {e} missing after load"))?;
+                let acts: Vec<&[f32]> = uses.iter().map(|(t, _)| xs[*t].as_slice()).collect();
+                let (gates, ups) = match &w {
+                    BW::Zc(zw) => (zw.gate.matvec_multi(&acts)?, zw.up.matvec_multi(&acts)?),
+                    BW::Copy(cw) => (cw.gate.matvec_multi(&acts)?, cw.up.matvec_multi(&acts)?),
+                };
+                let actives: Vec<Vec<f32>> = gates
+                    .iter()
+                    .zip(ups.iter())
+                    .map(|(g, u)| {
+                        let mut a = vec![0f32; g.len()];
+                        for i in 0..g.len() {
+                            a[i] = silu(g[i]) * u[i];
+                        }
+                        a
+                    })
+                    .collect();
+                let act_refs: Vec<&[f32]> = actives.iter().map(|a| a.as_slice()).collect();
+                let downs = match &w {
+                    BW::Zc(zw) => zw.down.matvec_multi(&act_refs)?,
+                    BW::Copy(cw) => cw.down.matvec_multi(&act_refs)?,
+                };
+                for (i, (t, weight)) in uses.iter().enumerate() {
+                    let o = &mut out[*t];
+                    for d in 0..cfg.n_embd {
+                        o[d] += weight * downs[i][d];
+                    }
                 }
             }
         }

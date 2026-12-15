@@ -3143,7 +3143,33 @@ impl Cuda {
         }
         let (kname, block_bytes) = match kernel_name_batch(dtype) {
             Some(v) => v,
-            None => return false,
+            None => {
+                // No fused batch kernel for this dtype (e.g. Q2_K attention
+                // weights): the weight bytes still sit in VRAM, so issuing
+                // the single-token GEMV once per batch row costs only GPU
+                // time — at decode-sized batches a handful of launches, and
+                // even prefill-sized sweeps stay cheap next to the host-side
+                // expert traffic this enables batching for.
+                if batch > 1024 {
+                    return false;
+                }
+                let mut all = true;
+                for t in 0..batch {
+                    let xv = DevBuf::view(
+                        (x.ptr() as usize + t * cols * 4) as *mut std::ffi::c_void,
+                        cols * 4,
+                    );
+                    let yv = DevBuf::view(
+                        (y.ptr() as usize + t * rows * 4) as *mut std::ffi::c_void,
+                        rows * 4,
+                    );
+                    if !self.gemv_dev(name, rows, cols, dtype, bytes, &xv, &yv) {
+                        all = false;
+                        break;
+                    }
+                }
+                return all;
+            }
         };
         // The v2 batch kernels are bit-identical to the v2 single-token GEMV
         // (same lane map, same fp32 accumulation order) and stage each row in
