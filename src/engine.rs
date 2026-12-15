@@ -638,6 +638,13 @@ fn batch_supported_model(model: &Model) -> bool {
 
 /// MoE phase profiling counters (ns), env-gated by TENSORHIVE_MOE_PROF.
 pub static MOE_T_ROUTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Per-layer regression data for the fixed-cost model: buckets by cpu-expert
+/// count (0..=2), each [total_ns, layers, cpu_experts].
+pub static MOE_LAYER_REG: [std::sync::atomic::AtomicU64; 9] = [
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+];
 pub static MOE_T_LOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_COMPUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_ATTN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -719,6 +726,16 @@ pub fn moe_prof_dump() {
     let n = MOE_CALLS.swap(0, Ordering::Relaxed);
     if n > 0 {
         eprintln!("[moe-prof] layers {n}: router {r:.2}s load {l:.2}s compute {c:.2}s upload {u:.2}s | gpu-hit {gh} cpu {gm} | attn-side {a:.2}s");
+        let mut line = String::from("[moe-layer] ms-per-layer by cpu-count:");
+        for b in 0..3usize {
+            let t = MOE_LAYER_REG[b * 3].swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let nl = MOE_LAYER_REG[b * 3 + 1].swap(0, Ordering::Relaxed);
+            let ne = MOE_LAYER_REG[b * 3 + 2].swap(0, Ordering::Relaxed);
+            if nl > 0 {
+                line.push_str(&format!(" cpu{} {:.2}ms ({} layers, {} experts)", b, t / nl as f64, nl, ne));
+            }
+        }
+        eprintln!("{line}");
     }
 }
 
@@ -1950,13 +1967,22 @@ impl Engine {
                 };
                 let mut acts_flat = vec![0f32; nexp * ffn];
                 let acts_ptr = acts_flat.as_mut_ptr() as usize;
-                (0..nexp * ffn).into_par_iter().for_each(|i| {
-                    let (e, r) = (i / ffn, i % ffn);
+                // One row of dot work is only ~1-2 us — fine enough that
+                // work-stealing overhead, not memory, becomes the bottleneck.
+                // Chunk rows so each task carries tens of microseconds.
+                const ROWCHUNK: usize = 128;
+                let nchunk1 = (ffn + ROWCHUNK - 1) / ROWCHUNK;
+                (0..nexp * nchunk1).into_par_iter().for_each(|ci| {
+                    let (e, c) = (ci / nchunk1, ci % nchunk1);
                     let em = &emats[e];
-                    let g = rowdot(em.gate, r, &q8h);
-                    let u = rowdot(em.up, r, &q8h);
-                    unsafe {
-                        (acts_ptr as *mut f32).add(i).write(silu(g) * u);
+                    let r0 = c * ROWCHUNK;
+                    let r1 = (r0 + ROWCHUNK).min(ffn);
+                    for r in r0..r1 {
+                        let g = rowdot(em.gate, r, &q8h);
+                        let u = rowdot(em.up, r, &q8h);
+                        unsafe {
+                            (acts_ptr as *mut f32).add(e * ffn + r).write(silu(g) * u);
+                        }
                     }
                 });
                 // down-proj: one quantized activation per expert, then a flat
@@ -1967,12 +1993,17 @@ impl Engine {
                     .collect();
                 let mut outs_flat = vec![0f32; nexp * embd];
                 let outs_ptr = outs_flat.as_mut_ptr() as usize;
-                (0..nexp * embd).into_par_iter().for_each(|i| {
-                    let (e, r) = (i / embd, i % embd);
+                let nchunk2 = (embd + ROWCHUNK - 1) / ROWCHUNK;
+                (0..nexp * nchunk2).into_par_iter().for_each(|ci| {
+                    let (e, c) = (ci / nchunk2, ci % nchunk2);
                     let em = &emats[e];
-                    let v = rowdot(em.down, r, &q8acts[e]);
-                    unsafe {
-                        (outs_ptr as *mut f32).add(i).write(v);
+                    let r0 = c * ROWCHUNK;
+                    let r1 = (r0 + ROWCHUNK).min(embd);
+                    for r in r0..r1 {
+                        let v = rowdot(em.down, r, &q8acts[e]);
+                        unsafe {
+                            (outs_ptr as *mut f32).add(e * embd + r).write(v);
+                        }
                     }
                 });
                 for e in 0..nexp {
@@ -2053,6 +2084,8 @@ impl Engine {
             }
         }
         if cpu_jobs.is_empty() {
+            MOE_LAYER_REG[0].fetch_add(t_mixed.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            MOE_LAYER_REG[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
         let cache = self.gpu_experts.as_ref().unwrap();
@@ -2066,6 +2099,10 @@ impl Engine {
         if prof {
             MOE_T_LOAD.fetch_add(t_mixed.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        let ncpu = cpu_jobs.len().min(2);
+        MOE_LAYER_REG[ncpu * 3].fetch_add(t_mixed.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        MOE_LAYER_REG[ncpu * 3 + 1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        MOE_LAYER_REG[ncpu * 3 + 2].fetch_add(cpu_jobs.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
