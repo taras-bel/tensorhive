@@ -2145,6 +2145,31 @@ extern "C" __global__ void kv_gather_paged(const float *__restrict__ kc,
 // Attention for a batch of arbitrary (row, position, table) queries: used for
 // batched decode of several sequences at once, where every row has its own
 // position and its own block table. The math mirrors attn_batch/attn exactly.
+extern "C" __global__ void kv_gather_int8(const signed char *__restrict__ k8,
+                                          const signed char *__restrict__ v8,
+                                          const float *__restrict__ ks,
+                                          const float *__restrict__ vs,
+                                          float *__restrict__ kscr,
+                                          float *__restrict__ vscr,
+                                          const int *__restrict__ table,
+                                          int len, int n_kv, int hd,
+                                          int bs_shift) {
+    // Dequantizing gather: int8 paged cache -> contiguous fp32 scratch, same
+    // layout as kv_gather_paged so every downstream attention path is shared.
+    const long n = (long)n_kv * hd;
+    const long total = (long)len * n;
+    const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int p = (int)(idx / n);
+    const long i = idx - (long)p * n;
+    const int kvh = (int)(i / hd);
+    const long phys = kv_phys_pos(table, 0, 0, p, bs_shift);
+    const long off = phys * n + i;
+    const long soff = phys * n_kv + kvh;
+    kscr[idx] = (float)k8[off] * ks[soff];
+    vscr[idx] = (float)v8[off] * vs[soff];
+}
+
 extern "C" __global__ void attn_paged_batch(const float *__restrict__ q,
                                             const float *__restrict__ kc,
                                             const float *__restrict__ vc,

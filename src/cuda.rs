@@ -587,6 +587,7 @@ impl Cuda {
                             "kv_store_paged_batch",
                             "kv_store_paged_int8_batch",
                             "kv_gather_paged",
+                            "kv_gather_int8",
                             "attn_paged_batch",
                             "attn_paged_int8_batch",
                             "attn_batch",
@@ -2001,6 +2002,24 @@ impl Cuda {
 
     /// Copy `len` logical positions of a sequence into contiguous scratch.
     #[allow(clippy::too_many_arguments)]
+    pub fn kv_gather_int8(&self, k8: &DevBuf, v8: &DevBuf, ks: &DevBuf,
+                          vs: &DevBuf, kscr: &DevBuf, vscr: &DevBuf, table: &DevBuf,
+                          len: usize, n_kv: usize, hd: usize, bs_shift: usize) -> bool {
+        let (mut a_k8, mut a_v8, mut a_ks, mut a_vs) =
+            (k8.ptr(), v8.ptr(), ks.ptr(), vs.ptr());
+        let (mut a_kscr, mut a_vscr) = (kscr.ptr(), vscr.ptr());
+        let (mut a_tbl, mut a_len, mut a_nkv, mut a_hd, mut a_sh) =
+            (table.ptr(), len as i32, n_kv as i32, hd as i32, bs_shift as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_k8), Self::arg_ptr(&mut a_v8), Self::arg_ptr(&mut a_ks),
+            Self::arg_ptr(&mut a_vs), Self::arg_ptr(&mut a_kscr), Self::arg_ptr(&mut a_vscr),
+            Self::arg_ptr(&mut a_tbl), Self::arg_i32(&mut a_len), Self::arg_i32(&mut a_nkv),
+            Self::arg_i32(&mut a_hd), Self::arg_i32(&mut a_sh),
+        ];
+        let total = len * n_kv * hd;
+        self.launch("kv_gather_int8", ((total + 255) / 256) as u32, 256, 0, &mut args)
+    }
+
     pub fn kv_gather_paged(&self, kc: &DevBuf, vc: &DevBuf, kscr: &DevBuf,
                            vscr: &DevBuf, table: &DevBuf, len: usize, n_kv: usize,
                            hd: usize, bs_shift: usize) -> bool {

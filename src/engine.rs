@@ -1992,7 +1992,7 @@ impl Engine {
             let phase = self.tuning.phase;
             if phase {
                 if b.phase_evts.is_empty() {
-                    for _ in 0..384 { b.phase_evts.push(cu.evt_new() as usize); }
+                    for _ in 0..512 { b.phase_evts.push(cu.evt_new() as usize); }
                 }
                 b.phase_log.clear();
                 cu.evt_mark(b.phase_evts[0] as *mut std::ffi::c_void);
@@ -2068,11 +2068,11 @@ impl Engine {
                         }
                     }
                 }
+                if !cu.rope_batch_pos(&b.q, &b.k, &f.pos_multi, cfg.n_head, cfg.n_head_kv,
+                                      hd, cfg.rope_theta, batch) {
+                    bail!("rope_batch_pos failed at layer {l}");
+                }
                 if int8_kv {
-                    if !cu.rope_batch_pos(&b.q, &b.k, &f.pos_multi, cfg.n_head, cfg.n_head_kv,
-                                          hd, cfg.rope_theta, batch) {
-                        bail!("rope_batch_pos failed at layer {l}");
-                    }
                     if !cu.kv_store_paged_int8_batch(
                         &b.k, &b.v, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0,
                         &f.kv_scale[l].1, &f.pos_multi, &f.tbl_multi, table_stride,
@@ -2080,98 +2080,120 @@ impl Engine {
                     ) {
                         bail!("kv_store_paged_int8 failed at layer {l}");
                     }
-                    if !cu.attn_paged_int8_batch(
-                        &b.q, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
-                        &b.attn, &b.scores, &f.pos_multi, &f.tbl_multi, table_stride,
-                        cfg.n_head, cfg.n_head_kv, hd, scale, batch, ctx, KV_SHIFT,
-                    ) {
-                        bail!("attn_paged_int8 failed at layer {l}");
-                    }
-                } else {
-                    if !cu.rope_batch_pos(&b.q, &b.k, &f.pos_multi, cfg.n_head, cfg.n_head_kv,
-                                          hd, cfg.rope_theta, batch) {
-                        bail!("rope_batch_pos failed at layer {l}");
-                    }
-                    if !cu.kv_store_paged_batch(
-                        &b.k, &b.v, &f.kv[l].0, &f.kv[l].1, &f.pos_multi, &f.tbl_multi,
-                        table_stride, cfg.n_head_kv, hd, batch, KV_SHIFT,
-                    ) {
-                        bail!("kv_store_paged failed at layer {l}");
-                    }
-                    let force = self.tuning.attn_force.as_str();
-                    let all_single = groups.iter().all(|&(_, gl)| gl == 1);
-                    if all_single {
-                        // Decode batch: every row has its own position and
-                        // table, one launch covers all of them.
-                        if !cu.attn_paged_batch(
+                } else if !cu.kv_store_paged_batch(
+                    &b.k, &b.v, &f.kv[l].0, &f.kv[l].1, &f.pos_multi, &f.tbl_multi,
+                    table_stride, cfg.n_head_kv, hd, batch, KV_SHIFT,
+                ) {
+                    bail!("kv_store_paged failed at layer {l}");
+                }
+                let force = self.tuning.attn_force.as_str();
+                let all_single = groups.iter().all(|&(_, gl)| gl == 1);
+                if all_single {
+                    // Decode batch: every row has its own position and
+                    // table, one launch covers all of them.
+                    let ok = if int8_kv {
+                        cu.attn_paged_int8_batch(
+                            &b.q, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
+                            &b.attn, &b.scores, &f.pos_multi, &f.tbl_multi, table_stride,
+                            cfg.n_head, cfg.n_head_kv, hd, scale, batch, ctx, KV_SHIFT,
+                        )
+                    } else {
+                        cu.attn_paged_batch(
                             &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn, &b.scores,
                             &f.pos_multi, &f.tbl_multi, table_stride, cfg.n_head,
                             cfg.n_head_kv, hd, scale, batch, ctx, KV_SHIFT,
-                        ) {
-                            bail!("attn_paged failed at layer {l}");
-                        }
+                        )
+                    };
+                    if !ok {
+                        bail!("paged attention failed at layer {l}");
                     }
-                    for &(gs, gl) in &groups {
-                        if all_single {
-                            break;
-                        }
-                        let qv = FwdBatch::at_rows(&b.q, gs, gl, nhd);
-                        let ov = FwdBatch::at_rows(&b.attn, gs, gl, nhd);
-                        let tdv = table_of(gs);
-                        if gl == 1 {
-                            let sv = FwdBatch::at_rows(&b.scores, gs, 1, cfg.n_head * ctx);
-                            let posv = DevBuf::view(
-                                (f.pos_multi.ptr() as usize + gs * 4) as *mut std::ffi::c_void, 4);
-                            if !cu.attn_paged_batch(
+                }
+                for &(gs, gl) in &groups {
+                    if all_single {
+                        break;
+                    }
+                    let qv = FwdBatch::at_rows(&b.q, gs, gl, nhd);
+                    let ov = FwdBatch::at_rows(&b.attn, gs, gl, nhd);
+                    let tdv = table_of(gs);
+                    if gl == 1 {
+                        let sv = FwdBatch::at_rows(&b.scores, gs, 1, cfg.n_head * ctx);
+                        let posv = DevBuf::view(
+                            (f.pos_multi.ptr() as usize + gs * 4) as *mut std::ffi::c_void, 4);
+                        let ok = if int8_kv {
+                            cu.attn_paged_int8_batch(
+                                &qv, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
+                                &ov, &sv, &posv, &tdv, 0,
+                                cfg.n_head, cfg.n_head_kv, hd, scale, 1, ctx, KV_SHIFT,
+                            )
+                        } else {
+                            cu.attn_paged_batch(
                                 &qv, &f.kv[l].0, &f.kv[l].1, &ov, &sv, &posv, &tdv, 0,
                                 cfg.n_head, cfg.n_head_kv, hd, scale, 1, ctx, KV_SHIFT,
-                            ) {
-                                bail!("attn_paged failed at layer {l}");
-                            }
+                            )
+                        };
+                        if !ok {
+                            bail!("paged attention failed at layer {l}");
+                        }
+                    } else {
+                        let pos0 = rows[gs].pos;
+                        let total = pos0 + gl;
+                        // Prefill-sized groups run through the tensor-core
+                        // attention paths; the int8 cache is dequantized into
+                        // the same fp32 scratch layout during the gather, so
+                        // everything downstream is shared with the fp32 path.
+                        let gathered = if int8_kv {
+                            cu.kv_gather_int8(
+                                &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
+                                &f.kscr, &f.vscr, &tdv, total, cfg.n_head_kv, hd, KV_SHIFT,
+                            )
                         } else {
-                            let pos0 = rows[gs].pos;
-                            let total = pos0 + gl;
-                            if !cu.kv_gather_paged(
+                            cu.kv_gather_paged(
                                 &f.kv[l].0, &f.kv[l].1, &f.kscr, &f.vscr, &tdv, total,
                                 cfg.n_head_kv, hd, KV_SHIFT,
-                            ) {
-                                bail!("kv_gather_paged failed at layer {l}");
-                            }
-                            let sv = FwdBatch::at_rows(&b.scores, gs, gl, cfg.n_head * ctx);
-                            let pv = DevBuf::view(
-                                (b.probs.ptr() as usize
-                                    + gs * cfg.n_head * (ctx + 8) * 2) as *mut std::ffi::c_void,
-                                gl * cfg.n_head * (ctx + 8) * 2,
+                            )
+                        };
+                        if !gathered {
+                            bail!("kv gather failed at layer {l}");
+                        }
+                        let sv = FwdBatch::at_rows(&b.scores, gs, gl, cfg.n_head * ctx);
+                        let pv = DevBuf::view(
+                            (b.probs.ptr() as usize
+                                + gs * cfg.n_head * (ctx + 8) * 2) as *mut std::ffi::c_void,
+                            gl * cfg.n_head * (ctx + 8) * 2,
+                        );
+                        let est_work = gl * (pos0 + gl / 2);
+                        let want_cublas = match force {
+                            "cublas" => true,
+                            "flash" | "batch" => false,
+                            _ => est_work >= 55_000,
+                        };
+                        let cublas = want_cublas
+                            && cu.attn_cublas(
+                                &qv, &f.kscr, &f.vscr, &ov, &sv, &pv,
+                                pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl,
                             );
-                            let est_work = gl * (pos0 + gl / 2);
-                            let want_cublas = match force {
-                                "cublas" => true,
-                                "flash" | "batch" => false,
-                                _ => est_work >= 55_000,
-                            };
-                            let cublas = want_cublas
-                                && cu.attn_cublas(
-                                    &qv, &f.kscr, &f.vscr, &ov, &sv, &pv,
+                        if !cublas {
+                            let flash = (force == "flash"
+                                || (force != "batch" && gl >= self.tuning.flash_min_batch))
+                                && cu.attn_flash(
+                                    &qv, &f.kscr, &f.vscr, &ov,
                                     pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl,
                                 );
-                            if !cublas {
-                                let flash = (force == "flash"
-                                    || (force != "batch" && gl >= self.tuning.flash_min_batch))
-                                    && cu.attn_flash(
-                                        &qv, &f.kscr, &f.vscr, &ov,
-                                        pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl,
-                                    );
-                                if !flash
-                                    && !cu.attn_batch(
-                                        &qv, &f.kscr, &f.vscr, &ov, &sv,
-                                        pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl, ctx,
-                                    )
-                                {
-                                    bail!("batched attention failed at layer {l}");
-                                }
+                            if !flash
+                                && !cu.attn_batch(
+                                    &qv, &f.kscr, &f.vscr, &ov, &sv,
+                                    pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl, ctx,
+                                )
+                            {
+                                bail!("batched attention failed at layer {l}");
                             }
                         }
                     }
+                }
+                if phase && l == 0 {
+                    let idx = b.phase_log.len();
+                    cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                    b.phase_log.push((idx, "l0attn"));
                 }
                 if phase {
                     let idx = b.phase_log.len();
@@ -2376,9 +2398,10 @@ impl Engine {
         stats.prompt_tokens = prompt.len();
         let mut logits = match self.prefill_batched(prompt) {
             Ok(l) => l,
-            Err(_) => {
+            Err(e) => {
                 // Dtype/model without a batch kernel: the failure happens
                 // before any state changes, so plain GEMV is still exact.
+                eprintln!("[prefill] batched path failed ({e}), falling back to sequential");
                 let mut l = Vec::new();
                 for &t in prompt {
                     l = self.forward(t)?;
@@ -2453,9 +2476,10 @@ impl Engine {
         stats.prompt_tokens = prompt.len();
         let mut logits = match self.prefill_batched(prompt) {
             Ok(l) => l,
-            Err(_) => {
+            Err(e) => {
                 // Dtype/model without a batch kernel: the failure happens
                 // before any state changes, so plain GEMV is still exact.
+                eprintln!("[prefill] batched path failed ({e}), falling back to sequential");
                 let mut l = Vec::new();
                 for &t in prompt {
                     l = self.forward(t)?;
