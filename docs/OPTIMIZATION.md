@@ -968,3 +968,39 @@ expected_cost = bytes_to_read * tier_bandwidth + worker_queue_delay
 буферное powf/RoPE-вычисление, повторное activation-conversion и ненужные
 синхронные transfers. На том же железе это усиливает и single-token latency,
 и aggregate throughput непрерывного батчинга без удорожания VRAM.
+
+
+---
+
+## Статус реализации (обновлено после фаз P0-A и P1-graph)
+
+**Сделано и замерено (RTX 5090, CUDA 13.5, WDDM, qwen2.5-coder-7b-q4_k_m):**
+
+1. **P0-A закрыт (коммит 4505198)**: decode dp4a GEMV переписан — warp-per-row
+   с int4-векторными загрузками и `__ldcs`-стримингом. Микробенч: 836-843 GB/s
+   против 604-629 у старого ядра (~100% потолка HBM 815-834 GB/s, +37%).
+   Численно не хуже: rel err против f64-референса 1.07e-7 (старое 1.35e-7).
+   Batch-ядра (`gemv_q4_k_batchv2`/`gemv_q6_k_batchv2`) переписаны с тем же
+   lane-маппингом, что сохраняет битовую идентичность batch/decode путей
+   (`batch_prefill_matches_sequential_logits`: diff=0). End-to-end decode
+   p50: ~14.5ms -> ~10-11ms. Старое ядро доступно по флагу для A/B.
+
+2. **P1 CUDA-graph для серверного mixed decode (коммит abda8a5)**: decode-only
+   смешанные шаги захватываются в CUDA-граф, ключ по batch size, padded
+   fixed-stride block table, захват после стабилизации weight generation.
+   Mixed batch=1: 24.5 -> 11.6 ms/step (2.1x), batch=2: 95 tok/s (было ~63-86
+   в зависимости от теплового состояния). Битовая идентичность graph/eager
+   подтверждена тестом `continuous_batch_graph_matches_eager`.
+
+3. **Исправлена диспетчеризация f16 (в том же коммите)**: prefer_f16/f16_cached
+   заставляли decode-батчи идти через cuBLAS f16 GEMM, где веса в 4 раза больше
+   байт — decode memory-bound, поэтому это было 2x медленнее (24.9 vs 11.2 ms
+   на batch=1). Теперь dense GEMM-путь только при batch >= min_batch_f16
+   (prefill-чанки), где он compute-bound и реально выигрывает.
+
+**Ключевой инсайт про WDDM**: launch overhead вне графа ~45-60% шага —
+любая серверная работа без CUDA graph теряет больше половины производительности.
+
+**Следующее по ценности**: scaling batchv2 на batch 2-4 (16.5ms vs 11.2 на
+batch=1 — dp4a compute в shared memory становится узким местом, это территория
+P0-B native MMA); RoPE LUT; GPU argmax; lazy physical KV (VMM) из MEMORY.md.
