@@ -1004,3 +1004,24 @@ expected_cost = bytes_to_read * tier_bandwidth + worker_queue_delay
 **Следующее по ценности**: scaling batchv2 на batch 2-4 (16.5ms vs 11.2 на
 batch=1 — dp4a compute в shared memory становится узким местом, это территория
 P0-B native MMA); RoPE LUT; GPU argmax; lazy physical KV (VMM) из MEMORY.md.
+
+
+### batchv3 decode-once (коммит 67c9273)
+
+Мотивация P0-B пересмотрена после измерений. Тезис «нужен native MMA» опирался
+на предположение о dp4a compute-лимите, но interleaved-замеры и L2-mикробенч
+показали реальную картину: batchv2 был instruction-issue-bound из-за
+warp-per-token структуры, где каждый токен заново загружал и декодировал
+одни и те же сжатые веса. batchv3 (warp-per-row, токены внутренним циклом,
+декод один раз на строку) снял большую часть проблемы без tensor-core MMA:
+L2-ceiling при batch=4 вырос с 445 до 671-765 GB/s-эквивалента, серверный
+aggregate throughput 71 -> 80-82 tok/s (+15%), кумулятивно против исходного
+baseline 30-36 -> 80-82 tok/s (2.2-2.7x). Битовая идентичность сохранена:
+per-token fp32-порядок неизменен, integer dp4a точны при любом порядке.
+
+Отклонённые после замера оптимизации (важно не возвращаться):
+- qsum/dp4a-elimination (прекомпьют сумм байт активации): не показал выигрыша
+  ни в v2-, ни в v3-структуре — dp4a не является узким местом
+- mma.sync tensor-core для decode batch 2-8: избыточен, узкое место не в
+  compute-плотности; пересмотреть только если batchv3-подход упрётся в
+  issue-bound на batch 8+
