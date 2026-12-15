@@ -11,4 +11,5 @@ pub mod quant;
 pub mod sample;
 pub mod simd;
 pub mod tier;
+pub mod tiled;
 pub mod tokenizer;

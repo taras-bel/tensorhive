@@ -1678,3 +1678,79 @@ pub fn repack_q2k_x8(data: &[u8], nrows: usize, cols: usize) -> Vec<u8> {
     out
 
 }
+
+/// Tiled q2_K x q8_K GEMM over x8-interleaved weights, validation port of
+/// ggml_gemm_q2_K_8x8_q8_K_generic. Processes 8 rows x `ntok` tokens per
+/// call. `tiles` is the repack_q2k_x8 output for the 8 rows; `cols` is the
+/// row length. `acts` are per-token Q8ActK activations, indexed directly
+/// (no q8x4 interleave yet — correctness first, vectorization after).
+/// Output: `out[token][row 0..8]` accumulation order follows the reference.
+pub fn gemm_q2k_x8_tile_scalar(
+    tiles: &[u8],
+    tile_row_group: usize,
+    cols: usize,
+    acts: &[&Q8ActK],
+    out: &mut [Vec<f32>],
+) {
+    let nb = cols / 256;
+    let ntok = acts.len();
+    let base = tile_row_group * nb * Q2K_X8_TILE;
+    for m in 0..ntok {
+        let act = acts[m];
+        for j in 0..8usize {
+            let mut sumf = 0f32;
+            let mut sum_minf = 0f32;
+            for l in 0..nb {
+                let tile = base + l * Q2K_X8_TILE;
+                let d = f16_val(tiles[tile + j * 2], tiles[tile + j * 2 + 1]);
+                let dmin = f16_val(tiles[tile + 16 + j * 2], tiles[tile + 16 + j * 2 + 1]);
+                let scales = &tiles[tile + 32..tile + 32 + 128];
+                let qs = &tiles[tile + 160..tile + 160 + 512];
+                let mut acc_sb = 0i32;
+                for k in 0..8usize {
+                    let offset = ((k / 2) % 2) + j * 2;
+                    let sc_base = (k / 4) * 64;
+                    let s0 = (scales[sc_base + offset] & 0xF) as i32;
+                    let s1 = (scales[sc_base + 16 + offset] & 0xF) as i32;
+                    let s2 = (scales[sc_base + 32 + offset] & 0xF) as i32;
+                    let s3 = (scales[sc_base + 48 + offset] & 0xF) as i32;
+                    let mut sumi = 0i32;
+                    for i in 0..8usize {
+                        let byte = qs[k * 64 + j * 8 + i];
+                        // column mapping for this superblock half:
+                        // byte b=k*8+i; v0 col in half = (b/32)*128 + (b%32)
+                        // within the 256-superblock. The activation index is
+                        // direct: superblock l, column c.
+                        let b = k * 8 + i;
+                        let c0 = (b / 32) * 128 + (b % 32);
+                        let v0 = (byte & 3) as i32;
+                        let v1 = ((byte >> 2) & 3) as i32;
+                        let v2 = ((byte >> 4) & 3) as i32;
+                        let v3 = ((byte >> 6) & 3) as i32;
+                        let a0 = act.qs[l * 256 + c0] as i32;
+                        let a1 = act.qs[l * 256 + c0 + 32] as i32;
+                        let a2 = act.qs[l * 256 + c0 + 64] as i32;
+                        let a3 = act.qs[l * 256 + c0 + 96] as i32;
+                        sumi += s0 * v0 * a0 + s1 * v1 * a1 + s2 * v2 * a2 + s3 * v3 * a3;
+                    }
+                    acc_sb = acc_sb.wrapping_add(sumi);
+                }
+                sumf += acc_sb as f32 * d * act.d[l];
+                // mins: sum over the 16 subblock groups; original kernel
+                // folds them as bsums pairs per scale byte.
+                let mut mp = 0i32;
+                for sb in 0..16usize {
+                    let byte = scales[sb / 2 * 16 + (sb % 2) + j * 2];
+                    let mn = (byte >> 4) as i32;
+                    mp += mn * act.bsums[l * 16 + sb] as i32;
+                }
+                sum_minf += mp as f32 * dmin * act.d[l];
+            }
+            out[m][j] += sumf - sum_minf;
+        }
+    }
+}
+
+fn f16_val(lo: u8, hi: u8) -> f32 {
+    f16::from_bits(u16::from_le_bytes([lo, hi])).to_f32()
+}

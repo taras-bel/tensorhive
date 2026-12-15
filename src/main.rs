@@ -726,6 +726,17 @@ fn bench(
     );
     // Prefill and decode are reported separately: mixing them (the old
     // "gen tok/s" over wall time) understates decode on long prompts.
+    {
+        use std::sync::atomic::Ordering;
+        let gu = tensorhive::engine::PROF_GATEUP_US.load(Ordering::Relaxed) as f64 / 1e3;
+        let dn = tensorhive::engine::PROF_DOWN_US.load(Ordering::Relaxed) as f64 / 1e3;
+        let tt = tensorhive::engine::PROF_TILED_TASKS.load(Ordering::Relaxed);
+        let rt = tensorhive::engine::PROF_ROWDOT_TASKS.load(Ordering::Relaxed);
+        let t2 = tensorhive::engine::PROF_TILED2_TASKS.load(Ordering::Relaxed);
+        let r2 = tensorhive::engine::PROF_ROWDOT2_TASKS.load(Ordering::Relaxed);
+        let qa = tensorhive::engine::PROF_QACT_US.load(Ordering::Relaxed) as f64 / 1e3;
+        println!("[prof] moe gateup {gu:.0}ms down {dn:.0}ms qact {qa:.0}ms | tiled {tt}/{t2} rowdot {rt}/{r2}");
+    }
     println!(
         "prefill: {} tok in {:.0}ms = {:.1} tok/s | decode: {} tok = {:.2} tok/s | wall {:.2}s | kv {:.1}MB | device {}",
         stats.prompt_tokens,

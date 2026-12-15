@@ -1256,6 +1256,15 @@ pub struct SeqKv {
     pub len: usize,
 }
 
+pub static PROF_GATEUP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROF_DOWN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROF_ROUTER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROF_TILED_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROF_ROWDOT_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROF_TILED2_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROF_ROWDOT2_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROF_QACT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Engine {
     pub fn new(model: Model, ctx: usize, int8_kv: bool, cache_mb: usize) -> Result<Self> {
         Self::new_shared(std::sync::Arc::new(model), ctx, int8_kv, cache_mb)
@@ -2725,6 +2734,7 @@ impl Engine {
     /// Like `moe_ffn`, but for a whole prompt batch: every routed expert is
     /// loaded once per layer and reused by all tokens that selected it. This
     /// cuts expert I/O from batch*top_k reads per layer to at most n_expert.
+
     fn moe_ffn_batch(&mut self, l: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
         let cfg = self.model.cfg.clone();
         let k = cfg.n_expert_used.min(cfg.n_expert);
@@ -2887,6 +2897,25 @@ impl Engine {
                     crate::quant::dot_q3k_q8k(row, act)
                 }
             };
+            // Per-expert activation ref sets + shared pre-unpacked tiles:
+            // unpacked once per expert per layer, read-only across row-chunk
+            // tasks (per-task re-unpacking dominated the first tiled draft).
+            let exp_acts: Vec<Vec<&crate::quant::Q8ActK>> = bexps
+                .iter()
+                .map(|bx| bx.uses.iter().map(|(t, _)| &q8xs[*t]).collect())
+                .collect();
+            let exp_at1: Vec<Option<Box<crate::tiled::ActTiles>>> = bexps
+                .iter()
+                .zip(exp_acts.iter())
+                .map(|(bx, acts)| {
+                    if bx.gate.0 == crate::quant::GGML_TYPE_Q2_K && acts.len() >= 8 {
+                        Some(crate::tiled::ActTiles::build(acts, bx.gate.2))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let t_gu = std::time::Instant::now();
             (0..nexp * nchunk1).into_par_iter().for_each(|ci| {
                 let (ei, c) = (ci / nchunk1, ci % nchunk1);
                 let bx = &bexps[ei];
@@ -2894,6 +2923,45 @@ impl Engine {
                 let r0 = c * ROWCHUNK;
                 let r1 = (r0 + ROWCHUNK).min(ffn);
                 let poff = pair_off[ei];
+                let acts = &exp_acts[ei];
+                let use_tiled = bx.gate.0 == crate::quant::GGML_TYPE_Q2_K
+                    && bx.up.0 == crate::quant::GGML_TYPE_Q2_K
+                    && acts.len() >= 8
+                    && (r1 - r0) == ROWCHUNK
+                    && exp_at1[ei].is_some();
+                if use_tiled {
+                    PROF_TILED_TASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let kg = bx.gate.2;
+                    let rbg = crate::quant::nbytes(bx.gate.0, kg).unwrap_or(0);
+                    let at = exp_at1[ei].as_deref().unwrap();
+                    // gate GEMM -> acts_flat rows (unsilu'd), up GEMM -> tls temp
+                    unsafe {
+                        crate::tiled::gemm_q2k_tiled_sh(
+                            gb as *const u8, rbg, r0, r1, at,
+                            (acts_ptr as *mut f32).add(poff * ffn + r0), ffn,
+                        );
+                    }
+                    let ntok = acts.len();
+                    let nrr = r1 - r0;
+                    let mut utmp = vec![0f32; ntok * nrr];
+                    unsafe {
+                        crate::tiled::gemm_q2k_tiled_sh(
+                            ub as *const u8, rbg, r0, r1, at,
+                            utmp.as_mut_ptr(), nrr,
+                        );
+                    }
+                    for j in 0..ntok {
+                        for r in 0..nrr {
+                            let g = unsafe { *(acts_ptr as *const f32).add((poff + j) * ffn + r0 + r) };
+                            let u = utmp[j * nrr + r];
+                            unsafe {
+                                (acts_ptr as *mut f32).add((poff + j) * ffn + r0 + r).write(silu(g) * u);
+                            }
+                        }
+                    }
+                    return;
+                }
+                PROF_ROWDOT_TASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 for r in r0..r1 {
                     for (j, (t, _)) in bx.uses.iter().enumerate() {
                         let g = rowdot(gb, bx.gate, r, &q8xs[*t]);
@@ -2904,13 +2972,31 @@ impl Engine {
                     }
                 }
             });
+            PROF_GATEUP_US.fetch_add(t_gu.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            let t_qa = std::time::Instant::now();
             let q8acts: Vec<crate::quant::Q8ActK> = (0..npairs)
                 .into_par_iter()
                 .map(|p| crate::quant::quantize_act_k256(&acts_flat[p * ffn..(p + 1) * ffn]))
                 .collect();
+            let exp_at2: Vec<Option<Box<crate::tiled::ActTiles>>> = bexps
+                .iter()
+                .enumerate()
+                .map(|(ei, bx)| {
+                    if (bx.down.0 == crate::quant::GGML_TYPE_Q2_K || bx.down.0 == crate::quant::GGML_TYPE_Q3_K) && bx.uses.len() >= 8 {
+                        let refs: Vec<&crate::quant::Q8ActK> = (0..bx.uses.len())
+                            .map(|j| &q8acts[pair_off[ei] + j])
+                            .collect();
+                        Some(crate::tiled::ActTiles::build(&refs, bx.down.2))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            PROF_QACT_US.fetch_add(t_qa.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             let mut outs_flat = vec![0f32; npairs * embd];
             let outs_ptr = outs_flat.as_mut_ptr() as usize;
             let nchunk2 = (embd + ROWCHUNK - 1) / ROWCHUNK;
+            let t_dn = std::time::Instant::now();
             (0..nexp * nchunk2).into_par_iter().for_each(|ci| {
                 let ei = ci / nchunk2;
                 let bx = &bexps[ei];
@@ -2918,6 +3004,25 @@ impl Engine {
                 let r0 = (ci % nchunk2) * ROWCHUNK;
                 let r1 = (r0 + ROWCHUNK).min(embd);
                 let poff = pair_off[ei];
+                let use_tiled = (bx.down.0 == crate::quant::GGML_TYPE_Q2_K || bx.down.0 == crate::quant::GGML_TYPE_Q3_K)
+                    && bx.uses.len() >= 8
+                    && (r1 - r0) == ROWCHUNK
+                    && exp_at2[ei].is_some();
+                if use_tiled {
+                    PROF_TILED2_TASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let kd = bx.down.2;
+                    let rbd = crate::quant::nbytes(bx.down.0, kd).unwrap_or(0);
+                    let at = exp_at2[ei].as_deref().unwrap();
+                    unsafe {
+                        crate::tiled::gemm_tiled_sh(
+                            db as *const u8, rbd, r0, r1, at,
+                            (outs_ptr as *mut f32).add(poff * embd + r0), embd,
+                            bx.down.0 == crate::quant::GGML_TYPE_Q3_K,
+                        );
+                    }
+                    return;
+                }
+                PROF_ROWDOT2_TASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 for r in r0..r1 {
                     for (j, _) in bx.uses.iter().enumerate() {
                         let v = rowdot(db, bx.down, r, &q8acts[poff + j]);
@@ -2927,6 +3032,7 @@ impl Engine {
                     }
                 }
             });
+            PROF_DOWN_US.fetch_add(t_dn.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             for (ei, bx) in bexps.iter().enumerate() {
                 let poff = pair_off[ei];
                 for (j, (t, weight)) in bx.uses.iter().enumerate() {
