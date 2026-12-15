@@ -89,3 +89,46 @@ paths для len>1 групп имеют shape-вариативность по p
 - batchv3 НЕ масштабируется на mid-batch (41-285): warp-per-row inner-loop структура
   теряет bandwidth катастрофически (~30 GB/s) — это ОК, т.к. q8 покрывает этот
   диапазон, но если q8 недоступен (dtype) — mid-batch остаётся медленным.
+
+---
+
+## Сессия: batch prefill + kernel ceiling analysis (mixtral Q2_K)
+
+### Закоммиченные результаты
+- `33942cc` batched prefill для Q2_K: flat parallel batch experts + per-token
+  GEMV fallback (TENSORHIVE_BATCH_FORCE=1). 257-tok prompt: 137s -> 58s
+  (1.9 -> 4.4 tok/s). Greedy output bit-identical sequential path.
+- x4-token/x4-row fused kernels: bit-exact но бесполезны (1.16x/1.06x).
+- repack_q2k_x8: механический порт llama layout (не подключён).
+
+### Ключевые замеры-приговоры
+- llama.cpp CPU (-ngl 0): pp256=**44.24 tok/s**, tg32=3.22 — эталон потолка.
+- llama.cpp CUDA (-ngl 99): pp256=30.3, tg32=1.16 — хуже CPU! GPU-стриминг
+  экспертов по PCIe мёртв как идея для этой машины/модели.
+- pure maddubs+madd chain: 133 GMAC/s/core; production kernel: 16-19.
+  Запас есть, но bottleneck НЕ латентность и НЕ хоистинг — структурные
+  shuffle_epi8/cvt в scale handling. Лечится только repack layout.
+- prompt-lookup спекуляция: draft 0/2 на реальном тексте — dead end.
+  Нужны качественные драфты (MTP) — смотри Flash-Next.
+- Batch prefill НЕ сокращает compute — только memory traffic. При union
+  всех экспертов memory перестаёт быть лимитом, compute становится стеной.
+
+### Проект repack+tiling (следующий большой шаг, ~10x prefill)
+Завершённые исследования (всё в коммитах):
+1. Layout block_q2_Kx8 декодирован: d[8]/dmin[8] fp16, scales[128]
+   (out[i]=in[(i%16)/2].scales[(i/16)*2+(i%2)]), qs[512] (8-byte группы
+   ротацией по строкам: [i*8,i*8+8) = row (i%8) bytes [(i/8)*8,+8)).
+2. repack_q2k_x8 в quant.rs — порт, не проверен (нужен kernel для валидации).
+3. Осталось: q8_Kx4 activation interleave + ggml_gemm_q2_K_8x8_q8_K порт
+   (generic autovectorized версия в llama repack.cpp ~2112), валидация
+   bit-exact vs dot_q2k_q8k, интеграция в moe_ffn_batch flat path.
+4. Q3_K down-proj потом аналогично (block_q3_Kx8 в llama есть).
+5. Важно: repack удваивает память если хранить — варианты: repack-on-load
+   один раз (RAM tight) или repack-per-chunk (+2x traffic но 5x compute win).
+
+### Flash-Next download state
+- shard1 complete с .done маркером. shard2: linear .part contiguous +
+  tail3/seg00-15 fixed-range (start 24.30GB floored 1MB, seg 281MB).
+  HF throttle ~450KB/s per-IP aggregate — параллелизм не помогает.
+  Сборка: python C:/Users/user/assemble_flash.py — self-checking.
+- Total 28,800,138,432 bytes; url в .part.src файле.
