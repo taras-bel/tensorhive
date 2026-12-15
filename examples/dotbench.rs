@@ -1,14 +1,12 @@
 use tensorhive::quant;
 
 fn bench(t: u32, name: &str) {
-    let cols = 16384usize; // expert_ff width-ish working set per row
+    let cols = 16384usize;
     let rb = quant::nbytes(t, cols).unwrap();
     let rows = 384usize;
     let total = rb * rows;
-    let mut data = vec![0u8; total];
-    for (i, b) in data.iter_mut().enumerate() {
-        *b = (i as u32).wrapping_mul(2654435761) as u8;
-    }
+    // zero-filled weights: valid (zero) scales, no denormal stalls
+    let data = vec![0u8; total];
     let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.001).sin()).collect();
     let act = quant::quantize_act(&x);
     let mut acc = 0f32;
@@ -23,10 +21,7 @@ fn bench(t: u32, name: &str) {
         }
     }
     let dt = t0.elapsed().as_secs_f64();
-    println!(
-        "{name} 1t: {:.1} GB/s acc {acc:.2}",
-        (total * iters) as f64 / 1e9 / dt
-    );
+    println!("{name} 1t: {:.1} GB/s acc {acc:.2}", (total * iters) as f64 / 1e9 / dt);
     use rayon::prelude::*;
     let t0 = std::time::Instant::now();
     for _ in 0..iters {
@@ -37,10 +32,7 @@ fn bench(t: u32, name: &str) {
         acc += s;
     }
     let dt = t0.elapsed().as_secs_f64();
-    println!(
-        "{name} par: {:.1} GB/s acc {acc:.2}",
-        (total * iters) as f64 / 1e9 / dt
-    );
+    println!("{name} par: {:.1} GB/s acc {acc:.2}", (total * iters) as f64 / 1e9 / dt);
 }
 
 fn main() {

@@ -621,7 +621,7 @@ fn generate(
     tensorhive::engine::moe_ram_dump();;
     let secs = stats.elapsed_ms as f64 / 1000.0;
     eprintln!(
-        "[+] {} tokens in {:.2}s ({:.2} tok/s) | kv {:.1} MB | experts hit {} miss {} evict {} | expert read-ahead {:.1} MB | layer prefetch {:.1} MB",
+        "[+] {} tokens in {:.2}s ({:.2} tok/s) | kv {:.1} MB | experts hit {} miss {} evict {} | gpu-hit {} cpu {} vram {:.1} GB | expert read-ahead {:.1} MB | layer prefetch {:.1} MB",
         stats.generated,
         secs,
         if secs > 0.0 { stats.generated as f64 / secs } else { 0.0 },
@@ -629,6 +629,9 @@ fn generate(
         stats.tier_hits,
         stats.tier_misses,
         stats.tier_evictions,
+        stats.gpu_hits,
+        stats.gpu_misses,
+        stats.gpu_resident_bytes as f64 / 1e9,
         stats.advised_bytes as f64 / 1048576.0,
         stats.weight_prefetch_bytes as f64 / 1048576.0
     );
@@ -735,11 +738,14 @@ fn bench(
         eng.model.device_description()
     );
     println!(
-        "latency p50={p50:.1}ms p95={p95:.1}ms first={:.1}ms | experts hit {} miss {} evict {} | predicted useful {} wasted {} | draft {}/{}",
+        "latency p50={p50:.1}ms p95={p95:.1}ms first={:.1}ms | experts hit {} miss {} evict {} | gpu-hit {} cpu {} vram {:.1} GB | predicted useful {} wasted {} | draft {}/{}",
         stats.token_ms.first().copied().unwrap_or(0.0),
         stats.tier_hits,
         stats.tier_misses,
         stats.tier_evictions,
+        stats.gpu_hits,
+        stats.gpu_misses,
+        stats.gpu_resident_bytes as f64 / 1e9,
         stats.prefetch_useful,
         stats.prefetch_wasted,
         stats.draft_accepted,

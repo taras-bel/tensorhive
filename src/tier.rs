@@ -51,6 +51,22 @@ impl QuantMatrix {
             );
         }
         let rb = quant::nbytes(self.dtype, self.cols)?;
+        if self.dtype == quant::GGML_TYPE_Q2_K && x.len() % 256 == 0 {
+            let act = quant::quantize_act_k256(x);
+            let out: Vec<f32> = (0..self.rows)
+                .into_par_iter()
+                .map(|r| quant::dot_q2k_q8k(&self.data[r * rb..(r + 1) * rb], &act))
+                .collect();
+            return Ok(out);
+        }
+        if self.dtype == quant::GGML_TYPE_Q3_K && x.len() % 256 == 0 {
+            let act = quant::quantize_act_k256(x);
+            let out: Vec<f32> = (0..self.rows)
+                .into_par_iter()
+                .map(|r| quant::dot_q3k_q8k(&self.data[r * rb..(r + 1) * rb], &act))
+                .collect();
+            return Ok(out);
+        }
         let int_act = if quant::has_int_path(self.dtype) && x.len() % 32 == 0 {
             Some(quant::quantize_act(x))
         } else {
@@ -173,6 +189,22 @@ impl QuantMatrixZc {
         }
         let rb = quant::nbytes(self.dtype, self.cols)?;
         let data = self.data();
+        if self.dtype == quant::GGML_TYPE_Q2_K && x.len() % 256 == 0 {
+            let act = quant::quantize_act_k256(x);
+            let out: Vec<f32> = (0..self.rows)
+                .into_par_iter()
+                .map(|r| quant::dot_q2k_q8k(&data[r * rb..(r + 1) * rb], &act))
+                .collect();
+            return Ok(out);
+        }
+        if self.dtype == quant::GGML_TYPE_Q3_K && x.len() % 256 == 0 {
+            let act = quant::quantize_act_k256(x);
+            let out: Vec<f32> = (0..self.rows)
+                .into_par_iter()
+                .map(|r| quant::dot_q3k_q8k(&data[r * rb..(r + 1) * rb], &act))
+                .collect();
+            return Ok(out);
+        }
         let int_act = if quant::has_int_path(self.dtype) && x.len() % 32 == 0 {
             Some(quant::quantize_act(x))
         } else {

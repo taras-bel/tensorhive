@@ -540,6 +540,11 @@ pub struct GenStats {
     /// Predicted experts that were routed / were not.
     pub prefetch_useful: u64,
     pub prefetch_wasted: u64,
+    /// VRAM expert cache outcomes: compute-on-GPU hits, CPU fallbacks,
+    /// admissions and bytes currently resident.
+    pub gpu_hits: u64,
+    pub gpu_misses: u64,
+    pub gpu_resident_bytes: usize,
 }
 
 /// One cached complete KV block (16 tokens) addressed by the hash of the
@@ -728,8 +733,9 @@ struct GpuExpertEntry {
 
 /// Frequency-aware hot-expert cache in VRAM. Hits cost ~0.35 ms of GPU time
 /// instead of ~3-50 ms of CPU/IO work, and the whole expert FFN then runs
-/// without a host roundtrip. Admission is gated on a repeat sighting: a
-/// one-off expert is not worth 7 ms of PCIe upload.
+/// without a host roundtrip. Admission is asynchronous: the 100 MB disk+PCIe
+/// upload happens on a background thread so it never stalls the decode loop;
+/// the expert simply computes on the CPU until its upload lands.
 pub struct GpuExpertCache {
     entries: std::collections::HashMap<(usize, usize), GpuExpertEntry>,
     used: usize,
@@ -745,7 +751,26 @@ pub struct GpuExpertCache {
     /// Bytes of one routed expert (gate+up+down); derived from the model, not
     /// hardcoded - Q2_K experts are ~100 MB where Q4_K_M's are ~174 MB.
     expert_bytes: usize,
+    /// Keys with an upload currently in flight on the worker thread.
+    inflight: std::collections::HashMap<(usize, usize), usize>,
+    admit_tx: Option<std::sync::mpsc::Sender<(usize, usize)>>,
+    done_rx: Option<std::sync::mpsc::Receiver<AdmitDone>>,
 }
+
+/// Result of a completed background expert upload: device pointers plus the
+/// shape metadata the GEMV dispatch needs. Mirrors GpuExpertEntry minus the
+/// cache-bookkeeping fields.
+pub struct AdmitDone {
+    key: (usize, usize),
+    gate: (*mut std::ffi::c_void, usize, usize, usize, usize, u32),
+    up: (*mut std::ffi::c_void, usize, usize, usize, usize, u32),
+    down: (*mut std::ffi::c_void, usize, usize, usize, usize, u32),
+    bytes: usize,
+}
+
+// SAFETY: the raw device pointers inside are produced and consumed through
+// thread-safe CUDA runtime calls; ownership passes with the channel message.
+unsafe impl Send for AdmitDone {}
 
 // SAFETY: the raw device pointers in entries are only ever used from the
 // thread that owns the engine; CUDA allocations are process-wide resources.
@@ -764,7 +789,79 @@ impl GpuExpertCache {
             hits: 0,
             misses: 0,
             expert_bytes: 0,
+            inflight: std::collections::HashMap::new(),
+            admit_tx: None,
+            done_rx: None,
         }
+    }
+
+    /// Spawn the background upload worker. It owns a clone of the model Arc
+    /// (keeping the mmap and CUDA library alive) and performs the slow part of
+    /// admission — the mmap read (possibly from disk) and the 100 MB PCIe
+    /// upload — off the decode critical path.
+    fn spawn_worker(
+        &mut self,
+        model: std::sync::Arc<Model>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<AdmitDone>();
+        self.admit_tx = Some(tx);
+        self.done_rx = Some(done_rx);
+        std::thread::spawn(move || {
+            while let Ok((layer, expert)) = rx.recv() {
+                let Some(gpu) = model.gpu.as_ref() else { continue };
+                let cu = match gpu {
+                    crate::gpu::Gpu::Cuda(c) => c,
+                    _ => continue,
+                };
+                let mut mats = Vec::with_capacity(3);
+                let mut total = 0usize;
+                let mut ok = true;
+                for name in [
+                    format!("blk.{layer}.ffn_gate_exps.weight"),
+                    format!("blk.{layer}.ffn_up_exps.weight"),
+                    format!("blk.{layer}.ffn_down_exps.weight"),
+                ] {
+                    let r = model.expert_matrix_raw(&name, expert);
+                    let Ok((dt, cols, rows, bytes)) = r else {
+                        ok = false;
+                        break;
+                    };
+                    let rb = match crate::quant::nbytes(dt, cols) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    };
+                    let Some(ptr) = cu.upload_raw_unmanaged(bytes) else {
+                        ok = false;
+                        break;
+                    };
+                    total += bytes.len();
+                    let nb = rb / crate::quant::type_size(dt).unwrap_or(1).max(1);
+                    mats.push((ptr, rb, nb, rows, cols, dt));
+                }
+                if !ok {
+                    for (p, _, _, _, _, _) in mats.drain(..) {
+                        cu.free_raw(p);
+                    }
+                    continue;
+                }
+                let done = AdmitDone {
+                    key: (layer, expert),
+                    gate: mats[0],
+                    up: mats[1],
+                    down: mats[2],
+                    bytes: total,
+                };
+                // If the engine is gone the receiver hangs up; nothing else
+                // to do — the worker exits with the next recv() error.
+                if done_tx.send(done).is_err() {
+                    return;
+                }
+            }
+        });
     }
 }
 
@@ -931,8 +1028,12 @@ impl Engine {
                 int8_kv,
                 moe_zc: std::env::var("TENSORHIVE_MOE_ZC").is_ok() || std::env::var("TENSORHIVE_MOE_COPY").is_err(),
                 gpu_experts: {
+                    // Default 16 GiB of expert cache: the 24 GB card holds
+                    // ~3.5 GB of dense weights + KV/activations, leaving most
+                    // of VRAM for hot experts — every resident expert saves a
+                    // 100 MB RAM/disk read per use.
                     let mb = std::env::var("TENSORHIVE_EXPERT_GPU_MB")
-                        .ok().and_then(|v| v.parse().ok()).unwrap_or(8192usize);
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(16384usize);
                     if mb > 0 { Some(GpuExpertCache::new(mb)) } else { None }
                 },
                 ram_experts: {
@@ -957,6 +1058,14 @@ impl Engine {
             if let Some(Gpu::Cuda(cu)) = eng.model.gpu.as_ref() {
                 if cu.device_ready() {
                     eng.fwd = FwdState::new(cu, &eng.model, ctx, slots, int8_kv);
+                }
+            }
+            // Background expert-upload worker: admissions are decided in the
+            // decode loop but the 100 MB disk+PCIe transfer happens here, so
+            // a cache fill never stalls token generation.
+            if eng.fwd.is_some() {
+                if let Some(cache) = eng.gpu_experts.as_mut() {
+                    cache.spawn_worker(eng.model.clone());
                 }
             }
             eng
@@ -1121,78 +1230,6 @@ impl Engine {
     }
 
 
-    /// Upload an expert's three matrices into the VRAM cache (evicting LRU
-    /// as needed). Returns false when the upload fails — the caller then
-    /// computes this expert on the CPU instead.
-    fn gpu_expert_admit(
-        cache: &mut GpuExpertCache,
-        cu: &crate::cuda::Cuda,
-        model: &std::sync::Arc<Model>,
-        layer: usize,
-        expert: usize,
-    ) -> bool {
-        let mut mats = Vec::with_capacity(3);
-        let mut total = 0usize;
-        for name in [
-            format!("blk.{layer}.ffn_gate_exps.weight"),
-            format!("blk.{layer}.ffn_up_exps.weight"),
-            format!("blk.{layer}.ffn_down_exps.weight"),
-        ] {
-            let Ok((dt, cols, rows, bytes)) = model.expert_matrix_raw(&name, expert) else {
-                return false;
-            };
-            let rb = match crate::quant::nbytes(dt, cols) {
-                Ok(v) => v,
-                Err(_) => return false,
-            };
-            let Some(ptr) = cu.upload_raw_unmanaged(bytes) else {
-                for (p, _, _, _, _, _) in mats.drain(..) {
-                    cu.free_raw(p);
-                }
-                return false;
-            };
-            total += bytes.len();
-            let nb = rb / crate::quant::type_size(dt).unwrap_or(1).max(1);
-            mats.push((ptr, rb, nb, rows, cols, dt));
-        }
-        while cache.used + total > cache.budget && !cache.entries.is_empty() {
-            // Frequency-first eviction using the global sighting counts:
-            // an expert that proved its reuse keeps its VRAM; cold entries
-            // are evicted before hot ones regardless of admission order.
-            let victim = cache
-                .entries
-                .iter()
-                .min_by_key(|(k, e)| (cache.seen.get(*k).copied().unwrap_or(0), e.last_use))
-                .map(|(k, _)| *k);
-            let Some(vk) = victim else { break; };
-            if let Some(old) = cache.entries.remove(&vk) {
-                cu.free_raw(old.gate.0);
-                cu.free_raw(old.up.0);
-                cu.free_raw(old.down.0);
-                cache.used = cache.used.saturating_sub(old.bytes);
-            }
-        }
-        if cache.used + total > cache.budget {
-            for (p, _, _, _, _, _) in &mats {
-                cu.free_raw(*p);
-            }
-            return false;
-        }
-        cache.entries.insert(
-            (layer, expert),
-            GpuExpertEntry {
-                gate: mats[0],
-                up: mats[1],
-                down: mats[2],
-                bytes: total,
-                last_use: cache.clock,
-                uses: 0,
-            },
-        );
-        cache.used += total;
-        true
-    }
-
     /// Mixed MoE FFN: VRAM-cached experts run their whole chain on the GPU,
     /// the rest compute on the CPU tier concurrently. The scaled results
     /// accumulate in f.ff on device; the caller adds f.x += f.ff.
@@ -1239,6 +1276,17 @@ impl Engine {
         let wsum: f32 = order.iter().map(|&e| probs[e]).sum();
         let wnorm = if wsum > 0.0 { wsum } else { 1.0 };
         self.tier.observe(l, &order);
+        if std::env::var("TENSORHIVE_ROUTE_LOG").is_ok() {
+            use std::sync::OnceLock;
+            static LOG: OnceLock<std::sync::Mutex<std::fs::File>> = OnceLock::new();
+            let m = LOG.get_or_init(|| {
+                std::sync::Mutex::new(std::fs::File::create("route_log.txt").unwrap())
+            });
+            if let Ok(mut f) = m.lock() {
+                use std::io::Write;
+                let _ = writeln!(f, "{} {} {}", self.pos, l, order.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(","));
+            }
+        }
         // Warming is counterproductive when the disk is saturated (measured: 0.09 tok/s
         // with warming vs 0.125 without): prefetching cannot create bandwidth, it only
         // spends it on mispredicted experts. Opt-in via TENSORHIVE_MOE_WARM.
@@ -1281,6 +1329,53 @@ impl Engine {
                 cache.scratch_cpu = Some(alloc(embd)?);
             }
             cache.clock += 1;
+            // Land completed background uploads first: an expert uploaded in
+            // the shadow of earlier compute becomes GPU-resident here, at a
+            // point where the pipeline is already drained by the h download.
+            if cache.done_rx.is_some() {
+                let mut done: Vec<AdmitDone> = Vec::new();
+                if let Some(rx) = cache.done_rx.as_ref() {
+                    while let Ok(d) = rx.try_recv() {
+                        done.push(d);
+                    }
+                }
+                for d in done {
+                    cache.inflight.remove(&d.key);
+                    while cache.used + d.bytes > cache.budget * 9 / 10 && !cache.entries.is_empty() {
+                        let victim = cache
+                            .entries
+                            .iter()
+                            .min_by_key(|(k, ent)| (cache.seen.get(*k).copied().unwrap_or(0), ent.last_use))
+                            .map(|(k, _)| *k);
+                        let Some(vk) = victim else { break };
+                        if vk == d.key { break; }
+                        if let Some(old) = cache.entries.remove(&vk) {
+                            cu.free_raw(old.gate.0);
+                            cu.free_raw(old.up.0);
+                            cu.free_raw(old.down.0);
+                            cache.used = cache.used.saturating_sub(old.bytes);
+                        }
+                    }
+                    if cache.used + d.bytes <= cache.budget {
+                        cache.used += d.bytes;
+                        cache.entries.insert(
+                            d.key,
+                            GpuExpertEntry {
+                                gate: d.gate,
+                                up: d.up,
+                                down: d.down,
+                                bytes: d.bytes,
+                                last_use: cache.clock,
+                                uses: 0,
+                            },
+                        );
+                    } else {
+                        cu.free_raw(d.gate.0);
+                        cu.free_raw(d.up.0);
+                        cu.free_raw(d.down.0);
+                    }
+                }
+            }
             for &e in &order {
                 let key = (l, e);
                 let seen_count = cache.seen.get(&key).copied().unwrap_or(0) + 1;
@@ -1291,17 +1386,8 @@ impl Engine {
                     }
                 }
                 let resident = cache.entries.contains_key(&key);
-                let mut use_gpu = resident;
-                if !resident && seen_count >= 3 {
-                    // Hysteresis: only displace a resident when the candidate
-                    // is clearly hotter — otherwise medium-temperature experts
-                    // churn the cache paying upload cost they never earn back.
-                    let coldest_seen = cache
-                        .entries
-                        .iter()
-                        .map(|(k, _)| cache.seen.get(k).copied().unwrap_or(0))
-                        .min()
-                        .unwrap_or(0);
+                let use_gpu = resident;
+                if !resident && !cache.inflight.contains_key(&key) {
                     if cache.expert_bytes == 0 {
                         if let Ok((_dt, _c, _r, gb)) = self
                             .model
@@ -1311,15 +1397,28 @@ impl Engine {
                             cache.expert_bytes = gb.len() * 3;
                         }
                     }
-                    let worth = cache.entries.len() < (cache.budget / cache.expert_bytes.max(1)).max(1)
-                        && cache.used < cache.budget * 9 / 10;
-                    if worth || seen_count >= coldest_seen + 2 {
-                        let t_u = std::time::Instant::now();
-                        if Self::gpu_expert_admit(cache, cu, &self.model, l, e) {
-                            use_gpu = true;
-                        }
-                        if prof {
-                            MOE_T_UPLOAD.fetch_add(t_u.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    // Empty slots cost nothing to fill: admit on first sight
+                    // while the cache has room. Once full, hysteresis — only
+                    // displace a resident when the candidate is clearly
+                    // hotter, or medium-temperature experts churn the cache
+                    // paying upload cost they never earn back. The upload
+                    // itself runs on the worker thread; until it lands the
+                    // expert computes on the CPU as before.
+                    let inflight_bytes: usize = cache.inflight.values().sum();
+                    let cap = (cache.budget / cache.expert_bytes.max(1)).max(1);
+                    let has_room = cache.entries.len() + cache.inflight.len() < cap
+                        && cache.used + inflight_bytes < cache.budget * 9 / 10;
+                    let coldest_seen = cache
+                        .entries
+                        .iter()
+                        .map(|(k, _)| cache.seen.get(k).copied().unwrap_or(0))
+                        .min()
+                        .unwrap_or(0);
+                    if has_room || (seen_count >= 3 && seen_count >= coldest_seen + 2) {
+                        if let Some(tx) = cache.admit_tx.as_ref() {
+                            if tx.send((l, e)).is_ok() {
+                                cache.inflight.insert(key, cache.expert_bytes);
+                            }
                         }
                     }
                 }
@@ -3196,6 +3295,11 @@ impl Engine {
         stats.kv_bytes = self.kv_bytes();
         stats.prefetch_useful = self.tier.stats.prefetch_useful;
         stats.prefetch_wasted = self.tier.stats.prefetch_wasted;
+        if let Some(c) = self.gpu_experts.as_ref() {
+            stats.gpu_hits = c.hits;
+            stats.gpu_misses = c.misses;
+            stats.gpu_resident_bytes = c.used;
+        }
         Ok(stats)
     }
 
