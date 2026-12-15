@@ -648,6 +648,7 @@ pub static MOE_GPU_MISS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static MOE_FREQ: std::sync::Mutex<Option<std::collections::HashMap<(usize, usize), u64>>> =
     std::sync::Mutex::new(None);
 pub static MOE_RAM_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_GPU_ADMIT_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_RAM_ADMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_RAM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -736,6 +737,13 @@ struct GpuExpertEntry {
 /// without a host roundtrip. Admission is asynchronous: the 100 MB disk+PCIe
 /// upload happens on a background thread so it never stalls the decode loop;
 /// the expert simply computes on the CPU until its upload lands.
+/// Shared read-only view of the RAM tier's resident copies: the VRAM
+/// admission worker uploads from these instead of re-faulting discarded
+/// mmap pages off the disk.
+pub type SharedRamExperts = std::sync::Arc<
+    std::sync::Mutex<std::collections::HashMap<(usize, usize), std::sync::Arc<crate::tier::ExpertWeights>>>,
+>;
+
 pub struct GpuExpertCache {
     entries: std::collections::HashMap<(usize, usize), GpuExpertEntry>,
     used: usize,
@@ -766,6 +774,9 @@ pub struct AdmitDone {
     up: (*mut std::ffi::c_void, usize, usize, usize, usize, u32),
     down: (*mut std::ffi::c_void, usize, usize, usize, usize, u32),
     bytes: usize,
+    /// Upload failed (VRAM exhaustion): the engine must still clear the
+    /// inflight marker or admission deadlocks as phantom bytes pile up.
+    failed: bool,
 }
 
 // SAFETY: the raw device pointers inside are produced and consumed through
@@ -802,13 +813,16 @@ impl GpuExpertCache {
     fn spawn_worker(
         &mut self,
         model: std::sync::Arc<Model>,
+        ram_source: SharedRamExperts,
     ) {
         let (tx, rx) = std::sync::mpsc::channel::<(usize, usize)>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<AdmitDone>();
         self.admit_tx = Some(tx);
         self.done_rx = Some(done_rx);
         std::thread::spawn(move || {
+            let mut dma_state: Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, usize)> = None;
             while let Ok((layer, expert)) = rx.recv() {
+                let t_admit = std::time::Instant::now();
                 let Some(gpu) = model.gpu.as_ref() else { continue };
                 let cu = match gpu {
                     crate::gpu::Gpu::Cuda(c) => c,
@@ -818,35 +832,149 @@ impl GpuExpertCache {
                 let mut total = 0usize;
                 let mut ok = true;
                 let mut ranges = Vec::with_capacity(3);
-                for name in [
-                    format!("blk.{layer}.ffn_gate_exps.weight"),
-                    format!("blk.{layer}.ffn_up_exps.weight"),
-                    format!("blk.{layer}.ffn_down_exps.weight"),
-                ] {
-                    let r = model.expert_matrix_raw(&name, expert);
-                    let Ok((dt, cols, rows, bytes)) = r else {
-                        ok = false;
-                        break;
-                    };
-                    let rb = match crate::quant::nbytes(dt, cols) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            ok = false;
-                            break;
+                // A RAM-tier copy is the preferred upload source: reading it
+                // is memory-speed, while the mmap pages may already be
+                // discarded and would cost a full disk re-read.
+                let ram_copy = ram_source
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&(layer, expert)).cloned());
+                // DMA pipeline: bytes go through the pinned staging buffer
+                // and the copy engine carries them over PCIe concurrently
+                // with compute on the decode stream. The old synchronous
+                // cudaMemcpy serialized against the whole device, so one
+                // admission cost as much as a full drain of every layer's
+                // kernel queue and the cache filled 100x too slowly.
+                if dma_state.is_none() {
+                    let cap = 192 * 1024 * 1024usize;
+                    match (cu.alloc_pinned(cap), cu.create_stream()) {
+                        (Some(p), Some(s)) => dma_state = Some((p, s, cap)),
+                        _ => dma_state = Some((std::ptr::null_mut(), std::ptr::null_mut(), 0)),
+                    }
+                }
+                let (pinned, copy_stream, pinned_cap) = dma_state.unwrap();
+                let mut pinned_off = 0usize;
+                let mut ph_alloc = 0u64;
+                let mut ph_copy = 0u64;
+                let mut ph_enq = 0u64;
+                let mut upload_one = |cu: &crate::cuda::Cuda,
+                                      dt: u32,
+                                      cols: usize,
+                                      rows: usize,
+                                      bytes: &[u8]|
+                 -> Option<(*mut std::ffi::c_void, usize, usize, usize, usize, u32)> {
+                    let rb = crate::quant::nbytes(dt, cols).ok()?;
+                    let nb = rb / crate::quant::type_size(dt).unwrap_or(1).max(1);
+                    let use_dma = !pinned.is_null() && pinned_off + bytes.len() <= pinned_cap;
+                    let ptr = if use_dma {
+                        let t_a = std::time::Instant::now();
+                        let dev = cu.alloc_raw(bytes.len())?;
+                        ph_alloc += t_a.elapsed().as_nanos() as u64;
+                        let t_c = std::time::Instant::now();
+                        let dst = unsafe { (pinned as *mut u8).add(pinned_off) };
+                        if bytes.len() >= 8 * 1024 * 1024 {
+                            let nchunk = 4usize;
+                            let step = (bytes.len() / nchunk) & !15;
+                            std::thread::scope(|s| {
+                                for c in 0..nchunk {
+                                    let (start, end) = (c * step, if c + 1 == nchunk { bytes.len() } else { (c + 1) * step });
+                                    if start >= end {
+                                        continue;
+                                    }
+                                    let srcp = unsafe { bytes.as_ptr().add(start) } as usize;
+                                    let dstp = unsafe { dst.add(start) } as usize;
+                                    let n = end - start;
+                                    s.spawn(move || unsafe {
+                                        std::ptr::copy_nonoverlapping(srcp as *const u8, dstp as *mut u8, n);
+                                    });
+                                }
+                            });
+                        } else {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                            }
                         }
-                    };
-                    let Some(ptr) = cu.upload_raw_unmanaged(bytes) else {
-                        ok = false;
-                        break;
+                        ph_copy += t_c.elapsed().as_nanos() as u64;
+                        let t_e = std::time::Instant::now();
+                        if !cu.memcpy_async_htod(
+                            dev,
+                            unsafe { (pinned as *mut u8).add(pinned_off) } as *const std::ffi::c_void,
+                            bytes.len(),
+                            copy_stream,
+                        ) {
+                            cu.free_raw(dev);
+                            return None;
+                        }
+                        ph_enq += t_e.elapsed().as_nanos() as u64;
+                        pinned_off += bytes.len();
+                        dev
+                    } else {
+                        cu.upload_raw_unmanaged(bytes)?
                     };
                     total += bytes.len();
-                    let nb = rb / crate::quant::type_size(dt).unwrap_or(1).max(1);
-                    mats.push((ptr, rb, nb, rows, cols, dt));
-                    if let (Ok((off, len)), Ok(t)) =
-                        (model.expert_byte_range(&name, expert), model.tensor(&name))
-                    {
-                        ranges.push(model.gguf.abs_range(t, off, len));
+                    Some((ptr, rb, nb, rows, cols, dt))
+                };
+                if let Some(ew) = ram_copy.as_ref() {
+                    for (dt, cols, rows, bytes) in [
+                        (ew.gate.dtype, ew.gate.cols, ew.gate.rows, ew.gate.data.as_slice()),
+                        (ew.up.dtype, ew.up.cols, ew.up.rows, ew.up.data.as_slice()),
+                        (ew.down.dtype, ew.down.cols, ew.down.rows, ew.down.data.as_slice()),
+                    ] {
+                        match upload_one(cu, dt, cols, rows, bytes) {
+                            Some(m) => mats.push(m),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
                     }
+                } else {
+                    for name in [
+                        format!("blk.{layer}.ffn_gate_exps.weight"),
+                        format!("blk.{layer}.ffn_up_exps.weight"),
+                        format!("blk.{layer}.ffn_down_exps.weight"),
+                    ] {
+                        let r = model.expert_matrix_raw(&name, expert);
+                        let Ok((dt, cols, rows, bytes)) = r else {
+                            ok = false;
+                            break;
+                        };
+                        match upload_one(cu, dt, cols, rows, bytes) {
+                            Some(m) => {
+                                mats.push(m);
+                                if let (Ok((off, len)), Ok(t)) =
+                                    (model.expert_byte_range(&name, expert), model.tensor(&name))
+                                {
+                                    ranges.push(model.gguf.abs_range(t, off, len));
+                                }
+                            }
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                // The device buffers must be complete before the engine can
+                // use them; syncing the copy stream also makes the pinned
+                // staging reusable for the next admission. This waits only
+                // on copy-engine work, never on the decode stream.
+                let t_s = std::time::Instant::now();
+                if ok && !copy_stream.is_null() && pinned_off > 0 {
+                    let _ = cu.sync_stream(copy_stream);
+                }
+                let sync_ns = t_s.elapsed().as_nanos() as u64;
+                if std::env::var("TENSORHIVE_ADMIT_TRACE").is_ok() {
+                    eprintln!(
+                        "[admit] l{layer}e{expert} {:.0}ms ok {} alloc {:.1} copy {:.1} enq {:.1} sync {:.1} ram {}",
+                        t_admit.elapsed().as_secs_f64() * 1000.0,
+                        ok,
+                        ph_alloc as f64 / 1e6,
+                        ph_copy as f64 / 1e6,
+                        ph_enq as f64 / 1e6,
+                        sync_ns as f64 / 1e6,
+                        ram_copy.is_some()
+                    );
                 }
                 if ok {
                     // The device copy is the only copy now: drop the source
@@ -861,6 +989,17 @@ impl GpuExpertCache {
                     for (p, _, _, _, _, _) in mats.drain(..) {
                         cu.free_raw(p);
                     }
+                    let nul = (std::ptr::null_mut(), 0, 0, 0, 0, 0u32);
+                    if done_tx.send(AdmitDone {
+                        key: (layer, expert),
+                        gate: nul,
+                        up: nul,
+                        down: nul,
+                        bytes: 0,
+                        failed: true,
+                    }).is_err() {
+                        return;
+                    }
                     continue;
                 }
                 let done = AdmitDone {
@@ -869,6 +1008,7 @@ impl GpuExpertCache {
                     up: mats[1],
                     down: mats[2],
                     bytes: total,
+                    failed: false,
                 };
                 // If the engine is gone the receiver hangs up; nothing else
                 // to do — the worker exits with the next recv() error.
@@ -1053,6 +1193,9 @@ pub struct Engine {
     /// RAM-pinned warm-expert cache with frequency admission
     /// (TENSORHIVE_EXPERT_RAM_MB, default 28 GiB).
     ram_experts: Option<RamExpertCache>,
+    /// Shared view of the RAM tier handed to the VRAM admission worker so
+    /// uploads can source bytes from memory instead of the discarded mmap.
+    ram_shared: SharedRamExperts,
     warmpool: Option<crate::tier::WarmPool>,
     /// Capture the decode step into a CUDA graph (dense models only).
     cuda_graph: bool,
@@ -1194,6 +1337,9 @@ impl Engine {
                 prefer_f16: false,
                 prefetch_layers: 0,
                 weight_prefetch_bytes: 0,
+                ram_shared: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
             };
             // Use the device-resident forward when the CUDA kernels are
             // available (int8 KV included).
@@ -1207,7 +1353,7 @@ impl Engine {
             // a cache fill never stalls token generation.
             if eng.fwd.is_some() {
                 if let Some(cache) = eng.gpu_experts.as_mut() {
-                    cache.spawn_worker(eng.model.clone());
+                    cache.spawn_worker(eng.model.clone(), eng.ram_shared.clone());
                 }
             }
             if let Some(rc) = eng.ram_experts.as_mut() {
@@ -1464,6 +1610,7 @@ impl Engine {
         }
         let mut cpu_jobs: Vec<(usize, f32)> = Vec::new();
         let mut gpu_keys: Vec<(usize, f32)> = Vec::new();
+        let mut gpu_pending: Vec<(usize, usize)> = Vec::new();
         {
             let cache = self.gpu_experts.as_mut().unwrap();
             if cache.scratch_down.is_none() {
@@ -1474,6 +1621,19 @@ impl Engine {
                 cache.scratch_cpu = Some(alloc(embd)?);
             }
             cache.clock += 1;
+            // Decayed-LFU: halve the frequency counts every 32 tokens (one
+            // clock tick per layer). Without decay the counts are cumulative
+            // forever, the hysteresis bar rises with them, and the cache
+            // fossilizes on whichever experts happened to be hot in the
+            // first tokens — the measured hit rate then decays with every
+            // topic drift. Halving keeps frequency recency-weighted while
+            // stable hot experts stay hot (their counts regrow every token).
+            if cache.clock % 1792 == 0 {
+                cache.seen.retain(|_, c| {
+                    *c /= 2;
+                    *c > 0
+                });
+            }
             // Land completed background uploads first: an expert uploaded in
             // the shadow of earlier compute becomes GPU-resident here, at a
             // point where the pipeline is already drained by the h download.
@@ -1486,6 +1646,9 @@ impl Engine {
                 }
                 for d in done {
                     cache.inflight.remove(&d.key);
+                    if d.failed {
+                        continue;
+                    }
                     while cache.used + d.bytes > cache.budget * 9 / 10 && !cache.entries.is_empty() {
                         let victim = cache
                             .entries
@@ -1521,6 +1684,7 @@ impl Engine {
                     }
                 }
             }
+            gpu_pending.clear();
             for &e in &order {
                 let key = (l, e);
                 let seen_count = cache.seen.get(&key).copied().unwrap_or(0) + 1;
@@ -1559,12 +1723,12 @@ impl Engine {
                         .map(|(k, _)| cache.seen.get(k).copied().unwrap_or(0))
                         .min()
                         .unwrap_or(0);
-                    if has_room || (seen_count >= 3 && seen_count >= coldest_seen + 2) {
-                        if let Some(tx) = cache.admit_tx.as_ref() {
-                            if tx.send((l, e)).is_ok() {
-                                cache.inflight.insert(key, cache.expert_bytes);
-                            }
-                        }
+                    if cache.inflight.len() < 24
+                        && (has_room || (seen_count >= 3 && seen_count >= coldest_seen + 2))
+                    {
+                        cache.inflight.insert(key, cache.expert_bytes);
+                        gpu_pending.push(key);
+                        MOE_GPU_ADMIT_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
                 if use_gpu {
@@ -1651,6 +1815,9 @@ impl Engine {
                                 rc.used = rc
                                     .used
                                     .saturating_sub(RamExpertCache::entry_bytes(&olde));
+                                if let Ok(mut sm) = self.ram_shared.lock() {
+                                    sm.remove(&vk);
+                                }
                             }
                         }
                         if rc.used + bytes <= rc.budget {
@@ -1658,6 +1825,9 @@ impl Engine {
                             rc.loads += 1;
                             MOE_RAM_ADMIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             MOE_RAM_BYTES.store(rc.used as u64, std::sync::atomic::Ordering::Relaxed);
+                            if let Ok(mut sm) = self.ram_shared.lock() {
+                                sm.insert(d.key, weights.clone());
+                            }
                             rc.entries.insert(d.key, weights);
                         }
                     }
@@ -1735,8 +1905,21 @@ impl Engine {
                     cpu_out[i] += w * down[i];
                 }
             }
-            // Compute is done: every admitted expert's pages are warm in the
-            // page cache, so the worker's copy is a pure RAM memcpy.
+            // Compute is done: the candidate experts' pages are warm in the
+            // page cache, so the upload worker copies at RAM speed instead
+            // of re-reading them from disk. Queuing any earlier races the
+            // compute pass for the same cold pages and loses.
+            if !gpu_pending.is_empty() {
+                if let Some(cache) = self.gpu_experts.as_mut() {
+                    if let Some(tx) = cache.admit_tx.as_ref() {
+                        for key in gpu_pending.drain(..) {
+                            if tx.send(key).is_err() {
+                                cache.inflight.remove(&key);
+                            }
+                        }
+                    }
+                }
+            }
             if !pending_admit.is_empty() {
                 if let Some(rc) = self.ram_experts.as_mut() {
                     for key in pending_admit {
@@ -3467,12 +3650,14 @@ impl Engine {
                         .unwrap_or((0, 0));
                     let avail = free_ram_bytes().map(|b| b as f64 / (1u64 << 30) as f64).unwrap_or(0.0);
                     eprintln!(
-                        "[tok] pos {} {:.0}ms gpu-hit {} cpu {} resident {:.1}GB ram-e {} infl {} avail {:.1}GB",
+                        "[tok] pos {} {:.0}ms gpu-hit {} cpu {} resident {:.1}GB ginfl {} greq {} ram-e {} infl {} avail {:.1}GB",
                         self.pos,
                         busy.as_secs_f32() * 1000.0,
                         c.hits,
                         c.misses,
                         c.used as f64 / 1e9,
+                        c.inflight.len(),
+                        MOE_GPU_ADMIT_REQ.load(std::sync::atomic::Ordering::Relaxed),
                         ram_res,
                         ram_infl,
                         avail

@@ -1,0 +1,206 @@
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[admit] l0e2 84ms ok true alloc 0.9 copy 4.4 enq 34.5 sync 0.8 ram false
+[admit] l0e4 17ms ok true alloc 10.9 copy 4.9 enq 0.1 sync 0.8 ram false
+[admit] l1e4 30ms ok true alloc 0.9 copy 4.9 enq 23.4 sync 0.8 ram false
+[admit] l1e1 19ms ok true alloc 13.1 copy 4.9 enq 0.1 sync 0.9 ram false
+[admit] l2e4 25ms ok true alloc 0.8 copy 4.7 enq 19.0 sync 0.9 ram false
+[admit] l2e2 21ms ok true alloc 14.6 copy 5.2 enq 0.1 sync 0.9 ram false
+[admit] l3e0 29ms ok true alloc 0.8 copy 5.1 enq 22.1 sync 0.8 ram false
+[admit] l3e7 18ms ok true alloc 11.9 copy 5.6 enq 0.2 sync 0.8 ram false
+[admit] l4e1 34ms ok true alloc 1.2 copy 4.6 enq 27.3 sync 0.8 ram false
+[admit] l4e0 22ms ok true alloc 15.5 copy 5.4 enq 0.1 sync 0.9 ram false
+[admit] l5e1 31ms ok true alloc 0.8 copy 4.9 enq 24.0 sync 0.8 ram false
+[admit] l5e0 19ms ok true alloc 13.9 copy 4.4 enq 0.1 sync 0.8 ram false
+[admit] l6e0 49ms ok true alloc 7.1 copy 4.8 enq 36.0 sync 0.8 ram false
+[admit] l6e4 8ms ok true alloc 0.8 copy 6.2 enq 0.1 sync 0.8 ram false
+[admit] l7e2 29ms ok true alloc 0.7 copy 4.9 enq 22.6 sync 0.8 ram false
+[admit] l7e0 19ms ok true alloc 13.0 copy 4.6 enq 0.1 sync 0.8 ram false
+[admit] l8e0 45ms ok true alloc 25.1 copy 4.4 enq 15.0 sync 0.8 ram false
+[admit] l8e4 6ms ok true alloc 0.7 copy 4.6 enq 0.2 sync 0.8 ram false
+[admit] l9e1 49ms ok true alloc 8.9 copy 4.5 enq 34.3 sync 0.9 ram false
+[admit] l9e5 8ms ok true alloc 1.1 copy 5.6 enq 0.2 sync 0.8 ram false
+[admit] l10e4 48ms ok true alloc 6.4 copy 4.8 enq 35.7 sync 0.9 ram false
+[admit] l10e6 7ms ok true alloc 1.0 copy 5.4 enq 0.2 sync 0.9 ram false
+[admit] l11e1 31ms ok true alloc 0.8 copy 4.9 enq 24.2 sync 0.8 ram false
+[admit] l11e0 23ms ok true alloc 16.8 copy 5.5 enq 0.2 sync 0.8 ram false
+[admit] l12e0 47ms ok true alloc 13.0 copy 4.7 enq 28.0 sync 0.8 ram false
+[admit] l12e3 8ms ok true alloc 1.7 copy 5.2 enq 0.2 sync 0.9 ram false
+[admit] l13e4 49ms ok true alloc 15.4 copy 4.3 enq 28.6 sync 0.8 ram false
+[admit] l13e5 8ms ok true alloc 0.8 copy 6.6 enq 0.2 sync 0.9 ram false
+[admit] l14e5 28ms ok true alloc 1.1 copy 4.5 enq 21.2 sync 0.8 ram false
+[admit] l14e2 21ms ok true alloc 13.9 copy 5.6 enq 0.1 sync 0.9 ram false
+[admit] l15e7 51ms ok true alloc 8.2 copy 4.5 enq 37.2 sync 0.8 ram false
+[admit] l15e5 7ms ok true alloc 1.0 copy 5.2 enq 0.3 sync 0.9 ram false
+[admit] l16e7 47ms ok true alloc 9.1 copy 4.8 enq 32.3 sync 0.8 ram false
+[admit] l16e3 7ms ok true alloc 0.6 copy 5.4 enq 0.2 sync 0.8 ram false
+[admit] l17e0 47ms ok true alloc 9.0 copy 4.5 enq 32.9 sync 0.8 ram false
+[admit] l17e5 6ms ok true alloc 0.7 copy 4.7 enq 0.1 sync 0.8 ram false
+[admit] l18e3 30ms ok true alloc 0.9 copy 5.1 enq 23.4 sync 0.8 ram false
+[admit] l18e0 21ms ok true alloc 15.2 copy 5.2 enq 0.2 sync 0.9 ram false
+[admit] l19e1 56ms ok true alloc 11.7 copy 4.6 enq 39.1 sync 0.9 ram false
+[admit] l19e3 9ms ok true alloc 1.4 copy 5.8 enq 0.5 sync 0.8 ram false
+[admit] l20e4 49ms ok true alloc 6.0 copy 4.7 enq 37.8 sync 0.9 ram false
+[admit] l20e5 8ms ok true alloc 1.1 copy 5.8 enq 0.2 sync 0.8 ram false
+[admit] l21e2 30ms ok true alloc 0.8 copy 4.8 enq 23.3 sync 0.8 ram false
+[admit] l21e6 19ms ok true alloc 13.1 copy 5.0 enq 0.1 sync 0.9 ram false
+[admit] l22e0 28ms ok true alloc 1.1 copy 4.8 enq 21.4 sync 0.8 ram false
+[admit] l22e7 18ms ok true alloc 12.2 copy 4.9 enq 0.3 sync 0.9 ram false
+[admit] l23e7 53ms ok true alloc 6.4 copy 4.9 enq 40.6 sync 0.8 ram false
+[admit] l23e1 9ms ok true alloc 1.3 copy 7.1 enq 0.2 sync 0.9 ram false
+[admit] l24e3 52ms ok true alloc 7.2 copy 4.9 enq 39.6 sync 0.8 ram false
+[admit] l24e0 8ms ok true alloc 1.1 copy 5.4 enq 0.2 sync 0.8 ram false
+[admit] l25e1 30ms ok true alloc 0.8 copy 5.1 enq 23.0 sync 0.7 ram false
+[admit] l25e6 19ms ok true alloc 12.6 copy 5.0 enq 0.1 sync 0.9 ram false
+[admit] l26e4 52ms ok true alloc 10.6 copy 4.8 enq 35.5 sync 0.8 ram false
+[admit] l26e7 9ms ok true alloc 2.1 copy 5.4 enq 0.2 sync 1.7 ram false
+[admit] l27e4 52ms ok true alloc 30.1 copy 4.9 enq 15.7 sync 0.8 ram false
+[admit] l27e1 7ms ok true alloc 0.8 copy 5.3 enq 0.3 sync 0.9 ram false
+[admit] l28e5 28ms ok true alloc 0.7 copy 4.7 enq 22.0 sync 0.8 ram false
+[admit] l28e3 22ms ok true alloc 16.7 copy 4.8 enq 0.2 sync 0.8 ram false
+[admit] l29e2 54ms ok true alloc 7.6 copy 4.9 enq 40.3 sync 0.8 ram false
+[admit] l29e5 7ms ok true alloc 0.8 copy 5.2 enq 0.2 sync 0.8 ram false
+[admit] l30e7 51ms ok true alloc 9.3 copy 5.1 enq 35.5 sync 0.8 ram false
+[admit] l30e0 9ms ok true alloc 1.1 copy 5.8 enq 0.2 sync 1.5 ram false
+[admit] l31e7 54ms ok true alloc 9.9 copy 4.7 enq 38.1 sync 0.9 ram false
+[admit] l31e6 7ms ok true alloc 0.7 copy 5.2 enq 0.2 sync 0.9 ram false
+[admit] l32e3 56ms ok true alloc 11.3 copy 5.2 enq 39.1 sync 0.8 ram false
+[admit] l32e1 10ms ok true alloc 0.8 copy 7.6 enq 0.2 sync 0.8 ram false
+[admit] l33e5 30ms ok true alloc 0.9 copy 4.8 enq 23.5 sync 0.8 ram false
+[admit] l33e0 21ms ok true alloc 15.5 copy 5.0 enq 0.1 sync 0.8 ram false
+[admit] l34e2 52ms ok true alloc 6.0 copy 5.8 enq 39.2 sync 1.0 ram false
+[admit] l34e0 9ms ok true alloc 1.7 copy 5.5 enq 0.5 sync 0.9 ram false
+[admit] l35e4 54ms ok true alloc 7.5 copy 4.9 enq 40.5 sync 0.8 ram false
+[admit] l35e0 8ms ok true alloc 1.4 copy 5.6 enq 0.4 sync 0.9 ram false
+[admit] l36e3 29ms ok true alloc 1.1 copy 5.0 enq 22.0 sync 0.9 ram false
+[admit] l36e0 21ms ok true alloc 15.7 copy 4.5 enq 0.1 sync 0.8 ram false
+[admit] l37e3 30ms ok true alloc 0.8 copy 4.9 enq 23.4 sync 0.9 ram false
+[admit] l37e4 20ms ok true alloc 14.5 copy 4.8 enq 0.1 sync 0.9 ram false
+[admit] l38e3 53ms ok true alloc 7.1 copy 5.0 enq 39.7 sync 0.8 ram false
+[admit] l38e5 7ms ok true alloc 0.9 copy 5.2 enq 0.4 sync 0.8 ram false
+[admit] l39e2 36ms ok true alloc 0.7 copy 4.9 enq 29.8 sync 0.8 ram false
+[admit] l39e1 25ms ok true alloc 17.8 copy 5.8 enq 0.2 sync 0.9 ram false
+[admit] l40e5 53ms ok true alloc 7.2 copy 4.9 enq 39.6 sync 0.9 ram false
+[admit] l40e1 9ms ok true alloc 0.9 copy 6.7 enq 0.3 sync 0.9 ram false
+[admit] l41e1 34ms ok true alloc 1.1 copy 5.3 enq 26.3 sync 0.9 ram false
+[admit] l41e5 22ms ok true alloc 16.6 copy 4.9 enq 0.1 sync 0.9 ram false
+[admit] l42e7 56ms ok true alloc 10.1 copy 5.1 enq 39.6 sync 0.8 ram false
+[admit] l42e5 8ms ok true alloc 1.2 copy 5.7 enq 0.3 sync 0.8 ram false
+[admit] l43e7 50ms ok true alloc 6.6 copy 4.8 enq 38.1 sync 0.8 ram false
+[admit] l43e2 7ms ok true alloc 1.1 copy 5.3 enq 0.3 sync 0.8 ram false
+[admit] l44e3 32ms ok true alloc 1.3 copy 5.3 enq 24.0 sync 0.9 ram false
+[admit] l44e7 20ms ok true alloc 13.8 copy 5.1 enq 0.2 sync 0.8 ram false
+[admit] l45e7 35ms ok true alloc 0.7 copy 4.7 enq 28.4 sync 0.8 ram false
+[admit] l45e3 22ms ok true alloc 16.4 copy 4.8 enq 0.1 sync 0.9 ram false
+[admit] l46e7 30ms ok true alloc 0.7 copy 4.7 enq 24.0 sync 0.9 ram false
+[admit] l46e5 22ms ok true alloc 16.0 copy 5.2 enq 0.1 sync 0.8 ram false
+[admit] l47e5 31ms ok true alloc 1.2 copy 5.2 enq 24.0 sync 0.9 ram false
+[admit] l47e6 23ms ok true alloc 16.3 copy 5.3 enq 0.1 sync 0.9 ram false
+[admit] l48e3 33ms ok true alloc 0.9 copy 5.0 enq 26.5 sync 0.8 ram false
+[admit] l48e2 23ms ok true alloc 16.8 copy 4.9 enq 0.1 sync 0.8 ram false
+[admit] l49e3 55ms ok true alloc 7.6 copy 4.9 enq 42.1 sync 0.8 ram false
+[admit] l49e7 8ms ok true alloc 1.1 copy 6.0 enq 0.2 sync 0.9 ram false
+[admit] l50e6 30ms ok true alloc 1.0 copy 5.3 enq 23.0 sync 0.9 ram false
+[admit] l50e1 25ms ok true alloc 18.5 copy 5.6 enq 0.1 sync 0.8 ram false
+[admit] l51e6 32ms ok true alloc 1.0 copy 4.9 enq 25.6 sync 0.9 ram false
+[admit] l51e4 23ms ok true alloc 17.1 copy 5.2 enq 0.2 sync 0.9 ram false
+[admit] l52e6 28ms ok true alloc 1.0 copy 5.2 enq 21.4 sync 0.8 ram false
+[admit] l52e1 25ms ok true alloc 18.8 copy 5.1 enq 0.1 sync 0.8 ram false
+[admit] l53e4 33ms ok true alloc 1.0 copy 4.8 enq 26.6 sync 0.9 ram false
+[admit] l53e7 25ms ok true alloc 19.2 copy 5.1 enq 0.2 sync 0.8 ram false
+[admit] l54e0 55ms ok true alloc 12.1 copy 5.1 enq 36.9 sync 0.8 ram false
+[admit] l54e5 9ms ok true alloc 1.9 copy 5.8 enq 0.2 sync 0.9 ram false
+[admit] l55e7 133ms ok true alloc 0.9 copy 5.1 enq 126.5 sync 0.8 ram false
+[admit] l55e1 8ms ok true alloc 1.2 copy 5.3 enq 0.2 sync 0.9 ram false
+[admit] l0e1 7ms ok true alloc 0.8 copy 4.9 enq 0.7 sync 0.9 ram false
+[admit] l1e7 8ms ok true alloc 1.0 copy 6.3 enq 0.2 sync 0.9 ram false
+[admit] l1e5 9ms ok true alloc 1.5 copy 6.7 enq 0.2 sync 0.8 ram false
+[admit] l2e5 9ms ok true alloc 1.4 copy 6.1 enq 0.2 sync 0.9 ram false
+[admit] l2e7 9ms ok true alloc 1.7 copy 6.6 enq 0.2 sync 0.9 ram false
+[admit] l3e6 8ms ok true alloc 1.2 copy 6.0 enq 0.3 sync 0.9 ram false
+[admit] l3e2 10ms ok true alloc 1.8 copy 7.1 enq 0.2 sync 0.8 ram false
+[tok] pos 7 1073ms gpu-hit 134 cpu 650 resident 12.9GB ginfl 24 greq 142 ram-e 12 infl 228 avail 8.8GB
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[admit] l4e4 22ms ok true alloc 1.6 copy 19.0 enq 0.2 sync 1.0 ram false
+[tok] pos 7 352ms gpu-hit 389 cpu 1179 resident 13.0GB ginfl 24 greq 143 ram-e 16 infl 224 avail 8.4GB
+[tok] pos 8 552ms gpu-hit 416 cpu 1264 resident 13.0GB ginfl 24 greq 143 ram-e 16 infl 231 avail 7.8GB
+[tok] pos 9 721ms gpu-hit 438 cpu 1354 resident 13.0GB ginfl 24 greq 143 ram-e 17 infl 242 avail 6.5GB
+[tok] pos 10 536ms gpu-hit 470 cpu 1434 resident 13.0GB ginfl 24 greq 143 ram-e 18 infl 247 avail 5.7GB
+[admit] l4e6 30ms ok true alloc 1.7 copy 26.6 enq 0.5 sync 0.9 ram false
+[tok] pos 11 467ms gpu-hit 502 cpu 1514 resident 13.1GB ginfl 24 greq 144 ram-e 18 infl 252 avail 5.2GB
+[tok] pos 12 408ms gpu-hit 535 cpu 1593 resident 13.1GB ginfl 24 greq 144 ram-e 18 infl 255 avail 4.9GB
+[tok] pos 13 364ms gpu-hit 565 cpu 1675 resident 13.1GB ginfl 24 greq 144 ram-e 18 infl 256 avail 4.8GB
+[admit] l5e6 7ms ok true alloc 0.8 copy 5.5 enq 0.2 sync 0.9 ram false
+[admit] l5e5 17ms ok true alloc 1.0 copy 15.2 enq 0.2 sync 0.8 ram false
+[admit] l6e6 6ms ok true alloc 0.7 copy 4.6 enq 0.1 sync 0.9 ram false
+[admit] l6e7 16ms ok true alloc 0.8 copy 13.9 enq 0.2 sync 0.8 ram false
+[admit] l7e7 11ms ok true alloc 0.6 copy 9.3 enq 0.3 sync 0.8 ram false
+[tok] pos 14 9680ms gpu-hit 595 cpu 1757 resident 13.7GB ginfl 24 greq 149 ram-e 20 infl 2 avail 4.4GB
+[tok] pos 15 461ms gpu-hit 630 cpu 1834 resident 13.7GB ginfl 24 greq 149 ram-e 20 infl 1 avail 4.0GB
+[tok] pos 16 314ms gpu-hit 662 cpu 1914 resident 13.7GB ginfl 24 greq 149 ram-e 20 infl 2 avail 3.9GB
+[tok] pos 17 422ms gpu-hit 690 cpu 1998 resident 13.7GB ginfl 24 greq 149 ram-e 20 infl 2 avail 3.7GB
+[admit] l7e4 13ms ok true alloc 0.8 copy 10.9 enq 0.2 sync 0.9 ram false
+[tok] pos 18 417ms gpu-hit 730 cpu 2070 resident 13.8GB ginfl 24 greq 150 ram-e 20 infl 1 avail 3.5GB
+[tok] pos 19 425ms gpu-hit 761 cpu 2151 resident 13.8GB ginfl 24 greq 150 ram-e 20 infl 2 avail 3.3GB
+[tok] pos 20 323ms gpu-hit 794 cpu 2230 resident 13.8GB ginfl 24 greq 150 ram-e 20 infl 2 avail 3.3GB
+[tok] pos 21 333ms gpu-hit 825 cpu 2311 resident 13.8GB ginfl 24 greq 150 ram-e 20 infl 1 avail 3.2GB
+[tok] pos 22 325ms gpu-hit 864 cpu 2384 resident 13.8GB ginfl 24 greq 150 ram-e 20 infl 2 avail 3.1GB
+[tok] pos 23 310ms gpu-hit 893 cpu 2467 resident 13.8GB ginfl 24 greq 150 ram-e 20 infl 2 avail 3.0GB
+[tok] pos 24 342ms gpu-hit 926 cpu 2546 resident 13.8GB ginfl 24 greq 150 ram-e 20 infl 2 avail 3.0GB
+[admit] l8e6 17ms ok true alloc 3.2 copy 13.1 enq 0.1 sync 0.8 ram false
+[tok] pos 25 334ms gpu-hit 964 cpu 2620 resident 13.9GB ginfl 24 greq 151 ram-e 20 infl 2 avail 2.9GB
+[tok] pos 26 323ms gpu-hit 1000 cpu 2696 resident 13.9GB ginfl 24 greq 151 ram-e 20 infl 2 avail 2.9GB
+[tok] pos 27 323ms gpu-hit 1038 cpu 2770 resident 13.9GB ginfl 24 greq 151 ram-e 20 infl 2 avail 2.8GB
+[tok] pos 28 323ms gpu-hit 1070 cpu 2850 resident 13.9GB ginfl 24 greq 151 ram-e 20 infl 2 avail 2.7GB
+[tok] pos 29 281ms gpu-hit 1107 cpu 2925 resident 13.9GB ginfl 24 greq 151 ram-e 20 infl 1 avail 2.7GB
+[tok] pos 30 270ms gpu-hit 1142 cpu 3002 resident 13.9GB ginfl 24 greq 151 ram-e 20 infl 2 avail 2.7GB
+[tok] pos 31 286ms gpu-hit 1170 cpu 3086 resident 13.9GB ginfl 24 greq 151 ram-e 20 infl 2 avail 2.7GB
+[tok] pos 32 328ms gpu-hit 1206 cpu 3162 resident 13.9GB ginfl 24 greq 151 ram-e 20 infl 2 avail 2.6GB
+[tok] pos 33 296ms gpu-hit 1247 cpu 3233 resident 13.9GB ginfl 24 greq 151 ram-e 20 infl 2 avail 2.5GB
+[admit] l8e3 16ms ok true alloc 6.6 copy 7.3 enq 0.6 sync 1.3 ram false
+[tok] pos 34 276ms gpu-hit 1285 cpu 3307 resident 14.0GB ginfl 24 greq 152 ram-e 20 infl 2 avail 2.5GB
+[tok] pos 35 282ms gpu-hit 1315 cpu 3389 resident 14.0GB ginfl 24 greq 152 ram-e 20 infl 2 avail 2.5GB
+[tok] pos 36 271ms gpu-hit 1351 cpu 3465 resident 14.0GB ginfl 24 greq 152 ram-e 20 infl 2 avail 2.5GB
+[tok] pos 37 268ms gpu-hit 1390 cpu 3538 resident 14.0GB ginfl 24 greq 152 ram-e 20 infl 1 avail 2.5GB
+[tok] pos 38 279ms gpu-hit 1423 cpu 3617 resident 14.0GB ginfl 24 greq 152 ram-e 20 infl 2 avail 2.5GB
+[tok] pos 39 313ms gpu-hit 1459 cpu 3693 resident 14.0GB ginfl 24 greq 152 ram-e 20 infl 2 avail 2.4GB
+[tok] pos 40 276ms gpu-hit 1493 cpu 3771 resident 14.0GB ginfl 24 greq 152 ram-e 20 infl 1 avail 2.5GB
+[tok] pos 41 282ms gpu-hit 1527 cpu 3849 resident 14.0GB ginfl 24 greq 152 ram-e 20 infl 2 avail 2.5GB
+[tok] pos 42 442ms gpu-hit 1541 cpu 3947 resident 14.0GB ginfl 24 greq 152 ram-e 20 infl 2 avail 2.4GB
+[admit] l9e0 17ms ok true alloc 5.7 copy 8.9 enq 1.0 sync 0.9 ram false
+[tok] pos 43 287ms gpu-hit 1577 cpu 4023 resident 14.1GB ginfl 24 greq 153 ram-e 20 infl 2 avail 2.4GB
+[tok] pos 44 289ms gpu-hit 1613 cpu 4099 resident 14.1GB ginfl 24 greq 153 ram-e 20 infl 2 avail 2.4GB
+[tok] pos 45 288ms gpu-hit 1643 cpu 4181 resident 14.1GB ginfl 24 greq 153 ram-e 20 infl 2 avail 2.4GB
+[tok] pos 46 340ms gpu-hit 1675 cpu 4261 resident 14.1GB ginfl 24 greq 153 ram-e 20 infl 2 avail 2.3GB
+[tok] pos 47 297ms gpu-hit 1710 cpu 4338 resident 14.1GB ginfl 24 greq 153 ram-e 20 infl 2 avail 2.3GB
+[tok] pos 48 280ms gpu-hit 1741 cpu 4419 resident 14.1GB ginfl 24 greq 153 ram-e 20 infl 2 avail 2.3GB
+[tok] pos 49 318ms gpu-hit 1783 cpu 4489 resident 14.1GB ginfl 24 greq 153 ram-e 20 infl 1 avail 2.2GB
+[tok] pos 50 284ms gpu-hit 1817 cpu 4567 resident 14.1GB ginfl 24 greq 153 ram-e 20 infl 2 avail 2.2GB
+[tok] pos 51 284ms gpu-hit 1852 cpu 4644 resident 14.1GB ginfl 24 greq 153 ram-e 20 infl 2 avail 2.2GB
+[admit] l9e4 14ms ok true alloc 1.3 copy 10.9 enq 0.5 sync 0.9 ram false
+[tok] pos 52 287ms gpu-hit 1883 cpu 4725 resident 14.2GB ginfl 24 greq 154 ram-e 20 infl 1 avail 2.2GB
+[tok] pos 53 289ms gpu-hit 1913 cpu 4807 resident 14.2GB ginfl 24 greq 154 ram-e 20 infl 2 avail 2.2GB
+[tok] pos 54 287ms gpu-hit 1945 cpu 4887 resident 14.2GB ginfl 24 greq 154 ram-e 20 infl 1 avail 2.2GB
+[tok] pos 55 296ms gpu-hit 1978 cpu 4966 resident 14.2GB ginfl 24 greq 154 ram-e 20 infl 2 avail 2.2GB
+[tok] pos 56 286ms gpu-hit 2017 cpu 5039 resident 14.2GB ginfl 24 greq 154 ram-e 20 infl 1 avail 2.2GB
+[tok] pos 57 291ms gpu-hit 2052 cpu 5116 resident 14.2GB ginfl 24 greq 154 ram-e 20 infl 2 avail 2.2GB
+[tok] pos 58 286ms gpu-hit 2091 cpu 5189 resident 14.2GB ginfl 24 greq 154 ram-e 20 infl 2 avail 2.2GB
+[tok] pos 59 289ms gpu-hit 2120 cpu 5272 resident 14.2GB ginfl 24 greq 154 ram-e 20 infl 1 avail 2.2GB
+[tok] pos 60 288ms gpu-hit 2153 cpu 5351 resident 14.2GB ginfl 24 greq 154 ram-e 20 infl 2 avail 2.2GB
+[admit] l10e5 9ms ok true alloc 1.2 copy 6.4 enq 0.7 sync 0.8 ram false
+[tok] pos 61 286ms gpu-hit 2191 cpu 5425 resident 14.3GB ginfl 24 greq 155 ram-e 20 infl 2 avail 2.2GB
+[tok] pos 62 281ms gpu-hit 2223 cpu 5505 resident 14.3GB ginfl 24 greq 155 ram-e 20 infl 2 avail 2.2GB
+[tok] pos 63 281ms gpu-hit 2256 cpu 5584 resident 14.3GB ginfl 24 greq 155 ram-e 20 infl 1 avail 2.2GB
+[tok] pos 64 277ms gpu-hit 2291 cpu 5661 resident 14.3GB ginfl 24 greq 155 ram-e 20 infl 1 avail 2.2GB
+[tok] pos 65 289ms gpu-hit 2321 cpu 5743 resident 14.3GB ginfl 24 greq 155 ram-e 20 infl 2 avail 2.2GB
+[tok] pos 66 293ms gpu-hit 2352 cpu 5824 resident 14.3GB ginfl 24 greq 155 ram-e 20 infl 1 avail 2.2GB
+[tok] pos 67 282ms gpu-hit 2385 cpu 5903 resident 14.3GB ginfl 24 greq 155 ram-e 20 infl 2 avail 2.2GB
+[tok] pos 68 275ms gpu-hit 2427 cpu 5973 resident 14.3GB ginfl 24 greq 155 ram-e 20 infl 2 avail 2.2GB
+[tok] pos 69 283ms gpu-hit 2459 cpu 6053 resident 14.3GB ginfl 24 greq 155 ram-e 20 infl 2 avail 2.2GB
+[admit] l10e2 11ms ok true alloc 0.9 copy 8.3 enq 0.7 sync 1.0 ram false
+[tok] pos 70 271ms gpu-hit 2500 cpu 6124 resident 14.4GB ginfl 24 greq 156 ram-e 20 infl 1 avail 2.2GB
+honest: 64 generated in decode-wall 30.30s = 2.1 tok/s (64 iterations)
+prefill: 6 tok in 2043ms = 2.9 tok/s | decode: 64 tok = 2.11 tok/s | wall 32.35s | kv 224.0MB | device cuda (1 devices, 24462 MB VRAM, 225 tensors resident, 3149 MB used)
+latency p50=291.4ms p95=536.3ms first=351.6ms | experts hit 0 miss 0 evict 0 | gpu-hit 2500 cpu 6124 vram 14.4 GB | predicted useful 0 wasted 0 | draft 0/0
+[moe-cpu] experts 6124: <10ms 5537 10-30ms 65 30-60ms 280 60ms+ 242
+[moe-ram] hits 352 admissions 20 resident 2.2 GB
+done

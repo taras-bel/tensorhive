@@ -1,0 +1,74 @@
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[tok] pos 7 813ms gpu-hit 27 cpu 757 resident 2.2GB ram-e 8 infl 219 avail 9.3GB
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[tok] pos 7 391ms gpu-hit 75 cpu 1493 resident 2.3GB ram-e 11 infl 216 avail 9.1GB
+[tok] pos 8 593ms gpu-hit 81 cpu 1599 resident 2.3GB ram-e 12 infl 222 avail 8.2GB
+[tok] pos 9 643ms gpu-hit 85 cpu 1707 resident 2.3GB ram-e 12 infl 234 avail 7.0GB
+[tok] pos 10 466ms gpu-hit 92 cpu 1812 resident 2.4GB ram-e 14 infl 238 avail 6.2GB
+[tok] pos 11 399ms gpu-hit 101 cpu 1915 resident 2.4GB ram-e 14 infl 243 avail 5.7GB
+[tok] pos 12 391ms gpu-hit 107 cpu 2021 resident 2.4GB ram-e 14 infl 245 avail 5.5GB
+[tok] pos 13 356ms gpu-hit 114 cpu 2126 resident 2.4GB ram-e 14 infl 246 avail 5.3GB
+[tok] pos 14 8751ms gpu-hit 121 cpu 2231 resident 3.1GB ram-e 16 infl 1 avail 4.7GB
+[tok] pos 15 2883ms gpu-hit 128 cpu 2336 resident 3.3GB ram-e 16 infl 0 avail 4.3GB
+[tok] pos 16 353ms gpu-hit 138 cpu 2438 resident 3.3GB ram-e 16 infl 0 avail 4.2GB
+[tok] pos 17 414ms gpu-hit 146 cpu 2542 resident 3.3GB ram-e 16 infl 0 avail 4.0GB
+[tok] pos 18 477ms gpu-hit 153 cpu 2647 resident 3.3GB ram-e 16 infl 0 avail 3.7GB
+[tok] pos 19 365ms gpu-hit 161 cpu 2751 resident 3.3GB ram-e 16 infl 0 avail 3.5GB
+[tok] pos 20 375ms gpu-hit 171 cpu 2853 resident 3.3GB ram-e 16 infl 0 avail 4.0GB
+[tok] pos 21 350ms gpu-hit 178 cpu 2958 resident 3.4GB ram-e 16 infl 0 avail 3.9GB
+[tok] pos 22 337ms gpu-hit 190 cpu 3058 resident 3.4GB ram-e 16 infl 0 avail 3.8GB
+[tok] pos 23 344ms gpu-hit 199 cpu 3161 resident 3.4GB ram-e 16 infl 0 avail 3.7GB
+[tok] pos 24 335ms gpu-hit 208 cpu 3264 resident 3.4GB ram-e 16 infl 0 avail 3.6GB
+[tok] pos 25 341ms gpu-hit 220 cpu 3364 resident 3.4GB ram-e 16 infl 0 avail 3.5GB
+[tok] pos 26 333ms gpu-hit 229 cpu 3467 resident 3.4GB ram-e 16 infl 0 avail 3.4GB
+[tok] pos 27 358ms gpu-hit 240 cpu 3568 resident 3.4GB ram-e 16 infl 0 avail 3.3GB
+[tok] pos 28 379ms gpu-hit 247 cpu 3673 resident 3.5GB ram-e 16 infl 0 avail 3.2GB
+[tok] pos 29 310ms gpu-hit 256 cpu 3776 resident 3.5GB ram-e 16 infl 0 avail 3.2GB
+[tok] pos 30 336ms gpu-hit 265 cpu 3879 resident 3.5GB ram-e 16 infl 0 avail 3.2GB
+[tok] pos 31 344ms gpu-hit 272 cpu 3984 resident 3.5GB ram-e 16 infl 0 avail 3.2GB
+[tok] pos 32 348ms gpu-hit 280 cpu 4088 resident 3.5GB ram-e 16 infl 0 avail 3.1GB
+[tok] pos 33 379ms gpu-hit 289 cpu 4191 resident 3.5GB ram-e 16 infl 0 avail 3.0GB
+[tok] pos 34 315ms gpu-hit 297 cpu 4295 resident 3.6GB ram-e 16 infl 0 avail 3.0GB
+[tok] pos 35 297ms gpu-hit 308 cpu 4396 resident 3.6GB ram-e 16 infl 0 avail 3.0GB
+[tok] pos 36 304ms gpu-hit 316 cpu 4500 resident 3.6GB ram-e 16 infl 0 avail 3.0GB
+[tok] pos 37 322ms gpu-hit 326 cpu 4602 resident 3.6GB ram-e 16 infl 0 avail 3.0GB
+[tok] pos 38 312ms gpu-hit 339 cpu 4701 resident 3.6GB ram-e 16 infl 0 avail 3.0GB
+[tok] pos 39 434ms gpu-hit 349 cpu 4803 resident 3.6GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 40 327ms gpu-hit 354 cpu 4910 resident 3.6GB ram-e 16 infl 0 avail 3.0GB
+[tok] pos 41 304ms gpu-hit 365 cpu 5011 resident 3.7GB ram-e 16 infl 0 avail 3.0GB
+[tok] pos 42 367ms gpu-hit 366 cpu 5122 resident 3.7GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 43 312ms gpu-hit 373 cpu 5227 resident 3.7GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 44 303ms gpu-hit 381 cpu 5331 resident 3.7GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 45 309ms gpu-hit 386 cpu 5438 resident 3.7GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 46 291ms gpu-hit 399 cpu 5537 resident 3.7GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 47 307ms gpu-hit 409 cpu 5639 resident 3.7GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 48 296ms gpu-hit 420 cpu 5740 resident 3.7GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 49 298ms gpu-hit 434 cpu 5838 resident 3.8GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 50 311ms gpu-hit 444 cpu 5940 resident 3.8GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 51 308ms gpu-hit 457 cpu 6039 resident 3.8GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 52 310ms gpu-hit 467 cpu 6141 resident 3.8GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 53 311ms gpu-hit 481 cpu 6239 resident 3.8GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 54 311ms gpu-hit 489 cpu 6343 resident 3.8GB ram-e 16 infl 0 avail 2.9GB
+[tok] pos 55 352ms gpu-hit 498 cpu 6446 resident 3.8GB ram-e 16 infl 0 avail 2.8GB
+[tok] pos 56 325ms gpu-hit 504 cpu 6552 resident 3.9GB ram-e 16 infl 0 avail 2.8GB
+[tok] pos 57 319ms gpu-hit 516 cpu 6652 resident 3.9GB ram-e 16 infl 0 avail 2.8GB
+[tok] pos 58 323ms gpu-hit 528 cpu 6752 resident 3.9GB ram-e 16 infl 0 avail 2.8GB
+[tok] pos 59 308ms gpu-hit 540 cpu 6852 resident 3.9GB ram-e 16 infl 0 avail 2.8GB
+[tok] pos 60 308ms gpu-hit 554 cpu 6950 resident 3.9GB ram-e 16 infl 0 avail 2.8GB
+[tok] pos 61 308ms gpu-hit 566 cpu 7050 resident 3.9GB ram-e 16 infl 0 avail 2.8GB
+[tok] pos 62 340ms gpu-hit 576 cpu 7152 resident 4.0GB ram-e 16 infl 0 avail 2.7GB
+[tok] pos 63 316ms gpu-hit 583 cpu 7257 resident 4.0GB ram-e 16 infl 0 avail 2.7GB
+[tok] pos 64 313ms gpu-hit 592 cpu 7360 resident 4.0GB ram-e 16 infl 0 avail 2.7GB
+[tok] pos 65 328ms gpu-hit 601 cpu 7463 resident 4.0GB ram-e 16 infl 0 avail 2.7GB
+[tok] pos 66 315ms gpu-hit 613 cpu 7563 resident 4.0GB ram-e 16 infl 0 avail 2.7GB
+[tok] pos 67 320ms gpu-hit 618 cpu 7670 resident 4.0GB ram-e 16 infl 0 avail 2.7GB
+[tok] pos 68 323ms gpu-hit 625 cpu 7775 resident 4.0GB ram-e 16 infl 0 avail 2.7GB
+[tok] pos 69 315ms gpu-hit 634 cpu 7878 resident 4.2GB ram-e 16 infl 0 avail 2.7GB
+[tok] pos 70 308ms gpu-hit 644 cpu 7980 resident 4.2GB ram-e 16 infl 0 avail 2.7GB
+honest: 64 generated in decode-wall 33.13s = 1.9 tok/s (64 iterations)
+prefill: 6 tok in 2294ms = 2.6 tok/s | decode: 64 tok = 1.93 tok/s | wall 35.43s | kv 224.0MB | device cuda (1 devices, 24462 MB VRAM, 225 tensors resident, 3149 MB used)
+latency p50=327.3ms p95=592.6ms first=391.1ms | experts hit 0 miss 0 evict 0 | gpu-hit 644 cpu 7980 vram 4.2 GB | predicted useful 0 wasted 0 | draft 0/0
+[moe-prof] layers 4312: router 0.89s load 0.00s compute 0.00s upload 0.00s | gpu-hit 644 cpu 7980 | attn-side 0.00s
+[moe-cpu] experts 7980: <10ms 7346 10-30ms 336 30-60ms 287 60ms+ 11
+[moe-ram] hits 289 admissions 16 resident 1.7 GB
+EXIT:0

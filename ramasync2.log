@@ -1,0 +1,29 @@
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[tok] pos 7 1999ms gpu-hit 208 cpu 576 resident 15.4GB
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[tok] pos 7 1220ms gpu-hit 585 cpu 983 resident 15.4GB
+[tok] pos 8 1757ms gpu-hit 635 cpu 1045 resident 15.4GB
+[tok] pos 9 2589ms gpu-hit 677 cpu 1115 resident 15.4GB
+[tok] pos 10 1367ms gpu-hit 726 cpu 1178 resident 15.4GB
+[tok] pos 11 13391ms gpu-hit 768 cpu 1248 resident 15.4GB
+[tok] pos 12 2259ms gpu-hit 819 cpu 1309 resident 15.4GB
+[tok] pos 13 2616ms gpu-hit 870 cpu 1370 resident 15.4GB
+[tok] pos 14 2733ms gpu-hit 923 cpu 1429 resident 15.4GB
+[tok] pos 15 2249ms gpu-hit 969 cpu 1495 resident 15.4GB
+[tok] pos 16 2749ms gpu-hit 1019 cpu 1557 resident 15.4GB
+[tok] pos 17 1798ms gpu-hit 1063 cpu 1625 resident 15.4GB
+[tok] pos 18 2514ms gpu-hit 1115 cpu 1685 resident 15.4GB
+[tok] pos 19 2654ms gpu-hit 1161 cpu 1751 resident 15.4GB
+[tok] pos 20 2649ms gpu-hit 1215 cpu 1809 resident 15.4GB
+[tok] pos 21 3271ms gpu-hit 1267 cpu 1869 resident 15.4GB
+[tok] pos 22 2294ms gpu-hit 1313 cpu 1935 resident 15.4GB
+[tok] pos 23 11220ms gpu-hit 1353 cpu 2007 resident 15.4GB
+[tok] pos 24 1676ms gpu-hit 1406 cpu 2066 resident 15.4GB
+[tok] pos 25 4019ms gpu-hit 1449 cpu 2135 resident 15.4GB
+[tok] pos 26 3752ms gpu-hit 1489 cpu 2207 resident 15.4GB
+[tok] pos 27 2992ms gpu-hit 1527 cpu 2281 resident 15.4GB
+[tok] pos 28 2439ms gpu-hit 1570 cpu 2350 resident 15.4GB
+[tok] pos 29 3185ms gpu-hit 1608 cpu 2424 resident 15.4GB
+[tok] pos 30 2524ms gpu-hit 1659 cpu 2485 resident 15.4GB
+[tok] pos 31 2730ms gpu-hit 1700 cpu 2556 resident 15.4GB
+EXIT:1

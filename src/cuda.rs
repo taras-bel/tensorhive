@@ -25,6 +25,11 @@ use std::sync::Mutex;
 type CudaMalloc = unsafe extern "C" fn(*mut *mut c_void, usize) -> i32;
 type CudaFree = unsafe extern "C" fn(*mut c_void) -> i32;
 type CudaMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32) -> i32;
+type CudaMemcpyAsync =
+    unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, *mut c_void) -> i32;
+type CudaHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> i32;
+type CudaFreeHost = unsafe extern "C" fn(*mut c_void) -> i32;
+type CudaStreamSynchronize = unsafe extern "C" fn(*mut c_void) -> i32;
 type CudaMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> i32;
 type CudaDeviceSynchronize = unsafe extern "C" fn() -> i32;
 type CudaGetDeviceCount = unsafe extern "C" fn(*mut i32) -> i32;
@@ -201,6 +206,10 @@ pub struct Cuda {
     malloc: CudaMalloc,
     free: CudaFree,
     memcpy: CudaMemcpy,
+    memcpy_async: Option<CudaMemcpyAsync>,
+    host_alloc: Option<CudaHostAlloc>,
+    free_host: Option<CudaFreeHost>,
+    stream_sync: Option<CudaStreamSynchronize>,
     #[allow(dead_code)]
     mem_get_info: CudaMemGetInfo,
     sync: CudaDeviceSynchronize,
@@ -414,6 +423,14 @@ impl Cuda {
             let malloc: CudaMalloc = *cudart_lib.get(b"cudaMalloc\0").ok()?;
             let free: CudaFree = *cudart_lib.get(b"cudaFree\0").ok()?;
             let memcpy: CudaMemcpy = *cudart_lib.get(b"cudaMemcpy\0").ok()?;
+            let memcpy_async: Option<CudaMemcpyAsync> =
+                cudart_lib.get(b"cudaMemcpyAsync\0").ok().map(|s| *s);
+            let host_alloc: Option<CudaHostAlloc> =
+                cudart_lib.get(b"cudaHostAlloc\0").ok().map(|s| *s);
+            let free_host: Option<CudaFreeHost> =
+                cudart_lib.get(b"cudaFreeHost\0").ok().map(|s| *s);
+            let stream_sync: Option<CudaStreamSynchronize> =
+                cudart_lib.get(b"cudaStreamSynchronize\0").ok().map(|s| *s);
             let mem_get_info: CudaMemGetInfo = *cudart_lib.get(b"cudaMemGetInfo\0").ok()?;
             let sync: CudaDeviceSynchronize = *cudart_lib.get(b"cudaDeviceSynchronize\0").ok()?;
             let get_count: CudaGetDeviceCount = *cudart_lib.get(b"cudaGetDeviceCount\0").ok()?;
@@ -619,6 +636,10 @@ impl Cuda {
                 malloc,
                 free,
                 memcpy,
+                memcpy_async,
+                host_alloc,
+                free_host,
+                stream_sync,
                 mem_get_info,
                 sync,
                 gemm,
@@ -747,7 +768,7 @@ impl Cuda {
         if !self.reserve(bytes) {
             return None;
         }
-        match self.alloc(bytes) {
+        match self.alloc_raw(bytes) {
             Some(p) => Some(p),
             None => {
                 self.used.fetch_sub(bytes, Ordering::Relaxed);
@@ -763,7 +784,7 @@ impl Cuda {
         }
     }
 
-    fn alloc(&self, bytes: usize) -> Option<*mut c_void> {
+    pub fn alloc_raw(&self, bytes: usize) -> Option<*mut c_void> {
         let mut p: *mut c_void = std::ptr::null_mut();
         // SAFETY: cudaMalloc writes the pointer; on error it stays null.
         let rc = unsafe { (self.malloc)(&mut p, bytes) };
@@ -779,7 +800,7 @@ impl Cuda {
         if !self.reserve(need) {
             return None;
         }
-        let ptr = match self.alloc(need) {
+        let ptr = match self.alloc_raw(need) {
             Some(p) => p,
             None => {
                 self.used.fetch_sub(need, Ordering::Relaxed);
@@ -824,7 +845,7 @@ impl Cuda {
         if !self.reserve(need) {
             return None;
         }
-        let dst = match self.alloc(need) {
+        let dst = match self.alloc_raw(need) {
             Some(p) => p,
             None => {
                 self.used.fetch_sub(need, Ordering::Relaxed);
@@ -837,7 +858,7 @@ impl Cuda {
             self.used.fetch_sub(need, Ordering::Relaxed);
             return None;
         }
-        let src = match self.alloc(bytes.len()) {
+        let src = match self.alloc_raw(bytes.len()) {
             Some(p) => p,
             None => {
                 self.used.fetch_sub(bytes.len(), Ordering::Relaxed);
@@ -882,7 +903,7 @@ impl Cuda {
             self.used.fetch_sub(need, Ordering::Relaxed);
             return None;
         }
-        let ptr = match self.alloc(need) {
+        let ptr = match self.alloc_raw(need) {
             Some(p) => p,
             None => {
                 self.used.fetch_sub(need, Ordering::Relaxed);
@@ -1350,7 +1371,7 @@ impl Cuda {
             }
             return None;
         }
-        let ptr = match self.alloc(bytes) {
+        let ptr = match self.alloc_raw(bytes) {
             Some(p) => p,
             None => {
                 if dbg_flag("TENSORHIVE_GPU_DEBUG") {
@@ -1586,8 +1607,61 @@ impl Cuda {
     /// Upload raw bytes into a fresh device allocation WITHOUT touching the
     /// weight-cache budget (expert cache manages its own accounting).
     /// Returns the raw pointer; ownership passes to the caller.
+        /// Pinned staging buffer for PCIe DMA copies, or None when the runtime
+    /// lacks hostAlloc. Reused across admissions by the single worker.
+    pub fn alloc_pinned(&self, bytes: usize) -> Option<*mut c_void> {
+        let f = self.host_alloc?;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // cudaHostAllocDefault: DMA-capable pinned memory.
+        let rc = unsafe { f(&mut ptr, bytes, 0) };
+        if rc != 0 || ptr.is_null() {
+            return None;
+        }
+        Some(ptr)
+    }
+
+    pub fn free_pinned(&self, ptr: *mut c_void) {
+        if let Some(f) = self.free_host {
+            unsafe { f(ptr) };
+        }
+    }
+
+    /// Async host-to-device copy on the given stream: the copy engine does
+    /// the PCIe transfer concurrently with compute on the main stream.
+    pub fn memcpy_async_htod(
+        &self,
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> bool {
+        let Some(f) = self.memcpy_async else { return false };
+        unsafe { f(dst, src, bytes, CUDA_MEMCPY_HOST_TO_DEVICE, stream) == 0 }
+    }
+
+    /// Wait for a single stream, not the whole device: the admission worker
+    /// must not serialize against the decode stream.
+    pub fn sync_stream(&self, stream: *mut c_void) -> bool {
+        let Some(f) = self.stream_sync else { return false };
+        unsafe { f(stream) == 0 }
+    }
+
+    /// A second stream for copy-engine work (non-blocking: never synchronizes
+    /// with the legacy default stream implicitly).
+    pub fn create_stream(&self) -> Option<*mut c_void> {
+        let drv = self._cuda_lib.as_ref()?;
+        let f = unsafe { drv.get::<CuStreamCreate>(b"cuStreamCreate ").ok()? };
+        let mut s: *mut c_void = std::ptr::null_mut();
+        // CU_STREAM_NON_BLOCKING = 1
+        if unsafe { f(&mut s, 1) } == 0 && !s.is_null() {
+            Some(s)
+        } else {
+            None
+        }
+    }
+
     pub fn upload_raw_unmanaged(&self, bytes: &[u8]) -> Option<*mut c_void> {
-        let ptr = self.alloc(bytes.len())?;
+        let ptr = self.alloc_raw(bytes.len())?;
         let rc = unsafe {
             (self.memcpy)(
                 ptr,
@@ -2749,14 +2823,14 @@ impl Cuda {
         if !self.reserve(w_need + s_need) {
             return None;
         }
-        let wptr = match self.alloc(w_need) {
+        let wptr = match self.alloc_raw(w_need) {
             Some(p) => p,
             None => {
                 self.used.fetch_sub(w_need + s_need, Ordering::Relaxed);
                 return None;
             }
         };
-        let sptr = match self.alloc(s_need) {
+        let sptr = match self.alloc_raw(s_need) {
             Some(p) => p,
             None => {
                 unsafe { (self.free)(wptr) };

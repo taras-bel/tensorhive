@@ -1,0 +1,6 @@
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+honest: 64 generated in decode-wall 211.27s = 0.3 tok/s (64 iterations)
+prefill: 6 tok in 32348ms = 0.2 tok/s | decode: 64 tok = 0.30 tok/s | wall 243.62s | kv 448.0MB | device cuda (1 devices, 24462 MB VRAM, 225 tensors resident, 3377 MB used)
+latency p50=1019.6ms p95=2536.2ms first=35172.4ms | experts hit 0 miss 0 evict 0 | gpu-hit 3558 cpu 5066 vram 15.4 GB | predicted useful 0 wasted 0 | draft 0/0
+EXIT:0

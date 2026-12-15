@@ -1,0 +1,47 @@
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[tok] pos 7 16802ms gpu-hit 209 cpu 575 resident 15.4GB ram-e 93 infl 1 avail 1.6GB
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[tok] pos 7 918ms gpu-hit 584 cpu 984 resident 15.4GB ram-e 93 infl 0 avail 1.6GB
+[tok] pos 8 1261ms gpu-hit 634 cpu 1046 resident 15.4GB ram-e 93 infl 0 avail 0.9GB
+[tok] pos 9 2445ms gpu-hit 677 cpu 1115 resident 15.4GB ram-e 93 infl 0 avail 0.9GB
+[tok] pos 10 1311ms gpu-hit 727 cpu 1177 resident 15.4GB ram-e 93 infl 0 avail 0.8GB
+[tok] pos 11 1789ms gpu-hit 769 cpu 1247 resident 15.4GB ram-e 93 infl 0 avail 0.8GB
+[tok] pos 12 1229ms gpu-hit 820 cpu 1308 resident 15.4GB ram-e 93 infl 0 avail 0.9GB
+[tok] pos 13 1175ms gpu-hit 871 cpu 1369 resident 15.4GB ram-e 93 infl 0 avail 0.7GB
+[tok] pos 14 1523ms gpu-hit 922 cpu 1430 resident 15.4GB ram-e 93 infl 1 avail 1.2GB
+[tok] pos 15 1340ms gpu-hit 967 cpu 1497 resident 15.4GB ram-e 93 infl 0 avail 1.9GB
+[tok] pos 16 965ms gpu-hit 1017 cpu 1559 resident 15.4GB ram-e 93 infl 0 avail 1.8GB
+[tok] pos 17 1088ms gpu-hit 1062 cpu 1626 resident 15.4GB ram-e 93 infl 0 avail 1.6GB
+[tok] pos 18 1104ms gpu-hit 1114 cpu 1686 resident 15.4GB ram-e 93 infl 0 avail 1.1GB
+[tok] pos 19 1185ms gpu-hit 1160 cpu 1752 resident 15.4GB ram-e 93 infl 0 avail 0.9GB
+[tok] pos 20 1076ms gpu-hit 1214 cpu 1810 resident 15.4GB ram-e 93 infl 0 avail 0.8GB
+[tok] pos 21 1181ms gpu-hit 1268 cpu 1868 resident 15.4GB ram-e 93 infl 0 avail 0.9GB
+[tok] pos 22 1035ms gpu-hit 1315 cpu 1933 resident 15.4GB ram-e 93 infl 0 avail 1.0GB
+[tok] pos 23 974ms gpu-hit 1355 cpu 2005 resident 15.4GB ram-e 93 infl 1 avail 0.9GB
+[tok] pos 24 918ms gpu-hit 1407 cpu 2065 resident 15.4GB ram-e 93 infl 0 avail 0.9GB
+[tok] pos 25 1273ms gpu-hit 1451 cpu 2133 resident 15.4GB ram-e 93 infl 0 avail 0.9GB
+[tok] pos 26 1038ms gpu-hit 1490 cpu 2206 resident 15.4GB ram-e 93 infl 1 avail 0.9GB
+[tok] pos 27 1215ms gpu-hit 1528 cpu 2280 resident 15.4GB ram-e 93 infl 1 avail 0.7GB
+[tok] pos 28 1054ms gpu-hit 1570 cpu 2350 resident 15.4GB ram-e 93 infl 0 avail 0.6GB
+[tok] pos 29 908ms gpu-hit 1608 cpu 2424 resident 15.4GB ram-e 93 infl 1 avail 0.6GB
+[tok] pos 30 936ms gpu-hit 1658 cpu 2486 resident 15.4GB ram-e 93 infl 0 avail 0.6GB
+[tok] pos 31 950ms gpu-hit 1700 cpu 2556 resident 15.4GB ram-e 93 infl 0 avail 0.6GB
+[tok] pos 32 1175ms gpu-hit 1758 cpu 2610 resident 15.4GB ram-e 93 infl 1 avail 0.5GB
+[tok] pos 33 1114ms gpu-hit 1790 cpu 2690 resident 15.4GB ram-e 93 infl 0 avail 0.4GB
+[tok] pos 34 974ms gpu-hit 1832 cpu 2760 resident 15.4GB ram-e 93 infl 1 avail 0.5GB
+[tok] pos 35 1169ms gpu-hit 1878 cpu 2826 resident 15.4GB ram-e 93 infl 0 avail 0.5GB
+[tok] pos 36 956ms gpu-hit 1931 cpu 2885 resident 15.4GB ram-e 93 infl 0 avail 0.4GB
+[tok] pos 37 929ms gpu-hit 1980 cpu 2948 resident 15.4GB ram-e 93 infl 0 avail 0.5GB
+[tok] pos 38 871ms gpu-hit 2032 cpu 3008 resident 15.4GB ram-e 93 infl 0 avail 0.5GB
+[tok] pos 39 957ms gpu-hit 2091 cpu 3061 resident 15.4GB ram-e 93 infl 0 avail 0.4GB
+[tok] pos 40 881ms gpu-hit 2147 cpu 3117 resident 15.4GB ram-e 93 infl 0 avail 0.4GB
+[tok] pos 41 1136ms gpu-hit 2197 cpu 3179 resident 15.4GB ram-e 93 infl 1 avail 0.4GB
+[tok] pos 42 1362ms gpu-hit 2225 cpu 3263 resident 15.4GB ram-e 93 infl 0 avail 0.4GB
+[tok] pos 43 1148ms gpu-hit 2267 cpu 3333 resident 15.4GB ram-e 93 infl 1 avail 0.4GB
+[tok] pos 44 1436ms gpu-hit 2309 cpu 3403 resident 15.4GB ram-e 93 infl 1 avail 0.3GB
+[tok] pos 45 988ms gpu-hit 2362 cpu 3462 resident 15.4GB ram-e 93 infl 0 avail 0.4GB
+[tok] pos 46 1326ms gpu-hit 2417 cpu 3519 resident 15.4GB ram-e 93 infl 1 avail 0.3GB
+honest: 40 generated in decode-wall 46.32s = 0.9 tok/s (40 iterations)
+prefill: 6 tok in 6100ms = 1.0 tok/s | decode: 40 tok = 0.86 tok/s | wall 52.42s | kv 224.0MB | device cuda (1 devices, 24462 MB VRAM, 225 tensors resident, 3149 MB used)
+latency p50=1114.1ms p95=1522.8ms first=918.4ms | experts hit 0 miss 0 evict 0 | gpu-hit 2417 cpu 3519 vram 15.4 GB | predicted useful 0 wasted 0 | draft 0/0
+EXIT:0

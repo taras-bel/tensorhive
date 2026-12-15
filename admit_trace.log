@@ -1,0 +1,69 @@
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[admit] l0e2 69ms ok true dma_off 109314048 src-ram false
+[admit] l0e4 16ms ok true dma_off 109314048 src-ram false
+[admit] l1e4 25ms ok true dma_off 109314048 src-ram false
+[admit] l1e1 9ms ok true dma_off 109314048 src-ram false
+[admit] l2e4 12ms ok true dma_off 109314048 src-ram false
+[admit] l2e2 25ms ok true dma_off 109314048 src-ram false
+[admit] l3e0 15ms ok true dma_off 109314048 src-ram false
+[admit] l3e7 24ms ok true dma_off 109314048 src-ram false
+[admit] l4e1 13ms ok true dma_off 109314048 src-ram false
+[admit] l4e0 22ms ok true dma_off 109314048 src-ram false
+[admit] l5e1 14ms ok true dma_off 109314048 src-ram false
+[admit] l5e0 17ms ok true dma_off 109314048 src-ram false
+[admit] l6e0 26ms ok true dma_off 109314048 src-ram false
+[admit] l6e4 26ms ok true dma_off 109314048 src-ram false
+[admit] l7e2 31ms ok true dma_off 109314048 src-ram false
+[admit] l7e0 18ms ok true dma_off 109314048 src-ram false
+[admit] l8e0 33ms ok true dma_off 109314048 src-ram false
+[admit] l8e4 12ms ok true dma_off 109314048 src-ram false
+[admit] l9e1 25ms ok true dma_off 109314048 src-ram false
+[admit] l9e5 33ms ok true dma_off 109314048 src-ram false
+[admit] l10e4 12ms ok true dma_off 109314048 src-ram false
+[tok] pos 7 695ms gpu-hit 28 cpu 756 resident 2.2GB ram-e 6 infl 220 avail 9.6GB
+[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
+[admit] l10e6 13ms ok true dma_off 109314048 src-ram false
+[tok] pos 7 320ms gpu-hit 76 cpu 1492 resident 2.3GB ram-e 8 infl 218 avail 9.4GB
+[tok] pos 8 422ms gpu-hit 82 cpu 1598 resident 2.3GB ram-e 9 infl 224 avail 8.6GB
+[admit] l11e1 15ms ok true dma_off 109314048 src-ram false
+[tok] pos 9 517ms gpu-hit 86 cpu 1706 resident 2.4GB ram-e 10 infl 235 avail 7.3GB
+[tok] pos 10 403ms gpu-hit 93 cpu 1811 resident 2.4GB ram-e 10 infl 241 avail 6.7GB
+[tok] pos 11 392ms gpu-hit 102 cpu 1914 resident 2.4GB ram-e 10 infl 246 avail 6.1GB
+[tok] pos 12 357ms gpu-hit 108 cpu 2020 resident 2.4GB ram-e 11 infl 248 avail 5.7GB
+[tok] pos 13 324ms gpu-hit 115 cpu 2125 resident 2.4GB ram-e 12 infl 126 avail 5.6GB
+[tok] pos 14 402ms gpu-hit 122 cpu 2230 resident 2.4GB ram-e 12 infl 133 avail 5.0GB
+[admit] l11e0 60ms ok true dma_off 109314048 src-ram false
+[admit] l12e0 15ms ok true dma_off 109314048 src-ram false
+[tok] pos 15 2261ms gpu-hit 127 cpu 2337 resident 2.6GB ram-e 13 infl 0 avail 4.6GB
+[tok] pos 16 374ms gpu-hit 135 cpu 2441 resident 2.6GB ram-e 13 infl 0 avail 4.5GB
+[tok] pos 17 358ms gpu-hit 143 cpu 2545 resident 2.6GB ram-e 13 infl 0 avail 4.3GB
+[tok] pos 18 572ms gpu-hit 148 cpu 2652 resident 2.6GB ram-e 13 infl 0 avail 4.0GB
+[tok] pos 19 322ms gpu-hit 154 cpu 2758 resident 2.6GB ram-e 13 infl 0 avail 3.8GB
+[tok] pos 20 322ms gpu-hit 162 cpu 2862 resident 2.6GB ram-e 13 infl 0 avail 3.7GB
+[tok] pos 21 318ms gpu-hit 169 cpu 2967 resident 2.6GB ram-e 13 infl 0 avail 3.6GB
+[admit] l12e3 42ms ok true dma_off 109314048 src-ram false
+[tok] pos 22 322ms gpu-hit 181 cpu 3067 resident 2.7GB ram-e 13 infl 0 avail 3.5GB
+[tok] pos 23 315ms gpu-hit 188 cpu 3172 resident 2.7GB ram-e 13 infl 0 avail 3.4GB
+[tok] pos 24 310ms gpu-hit 194 cpu 3278 resident 2.7GB ram-e 13 infl 0 avail 3.3GB
+[tok] pos 25 305ms gpu-hit 202 cpu 3382 resident 2.7GB ram-e 13 infl 0 avail 3.3GB
+[tok] pos 26 305ms gpu-hit 211 cpu 3485 resident 2.7GB ram-e 13 infl 0 avail 3.2GB
+[tok] pos 27 337ms gpu-hit 219 cpu 3589 resident 2.7GB ram-e 13 infl 0 avail 3.1GB
+[tok] pos 28 338ms gpu-hit 224 cpu 3696 resident 2.7GB ram-e 13 infl 0 avail 3.0GB
+[tok] pos 29 301ms gpu-hit 231 cpu 3801 resident 2.7GB ram-e 13 infl 0 avail 3.0GB
+[admit] l13e4 63ms ok true dma_off 109314048 src-ram false
+[tok] pos 30 300ms gpu-hit 239 cpu 3905 resident 2.8GB ram-e 13 infl 0 avail 3.0GB
+[tok] pos 31 303ms gpu-hit 244 cpu 4012 resident 2.8GB ram-e 13 infl 0 avail 3.0GB
+[tok] pos 32 344ms gpu-hit 251 cpu 4117 resident 2.8GB ram-e 13 infl 0 avail 2.8GB
+[tok] pos 33 325ms gpu-hit 258 cpu 4222 resident 2.8GB ram-e 13 infl 0 avail 2.7GB
+[tok] pos 34 308ms gpu-hit 263 cpu 4329 resident 2.8GB ram-e 13 infl 0 avail 2.7GB
+[tok] pos 35 311ms gpu-hit 272 cpu 4432 resident 2.8GB ram-e 13 infl 0 avail 2.7GB
+[tok] pos 36 310ms gpu-hit 277 cpu 4539 resident 2.8GB ram-e 13 infl 0 avail 2.7GB
+[tok] pos 37 305ms gpu-hit 284 cpu 4644 resident 2.8GB ram-e 13 infl 0 avail 2.7GB
+[admit] l13e5 19ms ok true dma_off 109314048 src-ram false
+[tok] pos 38 312ms gpu-hit 295 cpu 4745 resident 3.0GB ram-e 13 infl 0 avail 2.7GB
+honest: 32 generated in decode-wall 13.02s = 2.5 tok/s (32 iterations)
+prefill: 6 tok in 2021ms = 3.0 tok/s | decode: 32 tok = 2.46 tok/s | wall 15.04s | kv 224.0MB | device cuda (1 devices, 24462 MB VRAM, 225 tensors resident, 3149 MB used)
+latency p50=321.9ms p95=517.3ms first=320.0ms | experts hit 0 miss 0 evict 0 | gpu-hit 295 cpu 4745 vram 3.0 GB | predicted useful 0 wasted 0 | draft 0/0
+[moe-cpu] experts 4745: <10ms 4120 10-30ms 381 30-60ms 234 60ms+ 10
+[moe-ram] hits 118 admissions 13 resident 1.4 GB
+EXIT:0
