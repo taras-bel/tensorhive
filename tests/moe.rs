@@ -72,9 +72,41 @@ struct T {
     dims: Vec<u64>,
 }
 
+fn tensor_bytes(ty: u32, n: u64) -> usize {
+    if ty == 0 {
+        return (n * 4) as usize;
+    }
+    // Q2_K: 256 values per 84 bytes.
+    ((n / 256) * 84) as usize
+}
+
+/// Fill a Q2_K tensor with deterministic, finite-scale blocks.
+fn write_quant(w: &mut W, _ty: u32, n: u64) {
+    let one = half::f16::from_f32(0.02).to_le_bytes();
+    let mut s = 0xABCD_1234u32;
+    for _blk in 0..(n / 256) {
+        let start = w.buf.len();
+        w.buf.resize(start + 84, 0);
+        for i in 0..64 {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            w.buf[start + 16 + i] = (s >> 8) as u8;
+        }
+        for i in 0..16 {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            w.buf[start + i] = ((s >> 12) as u8) & 0x33; // small scales and mins
+        }
+        w.buf[start + 80..start + 82].copy_from_slice(&one);
+        w.buf[start + 82..start + 84].copy_from_slice(&one);
+    }
+}
+
 fn build_model() -> Vec<u8> {
-    let embd = 8usize;
-    let ffn = 16usize;
+    build_model_typed(8, 16, 0)
+}
+
+/// `expert_type` 0 keeps experts f32; otherwise the ggml type id (e.g. 10 for
+/// Q2_K). Quantized experts require 256-wide dims.
+fn build_model_typed(embd: usize, ffn: usize, expert_type: u32) -> Vec<u8> {
     let vocab = 8usize;
     let experts = 4usize;
     let tensors = vec![
@@ -131,12 +163,19 @@ fn build_model() -> Vec<u8> {
     let data_start = (meta_end + align - 1) / align * align;
 
     // Compute offsets and sizes.
+    let ttype0 = |name: &str| -> u32 {
+        if expert_type != 0 && name.contains("_exps.weight") {
+            expert_type
+        } else {
+            0
+        }
+    };
     let mut offs = Vec::new();
     let mut off = 0u64;
     for t in &tensors {
         offs.push(off);
         let n: u64 = t.dims.iter().product();
-        off += n * 4;
+        off += tensor_bytes(ttype0(t.name), n) as u64;
     }
     // Patch the offsets in the table (they are the last u64 of each record).
     // Reconstruct instead: find each "offset" by scanning is fragile, so we
@@ -165,13 +204,20 @@ fn build_model() -> Vec<u8> {
     w2.kv_bool("tokenizer.ggml.add_space_prefix", false);
     w2.kv_u32("tokenizer.ggml.bos_token_id", 1);
     w2.kv_u32("tokenizer.ggml.eos_token_id", 2);
+    let ttype = |name: &str| -> u32 {
+        if expert_type != 0 && name.contains("_exps.weight") {
+            expert_type
+        } else {
+            0
+        }
+    };
     for (i, t) in tensors.iter().enumerate() {
         w2.string(t.name);
         w2.u32(t.dims.len() as u32);
         for d in &t.dims {
             w2.u64(*d);
         }
-        w2.u32(0);
+        w2.u32(ttype(t.name));
         w2.u64(offs[i]);
     }
     while w2.buf.len() < data_start {
@@ -186,6 +232,11 @@ fn build_model() -> Vec<u8> {
     for t in &tensors {
         let n: u64 = t.dims.iter().product();
         let is_norm = t.name.ends_with("norm.weight");
+        let qt = ttype0(t.name);
+        if qt != 0 {
+            write_quant(&mut w2, qt, n);
+            continue;
+        }
         for i in 0..n {
             let v = if is_norm {
                 1.0
@@ -242,3 +293,24 @@ fn synthetic_moe_forward_and_tier() {
     assert_eq!(stats.generated, 3);
     assert!(stats.kv_bytes > 0);
 }
+
+#[test]
+fn synthetic_moe_q2k_end_to_end() {
+    // Q2_K quantized experts through the whole engine: GGUF load, tiered
+    // expert compute (copy-tier forced for accounting), logits finite.
+    unsafe { std::env::set_var("TENSORHIVE_MOE_COPY", "1") };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("moe_q2k.gguf");
+    std::fs::write(&path, build_model_typed(256, 256, 10)).unwrap();
+
+    let model = Model::open(&path).unwrap();
+    assert_eq!(model.cfg.n_expert, 4);
+    let mut eng = Engine::new(model, 64, false, 16).unwrap();
+    let logits = eng.forward(3).unwrap();
+    assert_eq!(logits.len(), 8);
+    assert!(logits.iter().all(|x| x.is_finite()), "q2k logits not finite: {logits:?}");
+    let _ = eng.forward(4).unwrap();
+    let logits2 = eng.forward(5).unwrap();
+    assert!(logits2.iter().all(|x| x.is_finite()));
+}
+

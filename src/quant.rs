@@ -622,7 +622,7 @@ unsafe fn dot_q8_avx2(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
                         // fp via cvt - values are exact in f32 (< 2^24).
                         let scf = _mm256_set1_ps((d * dx * sc as f64) as f32);
                         let pf = _mm256_cvtepi32_ps(p32);
-                        vacc = _mm256_add_ps(vacc, _mm256_mul_ps(pf, scf));
+                        vacc = _mm256_fmadd_ps(pf, scf, vacc);
                         corr -= mn * m as f64 * dx * act.sum[bi * 8 + s] as f64;
                     }
                 }
@@ -754,7 +754,7 @@ unsafe fn dot_q8_avx2(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
                     );
                     let scf = _mm256_mul_ps(scv, _mm256_set1_ps((d * dx) as f32));
                     let pf = _mm256_cvtepi32_ps(p32);
-                    vacc = _mm256_add_ps(vacc, _mm256_mul_ps(pf, scf));
+                    vacc = _mm256_fmadd_ps(pf, scf, vacc);
                     corr -= dmin * dx
                         * (m0 as f64 * act.sum16[bi * 16 + 2 * c] as f64
                             + m1 as f64 * act.sum16[bi * 16 + 2 * c + 1] as f64);
