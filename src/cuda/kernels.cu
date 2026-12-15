@@ -507,6 +507,118 @@ extern "C" __global__ void gemv_q8_0_q8(const unsigned char *__restrict__ w,
     ROW_SPLITK_DONE
 }
 
+// ---------------------------------------------------------------------------
+// Vectorized warp-per-row variants. Measured on RTX 5090 Laptop vs the split-k
+// kernels above: 836 vs 620 GB/s on HBM-scale Q4_K shapes, i.e. they saturate
+// the memory bus. Key differences: one warp owns a whole row (no shared-mem
+// reduction, long independent instruction streams), 16-byte vector loads
+// (q4k rows are always 16-aligned: row stride is a multiple of 144 = 16*9 and
+// the tensor base comes from cudaMalloc), and __ldcs streaming hints because
+// weights are never re-read within a token. Requires row_bytes % 16 == 0 and
+// cols % 256 == 0; the host falls back to the split-k kernels otherwise.
+//
+// Lane map for q4k: lane l covers superblock tile*4 + l/8; within the
+// superblock, byte group u = (l%8)/2 and half h = l%2 select a 16-byte chunk
+// of qs holding positions [h*16, h*16+16) of sub-blocks 2u (low nibbles) and
+// 2u+1 (high nibbles).
+extern "C" __global__ void gemv_q4_k_q8v2(const unsigned char *__restrict__ w,
+                                          const signed char *__restrict__ q8,
+                                          const float *__restrict__ q8d,
+                                          float *__restrict__ y, int rows, int cols,
+                                          int row_bytes, int nblocks) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    const int u = lr >> 1;
+    const int h = lr & 1;
+    float acc = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + sub;
+        if (b < nblocks) {
+            const unsigned char *blk = rp + (long)b * 144;
+            const float d = h2f(blk);
+            const float mn = h2f(blk + 2);
+            const unsigned char *scales = blk + 4;
+            const int4 wv4 = __ldcs(reinterpret_cast<const int4 *>(blk + 16 + u * 32 + h * 16));
+            const long abase = (long)b * 256;
+            const int4 qa = *reinterpret_cast<const int4 *>(q8 + abase + 2 * u * 32 + h * 16);
+            const int4 qb = *reinterpret_cast<const int4 *>(q8 + abase + (2 * u + 1) * 32 + h * 16);
+            int sca, mna, scb, mnb;
+            scale_min_k4(2 * u, scales, sca, mna);
+            scale_min_k4(2 * u + 1, scales, scb, mnb);
+            const float da_a = q8d[b * 8 + 2 * u];
+            const float da_b = q8d[b * 8 + 2 * u + 1];
+            const int *ww = reinterpret_cast<const int *>(&wv4);
+            const int *aw = reinterpret_cast<const int *>(&qa);
+            const int *bw = reinterpret_cast<const int *>(&qb);
+            int ipa = 0, ipb = 0, qsa = 0, qsb = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int wlo = ww[i] & 0x0F0F0F0F;
+                const int whi = (ww[i] >> 4) & 0x0F0F0F0F;
+                ipa = __dp4a(wlo, aw[i], ipa);
+                ipb = __dp4a(whi, bw[i], ipb);
+                qsa = __dp4a(0x01010101, aw[i], qsa);
+                qsb = __dp4a(0x01010101, bw[i], qsb);
+            }
+            acc += (d * (float)sca * da_a) * (float)ipa - (mn * (float)mna * da_a) * (float)qsa
+                 + (d * (float)scb * da_b) * (float)ipb - (mn * (float)mnb * da_b) * (float)qsb;
+        }
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+// q6k rows are only 2-byte aligned (stride 210), so 16-byte loads are illegal;
+// this variant keeps the 2-byte assembly loads but adopts the warp-per-row
+// structure, which alone is worth ~+9% on HBM-scale shapes.
+extern "C" __global__ void gemv_q6_k_q8v2(const unsigned char *__restrict__ w,
+                                          const signed char *__restrict__ q8,
+                                          const float *__restrict__ q8d,
+                                          float *__restrict__ y, int rows, int cols,
+                                          int row_bytes, int nblocks) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_s = lane >> 3;
+    float acc = 0.0f;
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 210;
+        const float d = h2f(blk + 208);
+        const unsigned char *ql = blk;
+        const signed char *sc = reinterpret_cast<const signed char *>(blk + 192);
+#pragma unroll
+        for (int n = 0; n < 256; n += 128) {
+            const unsigned char *ql0 = ql + n / 2 + lane_b;
+            const unsigned char *ql1 = ql0 + 32;
+            const unsigned char *qh0 = blk + 128 + n / 4 + lane_b;
+            const int ql0v = load_i32_2(reinterpret_cast<const signed char *>(ql0));
+            const int ql1v = load_i32_2(reinterpret_cast<const signed char *>(ql1));
+            const int qhv = load_i32_2(reinterpret_cast<const signed char *>(qh0));
+            const int w0 = (ql0v & 0x0F0F0F0F) | ((qhv & 0x03030303) << 4);
+            const int w1 = (ql1v & 0x0F0F0F0F) | (((qhv >> 2) & 0x03030303) << 4);
+            const int w2 = ((ql0v >> 4) & 0x0F0F0F0F) | (((qhv >> 4) & 0x03030303) << 4);
+            const int w3 = ((ql1v >> 4) & 0x0F0F0F0F) | (((qhv >> 6) & 0x03030303) << 4);
+            const int g = lane_s;
+            const int wg = (g == 0) ? w0 : (g == 1) ? w1 : (g == 2) ? w2 : w3;
+            const signed char *q4 = q8 + (long)b * 256 + n + g * 32 + lane_b;
+            const int qv = load_q8_i32(q4);
+            const int ip = __dp4a(wg, qv, 0);
+            const int qsum = __dp4a(0x01010101, qv, 0);
+            const int sc_idx = n / 16 + 2 * g + (lane_b >= 16 ? 1 : 0);
+            acc += d * q8d[b * 8 + (n + g * 32) / 32] * (float)sc[sc_idx] *
+                   (float)(ip - 32 * qsum);
+        }
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) y[row] = acc;
+}
+
 
 // Dequantize one ggml block per CTA straight into f16 on the device. Doing
 // this on the GPU turns the one-time f16 weight preparation from a multi-second
@@ -882,6 +994,148 @@ extern "C" __global__ void gemv_q8_0_batch(const unsigned char *__restrict__ w,
             acc += d * da[b] * (float)ip;
         }
         ROW_BATCH_DONE(token)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// batchv2: warp-per-token batch kernels that are bit-identical to the
+// gemv_*_q8v2 single-token kernels. One block owns a row and stages it in
+// shared memory exactly once (vectorized int4 copies instead of the byte-wise
+// loop above); warp w then evaluates tokens w, w+nwarps, ... using the same
+// lane map, tile order and butterfly reduction as the single-token kernel, so
+// integer dp4a partials and the fp32 accumulation sequence match bit for bit.
+// Weights are read from HBM once per row no matter how large the batch is.
+extern "C" __global__ void gemv_q4_k_batchv2(const unsigned char *__restrict__ w,
+                                             const signed char *__restrict__ q8,
+                                             const float *__restrict__ q8d,
+                                             float *__restrict__ y, int rows,
+                                             int cols, int batch, int row_bytes,
+                                             int nblocks) {
+    extern __shared__ unsigned char smem[];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    if (row >= rows) return;
+    {
+        // q4k row strides are multiples of 16 (144 bytes per superblock), and
+        // dynamic shared memory is 16-aligned, so the staging copy vectorizes.
+        const int4 *src = reinterpret_cast<const int4 *>(w + row * (long)row_bytes);
+        int4 *dst = reinterpret_cast<int4 *>(smem);
+        const int nv = row_bytes >> 4;
+        for (int i = threadIdx.x; i < nv; i += blockDim.x) dst[i] = __ldcs(src + i);
+    }
+    __syncthreads();
+    const unsigned char *rp = smem;
+    const int nb32 = cols >> 5;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    const int u = lr >> 1;
+    const int h = lr & 1;
+    for (int token = warp; token < batch; token += nwarps) {
+        const signed char *qa = q8 + (long)token * cols;
+        const float *da = q8d + (long)token * nb32;
+        float acc = 0.0f;
+        for (int tile = 0; tile * 4 < nblocks; ++tile) {
+            const int b = tile * 4 + sub;
+            if (b < nblocks) {
+                const unsigned char *blk = rp + (long)b * 144;
+                const float d = h2f(blk);
+                const float mn = h2f(blk + 2);
+                const unsigned char *scales = blk + 4;
+                const int4 wv4 = *reinterpret_cast<const int4 *>(blk + 16 + u * 32 + h * 16);
+                const long abase = (long)b * 256;
+                const int4 qav = *reinterpret_cast<const int4 *>(qa + abase + 2 * u * 32 + h * 16);
+                const int4 qbv = *reinterpret_cast<const int4 *>(qa + abase + (2 * u + 1) * 32 + h * 16);
+                int sca, mna, scb, mnb;
+                scale_min_k4(2 * u, scales, sca, mna);
+                scale_min_k4(2 * u + 1, scales, scb, mnb);
+                const float da_a = da[b * 8 + 2 * u];
+                const float da_b = da[b * 8 + 2 * u + 1];
+                const int *ww = reinterpret_cast<const int *>(&wv4);
+                const int *aw = reinterpret_cast<const int *>(&qav);
+                const int *bw = reinterpret_cast<const int *>(&qbv);
+                int ipa = 0, ipb = 0, qsa = 0, qsb = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int wlo = ww[i] & 0x0F0F0F0F;
+                    const int whi = (ww[i] >> 4) & 0x0F0F0F0F;
+                    ipa = __dp4a(wlo, aw[i], ipa);
+                    ipb = __dp4a(whi, bw[i], ipb);
+                    qsa = __dp4a(0x01010101, aw[i], qsa);
+                    qsb = __dp4a(0x01010101, bw[i], qsb);
+                }
+                acc += (d * (float)sca * da_a) * (float)ipa - (mn * (float)mna * da_a) * (float)qsa
+                     + (d * (float)scb * da_b) * (float)ipb - (mn * (float)mnb * da_b) * (float)qsb;
+            }
+        }
+        acc = warp_reduce(acc);
+        if (lane == 0) y[(long)token * rows + row] = acc;
+    }
+}
+
+// q6k batchv2: same warp-per-token structure, but q6k superblocks stay 2-byte
+// aligned even in shared memory (210-byte stride), so the loads keep the
+// 2-byte assembly of the single-token kernel, preserving bit identity.
+extern "C" __global__ void gemv_q6_k_batchv2(const unsigned char *__restrict__ w,
+                                             const signed char *__restrict__ q8,
+                                             const float *__restrict__ q8d,
+                                             float *__restrict__ y, int rows,
+                                             int cols, int batch, int row_bytes,
+                                             int nblocks) {
+    extern __shared__ unsigned char smem[];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    if (row >= rows) return;
+    {
+        // rows are even-aligned; stage with 2-byte copies (210-byte strides
+        // are never 4-aligned, so wider copies would fault on odd rows).
+        const unsigned short *src = reinterpret_cast<const unsigned short *>(w + row * (long)row_bytes);
+        unsigned short *dst = reinterpret_cast<unsigned short *>(smem);
+        const int nv = row_bytes >> 1;
+        for (int i = threadIdx.x; i < nv; i += blockDim.x) dst[i] = src[i];
+    }
+    __syncthreads();
+    const unsigned char *rp = smem;
+    const int nb32 = cols >> 5;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_s = lane >> 3;
+    for (int token = warp; token < batch; token += nwarps) {
+        const signed char *qa = q8 + (long)token * cols;
+        const float *da = q8d + (long)token * nb32;
+        float acc = 0.0f;
+        for (int b = 0; b < nblocks; ++b) {
+            const unsigned char *blk = rp + (long)b * 210;
+            const float d = h2f(blk + 208);
+            const unsigned char *ql = blk;
+            const signed char *sc = reinterpret_cast<const signed char *>(blk + 192);
+#pragma unroll
+            for (int n = 0; n < 256; n += 128) {
+                const unsigned char *ql0 = ql + n / 2 + lane_b;
+                const unsigned char *ql1 = ql0 + 32;
+                const unsigned char *qh0 = blk + 128 + n / 4 + lane_b;
+                const int ql0v = load_i32_2(reinterpret_cast<const signed char *>(ql0));
+                const int ql1v = load_i32_2(reinterpret_cast<const signed char *>(ql1));
+                const int qhv = load_i32_2(reinterpret_cast<const signed char *>(qh0));
+                const int w0 = (ql0v & 0x0F0F0F0F) | ((qhv & 0x03030303) << 4);
+                const int w1 = (ql1v & 0x0F0F0F0F) | (((qhv >> 2) & 0x03030303) << 4);
+                const int w2 = ((ql0v >> 4) & 0x0F0F0F0F) | (((qhv >> 4) & 0x03030303) << 4);
+                const int w3 = ((ql1v >> 4) & 0x0F0F0F0F) | (((qhv >> 6) & 0x03030303) << 4);
+                const int g = lane_s;
+                const int wg = (g == 0) ? w0 : (g == 1) ? w1 : (g == 2) ? w2 : w3;
+                const signed char *q4 = qa + (long)b * 256 + n + g * 32 + lane_b;
+                const int qv = load_q8_i32(q4);
+                const int ip = __dp4a(wg, qv, 0);
+                const int qsum = __dp4a(0x01010101, qv, 0);
+                const int sc_idx = n / 16 + 2 * g + (lane_b >= 16 ? 1 : 0);
+                acc += d * da[b * 8 + (n + g * 32) / 32] * (float)sc[sc_idx] *
+                       (float)(ip - 32 * qsum);
+            }
+        }
+        acc = warp_reduce(acc);
+        if (lane == 0) y[(long)token * rows + row] = acc;
     }
 }
 

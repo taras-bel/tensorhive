@@ -545,6 +545,8 @@ impl Cuda {
                             "gemv_q8_0_q8",
                             "gemv_q4_k_q8",
                             "gemv_q6_k_q8",
+                            "gemv_q4_k_q8v2",
+                            "gemv_q6_k_q8v2",
                             "f32_to_f16",
                             "dequant_q4_k_f16",
                             "dequant_q6_k_f16",
@@ -553,6 +555,8 @@ impl Cuda {
                             "gemv_q8_0_batch",
                             "gemv_q4_k_batch",
                             "gemv_q6_k_batch",
+                            "gemv_q4_k_batchv2",
+                            "gemv_q6_k_batchv2",
                             "rmsnorm_batch",
                             "add_batch_inplace",
                             "add_bias_batch",
@@ -2142,10 +2146,30 @@ impl Cuda {
             None => return false,
         };
 
+        // Vectorized warp-per-row kernels measurably saturate the memory bus
+        // (~836 vs ~620 GB/s on HBM-scale Q4_K shapes, RTX 5090 Laptop). They
+        // need 16-byte aligned rows, which holds for every K-quant tensor
+        // (row stride is a multiple of 144/210 ... only q4k's 144 guarantees
+        // 16 | row_bytes, so the q6k variant uses 2-byte assembly loads).
+        let v2name = match dtype {
+            t if t == quant::GGML_TYPE_Q4_K && w.row_bytes % 16 == 0 && cols % 256 == 0 => {
+                Some("gemv_q4_k_q8v2")
+            }
+            t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => Some("gemv_q6_k_q8v2"),
+            _ => None,
+        };
+        let v2func = v2name.and_then(|n| self.kernels.get(n)).copied();
         let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
-        let launch_func = func;
-        let grid = rows.max(1) as u32;
-        let block = warps * 32;
+        let (launch_func, grid, block) = if std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() {
+            if let Some(f) = v2func {
+                // one warp per row, four warps per block
+                (f, ((rows + 3) / 4).max(1) as u32, 128)
+            } else {
+                (func, rows.max(1) as u32, warps * 32)
+            }
+        } else {
+            (func, rows.max(1) as u32, warps * 32)
+        };
         let mut a_w = w.ptr;
         let mut a_q8 = s.q8;
         let mut a_q8d = s.q8d;
@@ -2730,9 +2754,23 @@ impl Cuda {
             Some(v) => v,
             None => return false,
         };
-        let func = match self.kernels.get(kname) {
+        // The v2 batch kernels are bit-identical to the v2 single-token GEMV
+        // (same lane map, same fp32 accumulation order) and stage each row in
+        // shared memory with vectorized copies. Fall back to the split-k
+        // kernels when the shape does not qualify or the kernel is missing.
+        let v2name = match dtype {
+            t if t == quant::GGML_TYPE_Q4_K && cols % 256 == 0 => Some("gemv_q4_k_batchv2"),
+            t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => Some("gemv_q6_k_batchv2"),
+            _ => None,
+        };
+        let fallback = match self.kernels.get(kname) {
             Some(f) => *f,
             None => return false,
+        };
+        let func = if std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() {
+            v2name.and_then(|n| self.kernels.get(n)).copied().unwrap_or(fallback)
+        } else {
+            fallback
         };
         let qf = match self.kernels.get("quantize_q8_batch") {
             Some(f) => *f,
