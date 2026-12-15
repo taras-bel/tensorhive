@@ -87,6 +87,10 @@ type CuGraphInstantiateV2 =
     unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut *mut c_void, *mut i8, usize) -> i32;
 type CuGraphLaunch = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 type CuGraphExecDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
+type CuEventCreate = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+type CuEventRecord = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+type CuEventElapsed = unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> i32;
+type CuEventDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
 type CuModuleLoadData = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> i32;
 type CuModuleGetFunction = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const i8) -> i32;
 type CuLaunchKernel = unsafe extern "C" fn(
@@ -209,6 +213,10 @@ pub struct Cuda {
     stream: *mut c_void,
     begin_capture: Option<CuStreamBeginCapture>,
     end_capture: Option<CuStreamEndCapture>,
+    evt_create: Option<CuEventCreate>,
+    evt_record: Option<CuEventRecord>,
+    evt_elapsed: Option<CuEventElapsed>,
+    evt_destroy: Option<CuEventDestroy>,
     graph_instantiate: Option<CuGraphInstantiate>,
     graph_instantiate_v2: Option<CuGraphInstantiateV2>,
     graph_launch: Option<CuGraphLaunch>,
@@ -438,6 +446,10 @@ impl Cuda {
             let mut stream: *mut c_void = std::ptr::null_mut();
             let mut begin_capture = None;
             let mut end_capture = None;
+            let mut evt_create = None;
+            let mut evt_record = None;
+            let mut evt_elapsed = None;
+            let mut evt_destroy = None;
             let mut graph_instantiate = None;
             let mut graph_instantiate_v2 = None;
             let mut graph_launch = None;
@@ -478,6 +490,12 @@ impl Cuda {
                         graph_instantiate_v2 = drv.get::<CuGraphInstantiateV2>(b"cuGraphInstantiate_v2\0").ok().map(|f| *f);
                         graph_launch = drv.get::<CuGraphLaunch>(b"cuGraphLaunch\0").ok().map(|f| *f);
                         graph_exec_destroy = drv.get::<CuGraphExecDestroy>(b"cuGraphExecDestroy\0").ok().map(|f| *f);
+                        evt_create = drv.get::<CuEventCreate>(b"cuEventCreate_v2 ")
+                            .or_else(|_| drv.get::<CuEventCreate>(b"cuEventCreate ")).ok().map(|f| *f);
+                        evt_record = drv.get::<CuEventRecord>(b"cuEventRecord ").ok().map(|f| *f);
+                        evt_elapsed = drv.get::<CuEventElapsed>(b"cuEventElapsedTime ").ok().map(|f| *f);
+                        evt_destroy = drv.get::<CuEventDestroy>(b"cuEventDestroy_v2 ")
+                            .or_else(|_| drv.get::<CuEventDestroy>(b"cuEventDestroy ")).ok().map(|f| *f);
                         let mut ptx = PTX.as_bytes().to_vec();
                         ptx.push(0);
                         let rc = load(&mut module, ptx.as_ptr() as *const c_void);
@@ -607,6 +625,10 @@ impl Cuda {
                 stream,
                 begin_capture,
                 end_capture,
+                evt_create,
+                evt_record,
+                evt_elapsed,
+                evt_destroy,
                 graph_instantiate,
                 graph_instantiate_v2,
                 graph_launch,
@@ -1571,6 +1593,33 @@ impl Cuda {
     }
 
     /// Replay a captured graph on the stream.
+    /// Timing events for the optional profiler (never on hot paths).
+    pub fn evt_new(&self) -> *mut c_void {
+        let mut e: *mut c_void = std::ptr::null_mut();
+        if let Some(f) = self.evt_create {
+            unsafe { f(&mut e as *mut _ as *mut c_void, 0) };
+        }
+        e
+    }
+    pub fn evt_mark(&self, e: *mut c_void) {
+        if let (Some(f), false) = (self.evt_record, e.is_null()) {
+            unsafe { f(e, self.stream) };
+        }
+    }
+    pub fn evt_ms(&self, a: *mut c_void, b: *mut c_void) -> f32 {
+        let mut ms = 0f32;
+        if let Some(f) = self.evt_elapsed {
+            if !a.is_null() && !b.is_null() { unsafe { f(&mut ms, a, b) }; }
+        }
+        ms
+    }
+    #[allow(dead_code)]
+    pub fn evt_free(&self, e: *mut c_void) {
+        if let (Some(f), false) = (self.evt_destroy, e.is_null()) {
+            unsafe { f(e) };
+        }
+    }
+
     pub fn launch_graph(&self, e: usize) -> bool {
         let e = e as *mut c_void;
         match self.graph_launch {

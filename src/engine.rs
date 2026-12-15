@@ -260,6 +260,53 @@ struct FwdBatch {
     mixed_warm: std::collections::HashMap<(usize, u64), u32>,
     /// Capture failure latch: a failed capture is not retried.
     mixed_graph_failed: bool,
+    /// Profiling events (TENSORHIVE_PHASE): lazily allocated ring.
+    phase_evts: Vec<usize>,
+    /// (event index, tag of the section ending at that boundary), per step.
+    phase_log: Vec<(usize, &'static str)>,
+}
+
+/// TENSORHIVE_PHASE readout: pair consecutive events, aggregate per section.
+fn phase_readout(cu: &Cuda, b: &mut FwdBatch, n_layer: usize) {
+    if b.phase_log.len() < 2 {
+        return;
+    }
+    let log = b.phase_log.clone();
+    let mut acc: [(&str, f32, u32); 7] = [
+        ("qkv", 0.0, 0), ("attn", 0.0, 0), ("oproj", 0.0, 0),
+        ("ffnnorm", 0.0, 0), ("gateup", 0.0, 0), ("down", 0.0, 0), ("head", 0.0, 0),
+    ];
+    let mut total = 0f32;
+    for w in 1..log.len() {
+        let ms = cu.evt_ms(
+            b.phase_evts[log[w - 1].0] as *mut std::ffi::c_void,
+            b.phase_evts[log[w].0] as *mut std::ffi::c_void,
+        );
+        total += ms;
+        for a in acc.iter_mut() {
+            if a.0 == log[w].1 { a.1 += ms; a.2 += 1; break; }
+        }
+    }
+    let nl = n_layer as f32;
+    eprintln!("[prof] step_gpu {total:.2}ms | per-layer avg us: qkv {:.0} attn {:.0} oproj {:.0} ffnnorm {:.0} gateup {:.0} down {:.0} | head {:.2}ms",
+        acc[0].1 * 1000.0 / nl, acc[1].1 * 1000.0 / nl, acc[2].1 * 1000.0 / nl,
+        acc[3].1 * 1000.0 / nl, acc[4].1 * 1000.0 / nl, acc[5].1 * 1000.0 / nl, acc[6].1);
+    // layer-0 fine-grained: consecutive pairs among the l0* tags
+    let mut fine: Vec<(&str, f32)> = Vec::new();
+    for w in 1..log.len() {
+        let tag = log[w].1;
+        if tag.starts_with("l0") {
+            let ms = cu.evt_ms(
+                b.phase_evts[log[w - 1].0] as *mut std::ffi::c_void,
+                b.phase_evts[log[w].0] as *mut std::ffi::c_void,
+            );
+            fine.push((tag, ms * 1000.0));
+        }
+    }
+    if !fine.is_empty() {
+        let s: Vec<String> = fine.iter().map(|(t, us)| format!("{t} {us:.0}us")).collect();
+        eprintln!("[prof-l0] {}", s.join(" "));
+    }
 }
 
 impl FwdBatch {
@@ -319,6 +366,8 @@ impl FwdBatch {
             mixed_graphs: std::collections::HashMap::new(),
             mixed_warm: std::collections::HashMap::new(),
             mixed_graph_failed: false,
+            phase_evts: Vec::new(),
+            phase_log: Vec::new(),
         })
     }
 
@@ -1904,6 +1953,9 @@ impl Engine {
                             if !cu.sync_dev() {
                                 bail!("GPU sync failed");
                             }
+                            if self.tuning.phase {
+                                phase_readout(cu, &mut b, cfg.n_layer);
+                            }
                             let vocab = cfg.vocab;
                             let yl = FwdBatch::at_rows(&f.logit_y, 0, batch, vocab);
                             let mut flat = vec![0f32; batch * vocab];
@@ -1938,6 +1990,14 @@ impl Engine {
                 }
             };
             let phase = self.tuning.phase;
+            if phase {
+                if b.phase_evts.is_empty() {
+                    for _ in 0..384 { b.phase_evts.push(cu.evt_new() as usize); }
+                }
+                b.phase_log.clear();
+                cu.evt_mark(b.phase_evts[0] as *mut std::ffi::c_void);
+                b.phase_log.push((0, "stepstart"));
+            }
             // Decode-only graph capture: the first eligible step of a batch
             // size runs eagerly (warming the weight cache); once the weight
             // generation is stable across two steps the whole transformer is
@@ -1967,14 +2027,32 @@ impl Engine {
             }
             first = false;
             for l in 0..cfg.n_layer {
-                let tl = std::time::Instant::now();
                 if !cu.rmsnorm_batch(&b.x, &f.attn_norm[l], &b.norm, es, batch, cfg.eps) {
                     bail!("rmsnorm_batch failed at layer {l}");
                 }
+                if phase && l == 0 {
+                    let idx = b.phase_log.len();
+                    cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                    b.phase_log.push((idx, "l0pre"));
+                }
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_q.weight"), &b.norm, &b.q, batch)?;
+                if phase && l == 0 {
+                    let idx = b.phase_log.len();
+                    cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                    b.phase_log.push((idx, "l0q"));
+                }
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_k.weight"), &b.norm, &b.k, batch)?;
+                if phase && l == 0 {
+                    let idx = b.phase_log.len();
+                    cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                    b.phase_log.push((idx, "l0k"));
+                }
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_v.weight"), &b.norm, &b.v, batch)?;
-                if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 qkv {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
+                if phase {
+                    let idx = b.phase_log.len();
+                    cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                    b.phase_log.push((idx, "qkv"));
+                }
                 if let Some(bias) = &f.q_bias[l] { cu.add_bias_batch(&b.q, bias, nhd, batch); }
                 if let Some(bias) = &f.k_bias[l] { cu.add_bias_batch(&b.k, bias, nkd, batch); }
                 if let Some(bias) = &f.v_bias[l] { cu.add_bias_batch(&b.v, bias, nkd, batch); }
@@ -2095,14 +2173,26 @@ impl Engine {
                         }
                     }
                 }
-                if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 attn {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
+                if phase {
+                    let idx = b.phase_log.len();
+                    cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                    b.phase_log.push((idx, "attn"));
+                }
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_output.weight"), &b.attn, &b.o, batch)?;
                 if !cu.add_batch(&b.x, &b.o, es, batch) { bail!("add_batch failed at layer {l}"); }
-                if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 attnadd {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
+                if phase {
+                    let idx = b.phase_log.len();
+                    cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                    b.phase_log.push((idx, "oproj"));
+                }
                 if !cu.rmsnorm_batch(&b.x, &f.ffn_norm[l], &b.norm, es, batch, cfg.eps) {
                     bail!("rmsnorm_batch failed at layer {l}");
                 }
-                if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 ffnnorm {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
+                if phase {
+                    let idx = b.phase_log.len();
+                    cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                    b.phase_log.push((idx, "ffnnorm"));
+                }
                 if moe_ffn {
                     let mut hs = vec![vec![0f32; es]; batch];
                     let mut flat = vec![0f32; batch * es];
@@ -2119,14 +2209,32 @@ impl Engine {
                 } else {
                     self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_gate.weight"), &b.norm, &b.gate, batch)?;
                     self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_up.weight"), &b.norm, &b.up, batch)?;
-                    if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 gateup {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
+                    if phase {
+                        let idx = b.phase_log.len();
+                        cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                        b.phase_log.push((idx, "gateup"));
+                    }
                     if !cu.silu_mul_batch(&b.gate, &b.up, &b.act, cfg.n_ff, batch) {
                         bail!("silu_mul_batch failed at layer {l}");
                     }
+                    if phase && l == 0 {
+                        let idx = b.phase_log.len();
+                        cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                        b.phase_log.push((idx, "l0predown"));
+                    }
                     self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_down.weight"), &b.act, &b.ff, batch)?;
+                    if phase && l == 0 {
+                        let idx = b.phase_log.len();
+                        cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                        b.phase_log.push((idx, "l0down"));
+                    }
                 }
                 if !cu.add_batch(&b.x, &b.ff, es, batch) { bail!("add_batch failed at layer {l}"); }
-                if phase { cu.sync_dev(); if l == 0 { eprintln!("[phase] l0 down {:.2}", tl.elapsed().as_secs_f64()*1000.0); } }
+                if phase {
+                    let idx = b.phase_log.len();
+                    cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                    b.phase_log.push((idx, "down"));
+                }
             }
             if self.tuning.time_fwd {
                 let an = crate::cuda::ATTN_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -2164,6 +2272,11 @@ impl Engine {
                 if !cu.gemv_dev_batch(head, rows_h, cols, tt.dtype, data, &xl, &yl, n) {
                     bail!("head GEMV failed");
                 }
+                if phase {
+                    let idx = b.phase_log.len();
+                    cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
+                    b.phase_log.push((idx, "head"));
+                }
                 if capturing {
                     // The captured launches have not executed: instantiate
                     // and replay. On any failure the step is re-run eagerly
@@ -2190,6 +2303,9 @@ impl Engine {
                 }
                 if !cu.sync_dev() {
                     bail!("GPU sync failed");
+                }
+                if phase {
+                    phase_readout(cu, &mut b, cfg.n_layer);
                 }
                 let mut flat = vec![0f32; n * vocab];
                 if !cu.download(&yl, &mut flat) {
