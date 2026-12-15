@@ -2470,106 +2470,27 @@ impl Engine {
         let eos = self.model.tok.eos;
         let mut history: Vec<u32> = prompt.to_vec();
         let mut stopf = crate::sample::StopFilter::new(&params.stop);
-        let mut last_id = *prompt.last().unwrap_or(&0);
+        // Seed invariant: `seed` is the last emitted token whose K/V has NOT
+        // been forwarded yet. Every loop iteration forwards exactly one batch
+        // [seed, drafts...] so there are no extra single-token passes: the
+        // correction/bonus token becomes the next seed. Output is
+        // token-identical to plain greedy decoding because accepted drafts
+        // must equal the greedy target and corrections are the greedy target.
+        let first = greedy(&logits, params, &history);
+        let mut seed = first;
+        let batched = self.batch_supported();
         while stats.generated < params.max_tokens {
             if Self::cancelled(&params) {
                 break;
             }
             let token_start = Instant::now();
             let mut stop_iter = false;
-            'iter: {
-            let drafts = find_drafts(&history, draft_n.max(1), draft_k.max(1));
-            if drafts.is_empty() {
-                let t = greedy(&logits, params, &history);
-                history.push(t);
-                stats.generated += 1;
-                last_id = t;
-                let piece = self.model.tok.decode_bytes(&[t]);
-                let out = stopf.push(&piece);
-                if !out.is_empty() {
-                    on_token(t, &out);
-                }
-                if Some(t) == eos
-                    || stopf.hit()
-                    || self.model.tok.is_control(t)
-                    || stats.generated >= params.max_tokens
-                {
-                    stop_iter = true;
-                    break 'iter;
-                }
-                logits = self.forward(t)?;
-                break 'iter;
-            }
-            // Batched verification: forward the whole draft chain once and
-            // get the logits after every draft, then accept the longest
-            // matching prefix. The KV cache is rolled back by `pos`.
-            if self.batch_supported() {
-                let k = drafts.len();
-                let blogits = match self.forward_batch_logits(&drafts) {
-                    Ok(v) => v,
-                    Err(_) => Vec::new(),
-                };
-                if blogits.len() == k {
-                    let mut prev = logits.clone();
-                    let mut emitted = 0usize;
-                    let mut stop = false;
-                    let mut rejected = false;
-                    for i in 0..k {
-                        if stats.generated >= params.max_tokens {
-                            break;
-                        }
-                        stats.draft_proposed += 1;
-                        let target = greedy(&prev, params, &history);
-                        let ok = target == drafts[i];
-                        let chosen = if ok {
-                            stats.draft_accepted += 1;
-                            drafts[i]
-                        } else {
-                            target
-                        };
-                        history.push(chosen);
-                        stats.generated += 1;
-                        last_id = chosen;
-                        let piece = self.model.tok.decode_bytes(&[chosen]);
-                        let out = stopf.push(&piece);
-                        if !out.is_empty() {
-                            on_token(chosen, &out);
-                        }
-                        if Some(chosen) == eos
-                            || stopf.hit()
-                            || self.model.tok.is_control(chosen)
-                        {
-                            emitted = if ok { i + 1 } else { i };
-                            stop = true;
-                            break;
-                        }
-                        if !ok {
-                            rejected = true;
-                            break;
-                        }
-                        emitted = i + 1;
-                        prev = blogits[i].clone();
-                    }
-                    // Anything past `emitted` holds K/V of a rejected draft.
-                    self.pos -= k - emitted;
-                    if stop {
-                        stop_iter = true;
-                        break 'iter;
-                    }
-                    if rejected {
-                        // The correction token was emitted but never forwarded.
-                        logits = self.forward(history[history.len() - 1])?;
-                        break 'iter;
-                    }
-                    // Whole chain accepted: one bonus token, then forward it.
-                    logits = prev;
-                    if stats.generated >= params.max_tokens {
-                        break 'iter;
-                    }
-                    let t = greedy(&logits, params, &history);
+            // Emit helper inlined: record one emitted token.
+            macro_rules! emit {
+                ($t:expr) => {{
+                    let t = $t;
                     history.push(t);
                     stats.generated += 1;
-                    last_id = t;
                     let piece = self.model.tok.decode_bytes(&[t]);
                     let out = stopf.push(&piece);
                     if !out.is_empty() {
@@ -2577,72 +2498,93 @@ impl Engine {
                     }
                     if Some(t) == eos || stopf.hit() || self.model.tok.is_control(t) {
                         stop_iter = true;
-                        break 'iter;
                     }
-                    logits = self.forward(t)?;
-                    break 'iter;
-                }
+                    t
+                }};
             }
-            let mut all_accepted = true;
-            let mut stop = false;
-            for &d in &drafts {
-                if stats.generated >= params.max_tokens {
-                    stop = true;
+            if batched {
+                // First iteration emits the seed sampled right after prefill;
+                // later iterations re-emit the seed chosen at the end of the
+                // previous one. The seed is emitted exactly once overall.
+                emit!(seed);
+                if stop_iter || stats.generated >= params.max_tokens {
+                    // Even the seed alone may terminate generation.
+                    stats.token_ms.push(token_start.elapsed().as_secs_f32() * 1000.0);
                     break;
                 }
-                stats.draft_proposed += 1;
-                let target = greedy(&logits, params, &history);
-                let chosen = if target == d {
-                    stats.draft_accepted += 1;
-                    d
-                } else {
-                    all_accepted = false;
-                    target
+                let drafts = find_drafts(&history, draft_n.max(1), draft_k.max(1));
+                if drafts.is_empty() {
+                    // No repetition to exploit: the batch verify path costs
+                    // more than the graph-captured single-token forward, so
+                    // plain greedy is strictly better here.
+                    logits = self.forward(seed)?;
+                    seed = greedy(&logits, params, &history);
+                    let busy = token_start.elapsed();
+                    stats.token_ms.push(busy.as_secs_f32() * 1000.0);
+                    crate::sample::apply_util_cap(params.util_cap, busy);
+                    continue;
+                }
+                let mut input = Vec::with_capacity(drafts.len() + 1);
+                input.push(seed);
+                input.extend_from_slice(&drafts);
+                let l = input.len();
+                let blogits = match self.forward_batch_logits(&input) {
+                    Ok(v) => v,
+                    Err(_) => Vec::new(),
                 };
-                history.push(chosen);
-                stats.generated += 1;
-                last_id = chosen;
-                let piece = self.model.tok.decode_bytes(&[chosen]);
-                let out = stopf.push(&piece);
-                if !out.is_empty() {
-                    on_token(chosen, &out);
+                if blogits.len() == l {
+                    // Verify: draft i sits at input position i+1, so it is
+                    // correct when it equals the greedy target of blogits[i].
+                    let mut accepted = 0usize;
+                    let mut correction: Option<u32> = None;
+                    for i in 0..drafts.len() {
+                        if stats.generated >= params.max_tokens || stop_iter {
+                            break;
+                        }
+                        stats.draft_proposed += 1;
+                        let target = greedy(&blogits[i], params, &history);
+                        if target == drafts[i] {
+                            stats.draft_accepted += 1;
+                            accepted += 1;
+                            emit!(drafts[i]);
+                        } else {
+                            correction = Some(target);
+                            break;
+                        }
+                    }
+                    if correction.is_none() && !stop_iter && stats.generated < params.max_tokens {
+                        // Whole chain accepted: bonus token from the logits
+                        // after the last draft.
+                        correction = Some(greedy(&blogits[drafts.len()], params, &history));
+                    }
+                    // Roll back the K/V of rejected draft positions: the batch
+                    // forwarded l positions but only 1 + accepted are valid.
+                    self.pos -= l - 1 - accepted;
+                    match correction {
+                        Some(c) => {
+                            seed = c;
+                        }
+                        None => {
+                            // Stopped mid-chain: nothing further to forward.
+                            stats.token_ms.push(token_start.elapsed().as_secs_f32() * 1000.0);
+                            break;
+                        }
+                    }
+                } else {
+                    // Batch verification unavailable: forward the seed alone,
+                    // plain greedy continuation.
+                    logits = self.forward(seed)?;
+                    seed = greedy(&logits, params, &history);
                 }
-                if Some(chosen) == eos
-                    || stopf.hit()
-                    || self.model.tok.is_control(chosen)
-                {
-                    stop = true;
+            } else {
+                // Non-batched fallback: plain greedy, one token at a time.
+                emit!(seed);
+                if stop_iter || stats.generated >= params.max_tokens {
+                    stats.token_ms.push(token_start.elapsed().as_secs_f32() * 1000.0);
                     break;
                 }
-                logits = self.forward(chosen)?;
-                if chosen != d {
-                    break;
-                }
-            }
-            if stop || stats.generated >= params.max_tokens {
-                stop_iter = true;
-                break 'iter;
-            }
-            if all_accepted {
-                let t = greedy(&logits, params, &history);
-                history.push(t);
-                stats.generated += 1;
-                last_id = t;
-                let piece = self.model.tok.decode_bytes(&[t]);
-                let out = stopf.push(&piece);
-                if !out.is_empty() {
-                    on_token(t, &out);
-                }
-                if Some(t) == eos
-                    || stopf.hit()
-                    || self.model.tok.is_control(t)
-                    || stats.generated >= params.max_tokens
-                {
-                    stop_iter = true;
-                    break 'iter;
-                }
-                logits = self.forward(t)?;
-            }
+                logits = self.forward(seed)?;
+                seed = greedy(&logits, params, &history);
             }
             let busy = token_start.elapsed();
             stats.token_ms.push(busy.as_secs_f32() * 1000.0);
@@ -2651,23 +2593,10 @@ impl Engine {
                 break;
             }
         }
-        let tail = stopf.flush();
-        if !tail.is_empty() {
-            on_token(last_id, &tail);
-        }
         stats.elapsed_ms = start.elapsed().as_millis();
-        stats.tier_hits = self.tier.stats.hits;
-        stats.tier_misses = self.tier.stats.misses;
-        stats.tier_evictions = self.tier.stats.evictions;
-        stats.advised_bytes = self.tier.stats.advised_bytes;
-        stats.weight_prefetch_bytes = self.weight_prefetch_bytes;
-        stats.kv_bytes = self.kv_bytes();
-        stats.prefetch_useful = self.tier.stats.prefetch_useful;
-        stats.prefetch_wasted = self.tier.stats.prefetch_wasted;
         Ok(stats)
     }
 
-    /// Forward a single token and return the top-1 prediction (for tests).
     pub fn predict_next(&mut self, token: u32) -> Result<u32> {
         let logits = self.forward(token)?;
         Ok(logits

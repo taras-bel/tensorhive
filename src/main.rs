@@ -706,6 +706,17 @@ fn bench(
     } else {
         0.0
     };
+    // Honest speculative-aware rate: real generated tokens over decode wall.
+    let decode_wall = wall - stats.prefill_ms as f64 / 1000.0;
+    let real_decode_tps = if decode_wall > 0.0 {
+        stats.generated as f64 / decode_wall
+    } else {
+        0.0
+    };
+    println!(
+        "honest: {} generated in decode-wall {:.2}s = {:.1} tok/s ({} iterations)",
+        stats.generated, decode_wall, real_decode_tps, stats.token_ms.len()
+    );
     // Prefill and decode are reported separately: mixing them (the old
     // "gen tok/s" over wall time) understates decode on long prompts.
     println!(
