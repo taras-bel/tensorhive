@@ -74,7 +74,7 @@ fn main() {
         for i0 in (0..nrows).step_by(MICRO) {
             for j0 in (0..ntoks).step_by(MICRO) {
                 unsafe {
-                    microtile_q2k_avx2(&ws, ws.q1.as_ptr(), TILE_K, ws.bsums.as_ptr(), ws.d1.as_ptr(), i0, j0, accp, MAXT);
+                    microtile_q2k_avx2(microtile_q2k_avx2(&ws, ws.q1.as_ptr(), TILE_K, ws.bsums.as_ptr(), ws.d1.as_ptr(), i0, j0, accp, MAXT);ws, ws.q1.as_ptr(), TILE_K, ws.bsums.as_ptr(), ws.d1.as_ptr(), i0, j0, accp, MAXT, 256);
                 }
             }
         }
@@ -120,7 +120,7 @@ fn main() {
             for i0 in (0..nrows).step_by(MICRO) {
                 for j0 in (0..ntoks).step_by(MICRO) {
                     unsafe {
-                        microtile_q2k_avx2(&ws, ws.q1.as_ptr(), TILE_K, ws.bsums.as_ptr(), ws.d1.as_ptr(), i0, j0, accp, MAXT);
+                        microtile_q2k_avx2(microtile_q2k_avx2(&ws, ws.q1.as_ptr(), TILE_K, ws.bsums.as_ptr(), ws.d1.as_ptr(), i0, j0, accp, MAXT);ws, ws.q1.as_ptr(), TILE_K, ws.bsums.as_ptr(), ws.d1.as_ptr(), i0, j0, accp, MAXT, 256);
                     }
                 }
             }
