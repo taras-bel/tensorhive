@@ -414,6 +414,9 @@ pub fn quantize_act(x: &[f32]) -> Q8Act {
 
 /// Whether an integer dot path exists for this tensor type.
 pub fn has_int_path(t: u32) -> bool {
+    if std::env::var_os("TENSORHIVE_FLOAT_MATVEC").is_some() {
+        return false;
+    }
     matches!(
         t,
         GGML_TYPE_Q4_0 | GGML_TYPE_Q8_0 | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K | GGML_TYPE_Q6_K
@@ -531,7 +534,7 @@ unsafe fn unpack32(qs: &[u8], high: bool) -> [u8; 32] {
 pub fn dot_q8(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avx2") {
+        if std::env::var_os("TENSORHIVE_SCALAR_Q8").is_none() && std::is_x86_feature_detected!("avx2") {
             // SAFETY: the AVX2 feature was just detected.
             return unsafe { dot_q8_avx2(t, bytes, act) };
         }
@@ -941,6 +944,96 @@ pub fn dequant_to_f16_par(t: u32, bytes: &[u8], out: &mut [f16]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn kernel_vs_scalar_exact() {
+        // Isolates AVX2 kernel bugs: same q8 activations, scalar int8 reference vs avx2.
+        // Any difference beyond float reassociation noise is a kernel bug.
+        for (t, name) in [(GGML_TYPE_Q4_K, "q4k"), (GGML_TYPE_Q2_K, "q2k"), (GGML_TYPE_Q3_K, "q3k")] {
+            let n = 6144;
+            let mut seed = 5u32;
+            let mut rng = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed };
+            let x: Vec<f32> = (0..n).map(|_| (rng() % 2000) as f32 / 1000.0 - 1.0).collect();
+            let act = quantize_act(&x);
+            let per = nbytes(t, n).unwrap();
+            let mut data = vec![0u8; per];
+            for b in data.iter_mut() { *b = rng() as u8; }
+            let ts = type_size(t).unwrap();
+            for blk in data.chunks_mut(ts) {
+                let d = f16::from_f32(0.02).to_le_bytes();
+                match t {
+                    GGML_TYPE_Q4_K => { blk[0..2].copy_from_slice(&d); blk[2..4].copy_from_slice(&d); }
+                    GGML_TYPE_Q2_K => { blk[80..82].copy_from_slice(&d); blk[82..84].copy_from_slice(&d); }
+                    GGML_TYPE_Q3_K => { blk[108..110].copy_from_slice(&d); }
+                    _ => {}
+                }
+            }
+            let want = dot_q8_scalar(t, &data, &act).unwrap();
+            let got = unsafe { dot_q8_avx2(t, &data, &act) }.unwrap();
+            let diff = (got - want).abs();
+            let rel = diff / want.abs().max(1e-6);
+            println!("{name}: scalar={want} avx2={got} rel={rel}");
+            assert!(rel < 1e-3, "{name} kernel mismatch: scalar={want} avx2={got} rel={rel}");
+        }
+    }
+
+    #[test]
+    fn audit_realdim_q4k() {
+        // Real expert dims: rows of 6144 values (24 q4_K blocks), realistic scales.
+        let n = 6144;
+        let t = GGML_TYPE_Q4_K;
+        let mut seed = 7u32;
+        let mut rng = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed };
+        let x: Vec<f32> = (0..n).map(|_| (rng() % 2000) as f32 / 1000.0 - 1.0).collect();
+        let act = quantize_act(&x);
+        let per = nbytes(t, n).unwrap();
+        let mut data = vec![0u8; per];
+        for b in data.iter_mut() { *b = rng() as u8; }
+        // realistic f16 scales ~0.01..0.05 in every block
+        let ts = type_size(t).unwrap();
+        for blk in data.chunks_mut(ts) {
+            let d = f16::from_f32(0.02 + (rng() % 30) as f32 / 1000.0).to_le_bytes();
+            blk[0..2].copy_from_slice(&d);
+            blk[2..4].copy_from_slice(&d);
+        }
+        let mut buf = vec![0f32; block_size(t).unwrap()];
+        let want = dot_buf(t, &data, &x, &mut buf).unwrap();
+        let got = dot_q8(t, &data, &act).unwrap();
+        let rel = (got - want).abs() / want.abs().max(1e-3);
+        println!("q4k realdim: want={want} got={got} rel={rel}");
+        assert!(rel < 0.02, "q4k realdim mismatch rel={rel} want={want} got={got}");
+    }
+
+    #[test]
+    fn audit_realdim_q2k_q3k() {
+        for t in [GGML_TYPE_Q2_K, GGML_TYPE_Q3_K] {
+            let n = 6144;
+            let mut seed = 11u32;
+            let mut rng = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed };
+            let x: Vec<f32> = (0..n).map(|_| (rng() % 2000) as f32 / 1000.0 - 1.0).collect();
+            let act = quantize_act(&x);
+            let per = nbytes(t, n).unwrap();
+            let mut data = vec![0u8; per];
+            for b in data.iter_mut() { *b = rng() as u8; }
+            let ts = type_size(t).unwrap();
+            for blk in data.chunks_mut(ts) {
+                if t == GGML_TYPE_Q2_K {
+                    let d = f16::from_f32(0.02).to_le_bytes();
+                    blk[80..82].copy_from_slice(&d);
+                    blk[82..84].copy_from_slice(&d);
+                } else {
+                    let d = f16::from_f32(0.02).to_le_bytes();
+                    blk[108..110].copy_from_slice(&d);
+                }
+            }
+            let mut buf = vec![0f32; block_size(t).unwrap()];
+            let want = dot_buf(t, &data, &x, &mut buf).unwrap();
+            let got = dot_q8(t, &data, &act).unwrap();
+            let rel = (got - want).abs() / want.abs().max(1e-3);
+            println!("{} realdim: want={want} got={got} rel={rel}", type_name(t));
+            assert!(rel < 0.02, "{} realdim mismatch rel={rel}", type_name(t));
+        }
+    }
     use super::*;
 
     #[test]

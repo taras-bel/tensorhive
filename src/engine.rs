@@ -1207,6 +1207,21 @@ impl Engine {
         let prof = std::env::var("TENSORHIVE_MOE_PROF").is_ok();
         let t_r = std::time::Instant::now();
         let router = self.model.matvec_small(&format!("blk.{l}.ffn_gate_inp.weight"), h)?;
+        if l == 0 && std::env::var("TENSORHIVE_DEBUG_ROUTER").is_ok() {
+            static ONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = ONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n == 0 || n == 5 {
+                eprintln!("[dbg] call{n}");
+                eprintln!("[dbg] l0 router logits: {:?}", router);
+                eprintln!("[dbg] l0 h norm: {:.6} first8: {:?}", h.iter().map(|v| v*v).sum::<f32>().sqrt(), &h[..8]);
+            }
+            if n < 6 {
+                let bytes: Vec<u8> = h.iter().flat_map(|v| v.to_le_bytes()).collect();
+                if std::fs::write(format!("h_l0_call{n}.bin"), bytes).is_ok() {
+                    eprintln!("[dump] h l0 call{n} written");
+                }
+            }
+        }
         if prof {
             MOE_T_ROUTER.fetch_add(t_r.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             MOE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1217,6 +1232,12 @@ impl Engine {
         let mut order: Vec<usize> = (0..probs.len()).collect();
         order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
         order.truncate(k);
+        // Mixtral renormalizes the selected expert weights so they sum to 1
+        // (mistral-inference and HF modeling_mixtral both divide by the top-k
+        // probability mass). Skipping this scales every expert contribution
+        // down by the unselected mass and destroys the hidden state.
+        let wsum: f32 = order.iter().map(|&e| probs[e]).sum();
+        let wnorm = if wsum > 0.0 { wsum } else { 1.0 };
         self.tier.observe(l, &order);
         // Warming is counterproductive when the disk is saturated (measured: 0.09 tok/s
         // with warming vs 0.125 without): prefetching cannot create bandwidth, it only
@@ -1308,12 +1329,12 @@ impl Engine {
                         ent.uses += 1;
                     }
                     cache.hits += 1;
-                    gpu_keys.push((e, probs[e]));
+                    gpu_keys.push((e, probs[e] / wnorm));
                     if prof {
                         MOE_GPU_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 } else {
-                    cpu_jobs.push((e, probs[e]));
+                    cpu_jobs.push((e, probs[e] / wnorm));
                     cache.misses += 1;
                     if prof {
                         MOE_GPU_MISS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1489,10 +1510,27 @@ impl Engine {
     }
 
     fn moe_ffn(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
+        if l == 0 && std::env::var("TENSORHIVE_MOE_DUMP").is_ok() {
+            static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                use std::io::Write;
+                let mut f = std::fs::File::create("moe_in_l0.bin").unwrap();
+                for v in x { f.write_all(&v.to_le_bytes()).unwrap(); }
+                eprintln!("[dump] moe input l0 written");
+            }
+        }
         let prof = std::env::var("TENSORHIVE_MOE_PROF").is_ok();
         let t0 = std::time::Instant::now();
         let cfg = self.model.cfg.clone();
         let router = self.model.matvec_small(&format!("blk.{l}.ffn_gate_inp.weight"), x)?;
+        if l < 5 && std::env::var("TENSORHIVE_DEBUG_ROUTER").is_ok() {
+            static CALL2: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let cn = CALL2.load(std::sync::atomic::Ordering::Relaxed) as usize;
+            if cn == 5 {
+                eprintln!("[dbg] tok5 l{l} router: {:.3?}", router);
+            }
+            if l + 1 == cfg.n_layer { CALL2.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+        }
         let mut probs = router.clone();
         softmax(&mut probs);
         let k = cfg.n_expert_used.min(cfg.n_expert);
@@ -1512,9 +1550,12 @@ impl Engine {
         }
         self.tier.note_prefetch_result(&predicted, &order);
         self.tier.observe(l, &order);
-        // llama.cpp passes norm_w = false for qwen2moe: the softmax weights are
-        // used as-is, not renormalized over the selected experts.
-        let norm: f32 = 1.0;
+        // Mixtral renormalizes the selected expert weights so they sum to 1
+        // (the qwen2moe norm_w = false note does not apply to this arch).
+        let norm: f32 = {
+            let s: f32 = order.iter().map(|&e| probs[e]).sum();
+            if s > 0.0 { s } else { 1.0 }
+        };
         // Load every routed expert first (the prefetch above already started
         // the reads), then compute them in parallel: each expert is an
         // independent FFN, so one rayon task per expert beats parallelizing
@@ -1584,6 +1625,15 @@ impl Engine {
             for (weight, down) in parts {
                 for i in 0..cfg.n_embd {
                     out[i] += weight * down[i];
+                }
+            }
+            if l == 0 && std::env::var("TENSORHIVE_MOE_DUMP").is_ok() {
+                static DUMPED2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !DUMPED2.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    use std::io::Write;
+                    let mut f = std::fs::File::create("moe_out_l0.bin").unwrap();
+                    for v in &out { f.write_all(&v.to_le_bytes()).unwrap(); }
+                    eprintln!("[dump] moe output l0 written, order={order:?} norm={norm}");
                 }
             }
             return Ok(out);
@@ -1784,6 +1834,16 @@ impl Engine {
             for i in 0..cfg.n_embd {
                 x[i] += ff[i];
             }
+            if std::env::var("TENSORHIVE_DEBUG_LAYERS").is_ok() {
+                static CALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let cn = CALL.load(std::sync::atomic::Ordering::Relaxed);
+                if cn == 5 {
+                    eprintln!("[dbg] l{l} xnorm {:.4}", x.iter().map(|v| v*v).sum::<f32>().sqrt());
+                }
+                if l + 1 == cfg.n_layer {
+                    CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
         Ok(x)
     }
@@ -1943,6 +2003,13 @@ impl Engine {
                     if !cu.add_dev(&f.x, &f.ff, cfg.n_embd) {
                         bail!("expert residual add failed at layer {l}");
                     }
+                    if self.pos == 5 && std::env::var("TENSORHIVE_DEBUG_LAYERS").is_ok() {
+                        let mut xv = vec![0f32; cfg.n_embd];
+                        if cu.download(&f.x, &mut xv) {
+                            let n: f32 = xv.iter().map(|v| v * v).sum::<f32>().sqrt();
+                            eprintln!("[dbg] pos5 l{l} xnorm {n:.4}");
+                        }
+                    }
                 } else {
                     self.dev_gemv(cu, &format!("blk.{l}.ffn_gate.weight"), &f.norm, &f.gate)?;
                     self.dev_gemv(cu, &format!("blk.{l}.ffn_up.weight"), &f.norm, &f.up)?;
@@ -1955,8 +2022,24 @@ impl Engine {
                     }
                 }
             }
+            if std::env::var("TENSORHIVE_DEBUG_HEAD").is_ok() && self.pos == 5 {
+                let mut xv = vec![0f32; cfg.n_embd];
+                if cu.download(&f.x, &mut xv) {
+                    let bytes: Vec<u8> = xv.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let _ = std::fs::write("final_x_pos5.bin", bytes);
+                    eprintln!("[dump] final x pos5 written");
+                }
+            }
             if !cu.rmsnorm_dev(&f.x, &f.out_norm, &f.norm, cfg.n_embd, cfg.eps) {
                 bail!("final rmsnorm failed");
+            }
+            if std::env::var("TENSORHIVE_DEBUG_HEAD").is_ok() && self.pos == 5 {
+                let mut xv = vec![0f32; cfg.n_embd];
+                if cu.download(&f.norm, &mut xv) {
+                    let bytes: Vec<u8> = xv.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let _ = std::fs::write("final_normed_pos5.bin", bytes);
+                    eprintln!("[dump] final normed pos5 written");
+                }
             }
             let head = if model.has("output.weight") {
                 "output.weight"
@@ -2033,12 +2116,18 @@ impl Engine {
         let mut all_experts = Vec::new();
         for x in xs {
             let router = self.model.matvec(&format!("blk.{l}.ffn_gate_inp.weight"), x)?;
+            if l == 0 && std::env::var("TENSORHIVE_DEBUG_ROUTER").is_ok() {
+                eprintln!("[dbg] l0 router logits: {:?}", router);
+                eprintln!("[dbg] l0 x norm: {:.4} first8: {:?}", x.iter().map(|v| v*v).sum::<f32>().sqrt(), &x[..8]);
+            }
             let mut probs = router;
             softmax(&mut probs);
             let mut order: Vec<usize> = (0..probs.len()).collect();
             order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
             order.truncate(k);
-            let picked: Vec<(usize, f32)> = order.iter().map(|&e| (e, probs[e])).collect();
+            let wsum: f32 = order.iter().map(|&e| probs[e]).sum();
+            let wnorm = if wsum > 0.0 { wsum } else { 1.0 };
+            let picked: Vec<(usize, f32)> = order.iter().map(|&e| (e, probs[e] / wnorm)).collect();
             for (e, _) in &picked {
                 if !all_experts.contains(e) {
                     all_experts.push(*e);
@@ -3074,6 +3163,12 @@ impl Engine {
             let next = sampler.sample(&logits, params, &history);
             history.push(next);
             last_id = next;
+            if std::env::var("TENSORHIVE_DEBUG_TOKENS").is_ok() {
+                let mut order: Vec<usize> = (0..logits.len()).collect();
+                order.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(std::cmp::Ordering::Equal));
+                let top: Vec<String> = order.iter().take(5).map(|&i| format!("{i}:{:.2}", logits[i])).collect();
+                eprintln!("[dbg] gen token {next} top5: {}", top.join(" "));
+            }
             let piece = self.model.tok.decode_bytes(&[next]);
             let out = stopf.push(&piece);
             if !out.is_empty() {

@@ -48,7 +48,14 @@ impl Config {
         let n_expert = get("expert_count").unwrap_or(0) as usize;
         let n_expert_used = get("expert_used_count").unwrap_or(0) as usize;
         let expert_ff = get("expert_feed_forward_length").unwrap_or(n_ff as u64) as usize;
-        let rope_theta = get("rope.freq_base").unwrap_or(10_000) as f32;
+        // rope.freq_base is a FLOAT32 in the GGUF spec (Mixtral ships 1e6).
+        // Reading it through the integer accessor silently dropped it and
+        // every position > 0 rotated with theta=10000 — 100x off — which
+        // corrupts attention in all layers while leaving position 0 exact.
+        let rope_theta = g
+            .get_f32(&format!("{arch}.rope.freq_base"))
+            .or_else(|| get("rope.freq_base").map(|v| v as f32))
+            .unwrap_or(10_000.0);
         let eps = g
             .get_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
             .unwrap_or(1e-5);
