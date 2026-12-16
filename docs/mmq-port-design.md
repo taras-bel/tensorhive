@@ -104,3 +104,25 @@ only feeds device info — replaceable):
    harness pattern from docs/bench-q2k-v10real.cu
 5. production shapes: rows 16384 cols 6144, batch widths 8/16/32/72
 Template-instantiation compile cycles are minutes each — budget accordingly.
+
+## Harness implementation knowledge (extracted session 7 — no re-reading needed)
+
+**block_q8_1_mmq activation layout** (quantize-types.cuh + quantize.cu:591):
+- activations grouped in blocks of 128 values, blocks transposed: memory index
+  ib = k_block*ne1 + row — block-major, rows adjacent within block
+- per block: int8 qs[128] natural order + metadata union; q2_K MMA path uses
+  DS4: half2 ds4[4] — per 32 values one (scale, sum) half2 pair; sum is of the
+  QUANTIZED int8 values times scale (d * sum_q), needed by the vec_dot epilogue
+- quantization: amax over 32-value groups (shuffle reduction), q = round(x*127/amax)
+- host-side replication for the bench is straightforward from quantize.cu:591-680
+
+**kernel launch** (mmq.cuh:588, 1026): mul_mat_q<type=GGML_TYPE_Q2_K, J, false,
+prec, false> direct launch viable; grid (ntj, nti, ntzw) or swapped, block
+(warp_size, nwarps) — config values from mmq-config-blackwell.cuh per arch;
+fastdiv uint3s via init_fastdiv_values; shared mem nbytes_shared from
+mmq_get_nbytes_shared; ids_dst nullptr for dense, tile_spec nullptr,
+tmp_fixup nullptr for non-stream-k, has_fusion=false path skips glu args.
+
+**integration target recap**: only wide expert batches (per-expert width >= 8)
+in moe_ffn_batch for VRAM-resident experts; the bench validates numerics +
+throughput vs dp4a batchv3 at widths 8/16/32/72 before any engine surgery.
