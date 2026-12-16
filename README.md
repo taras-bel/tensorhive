@@ -254,14 +254,18 @@ residency swings results 2x, so every figure is the warm steady state):
 
 | Configuration | Decode tok/s | Notes |
 |---|---|---|
-| **static k=3 VRAM + mmap zero-copy, topk1** | **4.5-4.9** | recommended on this host |
+| **static k=3 VRAM + mmap zero-copy, topk1** | **4.3-5.4** | recommended on this host |
 | **static k=3 VRAM + mmap zero-copy, topk2 (full quality)** | **3.4** | |
 | all-CPU experts, no VRAM placement | 3.4-3.8 (topk1) | page-cache warm |
 | dynamic admission cache (previous design) | 1.1-2.0 | churn cost exceeded hit value |
 | original mmap-collapsed baseline | 0.71-0.76 | starting point of the tiering work |
 | llama.cpp reference point | ~2.8 (real `llama-cli`) | older measurement, mmap-based |
 
-Key measured facts behind the design: Mixtral routing is nearly uniform
+Key measured facts behind the design: host memory bandwidth is not a
+constant — it scales down with the cycling working set (53 GB/s at 4 GB,
+28-30 at the 30 GB the miss tier cycles; examples/bigfootprobe.rs), which
+makes small-page footprint the wall every coprocessor design hits on this
+machine; Mixtral routing is nearly uniform
 (static top-placement captures only +3.3 points over random — the game is
 capacity, not policy); a CPU-miss layer costs 3.3 ms warm vs 9.5 ms cold, so
 residency quality is everything; `TENSORHIVE_TOPK_DECODE=1` halves expert

@@ -68,3 +68,21 @@
   — victim-политика не bottleneck, bandwidth является. Оставлено (теоретически выигрывает при
   больших кэшах по replay), но дальше не гнаться
 - hit-rate ~43% при 8GB VRAM кэше инсенситивен к victim policy — подтверждено измерением
+
+## Сессия 2 результаты (2024-12-16/17, commit после 0639694)
+- **Bandwidth scaling law — ГЛАВНЫЙ факт машины**: streaming bandwidth при 24 потоках
+  зависит от размера cycling working set: 53 GB/s @4.4GB → 35 @17.5GB → **28 @30.6GB**
+  (examples/bigfootprobe.rs). Production compute phases идут ровно на этом потолке —
+  никакого "production-context interference" нет, стена в самой памятной системе (4KB pages:
+  TLB/page-walk + DRAM-фрагментация). Одна contiguous arena возвращает ~20% (29.7 vs 24.2)
+- DRAM peak probe (2GB): 90 GB/s @24t — недостижимо при реальном footprint; sustained ~50
+- **UVA kernel-read по PCIe: 8.2 GB/s** (gemv по host-pinned памяти) — тупик, как у moe-l2;
+  copy-engine HtoD при этом 54.8 GB/s gen5 x16 — но kernel-reads не достигают этой скорости
+- Large pages (2MB) — теоретическое лечение footprint scaling, заблокировано
+  SeLockMemoryPrivilege (error 1314); требует admin-действия пользователя
+- ramtier (anon copies 30.6GB): overcommit с WDDM backing — на этой машине хуже page-cache zc,
+  default OFF; eviction-fix важен: pressure_evict самоуничтожал тир (1.33ms/слой resolve)
+- n-gram speculative decode: мёртв в bandwidth-bound режиме — distinct-expert inflation
+  (~3.3x traffic при uniform routing, batch=4) не окупается acceptance ~1.9x;
+  плюс prompt-lookup не находит драфтов на короткой креативной генерации
+- decode стабильно 4.3-5.4 tok/s (variance от machine state, не контролируется полностью)
