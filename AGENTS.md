@@ -86,3 +86,15 @@
   (~3.3x traffic при uniform routing, batch=4) не окупается acceptance ~1.9x;
   плюс prompt-lookup не находит драфтов на короткой креативной генерации
 - decode стабильно 4.3-5.4 tok/s (variance от machine state, не контролируется полностью)
+
+- **Popularity-aware static placement (крупный выигрыш сессии)**: per-layer routing НЕ плоский —
+  top-3 эксперта слоя покрывают 53-58% decode-визитов. Cross-prompt перенос merged-таблицы 47-52%
+  (rotation = uniform 37.5%). Production-verified: hit-rate 52.8% vs 37.7% rotation, misses/token
+  упали с 35.4 до 26.9. Таблица persistent (`<model>.gguf.pop` рядом с моделью), self-improving:
+  каждая генерация докручивает статистику под реальное usage; aging halve-on-overflow.
+  Arena-tier: contiguous allocation implemented (+20-25% bandwidth в probe при 30GB footprint),
+  large-pages поддержка (MEM_LARGE_PAGES с silent fallback, docs/large-pages.md) — но на этой
+  машине zc-mmap всё равно быстрее: анонимная память поддаётся memory compression и commit-pressure,
+  файловые страницы — нет. Tier остаётся opt-in (TENSORHIVE_RAMTIER=1) и является носителем
+  large-pages, если пользователь выдаст SeLockMemoryPrivilege — главный непроверенный рычаг (+60%
+  потенциально по scaling-кривой 28→45+ GB/s)

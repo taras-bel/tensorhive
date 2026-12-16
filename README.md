@@ -254,7 +254,7 @@ residency swings results 2x, so every figure is the warm steady state):
 
 | Configuration | Decode tok/s | Notes |
 |---|---|---|
-| **static k=3 VRAM + mmap zero-copy, topk1** | **4.3-5.4** | recommended on this host |
+| **static k=3 VRAM + mmap zero-copy + popularity placement, topk1** | **5.0-5.8** | recommended on this host |
 | **static k=3 VRAM + mmap zero-copy, topk2 (full quality)** | **3.4** | |
 | all-CPU experts, no VRAM placement | 3.4-3.8 (topk1) | page-cache warm |
 | dynamic admission cache (previous design) | 1.1-2.0 | churn cost exceeded hit value |

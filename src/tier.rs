@@ -52,6 +52,30 @@ pub struct AlignedBytes {
     skip: usize,
     len: usize,
     total: usize,
+    /// Present when this is a carve-out of a shared [`Arena`]: the memory
+    /// is owned by the arena and freed only when its last reference drops.
+    arena: Option<std::sync::Arc<ArenaInner>>,
+}
+
+/// One contiguous backing allocation shared by many carved matrices.
+/// Contiguity matters beyond convenience: streaming bandwidth on the
+/// calibration host decays with the cycling working set's fragmentation
+/// (28 vs 24 GB/s for separate vs contiguous 30 GB, bigfootprobe), and a
+/// single large allocation is the only shape that can additionally use
+/// large pages — the measured cure for the small-page bandwidth decay.
+pub struct ArenaInner {
+    base: *mut u8,
+    total: usize,
+}
+
+// SAFETY: the arena memory is plain bytes; carves hand out disjoint regions.
+unsafe impl Send for ArenaInner {}
+unsafe impl Sync for ArenaInner {}
+
+impl Drop for ArenaInner {
+    fn drop(&mut self) {
+        ab_os_free(self.base, self.total);
+    }
 }
 
 // SAFETY: the allocation is owned exclusively, never aliased mutably, and
@@ -76,7 +100,7 @@ fn ab_pool_cap() -> u64 {
 
 impl AlignedBytes {
     /// Total allocation size for a matrix of `len` bytes.
-    fn alloc_total(len: usize) -> usize {
+    pub fn alloc_total(len: usize) -> usize {
         ((len + 4095) & !4095) + 8192
     }
 
@@ -103,7 +127,55 @@ impl AlignedBytes {
         };
         debug_assert!(skip < 4096);
         debug_assert!(skip + len + 4096 <= total);
-        AlignedBytes { base, skip, len, total }
+        AlignedBytes { base, skip, len, total, arena: None }
+    }
+
+    /// Allocate one contiguous arena of `total` bytes. Tries large pages
+    /// first (2 MiB pages on Windows need SeLockMemoryPrivilege; when the
+    /// right is granted, TLB/page-walk pressure of a 30 GB tier drops 512x
+    /// and the memory is non-pageable by construction — it can never land
+    /// in the pagefile). Falls back to regular pages silently.
+    pub fn arena(total: usize) -> std::sync::Arc<ArenaInner> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{
+                VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
+            };
+            if std::env::var("TENSORHIVE_LARGE_PAGES").map(|v| v != "0").unwrap_or(true) {
+                let p = unsafe {
+                    VirtualAlloc(
+                        std::ptr::null(),
+                        total,
+                        MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES,
+                        PAGE_READWRITE,
+                    )
+                };
+                if !p.is_null() {
+                    eprintln!("[tier] arena allocated with large pages ({:.1} GB)", total as f64 / 1e9);
+                    return std::sync::Arc::new(ArenaInner { base: p as *mut u8, total });
+                }
+            }
+        }
+        std::sync::Arc::new(ArenaInner { base: ab_os_alloc(total), total })
+    }
+
+    /// Carve storage for `len` bytes out of `arena` at byte offset `off`
+    /// (must be 4096-aligned against the arena base). `skip` has the same
+    /// meaning as in [`AlignedBytes::new`]: the allocation must have room
+    /// for the io region layout, and the caller guarantees the carved
+    /// extent fits inside the arena.
+    pub fn carve(arena: &std::sync::Arc<ArenaInner>, off: usize, len: usize, skip: usize) -> AlignedBytes {
+        let total = Self::alloc_total(len);
+        debug_assert!(off + total <= arena.total);
+        debug_assert_eq!((arena.base as usize + off) & 4095, 0);
+        debug_assert!(skip < 4096);
+        AlignedBytes {
+            base: unsafe { arena.base.add(off) },
+            skip,
+            len,
+            total,
+            arena: Some(arena.clone()),
+        }
     }
 
     /// Copying construction from existing bytes (mmap fallback paths).
@@ -154,6 +226,12 @@ impl Clone for AlignedBytes {
 
 impl Drop for AlignedBytes {
     fn drop(&mut self) {
+        if self.arena.is_some() {
+            // Carve-outs own nothing: dropping the Arc reference is the
+            // whole teardown. The memory must never enter the size-class
+            // pool — it belongs to the arena's contiguous span.
+            return;
+        }
         if self.total >= (1 << 20)
             && AB_POOL_BYTES.load(Ordering::Relaxed) + self.total as u64 <= ab_pool_cap()
         {
@@ -564,6 +642,21 @@ pub fn load_expert_copy_direct(model: &Model, layer: usize, expert: usize) -> Re
     Ok(load_raw_direct(model, layer, expert)?.into_weights())
 }
 
+/// Direct-read expert copy carved out of a shared arena: `offs[mi]` is the
+/// byte offset of matrix `mi`'s region inside the arena.
+pub fn load_expert_copy_direct_arena(
+    model: &Model,
+    layer: usize,
+    expert: usize,
+    arena: &std::sync::Arc<ArenaInner>,
+    offs: [usize; 3],
+) -> Result<ExpertWeights> {
+    let raw = load_raw_direct_with(model, layer, expert, &|mi, len, skip| {
+        AlignedBytes::carve(arena, offs[mi], len, skip)
+    })?;
+    Ok(raw.into_weights())
+}
+
 fn load_raw(model: &Model, layer: usize, expert: usize) -> Result<RawExpert> {
     let (gd, gc, gr, gb) =
         model.expert_matrix_raw(&format!("blk.{layer}.ffn_gate_exps.weight"), expert)?;
@@ -805,6 +898,34 @@ fn overlapped_read_segments(path: &std::path::Path, segs: &[(u64, u64, usize, us
 /// queue full where 4 KiB page faults serialize. Falls back to the mmap copy
 /// when the file cannot be opened.
 fn load_raw_direct(model: &Model, layer: usize, expert: usize) -> Result<RawExpert> {
+    load_raw_direct_with(model, layer, expert, &|_mi, len, skip| AlignedBytes::new(len, skip))
+}
+
+/// Byte lengths of the three projection matrices of one expert, in
+/// gate/up/down order. Arena layout math needs them before any loading
+/// starts; they are uniform across experts by GGUF construction.
+pub fn expert_mat_byte_lens(model: &Model, layer: usize, expert: usize) -> Option<[usize; 3]> {
+    let mut out = [0usize; 3];
+    for (i, suffix) in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
+        .iter()
+        .enumerate()
+    {
+        let name = format!("blk.{layer}.{suffix}");
+        let (_, _, _, db) = model.expert_matrix_raw(&name, expert).ok()?;
+        out[i] = db.len();
+    }
+    Some(out)
+}
+
+/// `alloc` hands out storage for matrix `mi` (0=gate, 1=up, 2=down) of
+/// `len` bytes whose file range is `skip`-misaligned. Lets the bulk-fill
+/// carve one contiguous arena instead of hundreds of separate allocations.
+fn load_raw_direct_with(
+    model: &Model,
+    layer: usize,
+    expert: usize,
+    alloc: &dyn Fn(usize, usize, usize) -> AlignedBytes,
+) -> Result<RawExpert> {
     use std::io::{Read, Seek, SeekFrom};
     /// Aligned-owned buffer for unbuffered IO (4 KiB alignment required).
     struct AlignedBuf {
@@ -1005,10 +1126,10 @@ fn load_raw_direct(model: &Model, layer: usize, expert: usize) -> Result<RawExpe
         let mut ok = ovl_mode && specs.iter().all(|s| s.range.is_some());
         if ok {
             let mut stores: Vec<AlignedBytes> = Vec::with_capacity(3);
-            for s in &specs {
+            for (mi, s) in specs.iter().enumerate() {
                 let (_, start, len) = s.range.clone().unwrap();
                 let skip = (start & 4095) as usize;
-                stores.push(AlignedBytes::new(len as usize, skip));
+                stores.push(alloc(mi, len as usize, skip));
             }
             // Group segments by shard path (single-file models: one group).
             let mut by_path: Vec<(std::path::PathBuf, Vec<(u64, u64, usize, usize)>)> = Vec::new();
@@ -1040,7 +1161,7 @@ fn load_raw_direct(model: &Model, layer: usize, expert: usize) -> Result<RawExpe
     // file cannot be opened). Also the sync-mode A/B baseline.
     let mut mats: Vec<(u32, usize, usize, AlignedBytes)> = Vec::with_capacity(3);
     for (si, s) in specs.iter().enumerate() {
-        let mut st = AlignedBytes::new(s.blen as usize, 0);
+        let mut st = alloc(si, s.blen as usize, 0);
         let filled = s
             .range
             .as_ref()

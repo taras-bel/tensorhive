@@ -976,7 +976,11 @@ impl GpuExpertCache {
         // Load all experts in parallel first: the overlapped reader saturates
         // the disk cold and the page cache serves repeats.
         let keys: Vec<(usize, usize)> = (0..nl)
-            .flat_map(|l| (0..k).map(move |i| (l, (l + i) % ne)))
+            .flat_map(|l| {
+                pop_ranked(l, k, nl, ne)
+                    .into_iter()
+                    .map(move |e| (l, e))
+            })
             .collect();
         let loaded: Vec<((usize, usize), Option<crate::tier::ExpertWeights>)> = keys
             .par_iter()
@@ -1358,13 +1362,39 @@ impl RamExpertCache {
     ) -> usize {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
+        // One contiguous arena for the whole tier, experts back to back.
+        // Measured motivation (bigfootprobe, 2024-12-17): at the 30 GB
+        // footprint this tier occupies, fragmented allocations stream at
+        // 24 GB/s while one contiguous span manages 30 — and the arena is
+        // the only allocation shape that can use large pages, the measured
+        // cure for the small-page bandwidth decay, when the user grants
+        // SeLockMemoryPrivilege. Matrix lens are uniform across experts in
+        // practice; the max over keys is cheap insurance against a model
+        // whose tensors break that symmetry.
+        let mut lens = [0usize; 3];
+        for &(l, e) in keys {
+            if let Some(ml) = crate::tier::expert_mat_byte_lens(model, l, e) {
+                for i in 0..3 {
+                    lens[i] = lens[i].max(ml[i]);
+                }
+            }
+        }
+        if lens.iter().any(|&l| l == 0) {
+            return 0;
+        }
+        let regions: Vec<usize> = lens.iter().map(|&l| crate::tier::AlignedBytes::alloc_total(l)).collect();
+        let stride: usize = regions.iter().sum();
+        let arena = crate::tier::AlignedBytes::arena(stride * keys.len());
         // Four concurrent expert loads keep the overlapped queues deep
         // without inflight memory ballooning: 4 x 109 MB live at once.
         let loaded: Vec<((usize, usize), Option<std::sync::Arc<crate::tier::ExpertWeights>>)> = keys
             .par_iter()
             .with_max_len(4)
-            .map(|&key| {
-                let w = crate::tier::load_expert_copy_direct(model, key.0, key.1)
+            .enumerate()
+            .map(|(ei, &key)| {
+                let base = ei * stride;
+                let offs = [base, base + regions[0], base + regions[0] + regions[1]];
+                let w = crate::tier::load_expert_copy_direct_arena(model, key.0, key.1, &arena, offs)
                     .ok()
                     .map(std::sync::Arc::new);
                 (key, w)
@@ -1767,6 +1797,127 @@ pub static PROF_TILED2_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub static PROF_ROWDOT2_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF_QACT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// ---------------------------------------------------------------------------
+// Persistent expert-popularity placement.
+//
+// Measured on real decode traces of this model family (2024-12-17): per-layer
+// routing is NOT flat — the top-3 experts of a layer cover 53-58% of its
+// decode visits, while any fixed rotation captures exactly the uniform 37.5%.
+// Popularity is noisy prompt-to-prompt (cross-trace hit 40-45%) but a table
+// merged over diverse use transfers at 47-52% — every point of hit rate is a
+// cpu1 memory-bandwidth layer (5 ms) turning into a cpu0 device layer
+// (0.27 ms). The table persists next to the model file so placement improves
+// with the owner's actual usage instead of a baked-in prior.
+fn pop_table() -> &'static std::sync::Mutex<Vec<u32>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<Vec<u32>>> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Count one routing decision. Called from trace_route, which sits at the
+/// single funnel every forward mode reports its chosen experts through.
+fn pop_record(layer: usize, experts: &[usize], n_layer: usize, n_expert: usize) {
+    if layer >= n_layer {
+        return;
+    }
+    if let Ok(mut t) = pop_table().lock() {
+        if t.len() != n_layer * n_expert {
+            t.clear();
+            t.resize(n_layer * n_expert, 0);
+        }
+        for &e in experts {
+            if e < n_expert {
+                t[layer * n_expert + e] = t[layer * n_expert + e].saturating_add(1);
+            }
+        }
+    }
+}
+
+fn pop_sidecar_path(model: &Model) -> Option<std::path::PathBuf> {
+    let shard = model.gguf.shard_path(0)?;
+    let mut p = shard.to_path_buf();
+    let ext = p
+        .extension()
+        .map(|e| format!("{}.pop", e.to_string_lossy()))
+        .unwrap_or_else(|| "pop".to_string());
+    p.set_extension(ext);
+    Some(p)
+}
+
+/// Merge the persisted counts into the in-memory table at startup.
+fn pop_load(model: &Model) {
+    use std::io::Read;
+    let Some(path) = pop_sidecar_path(model) else { return };
+    let (nl, ne) = (model.cfg.n_layer, model.cfg.n_expert);
+    let Ok(mut f) = std::fs::File::open(&path) else { return };
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return;
+    }
+    let need = 16 + nl * ne * 4;
+    if buf.len() != need || &buf[0..6] != b"THPOP1" {
+        return;
+    }
+    let fnl = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+    let fne = u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize;
+    if fnl != nl || fne != ne {
+        return;
+    }
+    if let Ok(mut t) = pop_table().lock() {
+        t.clear();
+        t.resize(nl * ne, 0);
+        for i in 0..nl * ne {
+            let o = 16 + i * 4;
+            t[i] = u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+        }
+    }
+}
+
+/// Persist the accumulated table next to the model. Aging: when the hottest
+// entry nears u32 saturation every count halves, so recent usage slowly
+/// outweighs history instead of freezing the table.
+fn pop_save(model: &Model) {
+    use std::io::Write;
+    let Some(path) = pop_sidecar_path(model) else { return };
+    let (nl, ne) = (model.cfg.n_layer, model.cfg.n_expert);
+    let Ok(mut t) = pop_table().lock() else { return };
+    if t.len() != nl * ne || t.iter().all(|&c| c == 0) {
+        return;
+    }
+    if t.iter().any(|&c| c > (1 << 30)) {
+        for c in t.iter_mut() {
+            *c /= 2;
+        }
+    }
+    let mut buf = Vec::with_capacity(16 + nl * ne * 4);
+    buf.extend_from_slice(b"THPOP1  ");
+    buf.extend_from_slice(&(nl as u32).to_le_bytes());
+    buf.extend_from_slice(&(ne as u32).to_le_bytes());
+    for c in t.iter() {
+        buf.extend_from_slice(&c.to_le_bytes());
+    }
+    let _ = std::fs::File::create(&path).map(|mut f| f.write_all(&buf));
+}
+
+/// Rank the experts of one layer for static placement: accumulated count
+/// descending, rotation order as the tiebreak so unseen layers still spread.
+pub fn pop_ranked(layer: usize, k: usize, n_layer: usize, n_expert: usize) -> Vec<usize> {
+    let rotation: Vec<usize> = (0..k).map(|i| (layer + i) % n_expert).collect();
+    let Ok(t) = pop_table().lock() else { return rotation };
+    if t.len() != n_layer * n_expert || t.iter().all(|&c| c == 0) {
+        return rotation;
+    }
+    // Higher count first; ties break toward the rotation position so an
+    // unseen layer still spreads its picks instead of stacking expert 0.
+    let mut scored: Vec<(u32, usize, usize)> = (0..n_expert)
+        .map(|e| {
+            let rot = (e + n_expert - layer % n_expert) % n_expert;
+            (t[layer * n_expert + e], rot, e)
+        })
+        .collect();
+    scored.sort_by_key(|&(c, rot, _)| (std::cmp::Reverse(c), rot));
+    scored.into_iter().take(k).map(|(_, _, e)| e).collect()
+}
+
 impl Engine {
     pub fn new(model: Model, ctx: usize, int8_kv: bool, cache_mb: usize) -> Result<Self> {
         Self::new_shared(std::sync::Arc::new(model), ctx, int8_kv, cache_mb)
@@ -1889,6 +2040,7 @@ impl Engine {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
             if static_per_layer > 0 && eng.fwd.is_some() {
+                pop_load(&eng.model);
                 if let (Some(cache), Some(Gpu::Cuda(cu))) =
                     (eng.gpu_experts.as_mut(), eng.model.gpu.as_ref())
                 {
@@ -2187,6 +2339,7 @@ impl Engine {
     /// (MoE-Infinity capture-report lesson).
     fn trace_route(&mut self, mode: u8, pos: usize, layer: usize, experts: &[usize]) {
         use std::io::Write;
+        pop_record(layer, experts, self.model.cfg.n_layer, self.model.cfg.n_expert);
         if self.trace.is_none() {
             static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
             let Some(path) = PATH.get_or_init(|| std::env::var("TENSORHIVE_ROUTE_LOG2").ok()) else {
@@ -4930,6 +5083,7 @@ impl Engine {
             stats.gpu_misses = c.misses;
             stats.gpu_resident_bytes = c.used;
         }
+        pop_save(&self.model);
         Ok(stats)
     }
 
