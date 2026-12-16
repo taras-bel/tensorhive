@@ -351,3 +351,30 @@ when that amortizes, speculation approaches its 7x ceiling on copy workloads.
   NVFP4 is the only vendor-supported 4-bit path on sm_120
 - FlashInfer attention integrable from Rust (baracuda-flashinfer precedent) but
   low ROI — attention is small vs the fixed overhead floor
+
+## Update — session 5: speculation economics measured per-config + MMQ reference located
+
+**draft-k tuning: UNDECIDABLE at machine noise floor** — same-config variance across
+rounds (8.9 vs 6.2s decode-sum) exceeds cross-config differences; default draft-k 6
+kept. Longer drafts weakly trend better but unprovable without many more repeats.
+
+**Speculation per-config verdicts (copy workload, 100% acceptance)**:
+- full-quality top-2: +35% (192→142 ms/token) — solid net-positive
+- fast top-1: neutral (5.8 vs 5.3s single-run, within noise) — top-1 halves expert
+  work per token, union-inflation of verify hurts relatively more
+- decode-sum in good thermal states ~110-144 ms/token speculative vs ~192 baseline
+
+**dl sync analysis: structurally inherent** — per-layer norm download cannot overlap
+same-layer work (routing needs the norm; attention of l+1 needs ffn output of l).
+The serial dependency chain is fundamental; speculation is the amortizer for this
+cost class, not pipeline tricks. Deprioritized.
+
+**MMQ feasibility confirmed, reference implementations located locally**:
+- /d/infer_research/repos/llama.cpp/ggml/src/ggml-cuda/mmq.cuh (1287 lines, MIT) —
+  has genuine int8-MMA q2_K path: ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma +
+  load_tiles_q2_K; dp4a variants exist for non-mma fallback only
+- /d/infer_research/strata_forks/repos/zsariboga/src/prefill/moe_mmq.cu (752 lines) —
+  MoE-expert MMQ prefill integration reference, closest to our use case
+- effort estimate: multi-day expert port; only pays at effective batch 4-8+
+  (wide prefill experts), never for decode — matches both llama.cpp crossover
+  data (PR#26079 on sm_120) and our kernel characterization
