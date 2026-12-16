@@ -203,8 +203,14 @@ layer instead of being copied into RAM as f32.
   (see `AGENTS.md` for the machine calibration chain). A fixed set of experts
   is placed in VRAM once at startup (`TENSORHIVE_STATIC_PER_LAYER`, ~9 s for
   168 experts) and runs its whole FFN on the GPU permanently — no admission
-  worker, no eviction churn, which measured as a net loss against flat-
-  popularity cyclic MoE routing. Misses compute zero-copy straight off the
+  worker, no eviction churn, which measured as a net loss against cyclic
+  MoE routing. Placement is popularity-aware: per-layer routing is measurably
+  non-uniform (top-3 experts cover 53-58% of a layer's decode visits), and
+  persistent per-layer routing statistics in a sidecar file next to the
+  model (`<model>.gguf.pop`) lift the placement hit rate from the uniform
+  37.5% to a measured 52.8% — every point converting a 3-5 ms memory-
+  bandwidth-bound CPU layer into a 0.27 ms device layer. Misses compute
+  zero-copy straight off the
   mmap, so the page cache is the only RAM tier and there are no copies at all
   in steady state. Cold misses can instead stream through a zero-copy
   overlapped-IO engine (Windows `FILE_FLAG_OVERLAPPED|NO_BUFFERING`, 16 MiB
