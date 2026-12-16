@@ -203,3 +203,23 @@ temporal locality слабая. **Static placement является правил
 Следствие для стратегии decode: hit-rate capped ~53-55% VRAM capacity и это
 почти потолок. Оставшиеся рычаги decode — только speculation (linchpin:
 narrow-batch verify cost amortization) или радикально новые идеи.
+
+## Update — session 4 (drain hunt, commits 387c865..bfb762d)
+
+**Prefill pathologies eliminated** (sync-bisection methodology, TENSORHIVE_DDL_PROBE):
+- host_register(33GB) ran unconditionally at layer-0 — 1.4-1.6s device-wide paging hidden
+  in the first downstream sync; now deferred until first genuinely wide expert
+- device merge per-token sync memcpys (504 stream drains/width-9-prefill) — batched
+- attention weights now preloaded in 4 parallel threads at startup (was lazy pageable
+  memcpy inside attention segment — fixed cost independent of batch width)
+
+Measured: 9tok prefill 3.9→0.8s stable; long prefill 12.9-15.7s but **machine variance
+x2 on long runs (gpuw-wall 3241 vs 7150 identical configs) — thermal/memory degradation,
+long A/B measurements require interleaved repeats**.
+
+**Remaining big levers (unchanged priority)**:
+1. batchv3 kernel efficiency — 3.1 TMAC/s compute-bound at width 72 (microbench
+   isolated from machine noise — iteration is reliable even on degraded machine)
+2. two-stream pipelining: chains on separate stream, norm-download waits only for
+   attention (real dependency analysis: ff-add needs chains, norm download does NOT)
+3. speculation verify cost — unverified whether merge-fix changed narrow-width economics
