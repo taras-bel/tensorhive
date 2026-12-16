@@ -244,3 +244,22 @@ long A/B measurements require interleaved repeats**.
   restructure (q2k bits -> MMA tiles) can fundamentally change per-MAC cost — large
   project, requires ncu stall analysis first (Nsight Compute NOT installed on this machine —
   install is a prerequisite for any further kernel work; blind iteration proven useless)
+
+### batchv3 kernel — ncu profile characterization (final, session 4)
+Nsight Compute IS installed: `C:\Program Files\NVIDIA Corporation\Nsight Compute 2026.4.0\target\...\ncu.exe`
+Profile of gemv_q2_k_batchv3 width-72 production shape:
+- **L1/TEX throughput 86% — the bottleneck**; DRAM 1.7%, L2 56%, Compute-SM 74%
+- 335M LSU wavefronts vs 147M LSU instructions = **2.3 wavefronts/instr** — the warp
+  splits into 4 octets each reading a DIFFERENT q2k block's activations: one warp-load
+  spans 4 discontiguous 32B segments instead of 1 contiguous 128B line
+- L1 hit rate 82% (activations resident — memory CONTENT is fine, TRANSACTION STRUCTURE is not)
+- Occupancy 70% achieved / 75% theoretical (register-limited: 56 regs)
+- Shared-memory staging proven NET-NEGATIVE (v8 1.56 vs 2.89 TMAC/s): LSU pipe serves
+  shared too, staging cost duplicated per block, occupancy drops
+- Future surgical direction with expected value: restructure lane-to-block mapping so
+  each warp-load is fully coalesced (one warp = one block, contiguous activation reads)
+  — potential 1.3-1.5x; also da[b*8..+7] vectorizable as 2×float4 instead of 8 scalar
+  loads (-6 wavefronts per token-tile). Full MMQ tensor-core restructure remains the
+  only path past ~2x but is multi-day expert work.
+- Given gpuw-wall is only ~26% of long prefill, kernel surgery max payoff ~1.5-3s;
+  CPU-side segments remain the larger target
