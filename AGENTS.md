@@ -147,3 +147,22 @@
   21.8→7.7s, decode 8.4 tok/s в той же конфигурации
 - zc-vs-tier A/B в warm steady state: tier decode 128ms/токен vs zc 156ms, prefill
   теперь comparable — tier строго лучше после фикса
+
+
+## Сессия 3 результаты (2024-12-16, commit 2cbdb34)
+- **Prefill GPU-offload VRAM-resident экспертов — крупнейший prefill-выигрыш**: batch-путь игнорировал
+  gpu_experts — каждый resident-эксперт перечитывался с диска (страницы выброшены при размещении)
+  и считался на CPU при простаивающем GPU (~40-47% всей prefill-работы). Теперь dp4a-цепочки
+  резидентов enqueue'ятся на device прямо из batch norm-буфера ДО начала CPU-загрузки промахов,
+  результаты копятся в device ff-slab, CPU-вклад мержится device-side (без host round-trip).
+  Короткий промпт: prefill-moe compute 3066→1113ms, expert loads 418→250, prefill 4.8→2.9s
+- **Routing 65x**: batch-роутер шёл через gpu.matvec — sync+download на каждый из batch×56 вызовов
+  (~0.26ms каждый); плюс f32-fallback dequant по одному скаляру (block_size 1). Теперь один
+  параллельный проход на слой с прямыми simd-dot: 4591→70ms на 322-токен промпте
+- **Multi-token row kernels** (dot_q2k_q8k_multi/q3k): shared weight-decode для узких batch-ширин
+- Width histogram prefill (короткий промпт): ширины 1-4 доминируют; длинный — width 8+ tiled
+- **ЛОВУШКА: gpu.matvec для мелких матриц — всегда проверять sync-стоимость round-trip**
+- Оставшееся на длинном промпте (322 tok, prefill 28.4s): compute-ish 10.8s (CPU tiled, теоретический
+  пол ~1.3s при 500 GMAC/s — разрыв 8x не объяснён), attn-enqueue 8.8s (не декомпозирован),
+  resolve 6.6s (большей частью backpressure enqueue'а GPU-цепочек — per-token chains перечитывают
+  веса width× раз; batched dp4a GEMM для экспертов был бы структурным ответом)
