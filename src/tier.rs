@@ -23,6 +23,163 @@ const CRF_HALF_LIFE: f32 = 512.0;
 /// How many LRU candidates are scanned when choosing a victim.
 const VICTIM_SCAN: usize = 64;
 
+/// Aligned, recycled expert-matrix storage.
+///
+/// Two hard requirements led here, both measured (examples/copybench.rs,
+/// examples/hprobe.rs):
+///
+/// 1. Unbuffered overlapped reads — the only way to keep the NVMe queue deep
+///    for the 1-2 experts a layer typically misses — demand 4 KiB-aligned
+///    target addresses. A `Vec<u8>` cannot provide that, so the disk read
+///    used to end in a memcpy. But the copy is not cosmetic: it triples the
+///    memory traffic per streamed byte (DMA write + copy read + copy write ≈
+///    45 GB/s of memory bandwidth at the disk's 15 GB/s, over what the team
+///    of cores sustains) and it is entirely serial time in the IO pipeline.
+///    Reading directly into the final storage is the only zero-waste shape.
+/// 2. Fresh anonymous memory pays first-touch page faults of ~30 ms per
+///    109 MB expert triple (copy speed 2.75 GB/s into fresh pages vs 12.5
+///    GB/s into recycled) — dwarfing the 7 ms the disk read itself takes.
+///    Freed matrices therefore return to a size-classed pool instead of the
+///    OS; a size class is faulted in once per process lifetime.
+///
+/// Layout inside one allocation: the allocation base is 4096-aligned. The
+/// disk reader writes chunk-aligned file ranges to the base onward, so a
+/// matrix whose file offset is misaligned lands `skip` bytes into the
+/// allocation; `skip` is recorded and the public slice starts there. Slop
+/// of 8 KiB covers the maximum misalignment plus sector rounding.
+pub struct AlignedBytes {
+    base: *mut u8,
+    skip: usize,
+    len: usize,
+    total: usize,
+}
+
+// SAFETY: the allocation is owned exclusively, never aliased mutably, and
+// the memory is plain bytes.
+unsafe impl Send for AlignedBytes {}
+unsafe impl Sync for AlignedBytes {}
+
+fn ab_pool() -> &'static Mutex<HashMap<usize, Vec<usize>>> {
+    static POOL: std::sync::OnceLock<Mutex<HashMap<usize, Vec<usize>>>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static AB_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn ab_pool_cap() -> u64 {
+    let mb: u64 = std::env::var("TENSORHIVE_VEC_POOL_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4096);
+    mb << 20
+}
+
+impl AlignedBytes {
+    /// Total allocation size for a matrix of `len` bytes.
+    fn alloc_total(len: usize) -> usize {
+        ((len + 4095) & !4095) + 8192
+    }
+
+    /// Acquire storage for `len` bytes whose file range starts at a
+    /// `skip`-misaligned offset (0 for non-direct paths). Contents arbitrary.
+    pub fn new(len: usize, skip: usize) -> AlignedBytes {
+        let total = Self::alloc_total(len);
+        let base = if total >= (1 << 20) {
+            let mut reused = None;
+            if let Ok(mut p) = ab_pool().lock() {
+                if let Some(a) = p.get_mut(&total).and_then(|v| v.pop()) {
+                    reused = Some(a);
+                }
+            }
+            match reused {
+                Some(a) => {
+                    AB_POOL_BYTES.fetch_sub(total as u64, Ordering::Relaxed);
+                    a as *mut u8
+                }
+                None => {
+                    let layout = std::alloc::Layout::from_size_align(total, 4096).expect("aligned layout");
+                    let p = unsafe { std::alloc::alloc(layout) };
+                    if p.is_null() {
+                        panic!("aligned expert allocation of {total} bytes failed");
+                    }
+                    p
+                }
+            }
+        } else {
+            let layout = std::alloc::Layout::from_size_align(total, 4096).expect("aligned layout");
+            let p = unsafe { std::alloc::alloc(layout) };
+            if p.is_null() {
+                panic!("aligned expert allocation of {total} bytes failed");
+            }
+            p
+        };
+        debug_assert!(skip < 4096);
+        debug_assert!(skip + len + 4096 <= total);
+        AlignedBytes { base, skip, len, total }
+    }
+
+    /// Copying construction from existing bytes (mmap fallback paths).
+    pub fn from_slice(data: &[u8]) -> AlignedBytes {
+        let mut out = AlignedBytes::new(data.len(), 0);
+        out.as_mut_slice().copy_from_slice(data);
+        out
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.base.add(self.skip), self.len) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.base.add(self.skip), self.len) }
+    }
+
+    /// Aligned allocation base and total writable extent for the direct IO
+    /// engine: chunk-aligned file content is written contiguously from the
+    /// base, and the matrix itself sits `skip` bytes in.
+    pub fn io_region(&self) -> (*mut u8, usize) {
+        (self.base, self.total)
+    }
+}
+
+impl std::ops::Deref for AlignedBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for AlignedBytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Clone for AlignedBytes {
+    fn clone(&self) -> Self {
+        AlignedBytes::from_slice(self.as_slice())
+    }
+}
+
+impl Drop for AlignedBytes {
+    fn drop(&mut self) {
+        if self.total >= (1 << 20)
+            && AB_POOL_BYTES.load(Ordering::Relaxed) + self.total as u64 <= ab_pool_cap()
+        {
+            if let Ok(mut p) = ab_pool().lock() {
+                AB_POOL_BYTES.fetch_add(self.total as u64, Ordering::Relaxed);
+                p.entry(self.total).or_default().push(self.base as usize);
+                return;
+            }
+        }
+        let layout = std::alloc::Layout::from_size_align(self.total, 4096).expect("aligned layout");
+        unsafe { std::alloc::dealloc(self.base, layout) };
+    }
+}
+
 /// One expert projection kept in its packed GGML form.
 ///
 /// A Q4 expert is ~0.5 bytes/value; dequantizing it to f32 before caching made
@@ -33,7 +190,7 @@ pub struct QuantMatrix {
     pub dtype: u32,
     pub rows: usize,
     pub cols: usize,
-    pub data: Vec<u8>,
+    pub data: AlignedBytes,
 }
 
 impl QuantMatrix {
@@ -314,9 +471,9 @@ impl ExpertWeightsZc {
 /// Expert bytes copied out of the mmap by the prefetch worker, ready to be
 /// turned into `ExpertWeights` without touching the mapping again.
 pub struct RawExpert {
-    gate: (u32, usize, usize, Vec<u8>),
-    up: (u32, usize, usize, Vec<u8>),
-    down: (u32, usize, usize, Vec<u8>),
+    gate: (u32, usize, usize, AlignedBytes),
+    up: (u32, usize, usize, AlignedBytes),
+    down: (u32, usize, usize, AlignedBytes),
 }
 
 impl RawExpert {
@@ -372,10 +529,231 @@ fn load_raw(model: &Model, layer: usize, expert: usize) -> Result<RawExpert> {
     let (dd, dc, dr, db) =
         model.expert_matrix_raw(&format!("blk.{layer}.ffn_down_exps.weight"), expert)?;
     Ok(RawExpert {
-        gate: (gd, gr, gc, gb.to_vec()),
-        up: (ud, ur, uc, ub.to_vec()),
-        down: (dd, dr, dc, db.to_vec()),
+        gate: (gd, gr, gc, AlignedBytes::from_slice(gb)),
+        up: (ud, ur, uc, AlignedBytes::from_slice(ub)),
+        down: (dd, dr, dc, AlignedBytes::from_slice(db)),
     })
+}
+
+/// Overlapped-IO segment reader: streams several byte ranges of one file as a
+/// single continuous deep-queue pipeline, copying each completed chunk out of
+/// its aligned staging slot while the remaining requests are still in flight.
+///
+/// Measured on the time-aged model file (examples/overlapped_probe.rs): the
+/// sync-per-thread pattern plateaus at ~8 GB/s because each thread carries
+/// queue depth 1, while overlapped IO with depth 4-8 per stream sustains
+/// 13.4 GB/s on the same NAND. Production misses arrive one or two experts
+/// per layer, so thread-count scaling is unavailable — the depth has to come
+/// from async requests, which is exactly what llama.cpp's direct-io loader
+/// and the infernix/weaver streamers do. Returns false on any failure so the
+/// caller can fall back to buffered reads.
+///
+/// `segs` is a list of (file_offset, len, dst_addr) triples; every byte of
+/// every dst region is written before this returns true.
+#[cfg(windows)]
+fn overlapped_read_segments(path: &std::path::Path, segs: &[(u64, u64, usize, usize)]) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_IO_PENDING, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+        FILE_SHARE_READ, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    const SECTOR: u64 = 4096;
+    // 16 MiB requests at depth 3 measured the knee of the per-request cost
+    // curve (examples/ovlbench.rs sweep): 10.8 GB/s vs 6.5 at 2 MiB depth 8;
+    // kernel page-locking overhead dominates smaller requests.
+    let chunk: u64 = std::env::var("TENSORHIVE_IO_CHUNK_KB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(16384)
+        << 10;
+    let chunk = chunk.max(SECTOR) & !(SECTOR - 1);
+    let depth: usize = std::env::var("TENSORHIVE_IO_DEPTH")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(3)
+        .max(1)
+        .min(64);
+
+    // Flatten segments into a chunk work list. segs carry (start, len,
+    // alloc_base, skip): file range [start, start+len) is sector-rounded out
+    // to [astart, aend), and chunk content is written contiguously from
+    // alloc_base — so the matrix itself lands skip bytes in, exactly where
+    // AlignedBytes expects it. No staging, no copies: the DMA writes the
+    // final resting memory directly (measured 15.6-18.5 GB/s single stream
+    // in examples/hprobe.rs; the copy design capped at ~6).
+    struct Job {
+        seg: usize,
+        coff: u64,
+        clen: u64,
+    }
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(segs.len()); // (astart, aend) per segment
+    for (si, &(start, len, _, _)) in segs.iter().enumerate() {
+        if len == 0 {
+            spans.push((start, start));
+            continue;
+        }
+        let astart = start & !(SECTOR - 1);
+        let aend = (start + len + SECTOR - 1) & !(SECTOR - 1);
+        spans.push((astart, aend));
+        let mut coff = astart;
+        while coff < aend {
+            let clen = chunk.min(aend - coff);
+            jobs.push(Job { seg: si, coff, clen });
+            coff += clen;
+        }
+    }
+    if jobs.is_empty() {
+        return true;
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    struct HandleGuard(windows_sys::Win32::Foundation::HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    let _hg = HandleGuard(h);
+
+    // Slots own their OVERLAPPED on the heap so the address is stable while
+    // the kernel holds a pointer to it.
+    // Per-operation events are NOT optional: with several requests in flight
+    // on one handle and hEvent NULL, the waiter wakes on the file handle's
+    // signal — which any completing operation sets — so GetOverlappedResult
+    // can report a slot complete while its DMA is still writing. Measured
+    // effect before this fix: intermittent tail corruption in the last
+    // segment, exactly at chunk boundaries, only under memory reuse.
+    struct Slot {
+        ov: Box<OVERLAPPED>,
+        ev: windows_sys::Win32::Foundation::HANDLE,
+        job: usize,
+        active: bool,
+    }
+    let mut slots: Vec<Slot> = Vec::with_capacity(depth);
+    for _ in 0..depth {
+        let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        if ev.is_null() {
+            for s in &slots {
+                unsafe { CloseHandle(s.ev) };
+            }
+            return false;
+        }
+        slots.push(Slot { ov: Box::new(unsafe { std::mem::zeroed() }), ev, job: 0, active: false });
+    }
+    struct EventGuards(Vec<Slot>);
+    // events close when the slots vec drops at scope end
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            if !self.ev.is_null() {
+                unsafe { CloseHandle(self.ev) };
+            }
+        }
+    }
+
+    let mut failed = false;
+    let mut next_job = 0usize;
+    let mut harvested = 0usize;
+
+    // SAFETY for both helpers: destination memory is caller-owned aligned
+    // storage that outlives this call, and chunk target regions are disjoint
+    // within and across segments.
+    unsafe fn issue(
+        h: windows_sys::Win32::Foundation::HANDLE,
+        slot: &mut Slot,
+        jobs: &[Job],
+        segs: &[(u64, u64, usize, usize)],
+        spans: &[(u64, u64)],
+        job_idx: usize,
+    ) -> bool {
+        let j = &jobs[job_idx];
+        let (astart, _) = spans[j.seg];
+        let (_, _, base, _) = segs[j.seg];
+        *slot.ov = std::mem::zeroed();
+        slot.ov.hEvent = slot.ev;
+        slot.ov.Anonymous.Anonymous.Offset = (j.coff & 0xFFFF_FFFF) as u32;
+        slot.ov.Anonymous.Anonymous.OffsetHigh = (j.coff >> 32) as u32;
+        let dst = (base as *mut u8).add((j.coff - astart) as usize);
+        // Aligned lengths come for free: both the file range and the chunk
+        // size are sector multiples, so the tail chunk needs no rounding.
+        let ok = ReadFile(h, dst, j.clen as u32, std::ptr::null_mut(), &mut *slot.ov);
+        let err = GetLastError();
+        if ok == 0 && err != ERROR_IO_PENDING {
+            return false;
+        }
+        slot.job = job_idx;
+        slot.active = true;
+        true
+    }
+
+    // Prime the pipeline.
+    for s in 0..depth.min(jobs.len()) {
+        if !unsafe { issue(h, &mut slots[s], &jobs, segs, &spans, next_job) } {
+            failed = true;
+            break;
+        }
+        next_job += 1;
+    }
+    // Round-robin harvest: no copies, just completion bookkeeping — chunks
+    // land in their final memory by DMA.
+    while !failed && harvested < jobs.len() {
+        let mut progressed = false;
+        for s in 0..depth.min(jobs.len()) {
+            if !slots[s].active {
+                continue;
+            }
+            let mut done: u32 = 0;
+            let r = unsafe { GetOverlappedResult(h, &*slots[s].ov, &mut done, 1) };
+            if r == 0 {
+                failed = true;
+                break;
+            }
+            slots[s].active = false;
+            harvested += 1;
+            progressed = true;
+            if next_job < jobs.len() {
+                if !unsafe { issue(h, &mut slots[s], &jobs, segs, &spans, next_job) } {
+                    failed = true;
+                    break;
+                }
+                next_job += 1;
+            }
+        }
+        if !progressed && !failed {
+            failed = true;
+        }
+    }
+    if failed {
+        // Outstanding kernel writes must not land in recycled memory: drain
+        // every live slot before returning.
+        for s in 0..slots.len() {
+            if slots[s].active {
+                let mut done: u32 = 0;
+                unsafe { GetOverlappedResult(h, &*slots[s].ov, &mut done, 1) };
+                slots[s].active = false;
+            }
+        }
+        return false;
+    }
+    true
 }
 
 /// Positioned-read variant: streams expert bytes with explicit large reads
@@ -495,15 +873,13 @@ fn load_raw_direct(model: &Model, layer: usize, expert: usize) -> Result<RawExpe
         Some(buf.as_slice()[skip..skip + len as usize].to_vec())
     }
 
-    // Read one byte range with chunked parallel streams: several concurrent
-    // 8 MiB reads keep the NVMe queue deep where a single stream plateaus.
-    fn read_range_parallel(path: &std::path::Path, start: u64, len: u64) -> Option<Vec<u8>> {
-        // NB: FILE_FLAG_NO_BUFFERING was tried here and reverted — bypassing the
-        // file cache forfeits expert reuse across tokens and the aligned-copy
-        // adds ~11 ms/expert of memcpy; measured 2800-3500 vs 1150-1400 ms/tok.
+    // Read one byte range with chunked parallel streams into caller storage:
+    // several concurrent 8 MiB reads keep the NVMe queue deep where a single
+    // stream plateaus. Writes exactly buf.len() bytes; false on any failure.
+    fn read_range_parallel_into(path: &std::path::Path, start: u64, len: u64, buf: &mut [u8]) -> bool {
+        debug_assert_eq!(buf.len(), len as usize);
         const CHUNK: u64 = 8 << 20;
         let nthreads = ((len + CHUNK - 1) / CHUNK).min(4).max(1) as usize;
-        let mut buf = vec![0u8; len as usize];
         let baddr = buf.as_mut_ptr() as usize;
         let ok = std::sync::atomic::AtomicUsize::new(0);
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -536,21 +912,31 @@ fn load_raw_direct(model: &Model, layer: usize, expert: usize) -> Result<RawExpe
                 });
             }
         });
-        if ok.load(std::sync::atomic::Ordering::Relaxed) == nchunk {
-            Some(buf)
-        } else {
-            None
-        }
+        ok.load(std::sync::atomic::Ordering::Relaxed) == nchunk
     }
-    let mut mats = Vec::with_capacity(3);
-    let mut all_direct = true;
+    // Gather the three projections' shapes and file ranges first, then read
+    // them as one continuous overlapped pipeline: a layer presents only one
+    // or two misses at a time, so per-range thread parallelism cannot keep
+    // the NVMe queue deep — async depth inside a single stream is what scales
+    // (sync-positioned reads: ~8 GB/s ceiling; overlapped depth 8: 13.4 GB/s
+    // on the aged model file). TENSORHIVE_IO_MODE=sync forces the old path
+    // for A/B measurement.
+    struct Spec {
+        dt: u32,
+        rows: usize,
+        cols: usize,
+        blen: u64,
+        range: Option<(std::path::PathBuf, u64, u64)>, // shard path, aligned-agnostic start, len
+    }
+    let mut specs: Vec<Spec> = Vec::with_capacity(3);
+    let mut mmapslices = Vec::with_capacity(3);
     for name in [
         format!("blk.{layer}.ffn_gate_exps.weight"),
         format!("blk.{layer}.ffn_up_exps.weight"),
         format!("blk.{layer}.ffn_down_exps.weight"),
     ] {
         let (dt, dc, dr, db) = model.expert_matrix_raw(&name, expert)?;
-        let direct: Option<Vec<u8>> = (|| {
+        let range = (|| {
             let (off, len) = model.expert_byte_range(&name, expert).ok()?;
             let t = model.tensor(&name).ok()?;
             let (shard, start, rlen) = model.gguf.abs_range(t, off, len);
@@ -558,25 +944,86 @@ fn load_raw_direct(model: &Model, layer: usize, expert: usize) -> Result<RawExpe
                 return None;
             }
             let path = model.gguf.shard_path(shard)?;
-            read_range_parallel(path, start, rlen)
+            Some((path.to_path_buf(), start, rlen))
         })();
-        if direct.is_none() {
-            all_direct = false;
-        }
-        let bytes = direct.unwrap_or_else(|| db.to_vec());
-        mats.push((dt, dr, dc, bytes));
+        specs.push(Spec { dt, rows: dr, cols: dc, blen: db.len() as u64, range });
+        mmapslices.push(db);
     }
-    let _ = all_direct;
-    let mut it = mats.into_iter();
-    let (gd, gr, gc, gb) = it.next().unwrap();
-    let (ud, ur, uc, ub) = it.next().unwrap();
-    let (dd, drr, dcc, db) = it.next().unwrap();
-    Ok(RawExpert {
-        gate: (gd, gr, gc, gb),
-        up: (ud, ur, uc, ub),
-        down: (dd, drr, dcc, db),
-    })
+
+    let ovl_mode = std::env::var("TENSORHIVE_IO_MODE")
+        .map(|v| v != "sync")
+        .unwrap_or(true);
+
+    // Storage is allocated aligned with the exact skip of each file range,
+    // so overlapped DMA writes land in the matrix's final resting place.
+    #[cfg(windows)]
+    {
+        let mut mats: Vec<(u32, usize, usize, AlignedBytes)> = Vec::with_capacity(3);
+        let mut ok = ovl_mode && specs.iter().all(|s| s.range.is_some());
+        if ok {
+            let mut stores: Vec<AlignedBytes> = Vec::with_capacity(3);
+            for s in &specs {
+                let (_, start, len) = s.range.clone().unwrap();
+                let skip = (start & 4095) as usize;
+                stores.push(AlignedBytes::new(len as usize, skip));
+            }
+            // Group segments by shard path (single-file models: one group).
+            let mut by_path: Vec<(std::path::PathBuf, Vec<(u64, u64, usize, usize)>)> = Vec::new();
+            for (si, s) in specs.iter().enumerate() {
+                let (path, start, len) = s.range.clone().unwrap();
+                let skip = (start & 4095) as usize;
+                let (base, _) = stores[si].io_region();
+                match by_path.iter_mut().find(|(p, _)| p == &path) {
+                    Some((_, v)) => v.push((start, len, base as usize, skip)),
+                    None => by_path.push((path, vec![(start, len, base as usize, skip)])),
+                }
+            }
+            for (path, segs) in &by_path {
+                if !overlapped_read_segments(path, segs) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                for (s, st) in specs.iter().zip(stores) {
+                    mats.push((s.dt, s.rows, s.cols, st));
+                }
+                return finish_mats(mats);
+            }
+        }
+    }
+
+    // Fallback: buffered positioned reads (or the mmap copy when even the
+    // file cannot be opened). Also the sync-mode A/B baseline.
+    let mut mats: Vec<(u32, usize, usize, AlignedBytes)> = Vec::with_capacity(3);
+    for (si, s) in specs.iter().enumerate() {
+        let mut st = AlignedBytes::new(s.blen as usize, 0);
+        let filled = s
+            .range
+            .as_ref()
+            .map(|(path, start, len)| read_range_parallel_into(path, *start, *len, st.as_mut_slice()))
+            .unwrap_or(false);
+        if !filled {
+            st.as_mut_slice().copy_from_slice(mmapslices[si]);
+        }
+        mats.push((s.dt, s.rows, s.cols, st));
+    }
+    return finish_mats(mats);
+
+    fn finish_mats(mats: Vec<(u32, usize, usize, AlignedBytes)>) -> Result<RawExpert> {
+        let mut it = mats.into_iter();
+        let (gd, gr, gc, gb) = it.next().unwrap();
+        let (ud, ur, uc, ub) = it.next().unwrap();
+        let (dd, drr, dcc, db) = it.next().unwrap();
+        Ok(RawExpert {
+            gate: (gd, gr, gc, gb),
+            up: (ud, ur, uc, ub),
+            down: (dd, drr, dcc, db),
+        })
+    }
 }
+
+
 
 /// Background loader: one thread copies expert slices out of the mmap while the
 /// current layer computes. This is the AirLLM prefetch pattern
@@ -1080,7 +1527,7 @@ mod tests {
             blk[82..84].copy_from_slice(&one);
         }
         let zc = QuantMatrixZc::from_slice(quant::GGML_TYPE_Q2_K, rows, cols, &data);
-        let cp = QuantMatrix { dtype: quant::GGML_TYPE_Q2_K, rows, cols, data: data.clone() };
+        let cp = QuantMatrix { dtype: quant::GGML_TYPE_Q2_K, rows, cols, data: AlignedBytes::from_slice(&data) };
         let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.013).sin()).collect();
         let zr = zc.matvec(&x).unwrap();
         let cr = cp.matvec(&x).unwrap();

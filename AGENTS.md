@@ -31,3 +31,40 @@
 ## Текущее состояние (commit после acaab24)
 - prefill 8.2 tok/s (270 tok), decode ~0.5-1 tok/s disk-bound, batch prefill по умолчанию
 - greedy batch == sequential валидировано
+
+## Measure-first результаты (2026-07, harnesses в examples/, replay в tools/replay.py)
+- Диск: overlapped unbuffered на aged модели = **13.4 GB/s** плато от 2 потоков (QD knee ~4-8);
+  sync-per-thread паттерн только 8 GB/s при t8 — overlapped обязателен в direct-read queue
+- CPU lane: ~7 GB/s/ядро serial q2k dots; команда 8 ядер 55 GB/s чисто, **36 GB/s под memory-контеншн**
+  (contention tax ~35%, конвергентно binarius 41→32); 24 физических ядра (HT нет)
+- CPU vs disk на 109MB эксперте: ~3ms команда vs ~8.1ms чтение — CPU lane выигрывает у RAM-resident misses
+- Replay (эталонные политики MoE-Infinity на наших трейсах, tools/replay.py):
+  **LCNU #1 online** (36.8% @112 слотов, 62.8% @224); LRU=0% при 0.5x cyclic working set —
+  cyclic-scan death воспроизведён на Mixtral; StaticOracle ceiling 35.7% @112 — frequency placement ограничен;
+  Belady 82% @224 — prediction upside существует (kNN-warming кандидат)
+- exp(H) per-layer mean 7.32/8 — роутинг близок к uniform per-layer; equal-split sizing допустим
+- P(same expert next token|same layer) = 0.369 vs 0.125 baseline — temporal locality сильная
+- Cost-model: traffic = (1-hit)×112×109MB; при hit 63% → 4.5GB/tok → диск 340ms@13.4GB/s
+- Трейс recorder: TENSORHIVE_ROUTE_LOG2=path (v2, P/D mode per слой); v1 legacy = TENSORHIVE_ROUTE_LOG
+
+## IO-подсистема экспертов (измерено 2024-12-16, zero-copy overlapped)
+- **First-touch page faults: ~30ms на 109MB эксперт** (copy в fresh pages 2.75 GB/s vs recycled 12.5)
+  → AlignedBytes pool с size-class recycling в tier.rs; освобождённые матрицы НЕ отдаются ОС
+- **Copy-дизайн утраивает memory traffic**: DMA write + copy read + copy write = 45GB/s при диске 15GB/s
+  (команда ядер даёт 36-55) → zero-copy: DMA пишет прямо в финальное хранилище, обязательно
+- **Windows overlapped IO: hEvent обязателен** — при hEvent=NULL и нескольких in-flight IO на одном
+  handle GetOverlappedResult просыпается на сигнал ЛЮБОЙ операции → premature harvest, гонки,
+  corruption на chunk-границах, недетерминированный, проявляется только при memory reuse
+- **Sequential locality важнее queue depth**: random 27MB blocks 1.89 GB/s vs sequential stream 15.6
+  на одном потоке/handle — handles/threads почти не добавляют
+- Per-request kernel overhead: кривая chunk-size c1024=5.1, c2048=6.5, c4096=8.4, c8192=9.7,
+  c16384=10.7, c32768=10.8 GB/s (production shape, examples/ovlbench.rs)
+- Дефолты: TENSORHIVE_IO_CHUNK_KB=16384, TENSORHIVE_IO_DEPTH=3; TENSORHIVE_IO_MODE=sync для A/B
+- Валидация обязательна: examples/ovlvalid.rs — byte-identity vs mmap (ловушка: недетерминизм,
+  гонять повторно и под memory reuse)
+
+## Результаты политик кэша (A/B production, 2024-12-16)
+- LCNU victim selection: НЕЙТРАЛЕН при текущих размерах кэша (0.66/0.70 vs 0.71/0.76 tok/s baseline)
+  — victim-политика не bottleneck, bandwidth является. Оставлено (теоретически выигрывает при
+  больших кэшах по replay), но дальше не гнаться
+- hit-rate ~43% при 8GB VRAM кэше инсенситивен к victim policy — подтверждено измерением

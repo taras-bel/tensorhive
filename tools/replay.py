@@ -161,7 +161,7 @@ def static_oracle_ub(events, cap):
 # AGENTS.md and docs/open-search-port/01). Update as measurements improve.
 EXPERT_BYTES = 109e6          # Q2_K expert triple, bytes
 VISITS_PER_TOKEN = 112        # 56 layers x top-2
-DISK_GBS = 8.0                # unbuffered positioned reads, aged, t8
+DISK_GBS = 13.4               # overlapped unbuffered, real aged model file (t2+, any depth)
 PCIE_GBS = 25.0               # effective H2D upload bandwidth
 CPU_TEAM_GBS = 36.0           # contended CPU-lane weight streaming
 OVERHEAD_MS_PER_LAYER = 12.0  # measured fixed floor (AGENTS.md: 10-18ms)
@@ -206,7 +206,7 @@ def main():
     ws = N_LAYER * TOPK
     for cap in sizes:
         print(f"capacity {cap} slots = {cap/ws:.2f}x cyclic working set ({ws})")
-        run("decode-only", dec_acc, cap)
+        rows = run("decode-only", dec_acc, cap)
         print(f"  {'Belady UB':30} {100*belady_ub(dec_acc, cap):5.1f}%")
         print(f"  {'StaticOracle UB':30} {100*static_oracle_ub(dec if dec else events, cap):5.1f}%")
         best_online = max((r for n, r in rows if "Belady" not in n), default=0.0)
@@ -214,7 +214,7 @@ def main():
         cost_model(min(0.99, rows[0][1] + 0.15), f" +kNN-warming@{cap} (speculative)")
         if pre:
             mixed = flatten(events)
-            run("mixed stream (prefill pollutes)", mixed, cap)
+            rows = run("mixed stream (prefill pollutes)", mixed, cap)
 
 if __name__ == "__main__":
     main()

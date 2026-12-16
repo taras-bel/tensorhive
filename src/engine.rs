@@ -794,6 +794,17 @@ pub struct GpuExpertCache {
     expert_bytes: usize,
     /// Keys with an upload currently in flight on the worker thread.
     inflight: std::collections::HashMap<(usize, usize), usize>,
+    /// LCNU victim-selection evidence (MoE-Infinity policy, validated best-
+    /// online in the trace replay: cyclic-aware eviction survives below the
+    /// cyclic working set where recency-only policies score ~0).
+    /// Per-key routing EMA, alpha = 0.3 per visit of the key's layer.
+    lcnu_ema: std::collections::HashMap<(usize, usize), f32>,
+    /// Per-key long-run routed counts.
+    lcnu_cnt: std::collections::HashMap<(usize, usize), u32>,
+    /// Per-layer visit counts (decode visits every layer once per token).
+    lcnu_visits: std::collections::HashMap<usize, u64>,
+    /// Layer whose experts are being routed right now (cyclic reference).
+    lcnu_cur_layer: usize,
     /// Latches once the cache first fills: the initial land-grab is over and
     /// every further admission must clear the strict hysteresis bar. Without
     /// this the evict-below-90%/admit-up-to-100% band flaps open after every
@@ -839,10 +850,69 @@ impl GpuExpertCache {
             misses: 0,
             expert_bytes: 0,
             inflight: std::collections::HashMap::new(),
+            lcnu_ema: std::collections::HashMap::new(),
+            lcnu_cnt: std::collections::HashMap::new(),
+            lcnu_visits: std::collections::HashMap::new(),
+            lcnu_cur_layer: 0,
             filled: false,
             admit_tx: None,
             done_rx: None,
         }
+    }
+
+    /// LCNU evidence update: called once per layer visit with the routed
+    /// experts. ema decays for every expert of the layer and bumps for the
+    /// routed ones; counts accumulate for the frequency term.
+    fn lcnu_observe(&mut self, layer: usize, routed: &[usize], n_expert: usize) {
+        const ALPHA: f32 = 0.3;
+        self.lcnu_cur_layer = layer;
+        *self.lcnu_visits.entry(layer).or_insert(0) += 1;
+        for e in 0..n_expert {
+            let key = (layer, e);
+            let ema = self.lcnu_ema.entry(key).or_insert(0.0);
+            *ema *= 1.0 - ALPHA;
+            if routed.contains(&e) {
+                *ema += ALPHA;
+                *self.lcnu_cnt.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// LCNU victim score: d(L) + n_layer * (1/p - 1), evict the maximum.
+    /// d(L) = cyclic layer-steps until the key's layer runs again;
+    /// p = beta*ema + (1-beta) * (count + 4*prior)/(visits + 4) with
+    /// prior = topk/n_experts (MoE-Infinity reference formula, their alpha
+    /// and beta validated on two model families, our replay confirmed the
+    /// ordering on Mixtral traces).
+    fn lcnu_victim(
+        &self,
+        n_layer: usize,
+        n_expert: usize,
+        topk: usize,
+        protect: (usize, usize),
+    ) -> Option<(usize, usize)> {
+        const BETA: f32 = 0.5;
+        let prior = topk as f32 / n_expert.max(1) as f32;
+        let cur = self.lcnu_cur_layer;
+        let mut best: Option<(usize, usize)> = None;
+        let mut best_score = f32::MIN;
+        for k in self.entries.keys() {
+            if *k == protect {
+                continue;
+            }
+            let kl = k.0;
+            let d = ((kl + n_layer - cur) % n_layer) as f32;
+            let ema = self.lcnu_ema.get(k).copied().unwrap_or(0.0);
+            let cnt = self.lcnu_cnt.get(k).copied().unwrap_or(0) as f32;
+            let visits = self.lcnu_visits.get(&kl).copied().unwrap_or(0) as f32;
+            let p = BETA * ema + (1.0 - BETA) * (cnt + 4.0 * prior) / (visits + 4.0);
+            let score = d + n_layer as f32 * (1.0 / p.max(1e-6) - 1.0);
+            if score > best_score {
+                best_score = score;
+                best = Some(*k);
+            }
+        }
+        best
     }
 
     /// Spawn the background upload worker. It owns a clone of the model Arc
@@ -1698,6 +1768,9 @@ impl Engine {
         let wnorm = if wsum > 0.0 { wsum } else { 1.0 };
         self.tier.observe(l, &order);
         self.trace_route(b'D', self.pos, l, &order);
+        if let Some(cache) = self.gpu_experts.as_mut() {
+            cache.lcnu_observe(l, &order, cfg.n_expert);
+        }
         if std::env::var("TENSORHIVE_ROUTE_LOG").is_ok() {
             use std::sync::OnceLock;
             static LOG: OnceLock<std::sync::Mutex<std::fs::File>> = OnceLock::new();
@@ -1784,11 +1857,7 @@ impl Engine {
                         cache.filled = true;
                     }
                     while cache.used + d.bytes > cache.budget * 9 / 10 && !cache.entries.is_empty() {
-                        let victim = cache
-                            .entries
-                            .iter()
-                            .min_by_key(|(k, ent)| (cache.seen.get(*k).copied().unwrap_or(0), ent.last_use))
-                            .map(|(k, _)| *k);
+                        let victim = cache.lcnu_victim(cfg.n_layer, cfg.n_expert, cfg.n_expert_used.min(cfg.n_expert), d.key);
                         let Some(vk) = victim else { break };
                         if vk == d.key { break; }
                         if let Some(old) = cache.entries.remove(&vk) {
@@ -1944,16 +2013,31 @@ impl Engine {
                         let Some(weights) = d.weights else { continue; };
                         let bytes = RamExpertCache::entry_bytes(&weights);
                         while rc.used + bytes > rc.budget && !rc.entries.is_empty() {
-                            let victim = rc
-                                .entries
-                                .keys()
-                                .min_by_key(|k| {
-                                    self.gpu_experts
-                                        .as_ref()
-                                        .and_then(|c| c.seen.get(*k).copied())
-                                        .unwrap_or(0)
-                                })
-                                .copied();
+                        // LCNU victim over RAM-resident keys: cyclic-aware scoring matters
+                        // more here than in VRAM — frequency-only strands experts whose layer
+                        // just ran (a full token of dead time before it can be re-routed).
+                        let victim = self.gpu_experts.as_ref().and_then(|c| {
+                            let cfg = &self.model.cfg;
+                            let mut best: Option<(usize, usize)> = None;
+                            let mut best_score = f32::MIN;
+                            for k in rc.entries.keys() {
+                                if *k == d.key {
+                                    continue;
+                                }
+                                let d_l = ((k.0 + cfg.n_layer - c.lcnu_cur_layer) % cfg.n_layer) as f32;
+                                let ema = c.lcnu_ema.get(k).copied().unwrap_or(0.0);
+                                let cnt = c.lcnu_cnt.get(k).copied().unwrap_or(0) as f32;
+                                let visits = c.lcnu_visits.get(&k.0).copied().unwrap_or(0) as f32;
+                                let prior = 0.25f32;
+                                let p = 0.5 * ema + 0.5 * (cnt + 4.0 * prior) / (visits + 4.0);
+                                let score = d_l + cfg.n_layer as f32 * (1.0 / p.max(1e-6) - 1.0);
+                                if score > best_score {
+                                    best_score = score;
+                                    best = Some(*k);
+                                }
+                            }
+                            best
+                        });
                             let Some(vk) = victim else { break; };
                             if vk == d.key {
                                 break;
@@ -4262,7 +4346,10 @@ impl Engine {
                 on_token(next, &out);
             }
             stats.generated += 1;
-            if Some(next) == eos || stopf.hit() || self.model.tok.is_control(next) {
+            // Benchmarks need fixed-length runs regardless of what greedy
+            // decode emits; TENSORHIVE_NO_EOS_STOP disables the early break.
+            let no_stop = std::env::var("TENSORHIVE_NO_EOS_STOP").is_ok();
+            if !no_stop && (Some(next) == eos || stopf.hit() || self.model.tok.is_control(next)) {
                 break;
             }
             logits = self.forward(next)?;
