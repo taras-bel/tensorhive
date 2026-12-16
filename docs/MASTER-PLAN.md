@@ -323,3 +323,31 @@ decode 6.98 tok/s fast-config, prefill 0.8s, coherent full-quality.
 - resolve 0.00 — ramtier absorbs all resolution; the tier architecture is fully operational
 - Speculation copy-test: 237 vs 300 ms/token interleaved (+21%) but prompt did not
   produce a true copy workload — rigorous re-test still owed
+
+## Update — speculation re-test AFTER session-4 fixes + library evaluation
+
+**Speculation is now NET-POSITIVE — verdict overturned** (was zero-speedup pre-fixes):
+true-copy workload (explicit copy instruction, 100% acceptance, draft-k 6):
+baseline 192 ms/token vs speculative 142 — **+35% interleaved**. Verify width-7 pass
+costs ~5.2x single decode — amortization still weak (union-inflation + narrow-width
+batch scaling) but the session's batch-path fixes (merge batching, drain removal,
+batchv3) crossed the breakeven. Matches ninfer-05's +42% on copy workloads.
+NEXT LEVER: verify cost structure — width-5..7 expert-union memory bandwidth;
+when that amortizes, speculation approaches its 7x ceiling on copy workloads.
+
+**External library evaluation (web research, 2026)** — full version in conversation:
+- No library computes k-quants — confirmed permanently; only ggml derivatives
+- Tensor-core rewrite reference: **llama.cpp MMQ (int8 tensor core mma.sync,
+  q2_K per-halfblock q8_1 trick PR#7921) + Marlin kernel design**; both use
+  Ampere-era atoms that are what sm_120 actually executes (tcgen05 is sm_100-only!)
+- CRITICAL VALIDATION: mul_mat_vec (dp4a-style) beats MMQ at batch 1-2 EVEN ON
+  RTX 5090 — crossover batch 4-8 (PR#26079 measured on sm_120). Our decode path
+  is correctly dp4a; batchv3 wide prefill IS in MMQ territory
+- CUTLASS flagship Blackwell paths sm_100a-only — dead end; TensorRT-LLM int4
+  does not even run on sm_120 ("SM120 GEMM only supports nvfp4")
+- CPU: nothing beats custom VNNI; oneDNN u2/u3-WOQ exists but needs repacking,
+  AVX2-VNNI path unproven, no k-quants support
+- If ever requantizing: trellis (EXL3 / ik_llama IQn_KT) dominates 2-3bpw quality;
+  NVFP4 is the only vendor-supported 4-bit path on sm_120
+- FlashInfer attention integrable from Rust (baracuda-flashinfer precedent) but
+  low ROI — attention is small vs the fixed overhead floor
