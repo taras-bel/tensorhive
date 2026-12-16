@@ -166,3 +166,25 @@
   пол ~1.3s при 500 GMAC/s — разрыв 8x не объяснён), attn-enqueue 8.8s (не декомпозирован),
   resolve 6.6s (большей частью backpressure enqueue'а GPU-цепочек — per-token chains перечитывают
   веса width× раз; batched dp4a GEMM для экспертов был бы структурным ответом)
+
+
+## Сессия 3 результаты (batchv3 token-grouped GPU expert chains, commit 349e985)
+- **gemv_q2_k_batchv3/gemv_q3_k_batchv3**: warp-per-row CUDA kernels, токены группами по 4,
+  каждый суперблок весов загружается и декодируется ОДИН раз на строку независимо от ширины;
+  fp32-порядок аккумуляции совпадает с single-token dp4a (max_rel 1e-5), опциональный device
+  token-index массив собирает разбросанные routed-строки эксперта без host round-trip
+- Batch MoE pass: norm slab квантуется 1 раз на слой в dedicated q8n, все hit-эксперты получают
+  idx/wgt одним upload'ом, 5 launches на эксперт независимо от ширины (gate, up, silu_batch, down,
+  scatter_axpy). TENSORHIVE_NO_BATCHV3=1 — A/B fallback на per-token цепочки
+- **Stress-prompt (290 tok, routing collapse): prefill 20.9→15.9s, moe-resolve 6.2→0.37s**
+- ЛОВУШКА arity: CUDA kernels с разным числом аргументов в одном launch-пути — лишние entries
+  в kernelParams не читаются, НЕДОСТАЮЩИЕ = UB/segfault. batchv3 имеет 10-й аргумент tidx —
+  передавать всегда
+- ЛОВУШКА env: TENSORHIVE_EXPERT_GPU_MB НЕ существует — бюджет задаётся CLI --expert-cache-mb
+  (default 512MB!). Замеры без флага меряют не то
+- MAXT=256 cap в tiled activation workspace: routing collapse на повторяющихся промптах даёт
+  width >256 → chunking на уровне ordered (веса перечитываются per chunk, редкий outlier)
+- decode regression check: 117ms/токен (8.5 tok/s), когерентность на длинной генерации сохранена
+- Оставшийся фронт: compute-ish CPU-пути ~11.5s vs compute-floor ~3s (tiled gemm внутренности:
+  per-task utmp vec, TLS zeroing, byte-unpack); attn-enqueue 2-3s (q5k output proj всё ещё
+  per-token fallback — batchv3 для q5k не написан); prompt 290 tok prefill 15.9s
