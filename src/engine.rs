@@ -2655,13 +2655,13 @@ impl Engine {
             let (up, urb, unb, ur, uc, udt) = ent.up;
             let (dp, drb, dnb, dr, dc, ddt) = ent.down;
             let sd = cache.scratch_down.as_ref().unwrap();
-            let ok = cu.gemv_dev_dp4a_raw(gp, grb, gnb, gr, gc, gdt, &f.norm, &f.gate)
-                && cu.gemv_dev_dp4a_raw(up, urb, unb, ur, uc, udt, &f.norm, &f.up)
-                && cu.silu_mul_dev(&f.gate, &f.up, &f.act, gr)
-                && cu.gemv_dev_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &f.act, sd)
-                && cu.axpy_dev(&f.ff, sd, w, embd);
-            if !ok {
-                bail!("gpu expert chain failed at layer {l}");
+            let s1 = cu.gemv_dev_dp4a_raw(gp, grb, gnb, gr, gc, gdt, &f.norm, &f.gate);
+            let s2 = s1 && cu.gemv_dev_dp4a_raw(up, urb, unb, ur, uc, udt, &f.norm, &f.up);
+            let s3 = s2 && cu.silu_mul_dev(&f.gate, &f.up, &f.act, gr);
+            let s4 = s3 && cu.gemv_dev_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &f.act, sd);
+            let s5 = s4 && cu.axpy_dev(&f.ff, sd, w, embd);
+            if !s5 {
+                bail!("gpu expert chain failed at layer {l}: gate{s1} up{s2} silu{s3} down{s4} axpy{s5} | grb{grb} gnb{gnb} gr{gr} gc{gc} gdt{gdt}");
             }
         }
         // CPU experts compute on host threads while the GPU stream drains.

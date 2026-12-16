@@ -521,6 +521,176 @@ extern "C" __global__ void gemv_q8_0_q8(const unsigned char *__restrict__ w,
 // superblock, byte group u = (l%8)/2 and half h = l%2 select a 16-byte chunk
 // of qs holding positions [h*16, h*16+16) of sub-blocks 2u (low nibbles) and
 // 2u+1 (high nibbles).
+// Q2_K over Q8 activations, warp-per-row v2. Byte b of the qs array holds the
+// 2-bit values of positions (b/32)*128 + j*32 + (b%32) at bit shift 2j, so one
+// 4-aligned int32 load yields four consecutive positions for a single shift -
+// a direct dp4a operand. Scale/zero granularity is 16 values, so the dp4a
+// result is applied per 4-position group (scales are constant inside it).
+extern "C" __global__ void gemv_q2_k_q8v2(const unsigned char *__restrict__ w,
+                                          const signed char *__restrict__ q8,
+                                          const float *__restrict__ q8d,
+                                          float *__restrict__ y, int rows, int cols,
+                                          int row_bytes, int nblocks) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    float acc = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + sub;
+        if (b < nblocks) {
+            const unsigned char *blk = rp + (long)b * 84;
+            const float d = h2f(blk + 80);
+            const float dmin = h2f(blk + 82);
+            const unsigned char *scales = blk;
+            const unsigned char *qs = blk + 16;
+            const long abase = (long)b * 256;
+#pragma unroll
+            for (int step = 0; step < 2; ++step) {
+                const int bo = (step * 8 + lr) * 4;
+                const int wv4 = *reinterpret_cast<const int *>(qs + bo);
+                const int half = bo >> 5;
+                const int binhalf = bo & 31;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int pos0 = half * 128 + j * 32 + binhalf;
+                    const int wv = (wv4 >> (2 * j)) & 0x03030303;
+                    const int xv = *reinterpret_cast<const int *>(q8 + abase + pos0);
+                    const int ipa = __dp4a(wv, xv, 0);
+                    const int qsa = __dp4a(0x01010101, xv, 0);
+                    const int sc = scales[pos0 >> 4];
+                    const float da = q8d[b * 8 + (pos0 >> 5)];
+                    acc += (d * (float)(sc & 0xF) * da) * (float)ipa
+                         - (dmin * (float)(sc >> 4) * da) * (float)qsa;
+                }
+            }
+        }
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+// Q3_K over Q8 activations, warp-per-row v2. Same qs bit layout as q2_k for
+// the low two bits; the third bit lives in hmask (byte index matching the qs
+// byte, bit j + 4*half). The value reconstructs as v = low2 + 4*hi - 4, so the
+// hi bits assemble into the dp4a operand with two integer ops and the constant
+// -4 folds into the activation sum term.
+extern "C" __global__ void gemv_q3_k_q8v2(const unsigned char *__restrict__ w,
+                                          const signed char *__restrict__ q8,
+                                          const float *__restrict__ q8d,
+                                          float *__restrict__ y, int rows, int cols,
+                                          int row_bytes, int nblocks) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    float acc = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + sub;
+        if (b < nblocks) {
+            const unsigned char *blk = rp + (long)b * 110;
+            const float d = h2f(blk + 108);
+            const unsigned char *hmask = blk;
+            const unsigned char *qs = blk + 32;
+            const unsigned char *raw = blk + 96;
+            const long abase = (long)b * 256;
+#pragma unroll
+            for (int step = 0; step < 2; ++step) {
+                const int bo = (step * 8 + lr) * 4;
+                const int half = bo >> 5;
+                const int binhalf = bo & 31;
+                const int wv4 = load_i32_2(reinterpret_cast<const signed char *>(qs + bo));
+                // hmask is only 32 bytes per superblock: positions of both
+                // 128-halves share the same bytes, differentiated by bit.
+                const int hm4 = load_i32_2(reinterpret_cast<const signed char *>(hmask + binhalf));
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int pos0 = half * 128 + j * 32 + binhalf;
+                    const int lo = (wv4 >> (2 * j)) & 0x03030303;
+                    const int hi = ((hm4 >> (j + 4 * half)) & 0x01010101) << 2;
+                    const int wv = lo + hi;
+                    const int xv = load_q8_i32(q8 + abase + pos0);
+                    const int ipa = __dp4a(wv, xv, 0);
+                    const int qsa = __dp4a(0x01010101, xv, 0);
+                    // 6-bit scales, signed, at 16-value granularity
+                    const int si = pos0 >> 4;
+                    const int low = (si < 8) ? (raw[si] & 0xF) : (raw[si - 8] >> 4);
+                    const int high = (raw[8 + si % 4] >> (2 * (si / 4))) & 3;
+                    const int sc = (low | (high << 4)) - 32;
+                    const float da = q8d[b * 8 + (pos0 >> 5)];
+                    acc += (d * (float)sc * da) * (float)(ipa - 4 * qsa);
+                }
+            }
+        }
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+// Q5_K over Q8 activations, warp-per-row v2. Same nibble interleave as q4_k
+// plus one high bit per position in qh (byte = position-in-subblock, bit =
+// subblock index). The fifth bit assembles into the dp4a operand with two
+// integer ops: v = lo4 + 16*hi, all values unsigned 0..31. Rows are always
+// 16-byte aligned (176-byte superblocks), so int4 loads are legal throughout.
+extern "C" __global__ void gemv_q5_k_q8v2(const unsigned char *__restrict__ w,
+                                          const signed char *__restrict__ q8,
+                                          const float *__restrict__ q8d,
+                                          float *__restrict__ y, int rows, int cols,
+                                          int row_bytes, int nblocks) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    const int u = lr >> 1;
+    const int h = lr & 1;
+    float acc = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + sub;
+        if (b < nblocks) {
+            const unsigned char *blk = rp + (long)b * 176;
+            const float d = h2f(blk);
+            const float mn = h2f(blk + 2);
+            const unsigned char *scales = blk + 4;
+            const int4 wv4 = __ldcs(reinterpret_cast<const int4 *>(blk + 48 + u * 32 + h * 16));
+            const int4 qhv4 = *reinterpret_cast<const int4 *>(blk + 16 + h * 16);
+            const long abase = (long)b * 256;
+            int sca, mna, scb, mnb;
+            scale_min_k4(2 * u, scales, sca, mna);
+            scale_min_k4(2 * u + 1, scales, scb, mnb);
+            const int *ww = reinterpret_cast<const int *>(&wv4);
+            const int *hh = reinterpret_cast<const int *>(&qhv4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int t = h * 16 + i * 4;
+                const int pa = 2 * u * 32 + t;
+                const int pb = (2 * u + 1) * 32 + t;
+                const int hia = ((hh[i] >> (2 * u)) & 0x01010101) << 4;
+                const int hib = ((hh[i] >> (2 * u + 1)) & 0x01010101) << 4;
+                const int wlo = (ww[i] & 0x0F0F0F0F) + hia;
+                const int whi = ((ww[i] >> 4) & 0x0F0F0F0F) + hib;
+                const int xa = load_q8_i32(q8 + abase + pa);
+                const int xb2 = load_q8_i32(q8 + abase + pb);
+                const int ipa = __dp4a(wlo, xa, 0);
+                const int ipb = __dp4a(whi, xb2, 0);
+                const int qsa = __dp4a(0x01010101, xa, 0);
+                const int qsb = __dp4a(0x01010101, xb2, 0);
+                const float da_a = q8d[b * 8 + (pa >> 5)];
+                const float da_b = q8d[b * 8 + (pb >> 5)];
+                acc += (d * (float)sca * da_a) * (float)ipa - (mn * (float)mna * da_a) * (float)qsa
+                     + (d * (float)scb * da_b) * (float)ipb - (mn * (float)mnb * da_b) * (float)qsb;
+            }
+        }
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) y[row] = acc;
+}
+
 extern "C" __global__ void gemv_q4_k_q8v2(const unsigned char *__restrict__ w,
                                           const signed char *__restrict__ q8,
                                           const float *__restrict__ q8d,

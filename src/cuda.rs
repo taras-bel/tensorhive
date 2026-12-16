@@ -371,6 +371,9 @@ fn kernel_name_q8(dtype: u32) -> Option<(&'static str, usize)> {
     use quant::*;
     Some(match dtype {
         GGML_TYPE_Q8_0 => ("gemv_q8_0_q8", 34),
+        GGML_TYPE_Q2_K => ("gemv_q2_k_q8v2", 84),
+        GGML_TYPE_Q3_K => ("gemv_q3_k_q8v2", 110),
+        GGML_TYPE_Q5_K => ("gemv_q5_k_q8v2", 176),
         GGML_TYPE_Q4_K => ("gemv_q4_k_q8", 144),
         GGML_TYPE_Q6_K => ("gemv_q6_k_q8", 210),
         _ => return None,
@@ -601,6 +604,9 @@ impl Cuda {
                             "gemv_q6_k_q8",
                             "gemv_q4_k_q8v2",
                             "gemv_q6_k_q8v2",
+                            "gemv_q2_k_q8v2",
+                            "gemv_q3_k_q8v2",
+                            "gemv_q5_k_q8v2",
                             "f32_to_f16",
                             "dequant_q4_k_f16",
                             "dequant_q6_k_f16",
@@ -1570,6 +1576,9 @@ impl Cuda {
                 Some("gemv_q4_k_q8v2")
             }
             t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => Some("gemv_q6_k_q8v2"),
+            t if t == quant::GGML_TYPE_Q2_K && cols % 256 == 0 => Some("gemv_q2_k_q8v2"),
+            t if t == quant::GGML_TYPE_Q3_K && cols % 256 == 0 => Some("gemv_q3_k_q8v2"),
+            t if t == quant::GGML_TYPE_Q5_K && cols % 256 == 0 => Some("gemv_q5_k_q8v2"),
             _ => None,
         };
         let v2func = v2name.and_then(|n| self.kernels.get(n)).copied();
