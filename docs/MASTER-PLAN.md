@@ -527,3 +527,27 @@ JSON/code suppression engages within one 24-iteration window, speculative
 overhead on negative workloads now ~0.4% (26.4s vs 26.3s baseline decode-sum —
 noise). Speculation is now safe to leave enabled by default: never slower than
 plain greedy by more than noise, full upside where repetition exists.
+
+## Сессия 8-9 — MMQ phase 1: решающий позитивный результат (commit fe75620)
+
+**Вердикт: tensor-core MMQ для q2_K подтверждён численно и по throughput — 3.4-6.4x над dp4a на production shapes.**
+
+Standalone bench (docs/bench-mmq-q2k.cu, harness pattern: vendored instance obj + 80 строк host-stub'ов ggml):
+- numerics: impulse 0/131072 exact, dense 0/1008 в fp16-noise (maxrel 1.65%)
+- rows 16384 × cols 6144: width 8 → 11.1 TMAC/s (J8), width 16 → 18.4 (J16), width 32 → 20.0 (J32), width 72 → 21.2 (J32) — dp4a ceiling 3.3
+- J должен соответствовать width (padding columns тратят compute); широкие батчи предпочитают J32 тайлы (SM occupancy)
+
+**Методологическая ловушка (зафиксирована навсегда)**: валидация quantized kernel против fp32 reference с НЕквантизованными активациями — ложный FAIL ~20% на near-zero outputs; эталон обязан использовать quantized-dequantized активации.
+
+**Caveat для phase 2**: bench переиспользует одни веса — 33MB частично сидит в L2 (48-64MB на 5090) — абсолютные цифры hot-cache; отношение к dp4a (instruction-volume аргумент) cache-независимо и направленно надёжно. Production-валидация в phase 2 — решающая.
+
+### Phase 2 architecture analysis (integration surface исследована)
+
+Интеграционные точки: moe_ffn_batch (engine.rs:4228), batchv3 dispatch (cuda.rs:401-403, 1825-1826, 1948). Ширины prefill-экспертов: prompt×top2/8 — типично 30-130 — глубоко в MMQ-territory.
+
+**Ключевая архитектурная проблема**: tensorhive грузит kernel'ы как PTX через driver API и запускает из Rust напрямую — host-dispatch логики MMQ (stream-k решение, fastdiv, shared-mem расчёт, J-selection) в PTX нет. Варианты:
+1. репликация launch-логики в Rust (~100 строк аккуратного кода: fastdiv init, config table для q2_K/Ampere, stream-k heuristic) + mangled-name lookup инстанцированных templates из PTX — fragile к nvcc-версии но detectable (fallback на dp4a)
+2. DLL-shim с host-логикой на C++ — требует context-sharing танца с driver API, extraction из embedded bytes
+3. выбрано направление: вариант 1 — PTX в тот же kernels.ptx через build.rs, mangled names извлекаются скриптом при сборке (deterministic для pinned nvcc), runtime проверка + graceful fallback
+
+Ещё нужно: device-side quantize kernel f32→q8_1_mmq D2S6 (маленький, написать самим — логика задокументирована в bench harness), width>=8 dispatch, валидация greedy batch==sequential.
