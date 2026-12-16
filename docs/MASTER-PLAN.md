@@ -378,3 +378,31 @@ cost class, not pipeline tricks. Deprioritized.
 - effort estimate: multi-day expert port; only pays at effective batch 4-8+
   (wide prefill experts), never for decode — matches both llama.cpp crossover
   data (PR#26079 on sm_120) and our kernel characterization
+
+## Session 6 — P0 union-inflation QUANTIFIED: speculation is near its memory floor
+
+Instrumentation added: PASS_NARROW/WIDE counters in moe_ffn_batch (narrow passes
+in the batch path are exclusively verify — width-1 decode never enters it),
+printed as [+] union-inflation at end of generation.
+
+**Measured on copy workload (100% acceptance, width-7 verify passes)**:
+- 0.86 distinct experts/token/layer vs 2.0 sequential top-2 — memory traffic
+  amortizes 2.3x per token. Union per pass ~6 experts/layer (3.0x inflation per
+  pass) but spread over 7 tokens
+- cpu-only fraction: 0.53 e/tok; gpu-resident share in verify ~38% — consistent
+  with decode hit rates
+- Width histogram inside verify passes: width1 ~51%, width2 ~31%, width3+ only
+  ~18% of cpu expert-visits — multi-lane shared-decode barely engaged; the
+  saving is union-driven streaming amortization, NOT width-sharing compute
+- Verify-pass byte floor: 3.7 cpu-experts x 109MB x 56 layers = 22.6 GB/pass vs
+  7 sequential tokens ~55 GB — the measured +35% end-to-end at 100% acceptance
+  is close to what the byte savings permit once non-amortizing compute
+  (width-scaling only ~0.65-0.7x per token even when shared) and fixed per-pass
+  costs are accounted
+
+**Verdict: speculation on copy workloads is near its structural ceiling.**
+Further gains are incremental (draft length — noise-bound), not structural.
+Natural workloads with acceptance <100% invert economics fast. Do NOT invest
+more in verify-cost reduction — the floor is memory bandwidth itself, shared
+with decode. Redirection: any bandwidth improvement (large pages tier etc.)
+lifts speculation and decode together.

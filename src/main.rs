@@ -661,6 +661,25 @@ fn generate(
             100.0 * stats.draft_accepted as f64 / stats.draft_proposed as f64
         );
     }
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tensorhive::engine::{PASS_NARROW_EXPERTS, PASS_NARROW_TOKENS, PASS_NARROW_GPURES, PASS_NARROW_LAYERS, PASS_WIDE_EXPERTS, PASS_WIDE_TOKENS, PASS_WIDE_GPURES};
+        let ne = PASS_NARROW_EXPERTS.load(Relaxed);
+        let nt = PASS_NARROW_TOKENS.load(Relaxed);
+        let ng = PASS_NARROW_GPURES.load(Relaxed);
+        let nl = PASS_NARROW_LAYERS.load(Relaxed);
+        let we = PASS_WIDE_EXPERTS.load(Relaxed);
+        let wt = PASS_WIDE_TOKENS.load(Relaxed);
+        let wg = PASS_WIDE_GPURES.load(Relaxed);
+        if ne > 0 || we > 0 {
+            let fmt = |e: u64, t: u64, g: u64, l: u64| -> String {
+                if t == 0 { return "n/a".to_string(); }
+                let width = if l > 0 { t as f64 / l as f64 } else { 0.0 };
+                format!("{:.2} e/tok/layer (cpu {:.2}, mean-width {:.1})", e as f64 / t as f64, (e - g) as f64 / t as f64, width)
+            };
+            eprintln!("[+] union-inflation: verify {} | wide(prefill+seed) {}", fmt(ne, nt, ng, nl), fmt(we, wt, wg, 0));
+        }
+    }
     Ok(())
 }
 

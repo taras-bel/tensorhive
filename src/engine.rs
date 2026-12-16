@@ -1970,6 +1970,19 @@ pub static PROF_ROWDOT2_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 pub static PROF_QACT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF_SETUP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF_MERGE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// Union-inflation instrumentation: distinct experts per token per layer,
+// split by pass width. Narrow passes (width <= 16) in moe_ffn_batch are
+// exclusively speculative-verify passes — width-1 decode never enters the
+// batch path — so the split is a clean verify/prefill discriminator.
+// Ratio experts/tokens compared against top-k gives the memory-traffic
+// inflation (or amortization) factor directly.
+pub static PASS_NARROW_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PASS_NARROW_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PASS_NARROW_GPURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PASS_NARROW_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PASS_WIDE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PASS_WIDE_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PASS_WIDE_GPURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Persistent expert-popularity placement.
@@ -4309,6 +4322,19 @@ impl Engine {
                         gpu_resident.insert(e);
                     }
                 }
+            }
+        }
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            if xs.len() <= 16 {
+                PASS_NARROW_EXPERTS.fetch_add(all_experts.len() as u64, Relaxed);
+                PASS_NARROW_TOKENS.fetch_add(xs.len() as u64, Relaxed);
+                PASS_NARROW_GPURES.fetch_add(gpu_resident.len() as u64, Relaxed);
+                PASS_NARROW_LAYERS.fetch_add(1, Relaxed);
+            } else {
+                PASS_WIDE_EXPERTS.fetch_add(all_experts.len() as u64, Relaxed);
+                PASS_WIDE_TOKENS.fetch_add(xs.len() as u64, Relaxed);
+                PASS_WIDE_GPURES.fetch_add(gpu_resident.len() as u64, Relaxed);
             }
         }
         enum BW {
