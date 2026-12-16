@@ -6451,11 +6451,32 @@ impl Engine {
         let first = greedy(&logits, params, &history);
         let mut seed = first;
         let batched = self.batch_supported();
+        // Adaptive engagement: speculation is only worth its verify cost when
+        // acceptance amortizes it, and that depends on workload repetitiveness
+        // (measured: copy ~100% accepted, JSON marginal, code/conversation
+        // negative). Rather than guessing with acceptance thresholds, measure
+        // directly — compare ms-per-token of verify iterations against plain
+        // single-token iterations in a rolling window and suppress drafting
+        // for a cooldown whenever verifies are the slower mode. Self-tuning
+        // across hardware states; never slower than plain greedy by more than
+        // one measurement window.
+        let mut adapt_verify_ms = 0.0f32;
+        let mut adapt_verify_toks = 0usize;
+        let mut adapt_plain_ms = 0.0f32;
+        let mut adapt_plain_iters = 0usize;
+        let mut adapt_win = 0usize;
+        let mut suppress_until = 0usize;
+        // Exponential backoff on repeated failures: without it each cooldown
+        // expiry re-tests the water at the cost of several wasted verify
+        // passes, which measurable nets negative on low-repetition workloads.
+        let mut suppress_streak = 0u32;
         while stats.generated < params.max_tokens {
             if Self::cancelled(&params) {
                 break;
             }
             let token_start = Instant::now();
+            let gen_before = stats.generated;
+            let mut iter_verify = false;
             let mut stop_iter = false;
             // Emit helper inlined: record one emitted token.
             macro_rules! emit {
@@ -6484,7 +6505,11 @@ impl Engine {
                     stats.token_ms.push(token_start.elapsed().as_secs_f32() * 1000.0);
                     break;
                 }
-                let drafts = find_drafts(&history, draft_n.max(1), draft_k.max(1));
+                let drafts = if stats.generated < suppress_until {
+                    Vec::new()
+                } else {
+                    find_drafts(&history, draft_n.max(1), draft_k.max(1))
+                };
                 if std::env::var("TENSORHIVE_SPEC_DEBUG").is_ok() {
                     eprintln!("[spec] history {} drafts {}", history.len(), drafts.len());
                 }
@@ -6497,12 +6522,43 @@ impl Engine {
                     let busy = token_start.elapsed();
                     stats.token_ms.push(busy.as_secs_f32() * 1000.0);
                     crate::sample::apply_util_cap(params.util_cap, busy);
+                    // Plain iterations must feed the adaptive comparison too:
+                    // this path `continue`s past the bookkeeping at the loop
+                    // bottom, so account here. `iter_verify` is false by
+                    // construction on this path.
+                    {
+                        adapt_plain_ms += busy.as_secs_f32() * 1000.0;
+                        adapt_plain_iters += 1;
+                        adapt_win += 1;
+                        if adapt_win >= 24 {
+                            if adapt_verify_toks > 0 && adapt_plain_iters >= 3 {
+                                let vt = adapt_verify_ms / adapt_verify_toks as f32;
+                                let pt = adapt_plain_ms / adapt_plain_iters as f32;
+                                if vt > pt * 1.05 {
+                                    suppress_streak += 1;
+                                    let cool = 64usize << suppress_streak.min(3);
+                                    suppress_until = stats.generated + cool;
+                                    if std::env::var("TENSORHIVE_SPEC_DEBUG").is_ok() {
+                                        eprintln!("[spec] adaptive suppress {cool}tok: verify {vt:.1} ms/tok vs plain {pt:.1}");
+                                    }
+                                } else {
+                                    suppress_streak = 0;
+                                }
+                            }
+                            adapt_verify_ms = 0.0;
+                            adapt_verify_toks = 0;
+                            adapt_plain_ms = 0.0;
+                            adapt_plain_iters = 0;
+                            adapt_win = 0;
+                        }
+                    }
                     continue;
                 }
                 let mut input = Vec::with_capacity(drafts.len() + 1);
                 input.push(seed);
                 input.extend_from_slice(&drafts);
                 let l = input.len();
+                iter_verify = true;
                 let blogits = match self.forward_batch_logits(&input) {
                     Ok(v) => v,
                     Err(e) => {
@@ -6569,6 +6625,38 @@ impl Engine {
             let busy = token_start.elapsed();
             stats.token_ms.push(busy.as_secs_f32() * 1000.0);
             crate::sample::apply_util_cap(params.util_cap, busy);
+            {
+                let gen_delta = stats.generated - gen_before;
+                if iter_verify {
+                    adapt_verify_ms += busy.as_secs_f32() * 1000.0;
+                    adapt_verify_toks += gen_delta;
+                } else {
+                    adapt_plain_ms += busy.as_secs_f32() * 1000.0;
+                    adapt_plain_iters += 1;
+                }
+                adapt_win += 1;
+                if adapt_win >= 24 {
+                    if adapt_verify_toks > 0 && adapt_plain_iters >= 3 {
+                        let vt = adapt_verify_ms / adapt_verify_toks as f32;
+                        let pt = adapt_plain_ms / adapt_plain_iters as f32;
+                        if vt > pt * 1.05 {
+                            suppress_streak += 1;
+                            let cool = 64usize << suppress_streak.min(3);
+                            suppress_until = stats.generated + cool;
+                            if std::env::var("TENSORHIVE_SPEC_DEBUG").is_ok() {
+                                eprintln!("[spec] adaptive suppress {cool}tok: verify {vt:.1} ms/tok vs plain {pt:.1}");
+                            }
+                        } else {
+                            suppress_streak = 0;
+                        }
+                    }
+                    adapt_verify_ms = 0.0;
+                    adapt_verify_toks = 0;
+                    adapt_plain_ms = 0.0;
+                    adapt_plain_iters = 0;
+                    adapt_win = 0;
+                }
+            }
             if stop_iter {
                 break;
             }

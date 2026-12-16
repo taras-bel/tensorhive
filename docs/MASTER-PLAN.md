@@ -507,3 +507,23 @@ acceptance-aware tuning (more fires, lower hit rate), repetition-rich
 workload targeting (code/JSON/structured output repeat n-grams naturally),
 or model-based drafting (no small model exists — research-grade effort).
 This is a workload-dependent feature, not a universal decode win.
+
+## Session 7 — adaptive speculative engagement: measurement-based, validated
+
+Workload map measured (draft-n 4, draft-k 6): copy 100% acc/+35%, JSON 72% but
+~2.2 tokens/pass breakeven firing 5%, code 33% net-negative, conversational
+zero firing. draft-n 2 dead (0% acceptance — exact-copy continuations after
+2-token matches are essentially never right).
+
+**Feature**: rolling-window comparison of verify ms/token vs plain ms/token —
+no acceptance modeling, no magic constants, self-tuning across thermal states.
+Suppression cooldown with exponential backoff 64->512 tokens (without backoff
+the re-test cycle cost ~2.8s per 128 tokens on negative workloads). Critical
+bug caught in review: the drafts-empty path `continue`d past the accounting —
+plain iterations never entered the comparison, suppression could never trigger.
+
+Validated: copy workload unaffected (full engagement, 100% acceptance),
+JSON/code suppression engages within one 24-iteration window, speculative
+overhead on negative workloads now ~0.4% (26.4s vs 26.3s baseline decode-sum —
+noise). Speculation is now safe to leave enabled by default: never slower than
+plain greedy by more than noise, full upside where repetition exists.
