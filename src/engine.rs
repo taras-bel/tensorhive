@@ -1277,6 +1277,14 @@ pub struct Engine {
     prefer_f16: bool,
     prefetch_layers: usize,
     weight_prefetch_bytes: u64,
+    /// Trace recorder v2 (TENSORHIVE_ROUTE_LOG2=<path>): per-layer routing
+    /// events tagged with the forward-mode class (wide prefill passes vs
+    /// narrow decode/verify passes), so offline cache-policy replay can
+    /// filter prefill pollution instead of inheriting it.
+    trace: Option<std::io::BufWriter<std::fs::File>>,
+    /// Base position of the batch currently in flight (positions of its
+    /// rows are base + row index; exact for single-sequence operation).
+    trace_pos_base: usize,
 }
 
 /// True when an existing prefill-sized workspace should be replaced by a
@@ -1415,6 +1423,8 @@ impl Engine {
                 prefer_f16: false,
                 prefetch_layers: 0,
                 weight_prefetch_bytes: 0,
+                trace: None,
+                trace_pos_base: 0,
                 ram_shared: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::new(),
                 )),
@@ -1599,6 +1609,39 @@ impl Engine {
     }
 
 
+    /// Trace recorder v2: one line per (pass, layer) routing event,
+    /// mode-tagged. 'P' = wide pass (prefill-class: touches most experts
+    /// once, pollutes cache evidence); 'D' = narrow pass (decode/verify).
+    /// The P/D split exists because replay without it inherits ~50%
+    /// prefill pollution and invents hit rates ~20 points too high
+    /// (MoE-Infinity capture-report lesson).
+    fn trace_route(&mut self, mode: u8, pos: usize, layer: usize, experts: &[usize]) {
+        use std::io::Write;
+        if self.trace.is_none() {
+            static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            let Some(path) = PATH.get_or_init(|| std::env::var("TENSORHIVE_ROUTE_LOG2").ok()) else {
+                return;
+            };
+            match std::fs::File::create(path) {
+                Ok(f) => {
+                    let mut w = std::io::BufWriter::new(f);
+                    let cfg = &self.model.cfg;
+                    let _ = writeln!(
+                        w,
+                        "#thtr2 layers={} experts={} topk={}",
+                        cfg.n_layer, cfg.n_expert, cfg.n_expert_used
+                    );
+                    self.trace = Some(w);
+                }
+                Err(_) => return,
+            }
+        }
+        if let Some(w) = self.trace.as_mut() {
+            let ids: Vec<String> = experts.iter().map(|e| e.to_string()).collect();
+            let _ = writeln!(w, "{} {} {} {}", mode as char, pos, layer, ids.join(","));
+        }
+    }
+
     /// Mixed MoE FFN: VRAM-cached experts run their whole chain on the GPU,
     /// the rest compute on the CPU tier concurrently. The scaled results
     /// accumulate in f.ff on device; the caller adds f.x += f.ff.
@@ -1654,6 +1697,7 @@ impl Engine {
         let wsum: f32 = order.iter().map(|&e| probs[e]).sum();
         let wnorm = if wsum > 0.0 { wsum } else { 1.0 };
         self.tier.observe(l, &order);
+        self.trace_route(b'D', self.pos, l, &order);
         if std::env::var("TENSORHIVE_ROUTE_LOG").is_ok() {
             use std::sync::OnceLock;
             static LOG: OnceLock<std::sync::Mutex<std::fs::File>> = OnceLock::new();
@@ -2885,6 +2929,17 @@ impl Engine {
                 }
             }
             routes.push(picked);
+        }
+        {
+            // Width is the physically honest mode discriminator: wide passes
+            // touch most experts once (prefill-class pollution) regardless of
+            // which API entry produced them.
+            let mode = if xs.len() > 8 { b'P' } else { b'D' };
+            let base = self.trace_pos_base;
+            for (i, picked) in routes.iter().enumerate() {
+                let ids: Vec<usize> = picked.iter().map(|(e, _)| *e).collect();
+                self.trace_route(mode, base + i, l, &ids);
+            }
         }
         if !self.moe_zc {
             let predicted = self.tier.predict(l, 8, 0.3);
@@ -4120,6 +4175,7 @@ impl Engine {
     }
 
     fn forward_batch_inner(&mut self, tokens: &[u32], all_logits: bool) -> Result<Vec<Vec<f32>>> {
+        self.trace_pos_base = self.pos;
         let batch = tokens.len();
         if batch == 0 {
             bail!("empty batch");
