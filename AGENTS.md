@@ -188,3 +188,9 @@
 - Оставшийся фронт: compute-ish CPU-пути ~11.5s vs compute-floor ~3s (tiled gemm внутренности:
   per-task utmp vec, TLS zeroing, byte-unpack); attn-enqueue 2-3s (q5k output proj всё ещё
   per-token fallback — batchv3 для q5k не написан); prompt 290 tok prefill 15.9s
+
+## Языковые ограничения проекта (указание пользователя)
+- Разработка ТОЛЬКО на: Rust, C, C++, CUDA, C#, F#, CPython (free-threaded/no-GIL), Assembler
+- Python-патч-скрипты (patch_*.py стиль) НЕ использовать — правки через edit tool или
+  инструменты на разрешённых языках
+- Аналитические скрипты (replay, бенчи-парсинг): CPython no-GIL или Rust-примеры
