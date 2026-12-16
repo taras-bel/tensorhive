@@ -763,6 +763,13 @@ struct GpuExpertEntry {
     bytes: usize,
     last_use: u64,
     uses: u64,
+    /// Statically placed at startup: never evicted, never re-admitted. The
+    /// dynamic admission machinery measured as a net loss — churning 100 MB
+    /// uploads against a flat-popularity cyclic workload costs more memory
+    /// bandwidth than the hits save — so the endgame VRAM tier is a fixed
+    /// frequency placement loaded once (the design four independent
+    /// production engines converged on).
+    permanent: bool,
 }
 
 /// Frequency-aware hot-expert cache in VRAM. Hits cost ~0.35 ms of GPU time
@@ -812,6 +819,11 @@ pub struct GpuExpertCache {
     filled: bool,
     admit_tx: Option<std::sync::mpsc::Sender<(usize, usize)>>,
     done_rx: Option<std::sync::mpsc::Receiver<AdmitDone>>,
+    /// Static-placement mode: entries are loaded once at startup and the
+    /// admission/eviction machinery is inert. Decode mixes permanent GPU
+    /// compute for resident experts with mmap zero-copy CPU compute for the
+    /// rest — no copies, no churn, no upload thread.
+    static_mode: bool,
 }
 
 /// Result of a completed background expert upload: device pointers plus the
@@ -857,6 +869,7 @@ impl GpuExpertCache {
             filled: false,
             admit_tx: None,
             done_rx: None,
+            static_mode: false,
         }
     }
 
@@ -900,6 +913,9 @@ impl GpuExpertCache {
             if *k == protect {
                 continue;
             }
+            if self.entries.get(k).map(|e| e.permanent).unwrap_or(false) {
+                continue;
+            }
             let kl = k.0;
             let d = ((kl + n_layer - cur) % n_layer) as f32;
             let ema = self.lcnu_ema.get(k).copied().unwrap_or(0.0);
@@ -913,6 +929,123 @@ impl GpuExpertCache {
             }
         }
         best
+    }
+
+    /// One-shot static placement: load `per_layer` experts of every layer
+    /// into VRAM permanently at startup. Measured motivation (2024-12-16 warm
+    /// matrix): the dynamic admission cache halved throughput — misses paid
+    /// full unbuffered disk reads even with the model warm in the page cache,
+    /// and churned uploads stole the memory bandwidth CPU compute saturates.
+    /// A fixed placement has zero steady-state overhead: hits run the whole
+    /// expert FFN on-device (~0.35 ms) and misses compute straight off the
+    /// mmap. Expert choice is rotation-spread because Mixtral popularity is
+    /// measured flat (fiddler: std 0.08) — any balanced subset captures
+    /// per_layer/8 of visits.
+    fn static_fill(&mut self, model: &Model, cu: &Cuda, per_layer: usize) {
+        use rayon::prelude::*;
+        let cfg = &model.cfg;
+        let nl = cfg.n_layer;
+        let ne = cfg.n_expert;
+        if per_layer == 0 || ne == 0 {
+            return;
+        }
+        let k = per_layer.min(ne);
+        let t0 = std::time::Instant::now();
+        // Load all experts in parallel first: the overlapped reader saturates
+        // the disk cold and the page cache serves repeats.
+        let keys: Vec<(usize, usize)> = (0..nl)
+            .flat_map(|l| (0..k).map(move |i| (l, (l + i) % ne)))
+            .collect();
+        let loaded: Vec<((usize, usize), Option<crate::tier::ExpertWeights>)> = keys
+            .par_iter()
+            .map(|&key| {
+                let w = crate::tier::load_expert_copy_direct(model, key.0, key.1).ok();
+                (key, w)
+            })
+            .collect();
+        let mut placed = 0usize;
+        let mut skipped = 0usize;
+        for (key, w) in loaded {
+            let Some(w) = w else {
+                skipped += 1;
+                continue;
+            };
+            let bytes = w.bytes;
+            if self.used + bytes > self.budget * 9 / 10 {
+                skipped += 1;
+                continue;
+            }
+            let mut mats = Vec::with_capacity(3);
+            let mut ok = true;
+            for (dt, cols, rows, bytes) in [
+                (w.gate.dtype, w.gate.cols, w.gate.rows, w.gate.data.as_slice()),
+                (w.up.dtype, w.up.cols, w.up.rows, w.up.data.as_slice()),
+                (w.down.dtype, w.down.cols, w.down.rows, w.down.data.as_slice()),
+            ] {
+                let rb = match crate::quant::nbytes(dt, cols) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                };
+                let nb = rb / crate::quant::type_size(dt).unwrap_or(1).max(1);
+                match cu.upload_raw_unmanaged(bytes) {
+                    Some(ptr) => mats.push((ptr, rb, nb, rows, cols, dt)),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok || mats.len() != 3 {
+                for m in &mats {
+                    cu.free_raw(m.0);
+                }
+                skipped += 1;
+                continue;
+            }
+            self.used += bytes;
+            self.entries.insert(
+                key,
+                GpuExpertEntry {
+                    gate: mats[0],
+                    up: mats[1],
+                    down: mats[2],
+                    bytes,
+                    last_use: 0,
+                    uses: 0,
+                    permanent: true,
+                },
+            );
+            placed += 1;
+            // The uploaded bytes are dead weight in the page cache: their
+            // expert computes on-device now and is never read from RAM
+            // again, while every page they occupy evicts a miss-expert page
+            // that IS read every other token. On a host where the model
+            // barely fits this discard is the difference between the whole
+            // miss working set staying memory-resident and cyclic hard
+            // faults. (The dynamic admission worker already does the same.)
+            let (l, e) = key;
+            for name in [
+                format!("blk.{l}.ffn_gate_exps.weight"),
+                format!("blk.{l}.ffn_up_exps.weight"),
+                format!("blk.{l}.ffn_down_exps.weight"),
+            ] {
+                if let (Ok((off, len)), Ok(t)) =
+                    (model.expert_byte_range(&name, e), model.tensor(&name))
+                {
+                    let (shard, start, rlen) = model.gguf.abs_range(t, off, len);
+                    model.gguf.discard_range(shard, start, rlen);
+                }
+            }
+        }
+        self.static_mode = placed > 0;
+        eprintln!(
+            "[static-moe] placed {placed} experts ({:.1} GB VRAM) in {:.1}s, {skipped} skipped",
+            self.used as f64 / 1e9,
+            t0.elapsed().as_secs_f64(),
+        );
     }
 
     /// Spawn the background upload worker. It owns a clone of the model Arc
@@ -1506,12 +1639,26 @@ impl Engine {
                     eng.fwd = FwdState::new(cu, &eng.model, ctx, slots, int8_kv);
                 }
             }
+            let static_per_layer: usize = std::env::var("TENSORHIVE_STATIC_PER_LAYER")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            if static_per_layer > 0 && eng.fwd.is_some() {
+                if let (Some(cache), Some(Gpu::Cuda(cu))) =
+                    (eng.gpu_experts.as_mut(), eng.model.gpu.as_ref())
+                {
+                    cache.static_fill(&eng.model, cu, static_per_layer);
+                }
+            }
             // Background expert-upload worker: admissions are decided in the
             // decode loop but the 100 MB disk+PCIe transfer happens here, so
-            // a cache fill never stalls token generation.
+            // a cache fill never stalls token generation. Static mode has no
+            // admissions, so it spawns no worker.
             if eng.fwd.is_some() {
                 if let Some(cache) = eng.gpu_experts.as_mut() {
-                    cache.spawn_worker(eng.model.clone(), eng.ram_shared.clone());
+                    if !cache.static_mode {
+                        cache.spawn_worker(eng.model.clone(), eng.ram_shared.clone());
+                    }
                 }
             }
             if let Some(rc) = eng.ram_experts.as_mut() {
@@ -1886,6 +2033,7 @@ impl Engine {
                                 bytes: d.bytes,
                                 last_use: cache.clock,
                                 uses: 0,
+                                permanent: false,
                             },
                         );
                     } else {
@@ -1939,7 +2087,8 @@ impl Engine {
                     // the candidate pays a 100 MB upload, so it has to be both
                     // absolutely proven (6+ sightings) and decisively hotter
                     // than the coldest resident it would evict.
-                    if cache.inflight.len() < 24
+                    if !cache.static_mode
+                        && cache.inflight.len() < 24
                         && (has_room || (seen_count >= 6 && seen_count >= coldest_seen + 3))
                     {
                         cache.inflight.insert(key, cache.expert_bytes);
@@ -2099,7 +2248,22 @@ impl Engine {
                         rc.inflight.insert(key, est);
                     }
                 }
-                if self.moe_zc {
+                // Static mode changes the miss path fundamentally: compute
+                // zero-copy straight off the mmap. The measured warm-state
+                // winner — no copies at all, and the page cache (which holds
+                // the whole model on this host after warmup) serves the bytes
+                // at memory bandwidth. The copy-oriented paths only pay when
+                // the model does NOT fit in RAM; there the managed tier is
+                // the right design, per every reference implementation.
+                let static_mode = self
+                    .gpu_experts
+                    .as_ref()
+                    .map(|c| c.static_mode)
+                    .unwrap_or(false);
+                if static_mode {
+                    loaded_cpu.push((w, CpuW::Zc(std::sync::Arc::new(
+                        crate::tier::ExpertWeightsZc::load(&self.model, key.0, key.1)?))));
+                } else if self.moe_zc {
                     miss_keys.push((e, w, key));
                 } else {
                     let w2 = self.tier.get_or_load(&self.model, l, e)?;

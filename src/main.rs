@@ -271,7 +271,23 @@ fn init_threads(threads: usize) {
     } else {
         threads
     };
-    let _ = rayon::ThreadPoolBuilder::new().num_threads(n).build_global();
+    // Microsoft’s onnxruntime-genai measured -9% on decode round time from
+    // raising CPU-expert thread priority on Windows — the WDDM/IO noise on a
+    // shared desktop box otherwise preempts the bandwidth-critical matvec
+    // threads. Env-gated: overnight batch jobs may prefer polite priority.
+    let prio = std::env::var("TENSORHIVE_PRIO").is_ok();
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .start_handler(move |_| {
+            if prio {
+                #[cfg(windows)]
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                }
+            }
+        })
+        .build_global();
 }
 
 fn main() -> Result<()> {
