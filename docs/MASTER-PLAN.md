@@ -286,3 +286,19 @@ Throttle response is immediate (1-2s of sustained load) on a heat-soaked machine
   sustained-production estimates
 - Measurement protocol: GPU benchmarks must report thermal state; A/B comparisons
   valid only interleaved within the same thermal epoch
+
+### CPU expert kernel width-scaling — verify economics decoded (noise-immune microbench)
+examples/wscale.rs / wscalepar.rs, production q2k gate shape (33MB, DRAM streaming):
+- serial per-token cost: w1 0.487us → w4 0.319us/row — multi-token sharing gives only
+  1.53x at width 4 (kernel is dependency/compute-bound, not memory-bound — confirms
+  AGENTS.md single-core finding)
+- **parallel team: w1 is memory-bound (43.5 GB/s ≈ ceiling), per-token 0.046us/row;
+  w4 compute-bound (14.6 GB/s — memory idle), per-token 0.034us**
+- Verify arithmetic: width-4 verify pass = 0.138us/row vs 4 sequential decodes
+  4×0.046=0.184 — speculation compute saving only ~25%, NOT the naive 4x.
+  Speculation's real win must come from amortizing FIXED per-token overheads
+  (sync/launch/attention — the ~2ms/layer decode floor), not expert compute
+- PRIORITY REORDER: decode fixed overhead (~120ms/token non-expert per AGENTS.md
+  decomposition) is the largest decode lever — bigger than speculation, bigger than
+  any expert-path work. Speculation is a multiplier ON TOP of whatever the fixed
+  floor is — cutting the floor first multiplies everything
