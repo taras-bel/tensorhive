@@ -263,3 +263,15 @@ Profile of gemv_q2_k_batchv3 width-72 production shape:
   only path past ~2x but is multi-day expert work.
 - Given gpuw-wall is only ~26% of long prefill, kernel surgery max payoff ~1.5-3s;
   CPU-side segments remain the larger target
+
+### MACHINE VARIANCE ROOT CAUSE — thermal throttling (session 4 finale)
+The x2 long-run variance is GPU thermal throttling, confirmed by nvidia-smi:
+- idle/light load: SM 1672-1755 MHz; sustained GPU load: collapse to 697 MHz
+  (even 217-375 MHz transients) vs 3090 MHz max — a 2.5-4x clock swing
+- sustained temperature 84-89°C; laptop thermal envelope shared with CPU
+- Implications: (1) all sustained-workload measurements must control thermal state —
+  measure after saturation for production-representative numbers, or interleave A/B
+  tightly; (2) microbench burst numbers are BOOST-clock numbers, not sustained reality;
+  (3) GPU-heavy prefill offload economics are thermally diminished in sustained use —
+  the CPU/GPU expert split optimum shifts toward CPU under thermal saturation;
+  (4) perf/WATT becomes a first-class metric on this hardware
