@@ -3293,7 +3293,12 @@ impl Cuda {
                         (y.ptr() as usize + t * rows * 4) as *mut std::ffi::c_void,
                         rows * 4,
                     );
-                    if !self.gemv_dev(name, rows, cols, dtype, bytes, &xv, &yv) {
+                    // dp4a first: the legacy float kernel is 7-14x slower on
+                    // the dtypes that lack a fused batch kernel (q2k/q5k
+                    // attention projections), and prefill loops this per row.
+                    let ok = self.gemv_dev_dp4a(name, rows, cols, dtype, bytes, &xv, &yv)
+                        || self.gemv_dev(name, rows, cols, dtype, bytes, &xv, &yv);
+                    if !ok {
                         all = false;
                         break;
                     }
