@@ -1332,6 +1332,195 @@ extern "C" __global__ void gemv_q4_k_batchv3(const unsigned char *__restrict__ w
 
 
 
+// Q2_K batchv3: warp-per-row, tokens in groups of four; compressed weight
+// superblocks decode exactly once per row. Lane map, tile order and per-token
+// fp32 accumulation sequence match gemv_q2_k_q8v2 bit for bit.
+extern "C" __global__ void gemv_q2_k_batchv3(const unsigned char *__restrict__ w,
+                                             const signed char *__restrict__ q8,
+                                             const float *__restrict__ q8d,
+                                             float *__restrict__ y, int rows,
+                                             int cols, int batch, int row_bytes,
+                                             int nblocks, const int *__restrict__ tidx) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    const int nb32 = cols >> 5;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    for (int t0 = 0; t0 < batch; t0 += 4) {
+        const int nt = min(4, batch - t0);
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (int tile = 0; tile * 4 < nblocks; ++tile) {
+            const int b = tile * 4 + sub;
+            if (b < nblocks) {
+                const unsigned char *blk = rp + (long)b * 84;
+                const float d = h2f(blk + 80);
+                const float dmin = h2f(blk + 82);
+                const unsigned char *scales = blk;
+                const unsigned char *qs = blk + 16;
+                const long abase = (long)b * 256;
+                int wvv[8], scv[8], pos0v[8];
+#pragma unroll
+                for (int step = 0; step < 2; ++step) {
+                    const int bo = (step * 8 + lr) * 4;
+                    const int wv4 = *reinterpret_cast<const int *>(qs + bo);
+                    const int half = bo >> 5;
+                    const int binhalf = bo & 31;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int pos0 = half * 128 + j * 32 + binhalf;
+                        const int idx = step * 4 + j;
+                        wvv[idx] = (wv4 >> (2 * j)) & 0x03030303;
+                        scv[idx] = scales[pos0 >> 4];
+                        pos0v[idx] = pos0;
+                    }
+                }
+#pragma unroll
+                for (int tt = 0; tt < 4; ++tt) {
+                    if (tt >= nt) break;
+                    const int t = t0 + tt;
+                    const long srcrow = tidx ? (long)tidx[t] : (long)t;
+                    const signed char *qa = q8 + srcrow * cols;
+                    const float *da = q8d + srcrow * nb32;
+                    float term = 0.0f;
+#pragma unroll
+                    for (int idx = 0; idx < 8; ++idx) {
+                        const int pos0 = pos0v[idx];
+                        const int xv = *reinterpret_cast<const int *>(qa + abase + pos0);
+                        const int ipa = __dp4a(wvv[idx], xv, 0);
+                        const int qsa = __dp4a(0x01010101, xv, 0);
+                        const int sc = scv[idx];
+                        const float dav = da[b * 8 + (pos0 >> 5)];
+                        term += (d * (float)(sc & 0xF) * dav) * (float)ipa
+                              - (dmin * (float)(sc >> 4) * dav) * (float)qsa;
+                    }
+                    if (tt == 0) acc0 += term;
+                    else if (tt == 1) acc1 += term;
+                    else if (tt == 2) acc2 += term;
+                    else acc3 += term;
+                }
+            }
+        }
+        acc0 = warp_reduce(acc0);
+        acc1 = warp_reduce(acc1);
+        acc2 = warp_reduce(acc2);
+        acc3 = warp_reduce(acc3);
+        if (lane == 0) {
+            if (t0 + 0 < batch) y[(long)(t0 + 0) * rows + row] = acc0;
+            if (t0 + 1 < batch) y[(long)(t0 + 1) * rows + row] = acc1;
+            if (t0 + 2 < batch) y[(long)(t0 + 2) * rows + row] = acc2;
+            if (t0 + 3 < batch) y[(long)(t0 + 3) * rows + row] = acc3;
+        }
+    }
+}
+
+// Q3_K batchv3: same warp-per-row token-grouped structure. Lane map, scale
+// decode and hi-bit expansion match gemv_q3_k_q8v2 bit for bit; compressed
+// weights decode once per row instead of once per token. Loads keep the
+// 2-byte assembly of the single-token kernel (110-byte rows are 2-aligned).
+extern "C" __global__ void gemv_q3_k_batchv3(const unsigned char *__restrict__ w,
+                                             const signed char *__restrict__ q8,
+                                             const float *__restrict__ q8d,
+                                             float *__restrict__ y, int rows,
+                                             int cols, int batch, int row_bytes,
+                                             int nblocks, const int *__restrict__ tidx) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    const int nb32 = cols >> 5;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    for (int t0 = 0; t0 < batch; t0 += 4) {
+        const int nt = min(4, batch - t0);
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (int tile = 0; tile * 4 < nblocks; ++tile) {
+            const int b = tile * 4 + sub;
+            if (b < nblocks) {
+                const unsigned char *blk = rp + (long)b * 110;
+                const float d = h2f(blk + 108);
+                const unsigned char *hmask = blk;
+                const unsigned char *qs = blk + 32;
+                const unsigned char *raw = blk + 96;
+                const long abase = (long)b * 256;
+                int wvv[8], scv[8], pos0v[8];
+#pragma unroll
+                for (int step = 0; step < 2; ++step) {
+                    const int bo = (step * 8 + lr) * 4;
+                    const int half = bo >> 5;
+                    const int binhalf = bo & 31;
+                    const int wv4 = load_i32_2(reinterpret_cast<const signed char *>(qs + bo));
+                    // hmask is only 32 bytes per superblock: positions of both
+                    // 128-halves share the same bytes, differentiated by bit.
+                    const int hm4 = load_i32_2(reinterpret_cast<const signed char *>(hmask + binhalf));
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int pos0 = half * 128 + j * 32 + binhalf;
+                        const int idx = step * 4 + j;
+                        const int lo = (wv4 >> (2 * j)) & 0x03030303;
+                        const int hi = ((hm4 >> (j + 4 * half)) & 0x01010101) << 2;
+                        wvv[idx] = lo + hi;
+                        // 6-bit scales, signed, at 16-value granularity
+                        const int si = pos0 >> 4;
+                        const int low = (si < 8) ? (raw[si] & 0xF) : (raw[si - 8] >> 4);
+                        const int high = (raw[8 + si % 4] >> (2 * (si / 4))) & 3;
+                        scv[idx] = (low | (high << 4)) - 32;
+                        pos0v[idx] = pos0;
+                    }
+                }
+#pragma unroll
+                for (int tt = 0; tt < 4; ++tt) {
+                    if (tt >= nt) break;
+                    const int t = t0 + tt;
+                    const long srcrow = tidx ? (long)tidx[t] : (long)t;
+                    const signed char *qa = q8 + srcrow * cols;
+                    const float *da = q8d + srcrow * nb32;
+                    float term = 0.0f;
+#pragma unroll
+                    for (int idx = 0; idx < 8; ++idx) {
+                        const int pos0 = pos0v[idx];
+                        const int xv = load_q8_i32(qa + abase + pos0);
+                        const int ipa = __dp4a(wvv[idx], xv, 0);
+                        const int qsa = __dp4a(0x01010101, xv, 0);
+                        const float dav = da[b * 8 + (pos0 >> 5)];
+                        term += (d * (float)scv[idx] * dav) * (float)(ipa - 4 * qsa);
+                    }
+                    if (tt == 0) acc0 += term;
+                    else if (tt == 1) acc1 += term;
+                    else if (tt == 2) acc2 += term;
+                    else acc3 += term;
+                }
+            }
+        }
+        acc0 = warp_reduce(acc0);
+        acc1 = warp_reduce(acc1);
+        acc2 = warp_reduce(acc2);
+        acc3 = warp_reduce(acc3);
+        if (lane == 0) {
+            if (t0 + 0 < batch) y[(long)(t0 + 0) * rows + row] = acc0;
+            if (t0 + 1 < batch) y[(long)(t0 + 1) * rows + row] = acc1;
+            if (t0 + 2 < batch) y[(long)(t0 + 2) * rows + row] = acc2;
+            if (t0 + 3 < batch) y[(long)(t0 + 3) * rows + row] = acc3;
+        }
+    }
+}
+
+// Weighted scatter-accumulate: ff[idx[t]] += wgt[t] * x[t] for each compact
+// row t. One block-row per token, grid-stride within the row.
+extern "C" __global__ void scatter_axpy_f32(float *__restrict__ ff,
+                                            const float *__restrict__ x,
+                                            const int *__restrict__ idx,
+                                            const float *__restrict__ wgt, int cols) {
+    const int t = blockIdx.y;
+    const long dst = (long)idx[t] * cols;
+    const long src = (long)t * cols;
+    const float a = wgt[t];
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < cols; i += blockDim.x * gridDim.x) {
+        ff[dst + i] += a * x[src + i];
+    }
+}
+
 // q6k batchv2: same warp-per-token structure, but q6k superblocks stay 2-byte
 // aligned even in shared memory (210-byte stride), so the loads keep the
 // 2-byte assembly of the single-token kernel, preserving bit identity.

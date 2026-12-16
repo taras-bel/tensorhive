@@ -927,6 +927,15 @@ pub struct GpuExpertCache {
     pub scratch_down: Option<DevBuf>,
     /// Scratch: upload slot for the combined CPU-expert output.
     pub scratch_cpu: Option<DevBuf>,
+    /// Batched-offload scratch: token indices / routing weights for the
+    /// whole layer's resident experts, uploaded once per layer.
+    pub batch_idx: Option<DevBuf>,
+    pub batch_wgt: Option<DevBuf>,
+    /// Batched-offload scratch: compact down-projection output slab
+    /// (cap x embd f32) and the layer-quantized norm activations.
+    pub batch_downout: Option<DevBuf>,
+    pub batch_q8n: Option<DevBuf>,
+    pub batch_q8nd: Option<DevBuf>,
     pub hits: u64,
     pub misses: u64,
     /// Bytes of one routed expert (gate+up+down); derived from the model, not
@@ -991,6 +1000,11 @@ impl GpuExpertCache {
             clock: 0,
             scratch_down: None,
             scratch_cpu: None,
+            batch_idx: None,
+            batch_wgt: None,
+            batch_downout: None,
+            batch_q8n: None,
+            batch_q8nd: None,
             hits: 0,
             misses: 0,
             expert_bytes: 0,
@@ -1848,6 +1862,12 @@ pub struct Engine {
     moe_zc: bool,
     /// VRAM hot-expert cache (TENSORHIVE_EXPERT_GPU_MB, default 8 GiB).
     gpu_experts: Option<GpuExpertCache>,
+    /// Device slab for batch-offloaded miss experts: bump-allocated per
+    /// layer, reset at the next batch pass when the interleaving
+    /// norm-download sync guarantees the chains have completed.
+    gpuw_slab: usize,
+    gpuw_slab_bytes: usize,
+    gpuw_slab_off: usize,
     /// RAM-pinned warm-expert cache with frequency admission
     /// (TENSORHIVE_EXPERT_RAM_MB, default 28 GiB).
     ram_experts: Option<RamExpertCache>,
@@ -1926,6 +1946,10 @@ pub static PF_ROUTE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static PF_LOADS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_NORMDL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_GPUW_MEMCPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_GPUW_CHAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_GPUW_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_GPUW_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPU_OFFLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_WIDTH_HIST: [std::sync::atomic::AtomicU64; 9] = [
     std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
@@ -2137,6 +2161,9 @@ impl Engine {
                         .ok().and_then(|v| v.parse().ok()).unwrap_or(16384usize);
                     if mb > 0 { Some(GpuExpertCache::new(mb)) } else { None }
                 },
+                gpuw_slab: 0,
+                gpuw_slab_bytes: 0,
+                gpuw_slab_off: 0,
                 ram_experts: {
                     // The RAM tier turns the expert working set into owned
                     // copies immune to page-cache eviction; combined with the
@@ -4266,48 +4293,266 @@ impl Engine {
                     }
                 }
             }
-            if let (Some(cache), Some(Gpu::Cuda(cu))) = (self.gpu_experts.as_ref(), self.model.gpu.as_ref()) {
+            if let (Some(cache), Some(Gpu::Cuda(cu))) = (self.gpu_experts.as_mut(), self.model.gpu.as_ref()) {
                 let hit_ids: Vec<usize> = by_expert.keys().filter(|e| gpu_resident.contains(*e)).copied().collect();
                 if !hit_ids.is_empty() {
                     let embd = pl.embd;
-                    let gscr = crate::cuda::DevBuf::view(pl.gate.ptr(), pl.gate.bytes().min(1 << 30));
-                    let uscr = crate::cuda::DevBuf::view(pl.up.ptr(), pl.up.bytes().min(1 << 30));
-                    let ascr = crate::cuda::DevBuf::view(pl.act.ptr(), pl.act.bytes().min(1 << 30));
-                    for &e in &hit_ids {
-                        let uses = by_expert.remove(&e).unwrap();
-                        let ent = cache.entries.get(&(l, e)).unwrap();
-                        let (gp, grb, gnb, gr, gc, gdt) = ent.gate;
-                        let (up, urb, unb, ur, uc, udt) = ent.up;
-                        let (dp, drb, dnb, dr, dc, ddt) = ent.down;
-                        let sd = match cache.scratch_down.as_ref() {
-                            Some(s) => s,
-                            None => bail!("expert scratch missing at layer {l}"),
+                    // Token-grouped batch chains: the expert's weight rows stream
+                    // exactly once for the whole width instead of once per token,
+                    // and the launch count is width-independent (~5 vs 4w+).
+                    // Falls back to per-token chains with TENSORHIVE_NO_BATCHV3.
+                    if std::env::var("TENSORHIVE_NO_BATCHV3").is_err() {
+                        let nff = cache.entries.get(&(l, hit_ids[0])).map(|e| e.gate.3).unwrap_or(0);
+                        let total_uses: usize = hit_ids.iter().map(|e| by_expert.get(e).map(|v| v.len()).unwrap_or(0)).sum();
+                        // materialize scratch lazily
+                        if cache.batch_idx.as_ref().map(|b| b.bytes() < total_uses.max(1) * 4).unwrap_or(true) {
+                            if let Some(b) = cu.alloc_buf(total_uses.max(16) * 4) { cache.batch_idx = Some(b); }
+                            if let Some(b) = cu.alloc_buf(total_uses.max(16) * 4) { cache.batch_wgt = Some(b); }
+                        }
+                        if cache.batch_downout.is_none() {
+                            cache.batch_downout = cu.alloc_buf(pl.batch * embd * 4);
+                        }
+                        if cache.batch_q8n.is_none() {
+                            cache.batch_q8n = cu.alloc_buf(pl.batch * embd);
+                            cache.batch_q8nd = cu.alloc_buf(pl.batch * (embd / 32) * 4);
+                        }
+                        let (bi, bw, bd, q8n, q8nd) = match (
+                            cache.batch_idx.as_ref(), cache.batch_wgt.as_ref(),
+                            cache.batch_downout.as_ref(), cache.batch_q8n.as_ref(), cache.batch_q8nd.as_ref(),
+                        ) {
+                            (Some(a), Some(b), Some(c), Some(d), Some(e)) => (a, b, c, d, e),
+                            _ => bail!("batch expert scratch allocation failed at layer {l}"),
                         };
-                        for &(t, w) in &uses {
-                            let xv = crate::cuda::DevBuf::view(
-                                (pl.norm.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
-                                embd * 4,
-                            );
-                            let ffv = crate::cuda::DevBuf::view(
-                                (pl.ff.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
-                                embd * 4,
-                            );
-                            let s1 = cu.gemv_dev_dp4a_raw(gp, grb, gnb, gr, gc, gdt, &xv, &gscr);
-                            let s2 = s1 && cu.gemv_dev_dp4a_raw(up, urb, unb, ur, uc, udt, &xv, &uscr);
-                            let s3 = s2 && cu.silu_mul_dev(&gscr, &uscr, &ascr, gr);
-                            let s4 = s3 && cu.gemv_dev_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &ascr, sd);
-                            let s5 = s4 && cu.axpy_dev(&ffv, sd, w, embd);
-                            if !s5 {
-                                bail!("batch gpu expert chain failed at layer {l}: gate{s1} up{s2} silu{s3} down{s4} axpy{s5}");
+                        // quantize the whole norm slab once per layer
+                        let norm_all = crate::cuda::DevBuf::view(pl.norm.ptr(), pl.batch * embd * 4);
+                        if !cu.quantize_q8_batch_to(&norm_all, pl.batch, embd, q8n.ptr(), q8nd.ptr()) {
+                            bail!("batch norm quantization failed at layer {l}");
+                        }
+                        // one combined index/weight upload for all hit experts
+                        let mut idx_h: Vec<i32> = Vec::with_capacity(total_uses);
+                        let mut wgt_h: Vec<f32> = Vec::with_capacity(total_uses);
+                        let mut offs: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+                        for &e in &hit_ids {
+                            offs.insert(e, idx_h.len());
+                            if let Some(uses) = by_expert.get(&e) {
+                                for &(t, w) in uses {
+                                    idx_h.push(t as i32);
+                                    wgt_h.push(w);
+                                }
                             }
                         }
-                        PF_GPU_OFFLOAD.fetch_add(uses.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        let idx_bytes = unsafe {
+                            std::slice::from_raw_parts(idx_h.as_ptr() as *const u8, idx_h.len() * 4)
+                        };
+                        let wgt_bytes = unsafe {
+                            std::slice::from_raw_parts(wgt_h.as_ptr() as *const u8, wgt_h.len() * 4)
+                        };
+                        let up1 = cu.upload_async_dev(bi.ptr(), idx_bytes);
+                        let up2 = cu.upload_async_dev(bw.ptr(), wgt_bytes);
+                        if !(up1 && up2) {
+                            bail!("batch expert idx upload failed at layer {l}");
+                        }
+                        for &e in &hit_ids {
+                            let uses = by_expert.remove(&e).unwrap();
+                            let w = uses.len();
+                            let ent = cache.entries.get(&(l, e)).unwrap();
+                            let (gp, grb, gnb, gr, gc, gdt) = ent.gate;
+                            let (upp, urb, unb, ur, uc, udt) = ent.up;
+                            let (dp, drb, dnb, dr, dc, ddt) = ent.down;
+                            let base = offs[&e];
+                            let idxp = (bi.ptr() as usize + base * 4) as *mut std::ffi::c_void;
+                            let wgtp = (bw.ptr() as usize + base * 4) as *mut std::ffi::c_void;
+                            let gv = crate::cuda::DevBuf::view(pl.gate.ptr(), w * gr * 4);
+                            let uv = crate::cuda::DevBuf::view(pl.up.ptr(), w * gr * 4);
+                            let av = crate::cuda::DevBuf::view(pl.act.ptr(), w * gr * 4);
+                            let dv = crate::cuda::DevBuf::view(bd.ptr(), w * embd * 4);
+                            let ff_all = crate::cuda::DevBuf::view(pl.ff.ptr(), pl.batch * embd * 4);
+                            let s1 = cu.gemv_batch_q8_idx_raw(gp, grb, gnb, gr, gc, gdt, q8n.ptr(), q8nd.ptr(), &gv, w, idxp);
+                            let s2 = s1 && cu.gemv_batch_q8_idx_raw(upp, urb, unb, ur, uc, udt, q8n.ptr(), q8nd.ptr(), &uv, w, idxp);
+                            let s3 = s2 && cu.silu_mul_batch(&gv, &uv, &av, gr, w);
+                            let s4 = s3 && cu.gemv_batch_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &av, &dv, w, std::ptr::null_mut());
+                            let s5 = s4 && cu.scatter_axpy_dev(&ff_all, &dv, idxp, wgtp, embd, w);
+                            if !s5 {
+                                bail!("batchv3 expert chain failed at layer {l}: gate{s1} up{s2} silu{s3} down{s4} axpy{s5}");
+                            }
+                            PF_GPU_OFFLOAD.fetch_add(w as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        // keep the host index arrays alive until the stream
+                        // copies have certainly retired (the layer ends with a
+                        // download sync downstream).
+                        let _keepalive = (idx_h, wgt_h);
+                        gpu_done = true;
+                    } else {
+                        let gscr = crate::cuda::DevBuf::view(pl.gate.ptr(), pl.gate.bytes().min(1 << 30));
+                        let uscr = crate::cuda::DevBuf::view(pl.up.ptr(), pl.up.bytes().min(1 << 30));
+                        let ascr = crate::cuda::DevBuf::view(pl.act.ptr(), pl.act.bytes().min(1 << 30));
+                        for &e in &hit_ids {
+                            let uses = by_expert.remove(&e).unwrap();
+                            let ent = cache.entries.get(&(l, e)).unwrap();
+                            let (gp, grb, gnb, gr, gc, gdt) = ent.gate;
+                            let (up, urb, unb, ur, uc, udt) = ent.up;
+                            let (dp, drb, dnb, dr, dc, ddt) = ent.down;
+                            let sd = match cache.scratch_down.as_ref() {
+                                Some(s) => s,
+                                None => bail!("expert scratch missing at layer {l}"),
+                            };
+                            for &(t, w) in &uses {
+                                let xv = crate::cuda::DevBuf::view(
+                                    (pl.norm.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
+                                    embd * 4,
+                                );
+                                let ffv = crate::cuda::DevBuf::view(
+                                    (pl.ff.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
+                                    embd * 4,
+                                );
+                                let s1 = cu.gemv_dev_dp4a_raw(gp, grb, gnb, gr, gc, gdt, &xv, &gscr);
+                                let s2 = s1 && cu.gemv_dev_dp4a_raw(up, urb, unb, ur, uc, udt, &xv, &uscr);
+                                let s3 = s2 && cu.silu_mul_dev(&gscr, &uscr, &ascr, gr);
+                                let s4 = s3 && cu.gemv_dev_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &ascr, sd);
+                                let s5 = s4 && cu.axpy_dev(&ffv, sd, w, embd);
+                                if !s5 {
+                                    bail!("batch gpu expert chain failed at layer {l}: gate{s1} up{s2} silu{s3} down{s4} axpy{s5}");
+                                }
+                            }
+                            PF_GPU_OFFLOAD.fetch_add(uses.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        gpu_done = true;
                     }
-                    gpu_done = true;
                 }
             }
         }
         let _ = gpu_done;
+        // Wide-miss offload: at prefill widths the per-expert CPU cost is
+        // dominated by arithmetic (width-multiplied), while a device chain
+        // costs only re-read weight traffic — measured crossover favors the
+        // GPU from width ~6 even after paying the upload. Uploads go on the
+        // compute stream itself: stream ordering places them before their
+        // chains, and the host-side CPU compute of the remaining experts
+        // overlaps both. Device allocations are freed at the next pass, by
+        // which point the interleaving download sync guarantees completion.
+        // Reset the bump pointer: the norm-download sync since the last pass
+        // means every chain fed by the slab has retired.
+        self.gpuw_slab_off = 0;
+        // Opt-in pending the batched kernel: per-token chains re-read the
+        // weights width times, which saturates the GPU at prefill widths —
+        // measured chain-enqueue backpressure 13.8 s on a 322-token prompt.
+        let gpuw_minw: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_MINW")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
+        if gpuw_minw > 0 && bdev.is_some() && !by_expert.is_empty() {
+            // One-time setup: register the large-page arena so the uploads
+            // run as true async DMA (~54 GB/s measured) instead of staged
+            // pageable copies, and carve the device slab the experts stream
+            // through. Both are cheap no-ops after the first layer.
+            if self.gpuw_slab == 0 {
+                if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
+                    if let Some((abase, atotal)) = crate::tier::arena_span() {
+                        let rc = cu.host_register(abase as *mut std::ffi::c_void, atotal);
+                        if rc == 0 {
+                            eprintln!("[gpuw] arena registered for async offload DMA");
+                        }
+                    }
+                    let slab_mb: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_SLAB_MB")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(768usize);
+                    if let Some(p) = cu.alloc_raw(slab_mb << 20) {
+                        self.gpuw_slab = p as usize;
+                        self.gpuw_slab_bytes = slab_mb << 20;
+                        eprintln!("[gpuw] offload slab {slab_mb} MB");
+                    }
+                }
+            }
+            if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
+                let mut wide: Vec<usize> = by_expert
+                    .iter()
+                    .filter(|(_, u)| u.len() >= gpuw_minw)
+                    .map(|(e, _)| *e)
+                    .collect();
+                wide.sort_unstable();
+                let mut offloaded: Vec<usize> = Vec::new();
+                'outer: for e in wide {
+                    let w = loaded.iter().find(|(id, _)| *id == e).map(|(_, w)| w);
+                    let Some(w) = w else { continue };
+                    let mats: Vec<(u32, usize, usize, &[u8])> = match w {
+                        BW::Zc(zw) => vec![
+                            (zw.gate.dtype, zw.gate.cols, zw.gate.rows, zw.gate.data_slice()),
+                            (zw.up.dtype, zw.up.cols, zw.up.rows, zw.up.data_slice()),
+                            (zw.down.dtype, zw.down.cols, zw.down.rows, zw.down.data_slice()),
+                        ],
+                        BW::Copy(cw) => vec![
+                            (cw.gate.dtype, cw.gate.cols, cw.gate.rows, cw.gate.data.as_slice()),
+                            (cw.up.dtype, cw.up.cols, cw.up.rows, cw.up.data.as_slice()),
+                            (cw.down.dtype, cw.down.cols, cw.down.rows, cw.down.data.as_slice()),
+                        ],
+                    };
+                    let mut devs: Vec<(*mut std::ffi::c_void, usize, usize, usize, usize, u32)> = Vec::new();
+                    let mut allocfail = false;
+                    for (dt, cols, rows, bytes) in &mats {
+                        // Only dtypes with a validated dp4a kernel can run
+                        // the device chain at all.
+                        if !matches!(*dt, crate::quant::GGML_TYPE_Q2_K | crate::quant::GGML_TYPE_Q3_K | crate::quant::GGML_TYPE_Q4_K | crate::quant::GGML_TYPE_Q5_K | crate::quant::GGML_TYPE_Q6_K) {
+                            allocfail = true;
+                            break;
+                        }
+                        let need = (bytes.len() + 255) & !255;
+                        if self.gpuw_slab == 0 || self.gpuw_slab_off + need > self.gpuw_slab_bytes {
+                            allocfail = true;
+                            break;
+                        }
+                        let ptr = (self.gpuw_slab + self.gpuw_slab_off) as *mut std::ffi::c_void;
+                        self.gpuw_slab_off += need;
+                        let t_mc = std::time::Instant::now();
+                        if !cu.memcpy_async_htod(ptr, bytes.as_ptr() as *const std::ffi::c_void, bytes.len(), cu.raw_stream()) {
+                            allocfail = true;
+                            break;
+                        }
+                        PF_GPUW_MEMCPY_NS.fetch_add(t_mc.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        PF_GPUW_BYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        let rb = crate::quant::nbytes(*dt, *cols).unwrap_or(0);
+                        let nb = rb / crate::quant::type_size(*dt).unwrap_or(1).max(1);
+                        devs.push((ptr, rb, nb, *rows, *cols, *dt));
+                    }
+                    if allocfail || devs.len() != 3 {
+                        break 'outer;
+                    }
+                    offloaded.push(e);
+                    let uses = by_expert.remove(&e).unwrap();
+                    let Some(pl) = bdev else { continue };
+                    let embd = pl.embd;
+                    let gscr = crate::cuda::DevBuf::view(pl.gate.ptr(), pl.gate.bytes().min(1 << 30));
+                    let uscr = crate::cuda::DevBuf::view(pl.up.ptr(), pl.up.bytes().min(1 << 30));
+                    let ascr = crate::cuda::DevBuf::view(pl.act.ptr(), pl.act.bytes().min(1 << 30));
+                    let sd = match self.gpu_experts.as_ref().and_then(|c| c.scratch_down.as_ref()) {
+                        Some(s) => s,
+                        None => break 'outer,
+                    };
+                    let (gp, grb, gnb, gr, gc, gdt) = devs[0];
+                    let (up, urb, unb, ur, uc, udt) = devs[1];
+                    let (dp, drb, dnb, dr, dc, ddt) = devs[2];
+                    let t_ce = std::time::Instant::now();
+                    for &(t, wt) in &uses {
+                        let xv = crate::cuda::DevBuf::view(
+                            (pl.norm.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
+                            embd * 4,
+                        );
+                        let ffv = crate::cuda::DevBuf::view(
+                            (pl.ff.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
+                            embd * 4,
+                        );
+                        let s1 = cu.gemv_dev_dp4a_raw(gp, grb, gnb, gr, gc, gdt, &xv, &gscr);
+                        let s2 = s1 && cu.gemv_dev_dp4a_raw(up, urb, unb, ur, uc, udt, &xv, &uscr);
+                        let s3 = s2 && cu.silu_mul_dev(&gscr, &uscr, &ascr, gr);
+                        let s4 = s3 && cu.gemv_dev_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &ascr, sd);
+                        let s5 = s4 && cu.axpy_dev(&ffv, sd, wt, embd);
+                        if !s5 {
+                            bail!("wide-miss gpu chain failed at layer {l}");
+                        }
+                    }
+                    PF_GPUW_CHAIN_NS.fetch_add(t_ce.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    PF_GPU_OFFLOAD.fetch_add(uses.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    PF_GPUW_EXPERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let _ = &offloaded;
+            }
+        }
         let mut out: Vec<Vec<f32>> = xs.iter().map(|_| vec![0f32; cfg.n_embd]).collect();
         let t_resolve_done = std::time::Instant::now();
         PF_MOE_RESOLVE_NS.fetch_add((t_resolve_done - t_batch_start).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -4339,6 +4584,24 @@ impl Engine {
         }
         let mut ordered: Vec<(usize, Vec<(usize, f32)>)> = by_expert.into_iter().collect();
         ordered.sort_by_key(|(e, _)| *e);
+        // The tiled activation workspace caps at MAXT columns; wider experts
+        // (routing collapse on repetitive prompts pushes widths past 256)
+        // are processed in MAXT-sized chunks. The weight rows stream once per
+        // chunk — a rare outlier case, while panicking is not an option.
+        let mut chunked: Vec<(usize, Vec<(usize, f32)>)> = Vec::with_capacity(ordered.len());
+        for (e, uses) in ordered {
+            if uses.len() > crate::tiled::MAXT {
+                let mut rest = uses.as_slice();
+                while !rest.is_empty() {
+                    let n = rest.len().min(crate::tiled::MAXT);
+                    chunked.push((e, rest[..n].to_vec()));
+                    rest = &rest[n..];
+                }
+            } else {
+                chunked.push((e, uses));
+            }
+        }
+        let ordered = chunked;
         let mut bexps: Vec<BExp> = Vec::new();
         for (e, uses) in &ordered {
             let w = loaded
@@ -5521,7 +5784,11 @@ impl Engine {
                 let off = PF_GPU_OFFLOAD.swap(0, std::sync::atomic::Ordering::Relaxed);
                 let rt = PF_ROUTE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
                 let ld = PF_LOADS_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
-                eprintln!("[prefill] attn-enqueue {att:.0} ms norm-download {ndl:.0} ms gpu-offload-chains {off} route {rt:.0} ms loads {ld:.0} ms");
+                let mce = PF_GPUW_MEMCPY_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                let ce = PF_GPUW_CHAIN_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                let mb = PF_GPUW_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
+                let we = PF_GPUW_EXPERTS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("[prefill] attn-enqueue {att:.0} ms norm-download {ndl:.0} ms gpu-offload-chains {off} route {rt:.0} ms loads {ld:.0} ms | gpuw memcpy-enq {mce:.0} ms chain-enq {ce:.0} ms upbytes {mb:.1} GB experts {we}");
             }
             eprintln!("[prefill] gemm {:.1} ms in {gc} calls, convert {:.1} ms in {cc} calls, attn {:.1} ms, rmsnorm {:.1} ms",
                     gn as f64 / 1e6, cn as f64 / 1e6, an as f64 / 1e6, en as f64 / 1e6);

@@ -394,6 +394,8 @@ fn kernel_name_batch(dtype: u32) -> Option<(&'static str, usize)> {
         GGML_TYPE_Q8_0 => ("gemv_q8_0_batch", 34),
         GGML_TYPE_Q4_K => ("gemv_q4_k_batch", 144),
         GGML_TYPE_Q6_K => ("gemv_q6_k_batch", 210),
+        GGML_TYPE_Q2_K => ("gemv_q2_k_batchv3", 84),
+        GGML_TYPE_Q3_K => ("gemv_q3_k_batchv3", 110),
         _ => return None,
     })
 }
@@ -635,6 +637,9 @@ impl Cuda {
                             "gemv_q4_k_batchv3",
                             "gemv_q6_k_batchv2",
                             "gemv_q6_k_batchv3",
+                            "gemv_q2_k_batchv3",
+                            "gemv_q3_k_batchv3",
+                            "scatter_axpy_f32",
                             "rmsnorm_batch",
                             "add_batch_inplace",
                             "add_bias_batch",
@@ -1690,6 +1695,323 @@ impl Cuda {
     }
 
     /// y += a*x on device.
+    /// Quantize a batch activation slab into caller-supplied q8/scale
+    /// buffers (used when the quantized activations must survive subsequent
+    /// quantize calls, e.g. the layer norm feeding many expert gemvs).
+    pub fn quantize_q8_batch_to(
+        &self,
+        x: &DevBuf,
+        batch: usize,
+        cols: usize,
+        q8: *mut c_void,
+        q8d: *mut c_void,
+    ) -> bool {
+        let qf = match self.kernels.get("quantize_q8_batch") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let nb32 = cols / 32;
+        let mut a_x = x.ptr();
+        let mut a_q = q8;
+        let mut a_d = q8d;
+        let mut a_n = cols as i32;
+        let mut a_nv = batch as i32;
+        let mut qargs = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_d),
+            Self::arg_i32(&mut a_n),
+            Self::arg_i32(&mut a_nv),
+        ];
+        let qblocks = (batch * nb32) as u32;
+        let qgrid = ((qblocks + 3) / 4).max(1);
+        unsafe {
+            cu_launch(
+                qf, qgrid, 1, 1, 128, 1, 1, 0,
+                self.stream, qargs.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+    /// Quantize a batch activation slab (batch x cols f32) into q8 rows plus
+    /// per-32 scales, one launch. Returns false when scratch cannot grow.
+    pub fn quantize_q8_batch_dev(&self, x: &DevBuf, batch: usize, cols: usize) -> bool {
+        let qf = match self.kernels.get("quantize_q8_batch") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let nb32 = cols / 32;
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if !self.ensure_batch_scratch(&mut s, batch * cols, batch * nb32) {
+            return false;
+        }
+        let mut a_x = x.ptr();
+        let mut a_q = s.bq8;
+        let mut a_d = s.bq8d;
+        let mut a_n = cols as i32;
+        let mut a_nv = batch as i32;
+        let mut qargs = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_d),
+            Self::arg_i32(&mut a_n),
+            Self::arg_i32(&mut a_nv),
+        ];
+        let qblocks = (batch * nb32) as u32;
+        let qgrid = ((qblocks + 3) / 4).max(1);
+        unsafe {
+            cu_launch(
+                qf, qgrid, 1, 1, 128, 1, 1, 0,
+                self.stream, qargs.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+    /// Device pointers of the batch-quantized activation scratch, valid after
+    /// quantize_q8_batch_dev: (q8 rows, per-32 scales).
+    pub fn batch_q8_ptrs(&self) -> Option<(*mut c_void, *mut c_void)> {
+        let s = self.scratch.lock().ok()?;
+        if s.bq8.is_null() || s.bq8d.is_null() {
+            return None;
+        }
+        Some((s.bq8, s.bq8d))
+    }
+
+    /// Batched dp4a gemv from an already-quantized activation slab, with a
+    /// device token-index array selecting which q8 row each batch lane reads.
+    /// Output rows are written compactly in batch-lane order.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_batch_q8_idx_raw(
+        &self,
+        wptr: *mut c_void,
+        row_bytes: usize,
+        nblocks: usize,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        q8: *mut c_void,
+        q8d: *mut c_void,
+        y: &DevBuf,
+        batch: usize,
+        tidx: *mut c_void,
+    ) -> bool {
+        if batch == 0 || rows == 0 {
+            return false;
+        }
+        let kname = match dtype {
+            t if t == quant::GGML_TYPE_Q2_K => "gemv_q2_k_batchv3",
+            t if t == quant::GGML_TYPE_Q3_K => "gemv_q3_k_batchv3",
+            _ => return false,
+        };
+        let func = match self.kernels.get(kname) {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut a_w = wptr;
+        let mut a_q8 = q8;
+        let mut a_q8d = q8d;
+        let mut a_y = y.ptr();
+        let mut a_rows = rows as i32;
+        let mut a_cols = cols as i32;
+        let mut a_batch = batch as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let mut a_tidx = tidx;
+        let mut args = [
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rows),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_batch),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+            Self::arg_ptr(&mut a_tidx),
+        ];
+        let grid = ((rows as u32) + 3) / 4;
+        unsafe {
+            cu_launch(
+                func, grid, 1, 1, 128, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+    /// ff[idx[t]] += wgt[t] * x[t] for t in 0..n — one launch for the whole
+    /// expert instead of per-token axpy chains.
+    pub fn scatter_axpy_dev(
+        &self,
+        ff: &DevBuf,
+        x: &DevBuf,
+        idx: *mut c_void,
+        wgt: *mut c_void,
+        cols: usize,
+        n: usize,
+    ) -> bool {
+        if n == 0 {
+            return true;
+        }
+        let func = match self.kernels.get("scatter_axpy_f32") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut a_ff = ff.ptr();
+        let mut a_x = x.ptr();
+        let mut a_idx = idx;
+        let mut a_w = wgt;
+        let mut a_cols = cols as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_ff),
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_idx),
+            Self::arg_ptr(&mut a_w),
+            Self::arg_i32(&mut a_cols),
+        ];
+        let gx = (((cols as u32) + 255) / 256).min(8);
+        unsafe {
+            cu_launch(
+                func, gx, n as u32, 1, 256, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+    /// Async host-to-device copy of a small array on the compute stream;
+    /// stream-ordered ahead of the kernels that consume it. The source must
+    /// stay alive until the copy retires — use for small fixed data only.
+    pub fn upload_async_dev(&self, dst: *mut c_void, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        unsafe {
+            let f = match self.memcpy_async {
+                Some(f) => f,
+                None => return false,
+            };
+            f(dst, data.as_ptr() as *const c_void, data.len(), 1, self.stream) == 0
+        }
+    }
+
+    /// Batched dp4a GEMV on a raw device weight pointer (expert offload path):
+/// quantizes the batch activation slab once, then runs the token-grouped
+/// batchv3 kernel so the compressed weights stream exactly once.
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_batch_dp4a_raw(
+    &self,
+    wptr: *mut c_void,
+    row_bytes: usize,
+    nblocks: usize,
+    rows: usize,
+    cols: usize,
+    dtype: u32,
+    x: &DevBuf,
+    y: &DevBuf,
+    batch: usize,
+    tidx: *mut c_void,
+) -> bool {
+    if batch == 0 || rows == 0 || cols % 256 != 0 {
+        return false;
+    }
+    let kname = match dtype {
+        t if t == quant::GGML_TYPE_Q2_K => "gemv_q2_k_batchv3",
+        t if t == quant::GGML_TYPE_Q3_K => "gemv_q3_k_batchv3",
+        _ => return false,
+    };
+    let func = match self.kernels.get(kname) {
+        Some(f) => *f,
+        None => return false,
+    };
+    let qf = match self.kernels.get("quantize_q8_batch") {
+        Some(f) => *f,
+        None => return false,
+    };
+    let cu_launch = match self.cu_launch {
+        Some(f) => f,
+        None => return false,
+    };
+    let nb32 = cols / 32;
+    let mut s = match self.scratch.lock() {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    if !self.ensure_batch_scratch(&mut s, batch * cols, batch * nb32) {
+        return false;
+    }
+    // 1. quantize the batch activations in one launch
+    let mut a_x = x.ptr();
+    let mut a_q = s.bq8;
+    let mut a_d = s.bq8d;
+    let mut a_n = cols as i32;
+    let mut a_nv = batch as i32;
+    let mut qargs = [
+        Self::arg_ptr(&mut a_x),
+        Self::arg_ptr(&mut a_q),
+        Self::arg_ptr(&mut a_d),
+        Self::arg_i32(&mut a_n),
+        Self::arg_i32(&mut a_nv),
+    ];
+    let qblocks = (batch * nb32) as u32;
+    let qgrid = ((qblocks + 3) / 4).max(1);
+    unsafe {
+        if cu_launch(
+            qf, qgrid, 1, 1, 128, 1, 1, 0,
+            self.stream, qargs.as_mut_ptr(), std::ptr::null_mut(),
+        ) != 0 {
+            return false;
+        }
+    }
+    // 2. token-grouped batched gemv: warp-per-row, tokens in groups of 4
+    let mut a_w = wptr;
+    let mut a_q8 = s.bq8;
+    let mut a_q8d = s.bq8d;
+    let mut a_y = y.ptr();
+    let mut a_rows = rows as i32;
+    let mut a_cols = cols as i32;
+    let mut a_batch = batch as i32;
+    let mut a_rb = row_bytes as i32;
+    let mut a_nb = nblocks as i32;
+    let mut a_tidx = tidx;
+    let mut args = [
+        Self::arg_ptr(&mut a_w),
+        Self::arg_ptr(&mut a_q8),
+        Self::arg_ptr(&mut a_q8d),
+        Self::arg_ptr(&mut a_y),
+        Self::arg_i32(&mut a_rows),
+        Self::arg_i32(&mut a_cols),
+        Self::arg_i32(&mut a_batch),
+        Self::arg_i32(&mut a_rb),
+        Self::arg_i32(&mut a_nb),
+        Self::arg_ptr(&mut a_tidx),
+    ];
+    let grid = ((rows as u32) + 3) / 4;
+    unsafe {
+        cu_launch(
+            func, grid, 1, 1, 128, 1, 1, 0,
+            self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+        ) == 0
+    }
+}
+
     pub fn axpy_dev(&self, y: &DevBuf, x: &DevBuf, a: f32, n: usize) -> bool {
         let f = match self.kernels.get("axpy_inplace") {
             Some(f) => *f,
@@ -1864,6 +2186,12 @@ impl Cuda {
                 self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
             ) == 0
         }
+    }
+
+    /// The compute stream, for raw async memcpys that must order against
+    /// kernel work on it.
+    pub fn raw_stream(&self) -> *mut c_void {
+        self.stream
     }
 
     /// Free a pointer from upload_raw_unmanaged.
@@ -3316,6 +3644,8 @@ impl Cuda {
             // per row instead of once per token.
             t if t == quant::GGML_TYPE_Q4_K && cols % 256 == 0 => Some("gemv_q4_k_batchv3"),
             t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => Some("gemv_q6_k_batchv3"),
+            t if t == quant::GGML_TYPE_Q2_K && cols % 256 == 0 => Some("gemv_q2_k_batchv3"),
+            t if t == quant::GGML_TYPE_Q3_K && cols % 256 == 0 => Some("gemv_q3_k_batchv3"),
             _ => None,
         };
         let fallback = match self.kernels.get(kname) {
@@ -3327,9 +3657,12 @@ impl Cuda {
         } else {
             fallback
         };
-        let v3 = func != fallback
-            && std::env::var("TENSORHIVE_NO_GEMV_V2").is_err()
-            && (v2name == Some("gemv_q4_k_batchv3") || v2name == Some("gemv_q6_k_batchv3"));
+        let q23 = v2name == Some("gemv_q2_k_batchv3") || v2name == Some("gemv_q3_k_batchv3");
+        let v3n = q23 || v2name == Some("gemv_q4_k_batchv3") || v2name == Some("gemv_q6_k_batchv3");
+        // For q4k/q6k the fallback kernel differs from the v3 one, so the v3
+        // grid shape applies only when the v3 kernel was actually selected;
+        // for q2k/q3k the v3 kernel is the only batch kernel in existence.
+        let v3 = v3n && std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() && (func != fallback || q23);
         let qf = match self.kernels.get("quantize_q8_batch") {
             Some(f) => *f,
             None => return false,
@@ -3381,7 +3714,12 @@ impl Cuda {
         if !cache.contains_key(name) {
             let ptr = match self.upload_raw(bytes) {
                 Some(p) => p,
-                None => return false,
+                None => {
+                    if crate::cuda::debug_enabled() {
+                        eprintln!("[gemvbatch] {name} upload_raw failed");
+                    }
+                    return false;
+                }
             };
             cache.insert(
                 name.to_string(),
@@ -3410,6 +3748,10 @@ impl Cuda {
         let mut a_batch = batch as i32;
         let mut a_rb = w.row_bytes as i32;
         let mut a_nb = w.nblocks as i32;
+        // The q2k/q3k batchv3 kernels take a tenth token-index argument (null
+        // here — identity mapping); extra entries are never read by the
+        // 9-argument kernels, so passing it unconditionally is safe.
+        let mut a_tidx: *mut c_void = std::ptr::null_mut();
         let mut args = [
             Self::arg_ptr(&mut a_w),
             Self::arg_ptr(&mut a_q8),
@@ -3420,6 +3762,7 @@ impl Cuda {
             Self::arg_i32(&mut a_batch),
             Self::arg_i32(&mut a_rb),
             Self::arg_i32(&mut a_nb),
+            Self::arg_ptr(&mut a_tidx),
         ];
         // batchv3 is warp-per-row (4 rows per 128-thread block) and needs no
         // shared staging; the shared-memory kernels use one block per row.
@@ -3428,12 +3771,16 @@ impl Cuda {
         } else {
             (rows.max(1) as u32, shared as u32)
         };
-        unsafe {
+        let rc = unsafe {
             cu_launch(
                 func, grid, 1, 1, 128, 1, 1, shm,
                 self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
-            ) == 0
+            )
+        };
+        if rc != 0 && crate::cuda::debug_enabled() {
+            eprintln!("[gemvbatch] {name} dtype{dtype} rows{rows} cols{cols} b{batch} launch rc={rc} grid{grid} shm{shm}");
         }
+        rc == 0
     }
 
     /// y = W x with both activation buffers on the device (no host round trip).
