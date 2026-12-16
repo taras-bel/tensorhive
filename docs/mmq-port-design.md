@@ -150,3 +150,16 @@ quantized-dequantized values or near-zero outputs show phantom 20%+ errors.
 J should track width (padding columns waste compute); wide batches prefer
 J32 tiles over J64+ (SM occupancy). Numbers are kernel-only; activation
 quantization adds small memory-bound cost (activations tiny vs weights).
+
+## Phase 2 derisking — PTX route CONFIRMED viable (session 8)
+
+mmq-instance-q2_k.cu compiles to PTX (-arch=compute_120): all needed kernel
+instantiations present as .entry symbols with deterministic mangled names:
+`_Z9mul_mat_qIL9ggml_type10ELi{J}ELb0EL9ggml_prec30ELb0ELb0EL14mmq_iter_order0E...`
+for J in {8,16,24,32,...,128}, fallback=false — loadable via cuModuleGetFunction
+in the existing driver-API infrastructure. Stream-k fixup kernels also present.
+
+Caveat: full instance PTX is 6.7MB / 48 entries. Phase 2 should compile a custom
+slim instantiation TU (only J{8,16,32} x fallback=false x no-fusion + fixups,
+explicit template instantiation of the kernels directly) and/or prefer CUBIN
+for sm_120 over PTX (no startup JIT cost, arch-locked but fallback exists).
