@@ -231,3 +231,16 @@ long A/B measurements require interleaved repeats**.
   the bottleneck is memory-access/latency structure (per-4-byte activation loads).
   Future kernel work must target vectorized/widened activation loads and shared-memory
   staging, NOT arithmetic reduction. fp16 MMA / tensor-core paths do not address the wall.
+
+### batchv3 kernel scaling study final (nvcc microbench, noise-immune)
+- **Throughput ceiling ~3.3 TMAC/s is FLAT from width 4** (0.122ms@w4, linear to 2.47ms@w72)
+  — no width-amortization loss exists; weight-decode repetition is irrelevant because
+  weight reads are NOT the bottleneck at any width
+- dp4a IS native hardware on sm_120 (IDP instructions in disassembly, not emulated)
+- No register spills anywhere (v3 56 regs, v7 64); occupancy not obviously collapsed
+- Every arithmetic-reduction variant NEUTRAL-OR-WORSE: coefficient-hoist -14%,
+  qsa-elimination -25%, group-of-8 -20%. Instruction stream per idx: ~1.2 LDG per IDP
+- VERDICT: scalar dp4a path is at its structural ceiling; only tensor-core MMQ fragment
+  restructure (q2k bits -> MMA tiles) can fundamentally change per-MAC cost — large
+  project, requires ncu stall analysis first (Nsight Compute NOT installed on this machine —
+  install is a prerequisite for any further kernel work; blind iteration proven useless)
