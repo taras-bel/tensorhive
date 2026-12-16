@@ -28,6 +28,10 @@ type CudaMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32) -
 type CudaMemcpyAsync =
     unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, *mut c_void) -> i32;
 type CudaSetDeviceFlags = unsafe extern "C" fn(i32) -> i32;
+type CudaHostRegister = unsafe extern "C" fn(*mut c_void, usize, u32) -> i32;
+type CudaStreamWaitEvent = unsafe extern "C" fn(*mut c_void, *mut c_void, u32) -> i32;
+type CudaEventRecord = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+type CudaHostUnregister = unsafe extern "C" fn(*mut c_void) -> i32;
 type CudaStreamQuery = unsafe extern "C" fn(*mut c_void) -> i32;
 type CudaHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> i32;
 type CudaFreeHost = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -210,6 +214,10 @@ pub struct Cuda {
     memcpy: CudaMemcpy,
     memcpy_async: Option<CudaMemcpyAsync>,
     stream_query: Option<CudaStreamQuery>,
+    host_register: Option<CudaHostRegister>,
+    host_unregister: Option<CudaHostUnregister>,
+    stream_wait_event: Option<CudaStreamWaitEvent>,
+    event_record_rt: Option<CudaEventRecord>,
     host_alloc: Option<CudaHostAlloc>,
     free_host: Option<CudaFreeHost>,
     stream_sync: Option<CudaStreamSynchronize>,
@@ -447,6 +455,14 @@ impl Cuda {
             }
             let stream_query: Option<CudaStreamQuery> =
                 cudart_lib.get(b"cudaStreamQuery ").ok().map(|s| *s);
+            let host_register: Option<CudaHostRegister> =
+                cudart_lib.get(b"cudaHostRegister ").ok().map(|s| *s);
+            let host_unregister: Option<CudaHostUnregister> =
+                cudart_lib.get(b"cudaHostUnregister ").ok().map(|s| *s);
+            let stream_wait_event: Option<CudaStreamWaitEvent> =
+                cudart_lib.get(b"cudaStreamWaitEvent ").ok().map(|s| *s);
+            let event_record_rt: Option<CudaEventRecord> =
+                cudart_lib.get(b"cudaEventRecord ").ok().map(|s| *s);
             let host_alloc: Option<CudaHostAlloc> =
                 cudart_lib.get(b"cudaHostAlloc\0").ok().map(|s| *s);
             let free_host: Option<CudaFreeHost> =
@@ -663,6 +679,10 @@ impl Cuda {
                 memcpy,
                 memcpy_async,
                 stream_query,
+                host_register,
+                host_unregister,
+                stream_wait_event,
+                event_record_rt,
                 host_alloc,
                 free_host,
                 stream_sync,
@@ -1472,6 +1492,15 @@ impl Cuda {
         }
     }
 
+    /// Same flush kick for an arbitrary stream (the split-compute copy
+    /// stream: without it WDDM may sit on the enqueued DMA until the sync
+    /// point, defeating the overlap the copy was meant to create).
+    pub fn flush_stream_raw(&self, stream: *mut c_void) {
+        if let (Some(q), false) = (self.stream_query, stream.is_null()) {
+            unsafe { q(stream) };
+        }
+    }
+
     /// Page-locked host memory: sync copies to pageable memory stage through
     /// a driver bounce buffer and pay an extra copy plus latency; pinned
     /// destinations go straight over the wire.
@@ -1490,6 +1519,47 @@ impl Cuda {
     pub fn pinned_free(&self, p: *mut c_void) {
         if let (Some(f), false) = (self.free_host, p.is_null()) {
             unsafe { f(p) };
+        }
+    }
+
+    /// Pin an existing host allocation for DMA access. On large-page memory
+    /// this is the enabler for copy-engine streaming straight out of the RAM
+    /// tier: the pages are already non-pageable, registration only wires the
+    /// address translation for the copy engine.
+    pub fn host_register(&self, p: *mut c_void, bytes: usize) -> i32 {
+        if let Some(f) = self.host_register {
+            // cudaHostRegisterPortable | cudaHostRegisterMapped = 0x01 | 0x02? use default 0
+            unsafe { f(p, bytes, 0) }
+        } else {
+            -1
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn host_unregister(&self, p: *mut c_void) {
+        if let (Some(f), false) = (self.host_unregister, p.is_null()) {
+            unsafe { f(p) };
+        }
+    }
+
+    /// Order `stream` behind the event without any host-side stall: the
+    /// split-compute copy stream waits on the main stream's gemv completion
+    /// this way before overwriting a ring slot.
+    pub fn stream_wait_event(&self, stream: *mut c_void, evt: *mut c_void) -> bool {
+        if let (Some(f), false, false) = (self.stream_wait_event, stream.is_null(), evt.is_null()) {
+            unsafe { f(stream, evt, 0) == 0 }
+        } else {
+            false
+        }
+    }
+
+    /// Record an event on an arbitrary stream (the runtime binding, unlike
+    /// evt_mark which is pinned to the main stream).
+    pub fn event_record_on(&self, evt: *mut c_void, stream: *mut c_void) -> bool {
+        if let (Some(f), false) = (self.event_record_rt, evt.is_null()) {
+            unsafe { f(evt, stream) == 0 }
+        } else {
+            false
         }
     }
 

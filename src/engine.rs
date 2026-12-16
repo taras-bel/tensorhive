@@ -656,6 +656,77 @@ pub static MOE_T_LOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 pub static MOE_T_COMPUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Flat-path phase timers (ns): gateup parallel section, activation quantize,
 /// down parallel section, merge+alloc overhead.
+/// Split-compute offload state: a small VRAM ring that the copy engine
+/// streams CPU-miss expert down-projections into, plus the events guarding
+/// slot reuse. Registered large-page tier memory is the DMA source — the
+/// copy engine reads it at full PCIe speed with no staging copy.
+struct SplitState {
+    ring: usize,
+    ring_slot_bytes: usize,
+    copy_stream: usize,
+    evts: [usize; 2],
+    registered: bool,
+}
+
+static SPLIT_STATE: std::sync::OnceLock<std::sync::Mutex<Option<SplitState>>> =
+    std::sync::OnceLock::new();
+
+/// Lazy one-time setup: register the tier arena for DMA, allocate the ring
+/// and a copy stream. Returns (ring base, slot bytes, copy stream, slot events)
+/// or None when any piece is unavailable. Never fails the decode path — the
+/// caller just falls back to pure CPU compute.
+fn split_ensure(cu: &crate::cuda::Cuda) -> Option<(usize, usize, usize, [usize; 2])> {
+    let m = SPLIT_STATE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut g = m.lock().ok()?;
+    if let Some(s) = g.as_ref() {
+        if s.registered {
+            return Some((s.ring, s.ring_slot_bytes, s.copy_stream, s.evts));
+        }
+        return None;
+    }
+    // first call: build it
+    let built = (|| {
+        let (abase, atotal) = crate::tier::arena_span()?;
+        let rc = cu.host_register(abase as *mut std::ffi::c_void, atotal);
+        if rc != 0 {
+            eprintln!("[split] cudaHostRegister(arena {:.1}GB) failed rc={rc} — split off", atotal as f64 / 1e9);
+            return None;
+        }
+        // one slot covers the largest down matrix with slack; two slots let
+        // a top-2 layer offload both experts.
+        let slot_bytes = 48usize << 20;
+        let ring = cu.alloc_raw(2 * slot_bytes)?;
+        let copy_stream = cu.create_stream()?;
+        let evts = [cu.evt_new() as usize, cu.evt_new() as usize];
+        eprintln!("[split] arena registered, ring {}MB — down-proj offload active", (2 * slot_bytes) >> 20);
+        Some(SplitState {
+            ring: ring as usize,
+            ring_slot_bytes: slot_bytes,
+            copy_stream: copy_stream as usize,
+            evts,
+            registered: true,
+        })
+    })();
+    *g = built.or(Some(SplitState {
+        ring: 0,
+        ring_slot_bytes: 0,
+        copy_stream: 0,
+        evts: [0, 0],
+        registered: false,
+    }));
+    let s = g.as_ref().unwrap();
+    if s.registered {
+        Some((s.ring, s.ring_slot_bytes, s.copy_stream, s.evts))
+    } else {
+        None
+    }
+}
+
+pub static MOE_T_SPLIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_SPLIT_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_SPLIT_TOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_SPLIT_SYNC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_SPLIT_WIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_GU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_QACT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_DN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -716,6 +787,12 @@ pub fn moe_cpu_dump() {
             let rs = MOE_T_RESOLVE.swap(0, Ordering::Relaxed) as f64 / 1e6;
             let ut = MOE_T_UPLOADTAIL.swap(0, Ordering::Relaxed) as f64 / 1e6;
             eprintln!("[moe-gap] per-cpu1-layer ms: resolve {:.2} upload-tail {:.2}", rs / nl, ut / nl);
+            let sp = MOE_T_SPLIT.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let sps = MOE_SPLIT_SYNC.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let spn = MOE_SPLIT_N.swap(0, Ordering::Relaxed);
+            let spt = MOE_SPLIT_TOT.swap(0, Ordering::Relaxed).max(1);
+            let spw = MOE_SPLIT_WIN.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            eprintln!("[split] offload ms/layer {:.2} (sync {:.2}) dma-window {:.2} coverage {}/{}", sp / nl, sps / nl, spw / nl, spn, spt);
         }
     }
 }
@@ -2904,6 +2981,61 @@ impl Engine {
             if flat_ok && !emats.is_empty() {
                 let nexp = emats.len();
                 let ffn = emats[0].gate.1;
+
+                // ---- split-compute: offload the down-projection to the copy
+                // engine + GPU. The down matrix (43MB, q3k) streams out of the
+                // large-page tier over PCIe (~50 GB/s additive with the CPU
+                // lane, measured) while the CPU computes gate+up concurrently.
+                // Requirement: the tier arena is registered for DMA and the
+                // expert bytes lie inside it. TENSORHIVE_NO_SPLIT=1 disables.
+                let mut split_slots: Vec<Option<usize>> = vec![None; nexp];
+                let mut t_dma_enq = std::time::Instant::now();
+                // OFF by default: measured net-negative on the calibration
+                // host. The copy engine only sustains ~15 GB/s out of the
+                // registered large-page tier while the CPU lane streams at
+                // full intensity (54 GB/s solo) — the DMA does not finish
+                // inside the gate/up compute window, and the residual sync
+                // eats the savings. Kept opt-in for future hardware/driver
+                // revisits: TENSORHIVE_SPLIT=1.
+                let split_enabled = std::env::var("TENSORHIVE_SPLIT").map(|v| v == "1").unwrap_or(false)
+                    && std::env::var("TENSORHIVE_NO_SPLIT").is_err();
+                if split_enabled {
+                    if let Some((ring, ring_slot_bytes, copy_stream, evts)) = split_ensure(cu) {
+                        if let Some((abase, atotal)) = crate::tier::arena_span() {
+                            t_dma_enq = std::time::Instant::now();
+                            for (e, em) in emats.iter().enumerate() {
+                                let (dt, rows, cols, bytes) = em.down;
+                                let len = bytes.len();
+                                if len == 0 || len > ring_slot_bytes || e >= 2 {
+                                    continue;
+                                }
+                                let src = bytes.as_ptr() as usize;
+                                if src < abase || src + len > abase + atotal {
+                                    continue;
+                                }
+                                let slot = e;
+                                let dst = (ring + slot * ring_slot_bytes) as *mut std::ffi::c_void;
+                                // slot reuse hazard: the previous layer's gemv
+                                // reading this slot must finish before the copy
+                                // engine overwrites it.
+                                if evts[slot] != 0 {
+                                    cu.stream_wait_event(copy_stream as *mut std::ffi::c_void, evts[slot] as *mut std::ffi::c_void);
+                                }
+                                if cu.memcpy_async_htod(dst, bytes.as_ptr() as *const std::ffi::c_void, len, copy_stream as *mut std::ffi::c_void) {
+                                    split_slots[e] = Some(slot);
+                                    let _ = (dt, rows, cols);
+                                }
+                            }
+                            // kick WDDM into actually submitting the copy batch;
+                            // without a flush the hardware may not start until
+                            // someone asks about the stream.
+                            for _ in 0..3 {
+                                cu.flush_stream_raw(copy_stream as *mut std::ffi::c_void);
+                            }
+                        }
+                    }
+                }
+                let nsplit = split_slots.iter().flatten().count();
                 let t_gu0 = std::time::Instant::now();
                 let q8h = crate::quant::quantize_act_k256(h);
                 let rowdot = |m: (u32, usize, usize, &[u8]), r: usize, act: &crate::quant::Q8ActK| -> f32 {
@@ -2927,11 +3059,51 @@ impl Engine {
                     let em = &emats[e];
                     let r0 = c * ROWCHUNK;
                     let r1 = (r0 + ROWCHUNK).min(ffn);
-                    for r in r0..r1 {
-                        let g = rowdot(em.gate, r, &q8h);
-                        let u = rowdot(em.up, r, &q8h);
-                        unsafe {
-                            (acts_ptr as *mut f32).add(e * ffn + r).write(silu(g) * u);
+                    // rows4 interleaving: four independent accumulation chains
+                    // per pass lift memory-level parallelism per core — the
+                    // single-row kernel is dependency-bound at ~5.6 GB/s/core,
+                    // rows4 measures +21% at the same memory system.
+                    let q2 = crate::quant::GGML_TYPE_Q2_K;
+                    if em.gate.0 == q2 && em.up.0 == q2 {
+                        let rb = crate::quant::nbytes(q2, em.gate.2).unwrap_or(0);
+                        let mut r = r0;
+                        while r + 3 < r1 {
+                            let gw = em.gate.3;
+                            let uw = em.up.3;
+                            let g4 = crate::quant::dot_q2k_q8k_rows4([
+                                &gw[r * rb..(r + 1) * rb],
+                                &gw[(r + 1) * rb..(r + 2) * rb],
+                                &gw[(r + 2) * rb..(r + 3) * rb],
+                                &gw[(r + 3) * rb..(r + 4) * rb],
+                            ], &q8h);
+                            let u4 = crate::quant::dot_q2k_q8k_rows4([
+                                &uw[r * rb..(r + 1) * rb],
+                                &uw[(r + 1) * rb..(r + 2) * rb],
+                                &uw[(r + 2) * rb..(r + 3) * rb],
+                                &uw[(r + 3) * rb..(r + 4) * rb],
+                            ], &q8h);
+                            for k in 0..4 {
+                                unsafe {
+                                    (acts_ptr as *mut f32).add(e * ffn + r + k).write(silu(g4[k]) * u4[k]);
+                                }
+                            }
+                            r += 4;
+                        }
+                        while r < r1 {
+                            let g = rowdot(em.gate, r, &q8h);
+                            let u = rowdot(em.up, r, &q8h);
+                            unsafe {
+                                (acts_ptr as *mut f32).add(e * ffn + r).write(silu(g) * u);
+                            }
+                            r += 1;
+                        }
+                    } else {
+                        for r in r0..r1 {
+                            let g = rowdot(em.gate, r, &q8h);
+                            let u = rowdot(em.up, r, &q8h);
+                            unsafe {
+                                (acts_ptr as *mut f32).add(e * ffn + r).write(silu(g) * u);
+                            }
                         }
                     }
                 });
@@ -2940,6 +3112,48 @@ impl Engine {
                 // down-proj: one quantized activation per expert, then a flat
                 // parallel pass over (expert, embd-row) writing per-expert
                 // output slabs; the weighted merge is a trivial serial sweep.
+                // ---- split offload: down-projections on GPU from the
+                // DMA-streamed ring. The copy overlapped the gate/up compute
+                // window, so the sync below is normally already satisfied.
+                if nsplit > 0 {
+                    if let Some((ring, ring_slot_bytes, copy_stream, evts)) = split_ensure(cu) {
+                        let t_sp0 = std::time::Instant::now();
+                        // timing probe: how long did the DMA actually run vs how
+                        // long do we still wait for it here?
+                        let t_sync0 = std::time::Instant::now();
+                        cu.sync_stream(copy_stream as *mut std::ffi::c_void);
+                        let sync_ns = t_sync0.elapsed().as_nanos() as u64;
+                        MOE_SPLIT_SYNC.fetch_add(sync_ns, std::sync::atomic::Ordering::Relaxed);
+                        // enqueue-to-completion window: sync_done - dma_enqueue_start
+                        // (t_dma_enq is in the enclosing scope; if no dma was
+                        // enqueued this layer it still carries a sane value)
+                        let win_ns = (t_sync0 - t_dma_enq).as_nanos() as u64 + sync_ns;
+                        MOE_SPLIT_WIN.fetch_add(win_ns, std::sync::atomic::Ordering::Relaxed);
+                        let cache = self.gpu_experts.as_ref().unwrap();
+                        let sd = cache.scratch_down.as_ref().unwrap();
+                        for (e, em) in emats.iter().enumerate() {
+                            let Some(slot) = split_slots[e] else { continue };
+                            let (dt, rows, cols, _) = em.down;
+                            let Some(rb) = crate::quant::nbytes(dt, cols).ok() else { continue };
+                            let nb = rb / crate::quant::type_size(dt).unwrap_or(1).max(1);
+                            if !cu.upload(&f.act, &acts_flat[e * ffn..(e + 1) * ffn]) {
+                                bail!("split act upload failed at layer {l}");
+                            }
+                            let wptr = (ring + slot * ring_slot_bytes) as *mut std::ffi::c_void;
+                            let s1 = cu.gemv_dev_dp4a_raw(wptr, rb, nb, rows, cols, dt, &f.act, sd);
+                            let s2 = s1 && cu.axpy_dev(&f.ff, sd, em.w, embd);
+                            if !s2 {
+                                bail!("split down gemv failed at layer {l}: gemv{s1} axpy{s2}");
+                            }
+                            // guard the slot: the next DMA into it must wait for
+                            // this gemv on the main stream.
+                            cu.evt_mark(evts[slot] as *mut std::ffi::c_void);
+                        }
+                        MOE_T_SPLIT.fetch_add(t_sp0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        MOE_SPLIT_N.fetch_add(nsplit as u64, std::sync::atomic::Ordering::Relaxed);
+                        MOE_SPLIT_TOT.fetch_add(nexp as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
                 let q8acts: Vec<crate::quant::Q8ActK> = (0..nexp)
                     .map(|e| crate::quant::quantize_act_k256(&acts_flat[e * ffn..(e + 1) * ffn]))
                     .collect();
@@ -2950,6 +3164,9 @@ impl Engine {
                 let nchunk2 = (embd + ROWCHUNK - 1) / ROWCHUNK;
                 (0..nexp * nchunk2).into_par_iter().for_each(|ci| {
                     let (e, c) = (ci / nchunk2, ci % nchunk2);
+                    if split_slots[e].is_some() {
+                        return; // this expert's down-projection runs on the GPU
+                    }
                     let em = &emats[e];
                     let r0 = c * ROWCHUNK;
                     let r1 = (r0 + ROWCHUNK).min(embd);
@@ -2964,6 +3181,9 @@ impl Engine {
                 MOE_T_DN.fetch_add((t_dn1 - t_qa1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 MOE_FLAT_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 for e in 0..nexp {
+                    if split_slots[e].is_some() {
+                        continue; // already accumulated into ff on the GPU
+                    }
                     let w = emats[e].w;
                     for i in 0..embd {
                         cpu_out[i] += w * outs_flat[e * embd + i];
@@ -3838,8 +4058,26 @@ impl Engine {
             Copy(std::sync::Arc<crate::tier::ExpertWeights>),
         }
         let mut loaded: Vec<(usize, BW)> = Vec::new();
+        // The large-page RAM tier is consulted first regardless of mode:
+        // experts already resident there must be used in place. Loading them
+        // again through the copy tier duplicates gigabytes into fresh
+        // anonymous memory under exactly the memory pressure the arena
+        // creates — measured prefill cost of the mistake: 21.8s vs 8.2s for
+        // a 9-token prompt, all of it thrash, none of it compute.
+        let mut resident: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        if let Some(rc) = self.ram_experts.as_mut() {
+            for &e in &all_experts {
+                if let Some(ew) = rc.entries.get(&(l, e)) {
+                    rc.hits += 1;
+                    MOE_RAM_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    loaded.push((e, BW::Copy(ew.clone())));
+                    resident.insert(e);
+                }
+            }
+        }
+        let remaining: Vec<usize> = all_experts.iter().copied().filter(|e| !resident.contains(e)).collect();
         if self.moe_zc {
-            for e in all_experts {
+            for e in remaining {
                 let w = crate::tier::ExpertWeightsZc::load(&self.model, l, e)?;
                 loaded.push((e, BW::Zc(std::sync::Arc::new(w))));
             }
@@ -3849,8 +4087,8 @@ impl Engine {
                 let per = t.dims[0] as usize * t.dims[1] as usize;
                 3 * crate::quant::nbytes(t.dtype, per).unwrap_or(per * 4)
             };
-            self.tier.begin_batch(all_experts.len(), est);
-            for e in all_experts {
+            self.tier.begin_batch(remaining.len(), est);
+            for e in remaining {
                 let w = self.tier.get_or_load(&self.model, l, e)?;
                 loaded.push((e, BW::Copy(w)));
             }

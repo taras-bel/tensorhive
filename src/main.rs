@@ -637,10 +637,12 @@ fn generate(
     tensorhive::engine::moe_ram_dump();;
     let secs = stats.elapsed_ms as f64 / 1000.0;
     eprintln!(
-        "[+] {} tokens in {:.2}s ({:.2} tok/s) | kv {:.1} MB | experts hit {} miss {} evict {} | gpu-hit {} cpu {} vram {:.1} GB | expert read-ahead {:.1} MB | layer prefetch {:.1} MB",
+        "[+] {} tokens in {:.2}s ({:.2} tok/s) prefill {:.1}s decode-sum {:.1}s | kv {:.1} MB | experts hit {} miss {} evict {} | gpu-hit {} cpu {} vram {:.1} GB | expert read-ahead {:.1} MB | layer prefetch {:.1} MB",
         stats.generated,
         secs,
         if secs > 0.0 { stats.generated as f64 / secs } else { 0.0 },
+        stats.prefill_ms as f64 / 1000.0,
+        stats.token_ms.iter().sum::<f32>() as f64 / 1000.0,
         stats.kv_bytes as f64 / 1048576.0,
         stats.tier_hits,
         stats.tier_misses,
