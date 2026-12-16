@@ -432,3 +432,32 @@ by 4 different lanes) — coalesced but multiplied.
 Effort-to-value is poor vs MMQ: any further work here should first answer
 "why does llama.cpp mvq dp4a beat MMQ at batch 1-2 but not at 4+" — the answer
 may be that this kernel shape is simply near its own ceiling regardless of mapping.
+
+## Session 6 final — coalescing direction CLOSED with mechanism-level evidence
+
+Critical correction: production kernels.cu h2f ALREADY uses hardware __half2float —
+the bench baseline was handicapped by a bit-twiddle copy. With h2fhw in both:
+v3 2.28ms/3.17 TMAC/s vs v10-warpblock 2.20ms/3.29 — only +4%.
+
+**Decisive ncu measurement on v10**: lsu wavefronts 144M / 113M requests = 1.27
+per request vs v3's 2.3 — the coalescing redesign achieves EXACTLY its design
+goal (near-perfect memory transaction structure), yet end throughput barely
+moves. Conclusion: L1 wavefronts were a correct observation but NOT the causal
+bottleneck — the kernel is limited by total instruction issue/latency volume
+(929M instructions), not memory transaction efficiency. The 4x weight-load
+redundancy inherent to contiguous-activation mappings eats the wavefront win.
+
+**Deep structural finding** (why every redesign circles back): q2_K interleaving
+means contiguous-weights and contiguous-activations are mutually exclusive
+without either 4x weight redundancy (v10) or scattered windows (v3). The only
+escapes: (a) activation permutation into weight-byte order — foldable into the
+q8 quantization step at zero marginal cost, requires engine-side repack +
+revalidation; (b) weight pre-swizzle at model-load time in VRAM; (c) MMQ tensor
+cores with their own layout — which is exactly why llama.cpp's answer to this
+wall is MMQ, not further dp4a surgery.
+
+**Direction verdicts, final**: dp4a kernel micro-optimization CLOSED at ~3.2-3.3
+TMAC/s ceiling for this shape (batchv3 production already optimal within its
+class). All future GPU-side expert-compute effort -> MMQ port for wide widths
+only. Validation harness (docs/bench-q2k-v10real.cu) is the durable artifact:
+numeric correctness checking is now mandatory practice for kernel work.
