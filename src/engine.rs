@@ -4985,6 +4985,34 @@ impl Engine {
                             }
                         }
                     }
+                } else if bx.gate.0 == q2 && bx.up.0 == q2 {
+                    // Width 5+: chunk lanes into groups of <=4 through the shared
+                    // decode kernel. The row bytes stay cache-hot across chunks,
+                    // so the second chunk is compute-only — far cheaper than the
+                    // per-token fallback (matters for speculation verify widths).
+                    let rbg = crate::quant::nbytes(q2, bx.gate.2).unwrap_or(0);
+                    let gbase = gb as *const u8;
+                    let ubase = ub as *const u8;
+                    let nl = lane_acts.len();
+                    let mut gout = [0f32; 4];
+                    let mut uout = [0f32; 4];
+                    for r in r0..r1 {
+                        let grow = unsafe { std::slice::from_raw_parts(gbase.add(r * rbg), rbg) };
+                        let urow = unsafe { std::slice::from_raw_parts(ubase.add(r * rbg), rbg) };
+                        let mut c0 = 0usize;
+                        while c0 < nl {
+                            let cn = (nl - c0).min(4);
+                            let cacts = &lane_acts[c0..c0 + cn];
+                            crate::quant::dot_q2k_q8k_multi(grow, cacts, &mut gout[..cn]);
+                            crate::quant::dot_q2k_q8k_multi(urow, cacts, &mut uout[..cn]);
+                            for j in 0..cn {
+                                unsafe {
+                                    (acts_ptr as *mut f32).add((poff + c0 + j) * ffn + r).write(silu(gout[j]) * uout[j]);
+                                }
+                            }
+                            c0 += cn;
+                        }
+                    }
                 } else {
                     for r in r0..r1 {
                         for (j, (t, _)) in bx.uses.iter().enumerate() {
@@ -5062,6 +5090,27 @@ impl Engine {
                             unsafe {
                                 (outs_ptr as *mut f32).add((poff + j) * embd + r).write(dout[j]);
                             }
+                        }
+                    }
+                } else if bx.down.0 == q3 {
+                    // Width 5+: chunked shared-decode lanes, cache-hot across chunks.
+                    let rbd = crate::quant::nbytes(q3, bx.down.2).unwrap_or(0);
+                    let dbase = db as *const u8;
+                    let lane_acts: Vec<&crate::quant::Q8ActK> = (0..nl).map(|j| &q8acts[poff + j]).collect();
+                    let mut dout = [0f32; 4];
+                    for r in r0..r1 {
+                        let drow = unsafe { std::slice::from_raw_parts(dbase.add(r * rbd), rbd) };
+                        let mut c0 = 0usize;
+                        while c0 < nl {
+                            let cn = (nl - c0).min(4);
+                            let cacts = &lane_acts[c0..c0 + cn];
+                            crate::quant::dot_q3k_q8k_multi(drow, cacts, &mut dout[..cn]);
+                            for j in 0..cn {
+                                unsafe {
+                                    (outs_ptr as *mut f32).add((poff + c0 + j) * embd + r).write(dout[j]);
+                                }
+                            }
+                            c0 += cn;
                         }
                     }
                 } else {
