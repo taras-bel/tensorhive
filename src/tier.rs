@@ -96,22 +96,10 @@ impl AlignedBytes {
                     AB_POOL_BYTES.fetch_sub(total as u64, Ordering::Relaxed);
                     a as *mut u8
                 }
-                None => {
-                    let layout = std::alloc::Layout::from_size_align(total, 4096).expect("aligned layout");
-                    let p = unsafe { std::alloc::alloc(layout) };
-                    if p.is_null() {
-                        panic!("aligned expert allocation of {total} bytes failed");
-                    }
-                    p
-                }
+                None => ab_os_alloc(total),
             }
         } else {
-            let layout = std::alloc::Layout::from_size_align(total, 4096).expect("aligned layout");
-            let p = unsafe { std::alloc::alloc(layout) };
-            if p.is_null() {
-                panic!("aligned expert allocation of {total} bytes failed");
-            }
-            p
+            ab_os_alloc(total)
         };
         debug_assert!(skip < 4096);
         debug_assert!(skip + len + 4096 <= total);
@@ -175,9 +163,64 @@ impl Drop for AlignedBytes {
                 return;
             }
         }
-        let layout = std::alloc::Layout::from_size_align(self.total, 4096).expect("aligned layout");
-        unsafe { std::alloc::dealloc(self.base, layout) };
+        ab_os_free(self.base, self.total);
     }
+}
+
+/// OS-level large allocation with deterministic release. The Rust system
+/// allocator on Windows (HeapAlloc) retains freed segments inside the
+/// process — measured 2024-12-17: the tensorhive process held 49.5 GB of
+/// private commit for a ~35 GB live working set, because the transient
+/// static-fill allocations never returned to the OS. VirtualAlloc/free
+/// pairs return memory immediately and exactly, which on a host where the
+/// model nearly fits RAM is the difference between the anonymous tier
+/// staying resident and the pagefile taking it.
+#[cfg(windows)]
+fn ab_os_alloc(total: usize) -> *mut u8 {
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+    let p = unsafe { VirtualAlloc(std::ptr::null(), total, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    if p.is_null() {
+        panic!("aligned expert allocation of {total} bytes failed");
+    }
+    p as *mut u8
+}
+
+#[cfg(windows)]
+fn ab_os_free(base: *mut u8, _total: usize) {
+    use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+    unsafe { VirtualFree(base as *mut std::ffi::c_void, 0, MEM_RELEASE) };
+}
+
+#[cfg(unix)]
+fn ab_os_alloc(total: usize) -> *mut u8 {
+    let layout = std::alloc::Layout::from_size_align(total, 4096).expect("aligned layout");
+    let p = unsafe { std::alloc::alloc(layout) };
+    if p.is_null() {
+        panic!("aligned expert allocation of {total} bytes failed");
+    }
+    p
+}
+
+#[cfg(unix)]
+fn ab_os_free(base: *mut u8, total: usize) {
+    let layout = std::alloc::Layout::from_size_align(total, 4096).expect("aligned layout");
+    unsafe { std::alloc::dealloc(base, layout) };
+}
+
+/// Drain every pooled allocation back to the OS. Static mode has no
+/// steady-state allocation churn — the pool is pure dead weight after
+/// startup, and on a nearly-full host every pooled gigabyte is taken out
+/// of the anonymous tier's residency. Called once after startup placement.
+pub fn drain_pool() {
+    if let Ok(mut p) = ab_pool().lock() {
+        for (total, v) in p.iter_mut() {
+            for a in v.drain(..) {
+                ab_os_free(a as *mut u8, *total);
+            }
+        }
+        p.clear();
+    }
+    AB_POOL_BYTES.store(0, Ordering::Relaxed);
 }
 
 /// One expert projection kept in its packed GGML form.

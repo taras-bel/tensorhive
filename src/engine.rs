@@ -661,6 +661,10 @@ pub static MOE_T_QACT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 pub static MOE_T_DN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_MERGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_FLAT_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Resolution/bookkeeping time inside the cpu-expert layer path (ns) and
+/// the upload+accumulate tail, so the cpu1-vs-flat-compute gap decomposes.
+pub static MOE_T_RESOLVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_T_UPLOADTAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_ATTN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_UPLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -703,6 +707,9 @@ pub fn moe_cpu_dump() {
             let m = MOE_T_MERGE.swap(0, Ordering::Relaxed) as f64 / 1e6;
             let nl = MOE_FLAT_LAYERS.swap(0, Ordering::Relaxed).max(1) as f64;
             eprintln!("[moe-flat] per-layer ms: gateup {:.2} qact {:.2} down {:.2} merge+alloc {:.2}", g / nl, q / nl, d / nl, m / nl);
+            let rs = MOE_T_RESOLVE.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let ut = MOE_T_UPLOADTAIL.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            eprintln!("[moe-gap] per-cpu1-layer ms: resolve {:.2} upload-tail {:.2}", rs / nl, ut / nl);
         }
     }
 }
@@ -1287,6 +1294,16 @@ pub struct RamExpertCache {
     entries: std::collections::HashMap<(usize, usize), std::sync::Arc<crate::tier::ExpertWeights>>,
     used: usize,
     budget: usize,
+    /// Bulk-filled at startup: entries are permanent and pressure eviction
+    /// is disabled. Measured bug (2024-12-17): with 30 GB of anonymous tier
+    /// memory committed, free RAM naturally sits under the 5 GB pressure
+    /// floor, so the per-layer pressure_evict scan cannibalized the very
+    /// experts the bulk fill had just loaded — resolve time was 1.33 ms per
+    /// layer because misses then re-faulted from disk through the zc path.
+    /// The startup fit-check is the correct admission control for the bulk
+    /// tier; if the host is genuinely pressured later, losing the whole
+    /// managed tier to piecemeal eviction is worse than skipping it.
+    permanent: bool,
     pub hits: u64,
     pub loads: u64,
     /// Keys with a copy currently in flight on a worker thread.
@@ -1309,6 +1326,7 @@ impl RamExpertCache {
             entries: std::collections::HashMap::new(),
             used: 0,
             budget: budget_mb * 1024 * 1024,
+            permanent: false,
             hits: 0,
             loads: 0,
             inflight: std::collections::HashMap::new(),
@@ -1364,6 +1382,7 @@ impl RamExpertCache {
             n += 1;
         }
         self.used += total;
+        self.permanent = n > 0;
         eprintln!(
             "[ramtier] {n} experts resident in anonymous memory ({:.1} GB) in {:.1}s",
             total as f64 / 1e9,
@@ -1445,6 +1464,9 @@ impl RamExpertCache {
         floor: u64,
         target: u64,
     ) {
+        if self.permanent {
+            return;
+        }
         let Some(avail) = free_ram_bytes() else { return };
         if avail >= floor {
             return;
@@ -1601,6 +1623,26 @@ fn warm_miss_pages(
         t0.elapsed().as_secs_f64(),
         read as f64 / 1e9 / t0.elapsed().as_secs_f64().max(0.01),
     );
+}
+
+/// Private commit of this process in bytes (Windows: PrivateBytes), for
+/// startup-phase memory accounting.
+fn self_commit_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut mc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        mc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut mc, mc.cb) } != 0 {
+            return Some(mc.PagefileUsage as u64);
+        }
+        None
+    }
+    #[cfg(unix)]
+    {
+        None
+    }
 }
 
 fn free_ram_bytes() -> Option<u64> {
@@ -1851,6 +1893,11 @@ impl Engine {
                     (eng.gpu_experts.as_mut(), eng.model.gpu.as_ref())
                 {
                     cache.static_fill(&eng.model, cu, static_per_layer);
+                    if std::env::var("TENSORHIVE_MEMDEBUG").is_ok() {
+                        eprintln!("[mem] after static fill: commit {:.1} GB free-ram {:.1} GB",
+                            self_commit_bytes().unwrap_or(0) as f64 / 1e9,
+                            free_ram_bytes().unwrap_or(0) as f64 / 1e9);
+                    }
                 }
             }
             // Resident miss bytes, in order of preference: anonymous managed
@@ -1900,9 +1947,17 @@ impl Engine {
                 0
             };
             let est_bytes = miss_keys.len() as u64 * per_expert;
+            // Default off, measured 2024-12-17: 30 GB of anonymous tier
+            // memory plus the WDDM backing charge of a nearly-full 24 GB
+            // card overcommits this host (process commit 49.5 GB, system
+            // free ~0), and the tier's pages end up in the pagefile it was
+            // built to avoid — decode ran SLOWER with it (3.1-3.4 tok/s)
+            // than the mmap zero-copy path it replaced (4.4). It remains the
+            // right design on hosts with headroom (or smaller VRAM use),
+            // hence opt-in rather than deleted.
             let ramtier_on = std::env::var("TENSORHIVE_RAMTIER")
                 .map(|v| v != "0")
-                .unwrap_or(static_mode);
+                .unwrap_or(false);
             let fits = match free_ram_bytes() {
                 Some(avail) => est_bytes + (10u64 << 30) < avail,
                 None => false,
@@ -1920,6 +1975,11 @@ impl Engine {
                         let model = eng.model.clone();
                         rc.bulk_fill(&model, &miss_keys, &shared);
                         tiered = rc.entries.len() == miss_keys.len();
+                        if std::env::var("TENSORHIVE_MEMDEBUG").is_ok() {
+                            eprintln!("[mem] after bulk fill: commit {:.1} GB free-ram {:.1} GB",
+                                self_commit_bytes().unwrap_or(0) as f64 / 1e9,
+                                free_ram_bytes().unwrap_or(0) as f64 / 1e9);
+                        }
                     }
                 } else {
                     eprintln!(
@@ -1933,6 +1993,15 @@ impl Engine {
                 .unwrap_or(true);
             if warm_on && !tiered && eng.fwd.is_some() {
                 warm_miss_pages(&eng.model, &placed);
+            }
+            // Startup transients (static-fill staging, warming buffers) have
+            // no reuse in static mode: return every pooled byte to the OS so
+            // the commit charge reflects only the live working set.
+            crate::tier::drain_pool();
+            if std::env::var("TENSORHIVE_MEMDEBUG").is_ok() {
+                eprintln!("[mem] after drain: commit {:.1} GB free-ram {:.1} GB",
+                    self_commit_bytes().unwrap_or(0) as f64 / 1e9,
+                    free_ram_bytes().unwrap_or(0) as f64 / 1e9);
             }
             // Background expert-upload worker: admissions are decided in the
             // decode loop but the 100 MB disk+PCIe transfer happens here, so
@@ -2497,6 +2566,7 @@ impl Engine {
                     }
                 }
             }
+            let mut t_res0: Option<std::time::Instant> = Some(std::time::Instant::now());
             let mut miss_keys: Vec<(usize, f32, (usize, usize))> = Vec::new();
             for &(e, w) in &cpu_jobs {
                 let key = (l, e);
@@ -2616,6 +2686,9 @@ impl Engine {
                 rc.pressure_evict(&seen, &self.ram_shared, 5u64 << 30, 8u64 << 30);
             }
             let t_cpuph = std::time::Instant::now();
+            if let Some(t0) = t_res0.take() {
+                MOE_T_RESOLVE.fetch_add((t_cpuph - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             // Flat expert parallelism. The previous shape nested one rayon
             // pool inside another (experts outside, matrix rows inside) with
             // three phase barriers per expert, and half the cores idled —
@@ -2797,6 +2870,7 @@ impl Engine {
             MOE_LAYER_REG[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
+        let t_up0 = std::time::Instant::now();
         let cache = self.gpu_experts.as_ref().unwrap();
         let scpu = cache.scratch_cpu.as_ref().unwrap();
         if !cu.upload(scpu, &cpu_out) {
@@ -2805,6 +2879,7 @@ impl Engine {
         if !cu.add_dev(&f.ff, scpu, embd) {
             bail!("cpu expert accumulate failed at layer {l}");
         }
+        MOE_T_UPLOADTAIL.fetch_add(t_up0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if prof {
             MOE_T_LOAD.fetch_add(t_mixed.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
