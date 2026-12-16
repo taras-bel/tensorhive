@@ -1,4 +1,4 @@
-// build.rs — compile the optional CUDA GEMV kernels to PTX.
+// build.rs - compile the optional CUDA GEMV kernels to PTX.
 //
 // The crate must build everywhere (CI, phones, machines without CUDA), so a
 // missing nvcc only means an empty PTX file: cuda.rs then uses the cuBLAS f16
@@ -141,5 +141,51 @@ fn main() {
     };
     if !ok {
         std::fs::write(&dst, b"").expect("writing empty ptx");
+    }
+
+    // mmq.ptx - vendored llama.cpp q2_K tensor-core kernels (slim instantiation).
+    // Needs c++17 and a separate module; empty file when nvcc is missing so
+    // cuda.rs treats MMQ as unavailable and falls back to dp4a.
+    println!("cargo:rerun-if-changed=src/cuda/mmq-slim.cu");
+    let mmq_dst = out.join("mmq.ptx");
+    let mmq_src = PathBuf::from("src/cuda/mmq-slim.cu");
+    let mut mcmd = Command::new(&nvcc);
+    mcmd.args([
+        "-ptx",
+        "-arch=compute_80",
+        "-O3",
+        "--std=c++17",
+        "-I",
+        "src",
+        "-o",
+        &mmq_dst.to_string_lossy(),
+        &mmq_src.to_string_lossy(),
+    ]);
+    #[cfg(windows)]
+    {
+        if let Some(bin) = msvc_bin() {
+            let cur = env::var("PATH").unwrap_or_default();
+            mcmd.env("PATH", format!("{};{cur}", bin.display()));
+        }
+    }
+    let mok = match mcmd.output() {
+        Ok(o) => {
+            if !o.status.success() {
+                let mut msg = String::from_utf8_lossy(&o.stderr).to_string();
+                msg.push_str(&String::from_utf8_lossy(&o.stdout));
+                let err: String = msg
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                println!("cargo:warning=nvcc mmq failed; MMQ kernels disabled: {err}");
+            }
+            o.status.success()
+        }
+        Err(_) => false,
+    };
+    if !mok {
+        std::fs::write(&mmq_dst, b"").expect("writing empty mmq ptx");
     }
 }
