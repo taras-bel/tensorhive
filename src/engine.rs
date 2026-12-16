@@ -1968,6 +1968,8 @@ pub static PROF_ROWDOT_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub static PROF_TILED2_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF_ROWDOT2_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF_QACT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROF_SETUP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PROF_MERGE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Persistent expert-popularity placement.
@@ -4514,11 +4516,18 @@ impl Engine {
         let gpuw_minw: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_MINW")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(8usize);
         if gpuw_minw > 0 && bdev.is_some() && !by_expert.is_empty() {
+            // Compute the wide set FIRST: the one-time setup below pins the
+            // whole 33 GB arena (cudaHostRegister) and allocates a 1 GB
+            // device slab — measured cost 1.4-1.6 s of device-wide paging
+            // that the first downstream sync absorbs. At decode-sized widths
+            // no expert ever qualifies, so the setup must not run at all
+            // until the first genuinely wide layer appears.
+            let wide_count = by_expert.values().filter(|u| u.len() >= gpuw_minw).count();
             // One-time setup: register the large-page arena so the uploads
             // run as true async DMA (~54 GB/s measured) instead of staged
             // pageable copies, and carve the device slab the experts stream
             // through. Both are cheap no-ops after the first layer.
-            if self.gpuw_slab == 0 {
+            if wide_count > 0 && self.gpuw_slab == 0 {
                 if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
                     if let Some((abase, atotal)) = crate::tier::arena_span() {
                         let rc = cu.host_register(abase as *mut std::ffi::c_void, atotal);
@@ -4535,7 +4544,8 @@ impl Engine {
                     }
                 }
             }
-            if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
+            if self.gpuw_slab != 0 {
+                if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
                 let mut wide: Vec<usize> = by_expert
                     .iter()
                     .filter(|(_, u)| u.len() >= gpuw_minw)
@@ -4719,6 +4729,7 @@ impl Engine {
                     PF_GPUW_EXPERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 let _ = &offloaded;
+                }
             }
         }
         let mut out: Vec<Vec<f32>> = xs.iter().map(|_| vec![0f32; cfg.n_embd]).collect();
@@ -4820,6 +4831,14 @@ impl Engine {
                 };
                 bases.push((gp, up, dp));
             }
+            if std::env::var("TENSORHIVE_DDL_PROBE").is_ok() && l == 0 {
+                if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
+                    let ts = std::time::Instant::now();
+                    let _ = cu.sync_dev();
+                    eprintln!("[syncprobe] l0 pre-compute drain {:.2} ms", ts.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            let t_setup0 = std::time::Instant::now();
             // Quantize each token's input once per layer; all experts share it.
             let q8xs: Vec<crate::quant::Q8ActK> = xs.iter().map(|x| crate::quant::quantize_act_k256(x)).collect();
             let mut pair_off: Vec<usize> = Vec::with_capacity(bexps.len());
@@ -4862,6 +4881,7 @@ impl Engine {
                     }
                 })
                 .collect();
+            PROF_SETUP_US.fetch_add(t_setup0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             let t_gu = std::time::Instant::now();
             (0..nexp * nchunk1).into_par_iter().for_each(|ci| {
                 let (ei, c) = (ci / nchunk1, ci % nchunk1);
@@ -5024,6 +5044,7 @@ impl Engine {
                 }
             });
             PROF_DOWN_US.fetch_add(t_dn.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            let t_mg0 = std::time::Instant::now();
             // Fused weighted reduce (PrismML pattern): flat parallel over
             // tokens x row-chunks, weight folded in here rather than in a
             // separate multiply pass. Serial cost was npairs*embd traffic on
@@ -5075,6 +5096,7 @@ impl Engine {
                         }
                     }
                 });
+                PROF_MERGE_US.fetch_add(t_mg0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             }
         } else {
             for (e, uses) in &ordered {
@@ -5138,22 +5160,77 @@ impl Engine {
         if let Some(pl) = bdev {
             if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
                 let embd = pl.embd;
-                for (t, o) in out.iter().enumerate() {
-                    let cav = crate::cuda::DevBuf::view(
-                        (pl.cpuacc.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
-                        embd * 4,
-                    );
-                    if !cu.upload(&cav, o) {
+                // One contiguous upload + one axpy for the whole batch. The
+                // per-token loop this replaces issued batch synchronous
+                // cuMemcpy calls per layer — each one a full stream drain
+                // (504 syncs per width-9 prefill, ~1.8 s of host time that
+                // belonged to no compute phase). Both slabs are contiguous
+                // across tokens, so a single wide operation covers them.
+                let n = out.len() * embd;
+                let mut staged: Vec<f32> = Vec::with_capacity(n);
+                for o in out.iter() {
+                    staged.extend_from_slice(o);
+                }
+                let cav = crate::cuda::DevBuf::view(pl.cpuacc.ptr(), n * 4);
+                let probe = std::env::var("TENSORHIVE_DDL_PROBE").is_ok() && l == 0;
+                let t_up = std::time::Instant::now();
+                if std::env::var("TENSORHIVE_MERGE_ASYNC").is_ok() {
+                    // Stream-ordered upload: no implicit device sync, and the
+                    // layer-end activation download guarantees retirement
+                    // before the next layer reuses the slab. The staging
+                    // vector is intentionally leaked per layer in probe mode
+                    // — a bounded test-only cost.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(staged.as_ptr() as *const u8, n * 4)
+                    };
+                    if !cu.upload_async_dev(cav.ptr(), bytes) {
+                        bail!("cpu expert staging async upload failed at layer {l}");
+                    }
+                    std::mem::forget(staged);
+                } else {
+                    if !cu.upload(&cav, &staged) {
                         bail!("cpu expert staging upload failed at layer {l}");
                     }
-                    let ffv = crate::cuda::DevBuf::view(
-                        (pl.ff.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
-                        embd * 4,
-                    );
-                    if !cu.axpy_dev(&ffv, &cav, 1.0, embd) {
-                        bail!("cpu expert merge axpy failed at layer {l}");
-                    }
                 }
+                if probe {
+                    eprintln!("[syncprobe] l0 merge-upload host {:.2} ms", t_up.elapsed().as_secs_f64() * 1000.0);
+                }
+                let ffv = crate::cuda::DevBuf::view(pl.ff.ptr(), n * 4);
+                let t_ax = std::time::Instant::now();
+                if probe {
+                    let t1 = std::time::Instant::now();
+                    let ev0 = cu.evt_new();
+                    let ev1 = cu.evt_new();
+                    let t2 = std::time::Instant::now();
+                    cu.event_record_on(ev0, cu.raw_stream());
+                    let t3 = std::time::Instant::now();
+                    let okx = cu.axpy_dev(&ffv, &cav, 1.0, n);
+                    let t4 = std::time::Instant::now();
+                    cu.event_record_on(ev1, cu.raw_stream());
+                    let t5 = std::time::Instant::now();
+                    let _ = cu.sync_dev();
+                    let t6 = std::time::Instant::now();
+                    let gpu_ms = cu.evt_ms(ev0 as *mut std::ffi::c_void, ev1 as *mut std::ffi::c_void);
+                    eprintln!("[syncprobe] l0 evtnew {:.2} rec0 {:.2} axpylaunch {:.2} rec1 {:.2} sync {:.2} | gpu-exec {:.2} ok {}",
+                        (t2-t1).as_secs_f64()*1000.0, (t3-t2).as_secs_f64()*1000.0, (t4-t3).as_secs_f64()*1000.0,
+                        (t5-t4).as_secs_f64()*1000.0, (t6-t5).as_secs_f64()*1000.0, gpu_ms, okx);
+                } else if !cu.axpy_dev(&ffv, &cav, 1.0, n) {
+                    bail!("cpu expert merge axpy failed at layer {l}");
+                }
+            }
+        }
+        if std::env::var("TENSORHIVE_DDL_PROBE").is_ok() && l == 0 {
+            if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
+                // Isolate stream state: is the main stream already busy BEFORE
+                // the merge ops of this layer? query is non-blocking.
+                let ts = std::time::Instant::now();
+                let _ = cu.sync_dev();
+                eprintln!("[syncprobe] l0 post-moe drain {:.2} ms", ts.elapsed().as_secs_f64() * 1000.0);
+                // second probe: how expensive is a bare sync on an empty stream
+                // in the same process state (memory pressure, idle gpu)?
+                let ts2 = std::time::Instant::now();
+                let _ = cu.sync_dev();
+                eprintln!("[syncprobe] l0 post-moe drain2 {:.2} ms", ts2.elapsed().as_secs_f64() * 1000.0);
             }
         }
         Ok(out)
@@ -5697,6 +5774,11 @@ impl Engine {
                     b.phase_log.push((idx, "l0pre"));
                 }
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_q.weight"), &b.norm, &b.q, batch)?;
+                if std::env::var("TENSORHIVE_DDL_PROBE").is_ok() && l == 1 {
+                    let ts = std::time::Instant::now();
+                    let _ = cu.sync_dev();
+                    eprintln!("[syncprobe] l1 post-q drain {:.2} ms", ts.elapsed().as_secs_f64() * 1000.0);
+                }
                 if phase && l == 0 {
                     let idx = b.phase_log.len();
                     cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
@@ -5878,11 +5960,27 @@ impl Engine {
                 }
                 if moe_ffn {
                     PF_ATTN_NS.fetch_add(t_attn_seg.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    if std::env::var("TENSORHIVE_DDL_PROBE").is_ok() && l < 3 {
+                        // Bisect the first-layer drain: how much of the stream
+                        // backlog is attention alone, before the MoE chains of
+                        // the previous layer even enter the picture.
+                        let ts = std::time::Instant::now();
+                        let _ = cu.sync_dev();
+                        eprintln!("[syncprobe] l{l} post-attn drain {:.2} ms", ts.elapsed().as_secs_f64() * 1000.0);
+                    }
                     let mut hs = vec![vec![0f32; es]; batch];
                     let mut flat = vec![0f32; batch * es];
                     let t_ndl = std::time::Instant::now();
                     if !cu.download(&b.norm, &mut flat) { bail!("activation download failed"); }
                     PF_NORMDL_NS.fetch_add(t_ndl.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    if std::env::var("TENSORHIVE_DDL_PROBE").is_ok() {
+                        // Second consecutive download: the stream is now empty,
+                        // so this isolates fixed sync cost from work-waiting.
+                        let t2 = std::time::Instant::now();
+                        let _ = cu.download(&b.norm, &mut flat);
+                        eprintln!("[ddl] first {:.2} ms second {:.2} ms",
+                            t_ndl.elapsed().as_secs_f64() * 1000.0, t2.elapsed().as_secs_f64() * 1000.0);
+                    }
                     for (t, h) in hs.iter_mut().enumerate() {
                         h.copy_from_slice(&flat[t * es..(t + 1) * es]);
                     }
@@ -5947,6 +6045,16 @@ impl Engine {
                 eprintln!("[prefill-moe] total {:.0} ms resolve {:.0} ms compute-ish {:.0} ms, {} expert-loads", tt, rs, tt - rs, ne);
                 let hist: Vec<u64> = PF_WIDTH_HIST.iter().map(|x| x.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
                 eprintln!("[prefill-moe] width hist 1..8+: {:?}", hist);
+                {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let gu = PROF_GATEUP_US.swap(0, Relaxed) as f64 / 1000.0;
+                    let qa = PROF_QACT_US.swap(0, Relaxed) as f64 / 1000.0;
+                    let dn = PROF_DOWN_US.swap(0, Relaxed) as f64 / 1000.0;
+                    let tt2 = PROF_TILED_TASKS.swap(0, Relaxed);
+                    let tr = PROF_ROWDOT_TASKS.swap(0, Relaxed);
+                    let tr2 = PROF_ROWDOT2_TASKS.swap(0, Relaxed);
+                    eprintln!("[prefill-moe] gateup {:.0} ms qact {:.0} ms down {:.0} ms setup {:.0} ms merge {:.0} ms | tasks tiled {} rowdot {} rowdot2 {}", gu, qa, dn, PROF_SETUP_US.swap(0, Relaxed) as f64 / 1000.0, PROF_MERGE_US.swap(0, Relaxed) as f64 / 1000.0, tt2, tr, tr2);
+                }
                 let ndl = PF_NORMDL_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
                 let att = PF_ATTN_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
                 let off = PF_GPU_OFFLOAD.swap(0, std::sync::atomic::Ordering::Relaxed);
