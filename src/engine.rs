@@ -1922,6 +1922,10 @@ fn tiled_min_width() -> usize {
     d
 }
 
+pub static PF_ROUTE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_LOADS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_NORMDL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPU_OFFLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_WIDTH_HIST: [std::sync::atomic::AtomicU64; 9] = [
     std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
@@ -4083,10 +4087,44 @@ impl Engine {
         let t_batch_start = std::time::Instant::now();
         let cfg = self.model.cfg.clone();
         let k = cfg.n_expert_used.min(cfg.n_expert);
+        let t_route0 = std::time::Instant::now();
         let mut routes: Vec<Vec<(usize, f32)>> = Vec::with_capacity(xs.len());
         let mut all_experts = Vec::new();
-        for x in xs {
-            let router = self.model.matvec(&format!("blk.{l}.ffn_gate_inp.weight"), x)?;
+        // One parallel pass over tokens for the whole layer: a rayon fork-join
+        // per token cost ~0.2 ms each (measured 3.5-4.6 s per long prefill),
+        // while the actual router arithmetic is microseconds.
+        let router_name = format!("blk.{l}.ffn_gate_inp.weight");
+        let all_logits: Vec<Vec<f32>> = {
+            use rayon::prelude::*;
+            xs.par_iter()
+                .map(|x| {
+                    // f32 router rows are contiguous — dot them directly.
+                    match self.model.tensor(&router_name).ok().and_then(|t| {
+                        let cols = t.dims[0] as usize;
+                        let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+                        let rb = crate::quant::nbytes(t.dtype, cols).ok()?;
+                        let data = self.model.gguf.tensor_bytes(t).ok()?;
+                        if t.dtype != 0 {
+                            return None;
+                        }
+                        let mut outv = Vec::with_capacity(rows);
+                        for r in 0..rows {
+                            let row = &data[r * rb..(r + 1) * rb];
+                            let wf = unsafe {
+                                std::slice::from_raw_parts(row.as_ptr() as *const f32, cols)
+                            };
+                            outv.push(crate::simd::dot(wf, x));
+                        }
+                        Some(outv)
+                    }) {
+                        Some(v) => v,
+                        None => self.model.matvec_cpu(&router_name, x).unwrap_or_default(),
+                    }
+                })
+                .collect()
+        };
+        for router in all_logits {
+            let x = &xs[routes.len()];
             if l == 0 && std::env::var("TENSORHIVE_DEBUG_ROUTER").is_ok() {
                 eprintln!("[dbg] l0 router logits: {:?}", router);
                 eprintln!("[dbg] l0 x norm: {:.4} first8: {:?}", x.iter().map(|v| v*v).sum::<f32>().sqrt(), &x[..8]);
@@ -4106,6 +4144,7 @@ impl Engine {
             }
             routes.push(picked);
         }
+        PF_ROUTE_NS.fetch_add(t_route0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         {
             // Width is the physically honest mode discriminator: wide passes
             // touch most experts once (prefill-class pollution) regardless of
@@ -4165,6 +4204,7 @@ impl Engine {
                 }
             }
         }
+        let t_loads0 = std::time::Instant::now();
         let remaining: Vec<usize> = all_experts.iter().copied().filter(|e| !resident.contains(e) && !gpu_resident.contains(e)).collect();
         if self.moe_zc {
             for e in remaining {
@@ -4184,6 +4224,7 @@ impl Engine {
             }
             self.tier.end_batch();
         }
+        PF_LOADS_NS.fetch_add(t_loads0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         // Group routes by expert: an expert picked by k tokens decodes each
         // weight row once and applies it to all k activations.
         let mut by_expert: std::collections::HashMap<usize, Vec<(usize, f32)>> =
@@ -5215,6 +5256,7 @@ impl Engine {
             }
             first = false;
             for l in 0..cfg.n_layer {
+                let t_attn_seg = std::time::Instant::now();
                 if !cu.rmsnorm_batch(&b.x, &f.attn_norm[l], &b.norm, es, batch, cfg.eps) {
                     bail!("rmsnorm_batch failed at layer {l}");
                 }
@@ -5404,9 +5446,12 @@ impl Engine {
                     b.phase_log.push((idx, "ffnnorm"));
                 }
                 if moe_ffn {
+                    PF_ATTN_NS.fetch_add(t_attn_seg.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     let mut hs = vec![vec![0f32; es]; batch];
                     let mut flat = vec![0f32; batch * es];
+                    let t_ndl = std::time::Instant::now();
                     if !cu.download(&b.norm, &mut flat) { bail!("activation download failed"); }
+                    PF_NORMDL_NS.fetch_add(t_ndl.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     for (t, h) in hs.iter_mut().enumerate() {
                         h.copy_from_slice(&flat[t * es..(t + 1) * es]);
                     }
@@ -5471,6 +5516,12 @@ impl Engine {
                 eprintln!("[prefill-moe] total {:.0} ms resolve {:.0} ms compute-ish {:.0} ms, {} expert-loads", tt, rs, tt - rs, ne);
                 let hist: Vec<u64> = PF_WIDTH_HIST.iter().map(|x| x.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
                 eprintln!("[prefill-moe] width hist 1..8+: {:?}", hist);
+                let ndl = PF_NORMDL_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                let att = PF_ATTN_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                let off = PF_GPU_OFFLOAD.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let rt = PF_ROUTE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                let ld = PF_LOADS_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                eprintln!("[prefill] attn-enqueue {att:.0} ms norm-download {ndl:.0} ms gpu-offload-chains {off} route {rt:.0} ms loads {ld:.0} ms");
             }
             eprintln!("[prefill] gemm {:.1} ms in {gc} calls, convert {:.1} ms in {cc} calls, attn {:.1} ms, rmsnorm {:.1} ms",
                     gn as f64 / 1e6, cn as f64 / 1e6, an as f64 / 1e6, en as f64 / 1e6);

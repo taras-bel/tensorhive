@@ -317,6 +317,54 @@ impl Model {
         Ok(cpu_rows(0, rows))
     }
 
+    /// CPU-only matvec: for tiny matrices (the MoE router is 8 rows) the
+    /// device round-trip costs orders of magnitude more than the compute —
+    /// measured 0.26 ms per routed token per layer vs microseconds here.
+    pub fn matvec_cpu(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
+        let t = self.tensor(name)?;
+        let cols = t.dims[0] as usize;
+        if x.len() != cols {
+            anyhow::bail!("{name}: expected input {cols}, got {}", x.len());
+        }
+        let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+        let rb = quant::nbytes(t.dtype, cols)?;
+        let data = self.gguf.tensor_bytes(t)?;
+        let bs = quant::block_size(t.dtype).unwrap_or(1).max(1);
+        use rayon::prelude::*;
+        // F32 rows are contiguous fp32: dot them whole. The generic block
+        // path dequantizes one scalar per call here (block size 1), which is
+        // pure call overhead — the reason routing cost 0.26 ms per token.
+        if t.dtype == 0 {
+            return Ok((0..rows)
+                .into_par_iter()
+                .map(|r| {
+                    let row = &data[r * rb..(r + 1) * rb];
+                    let wf = unsafe {
+                        std::slice::from_raw_parts(row.as_ptr() as *const f32, cols)
+                    };
+                    crate::simd::dot(wf, x)
+                })
+                .collect());
+        }
+        let int_act = if quant::has_int_path(t.dtype) && x.len() % 32 == 0 {
+            Some(quant::quantize_act(x))
+        } else {
+            None
+        };
+        Ok((0..rows)
+            .into_par_iter()
+            .map_init(
+                || vec![0f32; bs],
+                |buf, r| match &int_act {
+                    Some(act) => quant::dot_q8(t.dtype, &data[r * rb..(r + 1) * rb], act)
+                        .unwrap_or(0.0),
+                    None => quant::dot_buf(t.dtype, &data[r * rb..(r + 1) * rb], x, buf)
+                        .unwrap_or(0.0),
+                },
+            )
+            .collect())
+    }
+
     /// Embedding row for a token.
     pub fn embedding(&self, token: u32) -> Result<Vec<f32>> {
         let t = self.tensor("token_embd.weight")?;
