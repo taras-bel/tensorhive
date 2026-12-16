@@ -654,6 +654,13 @@ pub static MOE_LAYER_REG: [std::sync::atomic::AtomicU64; 9] = [
 ];
 pub static MOE_T_LOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_COMPUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Flat-path phase timers (ns): gateup parallel section, activation quantize,
+/// down parallel section, merge+alloc overhead.
+pub static MOE_T_GU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_T_QACT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_T_DN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_T_MERGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_FLAT_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_ATTN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_UPLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -689,6 +696,14 @@ pub fn moe_cpu_dump() {
     let n: u64 = b.iter().sum();
     if n > 0 {
         eprintln!("[moe-cpu] experts {n}: <10ms {} 10-30ms {} 30-60ms {} 60ms+ {}", b[0], b[1], b[2], b[3]);
+        {
+            let g = MOE_T_GU.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let q = MOE_T_QACT.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let d = MOE_T_DN.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let m = MOE_T_MERGE.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let nl = MOE_FLAT_LAYERS.swap(0, Ordering::Relaxed).max(1) as f64;
+            eprintln!("[moe-flat] per-layer ms: gateup {:.2} qact {:.2} down {:.2} merge+alloc {:.2}", g / nl, q / nl, d / nl, m / nl);
+        }
     }
 }
 
@@ -1303,6 +1318,60 @@ impl RamExpertCache {
         }
     }
 
+    /// One-shot bulk fill: load every expert key in `keys` into anonymous
+    /// owned memory at startup. Measured motivation (2024-12-17): in static
+    /// mode the mmap zero-copy miss path is fast exactly as long as the page
+    /// cache keeps the 30 GB miss working set resident — and on a host where
+    /// the model nearly fits RAM, that residency is a lottery. cpu1-layer
+    /// cost swung between 3.3 ms (memory speed) and 9.6 ms (disk re-faults)
+    /// across identical runs because Windows trims clean file pages whenever
+    /// anything else pressures memory. Anonymous committed copies are the
+    /// managed tier this cache was always meant to be: eviction would require
+    /// pagefile write-back, which the memory manager avoids until pressure
+    /// is genuinely severe, so the residency stops depending on cache luck.
+    /// The overlapped unbuffered loader bypasses the file cache entirely —
+    /// bytes land once in their final resting place with zero duplication.
+    /// Returns the number of experts loaded; caller decides the budget gate.
+    fn bulk_fill(
+        &mut self,
+        model: &std::sync::Arc<Model>,
+        keys: &[(usize, usize)],
+        shared: &SharedRamExperts,
+    ) -> usize {
+        use rayon::prelude::*;
+        let t0 = std::time::Instant::now();
+        // Four concurrent expert loads keep the overlapped queues deep
+        // without inflight memory ballooning: 4 x 109 MB live at once.
+        let loaded: Vec<((usize, usize), Option<std::sync::Arc<crate::tier::ExpertWeights>>)> = keys
+            .par_iter()
+            .with_max_len(4)
+            .map(|&key| {
+                let w = crate::tier::load_expert_copy_direct(model, key.0, key.1)
+                    .ok()
+                    .map(std::sync::Arc::new);
+                (key, w)
+            })
+            .collect();
+        let mut n = 0usize;
+        let mut total = 0usize;
+        for (key, w) in loaded {
+            let Some(w) = w else { continue };
+            total += Self::entry_bytes(&w);
+            if let Ok(mut sm) = shared.lock() {
+                sm.insert(key, w.clone());
+            }
+            self.entries.insert(key, w);
+            n += 1;
+        }
+        self.used += total;
+        eprintln!(
+            "[ramtier] {n} experts resident in anonymous memory ({:.1} GB) in {:.1}s",
+            total as f64 / 1e9,
+            t0.elapsed().as_secs_f64(),
+        );
+        n
+    }
+
     /// Spawn the background copy workers. Each owns a clone of the model Arc
     /// and performs the mmap read + owned-copy memcpy off the decode path.
     fn spawn_worker(&mut self, model: std::sync::Arc<Model>, n_workers: usize) {
@@ -1400,6 +1469,140 @@ impl RamExpertCache {
 
 /// Free physical memory in bytes, or None when the OS does not say. Used to
 /// size the RAM tier so the cache cannot push the host into swap.
+/// Warm the page cache with exactly the expert bytes decode reads on a
+/// miss: every expert range that did not receive a permanent VRAM copy.
+/// Measured motivation (2024-12-17): the first generation in a process runs
+/// at ~half speed because every miss faults 109 MB per expert from disk
+/// mid-compute, and run-to-run variance was ~2x depending on what the page
+/// cache happened to retain. The miss working set (total expert bytes minus
+/// the VRAM placement) is ~30 GB on the calibration host — it fits in RAM
+/// with room to spare, so one sequential pass at startup makes every token
+/// warm from the start instead of depending on cache luck. Reads are
+/// buffered on purpose: FILE_FLAG_NO_BUFFERING would bypass the cache this
+/// pass exists to populate. Ranges are sorted and merged so the disk sees
+/// long sequential spans. TENSORHIVE_WARM=0 disables; the pass is skipped
+/// with a notice when the bytes do not fit in free RAM with a 6 GB reserve
+/// (warming what the cache cannot keep would only cost startup time).
+fn warm_miss_pages(
+    model: &Model,
+    placed: &std::collections::HashSet<(usize, usize)>,
+) {
+    let cfg = &model.cfg;
+    let (nl, ne) = (cfg.n_layer, cfg.n_expert);
+    if ne == 0 {
+        return;
+    }
+    let mut ranges: Vec<(usize, u64, u64)> = Vec::new();
+    for l in 0..nl {
+        for e in 0..ne {
+            if placed.contains(&(l, e)) {
+                continue;
+            }
+            for suff in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                let name = format!("blk.{l}.{suff}");
+                if let (Ok((off, len)), Ok(t)) =
+                    (model.expert_byte_range(&name, e), model.tensor(&name))
+                {
+                    let (shard, start, rlen) = model.gguf.abs_range(t, off, len);
+                    ranges.push((shard, start, rlen));
+                }
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return;
+    }
+    ranges.sort_unstable();
+    // Merge ranges that touch: consecutive experts in one tensor are
+    // contiguous, so most of a layer coalesces into long sequential spans.
+    let mut merged: Vec<(usize, u64, u64)> = Vec::with_capacity(ranges.len());
+    for (sh, start, len) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if last.0 == sh && start <= last.1 + last.2 + (1 << 20) {
+                let end = (last.1 + last.2).max(start + len);
+                last.2 = end - last.1;
+                continue;
+            }
+        }
+        merged.push((sh, start, len));
+    }
+    let total: u64 = merged.iter().map(|r| r.2).sum();
+    let fits = match free_ram_bytes() {
+        Some(avail) => total + (6u64 << 30) < avail,
+        None => true,
+    };
+    if !fits {
+        eprintln!(
+            "[warm] miss working set {:.1} GB does not fit free RAM with reserve, skipping warm-up",
+            total as f64 / 1e9,
+        );
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let nthreads = 3usize;
+    let shards: Vec<Vec<(u64, u64)>> = (0..merged.iter().map(|r| r.0).max().unwrap_or(0) + 1)
+        .map(|sh| {
+            merged
+                .iter()
+                .filter(|r| r.0 == sh)
+                .map(|r| (r.1, r.2))
+                .collect()
+        })
+        .collect();
+    let handles: Vec<_> = (0..nthreads)
+        .map(|tid| {
+            let shards = shards.clone();
+            let paths: Vec<std::path::PathBuf> = (0..shards.len())
+                .filter_map(|sh| model.gguf.shard_path(sh).map(|p| p.to_path_buf()))
+                .collect();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 4 << 20];
+                let mut done = 0u64;
+                for (sh, spans) in shards.iter().enumerate() {
+                    let Some(path) = paths.get(sh) else { continue };
+                    let Ok(file) = std::fs::File::open(path) else { continue };
+                    // Thread-strided spans: each reader walks its own third
+                    // of the file, so the three streams stay sequential.
+                    for &(start, len) in spans.iter().skip(tid).step_by(nthreads) {
+                        let mut off = start;
+                        let end = start + len;
+                        while off < end {
+                            let n = buf.len().min((end - off) as usize);
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::fs::FileExt;
+                                if file.seek_read(&mut buf[..n], off).is_err() {
+                                    break;
+                                }
+                            }
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::FileExt;
+                                if file.read_at(&mut buf[..n], off).is_err() {
+                                    break;
+                                }
+                            }
+                            off += n as u64;
+                            done += n as u64;
+                        }
+                    }
+                }
+                done
+            })
+        })
+        .collect();
+    let mut read = 0u64;
+    for h in handles {
+        read += h.join().unwrap_or(0);
+    }
+    eprintln!(
+        "[warm] {:.1} GB miss pages cached in {:.1}s ({:.1} GB/s)",
+        read as f64 / 1e9,
+        t0.elapsed().as_secs_f64(),
+        read as f64 / 1e9 / t0.elapsed().as_secs_f64().max(0.01),
+    );
+}
+
 fn free_ram_bytes() -> Option<u64> {
     #[cfg(windows)]
     {
@@ -1649,6 +1852,87 @@ impl Engine {
                 {
                     cache.static_fill(&eng.model, cu, static_per_layer);
                 }
+            }
+            // Resident miss bytes, in order of preference: anonymous managed
+            // copies (TENSORHIVE_RAMTIER, default on in static mode when the
+            // working set fits with reserve) or a page-cache warming pass.
+            let static_mode = eng
+                .gpu_experts
+                .as_ref()
+                .map(|c| c.static_mode)
+                .unwrap_or(false);
+            let placed: std::collections::HashSet<(usize, usize)> = eng
+                .gpu_experts
+                .as_ref()
+                .map(|c| {
+                    c.entries
+                        .iter()
+                        .filter(|(_, e)| e.permanent)
+                        .map(|(&k, _)| k)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cfg = &eng.model.cfg;
+            let miss_keys: Vec<(usize, usize)> = if cfg.n_expert > 0 {
+                (0..cfg.n_layer)
+                    .flat_map(|l| (0..cfg.n_expert).map(move |e| (l, e)))
+                    .filter(|k| !placed.contains(k))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // Per-expert bytes from the tensor table (model-specific), not
+            // a hardcoded Mixtral constant: one expert is 1/n_expert of each
+            // 3-D expert tensor per layer.
+            let per_expert: u64 = if cfg.n_expert > 0 && !miss_keys.is_empty() {
+                let l0 = miss_keys[0].0;
+                ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
+                    .iter()
+                    .map(|s| {
+                        eng.model
+                            .tensor(&format!("blk.{l0}.{s}"))
+                            .and_then(|t| eng.model.gguf.tensor_nbytes(t))
+                            .map(|n| n as u64 / cfg.n_expert as u64)
+                            .unwrap_or(0)
+                    })
+                    .sum()
+            } else {
+                0
+            };
+            let est_bytes = miss_keys.len() as u64 * per_expert;
+            let ramtier_on = std::env::var("TENSORHIVE_RAMTIER")
+                .map(|v| v != "0")
+                .unwrap_or(static_mode);
+            let fits = match free_ram_bytes() {
+                Some(avail) => est_bytes + (10u64 << 30) < avail,
+                None => false,
+            };
+            let mut tiered = false;
+            if ramtier_on && !miss_keys.is_empty() && eng.fwd.is_some() {
+                if fits {
+                    if let Some(rc) = eng.ram_experts.as_mut() {
+                        // The bulk fill is the whole cache: raise the budget
+                        // past it so the adaptive eviction never fires, and
+                        // skip the background workers — there is nothing
+                        // left to admit.
+                        rc.budget = est_bytes as usize + (1 << 30);
+                        let shared = eng.ram_shared.clone();
+                        let model = eng.model.clone();
+                        rc.bulk_fill(&model, &miss_keys, &shared);
+                        tiered = rc.entries.len() == miss_keys.len();
+                    }
+                } else {
+                    eprintln!(
+                        "[ramtier] miss working set ~{:.1} GB + reserve does not fit free RAM, using mmap zero-copy",
+                        est_bytes as f64 / 1e9,
+                    );
+                }
+            }
+            let warm_on = std::env::var("TENSORHIVE_WARM")
+                .map(|v| v != "0")
+                .unwrap_or(true);
+            if warm_on && !tiered && eng.fwd.is_some() {
+                warm_miss_pages(&eng.model, &placed);
             }
             // Background expert-upload worker: admissions are decided in the
             // decode loop but the 100 MB disk+PCIe transfer happens here, so
@@ -2371,6 +2655,7 @@ impl Engine {
             if flat_ok && !emats.is_empty() {
                 let nexp = emats.len();
                 let ffn = emats[0].gate.1;
+                let t_gu0 = std::time::Instant::now();
                 let q8h = crate::quant::quantize_act_k256(h);
                 let rowdot = |m: (u32, usize, usize, &[u8]), r: usize, act: &crate::quant::Q8ActK| -> f32 {
                     let rb = crate::quant::nbytes(m.0, m.2).unwrap_or(0);
@@ -2401,12 +2686,16 @@ impl Engine {
                         }
                     }
                 });
+                let t_gu1 = std::time::Instant::now();
+                MOE_T_GU.fetch_add((t_gu1 - t_gu0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 // down-proj: one quantized activation per expert, then a flat
                 // parallel pass over (expert, embd-row) writing per-expert
                 // output slabs; the weighted merge is a trivial serial sweep.
                 let q8acts: Vec<crate::quant::Q8ActK> = (0..nexp)
                     .map(|e| crate::quant::quantize_act_k256(&acts_flat[e * ffn..(e + 1) * ffn]))
                     .collect();
+                let t_qa1 = std::time::Instant::now();
+                MOE_T_QACT.fetch_add((t_qa1 - t_gu1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 let mut outs_flat = vec![0f32; nexp * embd];
                 let outs_ptr = outs_flat.as_mut_ptr() as usize;
                 let nchunk2 = (embd + ROWCHUNK - 1) / ROWCHUNK;
@@ -2422,12 +2711,16 @@ impl Engine {
                         }
                     }
                 });
+                let t_dn1 = std::time::Instant::now();
+                MOE_T_DN.fetch_add((t_dn1 - t_qa1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                MOE_FLAT_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 for e in 0..nexp {
                     let w = emats[e].w;
                     for i in 0..embd {
                         cpu_out[i] += w * outs_flat[e * embd + i];
                     }
                 }
+                MOE_T_MERGE.fetch_add(t_dn1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 let ms = t_cpuph.elapsed().as_secs_f64() * 1000.0 / nexp as f64;
                 let bi = if ms < 10.0 { 0 } else if ms < 30.0 { 1 } else if ms < 60.0 { 2 } else { 3 };
                 for _ in 0..nexp {
@@ -4646,6 +4939,9 @@ impl Engine {
                     break;
                 }
                 let drafts = find_drafts(&history, draft_n.max(1), draft_k.max(1));
+                if std::env::var("TENSORHIVE_SPEC_DEBUG").is_ok() {
+                    eprintln!("[spec] history {} drafts {}", history.len(), drafts.len());
+                }
                 if drafts.is_empty() {
                     // No repetition to exploit: the batch verify path costs
                     // more than the graph-captured single-token forward, so
@@ -4663,7 +4959,12 @@ impl Engine {
                 let l = input.len();
                 let blogits = match self.forward_batch_logits(&input) {
                     Ok(v) => v,
-                    Err(_) => Vec::new(),
+                    Err(e) => {
+                        if std::env::var("TENSORHIVE_SPEC_DEBUG").is_ok() {
+                            eprintln!("[spec] batch verify failed: {e}");
+                        }
+                        Vec::new()
+                    }
                 };
                 if blogits.len() == l {
                     // Verify: draft i sits at input position i+1, so it is
