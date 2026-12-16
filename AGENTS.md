@@ -98,3 +98,19 @@
   файловые страницы — нет. Tier остаётся opt-in (TENSORHIVE_RAMTIER=1) и является носителем
   large-pages, если пользователь выдаст SeLockMemoryPrivilege — главный непроверенный рычаг (+60%
   потенциально по scaling-кривой 28→45+ GB/s)
+
+
+## Large pages — ПОДТВЕРЖДЕНО (2024-12-17, post-privilege)
+- **TLB-теория доказана: streaming bandwidth 28→58 GB/s** на 30GB footprint при 2MB страницах
+  (compute phases gateup 66MB@1.14ms, down 43MB@0.76ms). cpu1-layer cost 2.29ms vs 2.63-5.49
+- cpu1 hit-rate популярности + large pages: decode 4.6-5.6 tok/s tier vs 4.0-4.6 zc (interleaved pairs)
+- Large-page tier теперь ДЕФОЛТ при наличии привилегии (probe в large_pages_available);
+  non-pageable memory убивает compression/pagefile lottery by construction
+- Ловушки внедрения: (1) право нужно АКТИВИРОВАТЬ в токене процесса AdjustTokenPrivileges —
+  назначения в secpol недостаточно; (2) MEM_LARGE_PAGES требует размер кратный GetLargePageMinimum
+  (иначе err 87); (3) права вступают в токен только при логине — reboot обязателен;
+  (4) python ctypes.windll НЕ сохраняет LastError — все python-замеры err-кодов мусор;
+  (5) whoami в bash = GNU coreutils, не Windows — проверки токена через него невалидны
+- tools/grant-large-pages.ps1 — автоматическое назначение права через LSA (проверено, работает)
+- НОВЫЙ ГЛАВНЫЙ BOTTLENECK: per-token ~195ms при expert-path лишь ~73ms — ~120ms вне expert
+  compute (~2ms/слой): attention/router/sync/launch overhead — следующая цель

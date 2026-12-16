@@ -2107,9 +2107,17 @@ impl Engine {
             // than the mmap zero-copy path it replaced (4.4). It remains the
             // right design on hosts with headroom (or smaller VRAM use),
             // hence opt-in rather than deleted.
+            // Default flip, measured 2024-12-17 post-privilege: with large
+            // pages the arena tier streams expert bytes at ~58 GB/s (vs
+            // ~28-30 through 4 KiB pages at this footprint — TLB/page-walk
+            // scaling was the wall all along) AND wins both interleaved
+            // decode pairs (5.6 vs 4.6, 4.3 vs 4.0 tok/s), plus it is
+            // non-pageable so the residency lottery is gone by construction.
+            // Without the privilege the probe fails and the zero-copy mmap
+            // path remains the default, as before.
             let ramtier_on = std::env::var("TENSORHIVE_RAMTIER")
                 .map(|v| v != "0")
-                .unwrap_or(false);
+                .unwrap_or_else(|_| crate::tier::large_pages_available());
             let fits = match free_ram_bytes() {
                 Some(avail) => est_bytes + (10u64 << 30) < avail,
                 None => false,

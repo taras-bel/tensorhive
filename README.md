@@ -222,6 +222,12 @@ layer instead of being copied into RAM as f32.
   `TENSORHIVE_IO_CHUNK_KB` / `TENSORHIVE_IO_DEPTH` tune the pipeline.
   `TENSORHIVE_TOKEN_TRACE=1` and `TENSORHIVE_MOE_PROF=1` print per-token and
   per-phase tier telemetry.
+  With `SeLockMemoryPrivilege` granted (`tools/grant-large-pages.ps1` once,
+  elevated, then reboot — see `docs/large-pages.md`) the miss tier moves to
+  a contiguous non-pageable large-page arena: measured streaming bandwidth
+  at the 30 GB working set doubles (28 -> 58 GB/s, TLB/page-walk scaling
+  was the wall) and residency stops depending on page-cache luck. The tier
+  enables itself automatically when the privilege is present.
 - **Speculative decoding**: `--speculative` (greedy only) drafts tokens from
   earlier n-grams and verifies them against the target; output is token-identical
   to plain greedy decoding (`--draft-n`, `--draft-k`).
@@ -260,7 +266,7 @@ residency swings results 2x, so every figure is the warm steady state):
 
 | Configuration | Decode tok/s | Notes |
 |---|---|---|
-| **static k=3 VRAM + mmap zero-copy + popularity placement, topk1** | **5.0-5.8** | recommended on this host |
+| **+ large-pages RAM tier (default when privilege present), topk1** | **4.6-5.6** | recommended on this host |
 | **static k=3 VRAM + mmap zero-copy, topk2 (full quality)** | **3.4** | |
 | all-CPU experts, no VRAM placement | 3.4-3.8 (topk1) | page-cache warm |
 | dynamic admission cache (previous design) | 1.1-2.0 | churn cost exceeded hit value |
