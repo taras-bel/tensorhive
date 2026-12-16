@@ -27,6 +27,8 @@ type CudaFree = unsafe extern "C" fn(*mut c_void) -> i32;
 type CudaMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32) -> i32;
 type CudaMemcpyAsync =
     unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, *mut c_void) -> i32;
+type CudaSetDeviceFlags = unsafe extern "C" fn(i32) -> i32;
+type CudaStreamQuery = unsafe extern "C" fn(*mut c_void) -> i32;
 type CudaHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> i32;
 type CudaFreeHost = unsafe extern "C" fn(*mut c_void) -> i32;
 type CudaStreamSynchronize = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -207,6 +209,7 @@ pub struct Cuda {
     free: CudaFree,
     memcpy: CudaMemcpy,
     memcpy_async: Option<CudaMemcpyAsync>,
+    stream_query: Option<CudaStreamQuery>,
     host_alloc: Option<CudaHostAlloc>,
     free_host: Option<CudaFreeHost>,
     stream_sync: Option<CudaStreamSynchronize>,
@@ -425,6 +428,22 @@ impl Cuda {
             let memcpy: CudaMemcpy = *cudart_lib.get(b"cudaMemcpy\0").ok()?;
             let memcpy_async: Option<CudaMemcpyAsync> =
                 cudart_lib.get(b"cudaMemcpyAsync\0").ok().map(|s| *s);
+            // Latency-critical on WDDM: interrupt-driven sync waits cost
+            // hundreds of microseconds per wake; spinning returns within
+            // microseconds of GPU completion. Must be set before the context
+            // is created - this is the runtime-init entry point.
+            if std::env::var("TENSORHIVE_CUDA_NOSPIN").is_err() {
+                if let Ok(f) = cudart_lib.get(b"cudaSetDeviceFlags ") {
+                    let set_flags: CudaSetDeviceFlags = *f;
+                    // cudaDeviceScheduleSpin = 1
+                    let rc = set_flags(1);
+                    if std::env::var("TENSORHIVE_DEBUG_CUDA").is_ok() {
+                        eprintln!("[cuda] SetDeviceFlags(spin) rc={rc}");
+                    }
+                }
+            }
+            let stream_query: Option<CudaStreamQuery> =
+                cudart_lib.get(b"cudaStreamQuery ").ok().map(|s| *s);
             let host_alloc: Option<CudaHostAlloc> =
                 cudart_lib.get(b"cudaHostAlloc\0").ok().map(|s| *s);
             let free_host: Option<CudaFreeHost> =
@@ -637,6 +656,7 @@ impl Cuda {
                 free,
                 memcpy,
                 memcpy_async,
+                stream_query,
                 host_alloc,
                 free_host,
                 stream_sync,
@@ -1434,6 +1454,37 @@ impl Cuda {
 
     pub fn sync_dev(&self) -> bool {
         unsafe { (self.sync)() == 0 }
+    }
+
+    /// Force the driver to flush queued work to the GPU without waiting for
+    /// completion. On WDDM the user-mode command buffer is otherwise submitted
+    /// only at the next sync point, serializing submission latency behind the
+    /// wait instead of overlapping it with host-side work.
+    pub fn flush_stream(&self) {
+        if let Some(q) = self.stream_query {
+            unsafe { q(self.stream) };
+        }
+    }
+
+    /// Page-locked host memory: sync copies to pageable memory stage through
+    /// a driver bounce buffer and pay an extra copy plus latency; pinned
+    /// destinations go straight over the wire.
+    pub fn pinned_alloc(&self, bytes: usize) -> *mut c_void {
+        if let Some(f) = self.host_alloc {
+            let mut p: *mut c_void = std::ptr::null_mut();
+            // cudaHostAllocDefault = 0
+            if unsafe { f(&mut p, bytes, 0) } == 0 {
+                return p;
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    #[allow(dead_code)]
+    pub fn pinned_free(&self, p: *mut c_void) {
+        if let (Some(f), false) = (self.free_host, p.is_null()) {
+            unsafe { f(p) };
+        }
     }
 
     /// Debug helper: copy raw bytes out of an arbitrary device pointer.

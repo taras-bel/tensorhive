@@ -666,6 +666,12 @@ pub static MOE_FLAT_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 pub static MOE_T_RESOLVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_UPLOADTAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_ATTN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FWD_T_ATTNCHAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FWD_T_DOWNLOAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FWD_T_MOE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FWD_T_RESIDUAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FWD_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FWD_T_HEAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_T_UPLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_GPU_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -755,6 +761,15 @@ pub fn moe_prof_dump() {
     let n = MOE_CALLS.swap(0, Ordering::Relaxed);
     if n > 0 {
         eprintln!("[moe-prof] layers {n}: router {r:.2}s load {l:.2}s compute {c:.2}s upload {u:.2}s | gpu-hit {gh} cpu {gm} | attn-side {a:.2}s");
+        let dl = FWD_T_DOWNLOAD_NS.swap(0, Ordering::Relaxed) as f64 / 1e9;
+        let mo = FWD_T_MOE_NS.swap(0, Ordering::Relaxed) as f64 / 1e9;
+        let rs = FWD_T_RESIDUAL_NS.swap(0, Ordering::Relaxed) as f64 / 1e9;
+        let fl = FWD_LAYERS.swap(0, Ordering::Relaxed);
+        if fl > 0 {
+            let ch = FWD_T_ATTNCHAIN_NS.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            eprintln!("[fwd-phase] per-layer ms: chain-enqueue {:.2} download+drain {:.2} moe-mixed {:.2} residual {:.3} ({fl} layers)",
+                ch * 1e3 / fl as f64, dl * 1e3 / fl as f64, mo * 1e3 / fl as f64, rs * 1e3 / fl as f64);
+        }
         let mut line = String::from("[moe-layer] ms-per-layer by cpu-count:");
         for b in 0..3usize {
             let t = MOE_LAYER_REG[b * 3].swap(0, Ordering::Relaxed) as f64 / 1e6;
@@ -3488,15 +3503,35 @@ impl Engine {
                 }
             }
             let capturing = graph_mode && f.graph.is_none() && !f.graph_failed && f.decode_steps > 1;
+            let mut acc_chain = 0u128;
+            let mut acc_dl = 0u128;
+            let mut acc_moe = 0u128;
+            let mut acc_res = 0u128;
+            let mut acc_gpuchain = 0f32;
+            let evs = if self.tuning.time_fwd {
+                static EV: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                static EV2: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                if EV.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    EV.store(cu.evt_new() as usize, std::sync::atomic::Ordering::Relaxed);
+                    EV2.store(cu.evt_new() as usize, std::sync::atomic::Ordering::Relaxed);
+                }
+                Some((EV.load(std::sync::atomic::Ordering::Relaxed) as *mut std::ffi::c_void,
+                      EV2.load(std::sync::atomic::Ordering::Relaxed) as *mut std::ffi::c_void))
+            } else { None };
+            let t_loopall = std::time::Instant::now();
             for l in 0..cfg.n_layer {
+                let t_chain = std::time::Instant::now();
+                if let Some((e0, _)) = evs { cu.evt_mark(e0); }
                 if !cu.rmsnorm_dev(&f.x, &f.attn_norm[l], &f.norm, cfg.n_embd, cfg.eps) {
                     bail!("rmsnorm kernel failed at layer {l}");
                 }
+                let abl = std::env::var("TENSORHIVE_ABLATE").unwrap_or_default();
                 if crate::cuda::debug_enabled() { eprintln!("[fwd] l{l} q gemv"); }
-                self.dev_gemv(cu, &format!("blk.{l}.attn_q.weight"), &f.norm, &f.q)?;
-                if crate::cuda::debug_enabled() { eprintln!("[fwd] l{l} q done"); }
-                self.dev_gemv(cu, &format!("blk.{l}.attn_k.weight"), &f.norm, &f.k)?;
-                self.dev_gemv(cu, &format!("blk.{l}.attn_v.weight"), &f.norm, &f.v)?;
+                if !abl.contains("nogemv") {
+                    self.dev_gemv(cu, &format!("blk.{l}.attn_q.weight"), &f.norm, &f.q)?;
+                    self.dev_gemv(cu, &format!("blk.{l}.attn_k.weight"), &f.norm, &f.k)?;
+                    self.dev_gemv(cu, &format!("blk.{l}.attn_v.weight"), &f.norm, &f.v)?;
+                }
                 if let Some(b) = &f.q_bias[l] {
                     if !cu.add_dev(&f.q, b, cfg.n_head * hd) {
                         bail!("q bias add failed at layer {l}");
@@ -3526,7 +3561,9 @@ impl Engine {
                 {
                     bail!("rope kernel failed at layer {l}");
                 }
+                let skip_attn = abl.contains("noattn");
                 if f.int8_kv {
+                    if !skip_attn {
                     if !cu.kv_store_paged_int8_batch(
                         &f.k, &f.v, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0,
                         &f.kv_scale[l].1, &f.pos, &f.table_dev, 0, cfg.n_head_kv, hd, 1,
@@ -3541,7 +3578,9 @@ impl Engine {
                     ) {
                         bail!("attention(int8) kernel failed at layer {l}");
                     }
+                    }
                 } else {
+                    if !skip_attn {
                     if !cu.kv_store_paged_batch(
                         &f.k, &f.v, &f.kv[l].0, &f.kv[l].1, &f.pos, &f.table_dev, 0,
                         cfg.n_head_kv, hd, 1, KV_SHIFT,
@@ -3555,24 +3594,81 @@ impl Engine {
                     ) {
                         bail!("attention kernel failed at layer {l}");
                     }
+                    }
                 }
-                self.dev_gemv(cu, &format!("blk.{l}.attn_output.weight"), &f.attn, &f.o)?;
+                if !abl.contains("nogemv") {
+                    self.dev_gemv(cu, &format!("blk.{l}.attn_output.weight"), &f.attn, &f.o)?;
+                }
                 // Residual add and the following RMSNorm share the same data,
                 // so they run as one kernel with one pass over x.
                 if !cu.rmsnorm_add_dev(&f.x, &f.o, &f.ffn_norm[l], &f.norm, cfg.n_embd, cfg.eps) {
                     bail!("rmsnorm_add kernel failed at layer {l}");
                 }
+                cu.flush_stream();
                 if cfg.is_moe() && model.has(&format!("blk.{l}.ffn_gate_exps.weight")) {
                     // Hot experts run their whole FFN on the GPU from the VRAM
                     // cache; the rest falls back to the CPU tier. GPU chains
                     // enqueue first so CPU compute overlaps them.
-                    let mut h = vec![0f32; cfg.n_embd];
-                    if !cu.download(&f.norm, &mut h) {
-                        bail!("activation download failed at layer {l}");
+                    let prof = std::env::var("TENSORHIVE_MOE_PROF").is_ok();
+                    acc_chain += t_chain.elapsed().as_nanos();
+                    if let Some((_, e1)) = evs { cu.evt_mark(e1); }
+                    let t_dl = std::time::Instant::now();
+                    let pin = if std::env::var("TENSORHIVE_NO_PIN").is_err() {
+                        static PIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        let mut p = PIN.load(std::sync::atomic::Ordering::Relaxed);
+                        if p == 0 {
+                            p = cu.pinned_alloc(cfg.n_embd * 4) as usize;
+                            if p != 0 { PIN.store(p, std::sync::atomic::Ordering::Relaxed); }
+                        }
+                        p as *mut f32
+                    } else { std::ptr::null_mut() };
+                    let mut hv;
+                    let h: &[f32] = if !pin.is_null() {
+                        if !cu.download_ptr(f.norm.ptr(), unsafe { std::slice::from_raw_parts_mut(pin as *mut u8, cfg.n_embd * 4) }) {
+                            bail!("activation download failed at layer {l}");
+                        }
+                        unsafe { std::slice::from_raw_parts(pin, cfg.n_embd) }
+                    } else {
+                        hv = vec![0f32; cfg.n_embd];
+                        if !cu.download(&f.norm, &mut hv) {
+                            bail!("activation download failed at layer {l}");
+                        }
+                        &hv
+                    };
+                    if prof {
+                        FWD_T_DOWNLOAD_NS.fetch_add(t_dl.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        FWD_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    self.moe_ffn_mixed(cu, &mut f, l, &h)?;
+                    acc_dl += t_dl.elapsed().as_nanos();
+                    if let Some((e0, e1)) = evs { acc_gpuchain += cu.evt_ms(e0, e1); }
+                    if self.tuning.time_fwd && l == 20 {
+                        let t2 = std::time::Instant::now();
+                        let mut h2 = vec![0f32; cfg.n_embd];
+                        let ok2 = cu.download(&f.norm, &mut h2);
+                        eprintln!("[dl2] empty-queue re-download {:.2}ms ok{}", t2.elapsed().as_secs_f64()*1e3, ok2);
+                        let t3 = std::time::Instant::now();
+                        let ok3 = cu.download(&f.norm, &mut h2);
+                        eprintln!("[dl3] immediate re-download {:.2}ms ok{}", t3.elapsed().as_secs_f64()*1e3, ok3);
+                    }
+                    let t_moe = std::time::Instant::now();
+                    self.moe_ffn_mixed(cu, &mut f, l, h)?;
+                    if prof {
+                        FWD_T_MOE_NS.fetch_add(t_moe.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    acc_moe += t_moe.elapsed().as_nanos();
+                    let t_res = std::time::Instant::now();
+                    let t_ra = std::time::Instant::now();
                     if !cu.add_dev(&f.x, &f.ff, cfg.n_embd) {
                         bail!("expert residual add failed at layer {l}");
+                    }
+                    cu.flush_stream();
+                    acc_res += t_ra.elapsed().as_nanos();
+                    if prof {
+                        FWD_T_RESIDUAL_NS.fetch_add(t_ra.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if prof {
+                        FWD_T_RESIDUAL_NS.fetch_add(t_res.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                        FWD_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     if self.pos == 5 && std::env::var("TENSORHIVE_DEBUG_LAYERS").is_ok() {
                         let mut xv = vec![0f32; cfg.n_embd];
@@ -3600,6 +3696,12 @@ impl Engine {
                     let _ = std::fs::write("final_x_pos5.bin", bytes);
                     eprintln!("[dump] final x pos5 written");
                 }
+            }
+            if self.tuning.time_fwd {
+                let tot = t_loopall.elapsed().as_nanos() as f64 / 1e6;
+                let sum = (acc_chain + acc_dl + acc_moe + acc_res) as f64 / 1e6;
+                eprintln!("[tok] loop {:.1}ms = chain {:.1} + dl {:.1} + moe {:.1} + res {:.1} | unacct {:.1} | gpu-chain {:.1}ms",
+                    tot, acc_chain as f64/1e6, acc_dl as f64/1e6, acc_moe as f64/1e6, acc_res as f64/1e6, tot - sum, acc_gpuchain);
             }
             if !cu.rmsnorm_dev(&f.x, &f.out_norm, &f.norm, cfg.n_embd, cfg.eps) {
                 bail!("final rmsnorm failed");
