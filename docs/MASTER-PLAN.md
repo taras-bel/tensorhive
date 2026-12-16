@@ -188,3 +188,18 @@
 5. Каждый замер скорости — 2 конфигурации: fastest (TOPK_DECODE=1) и full quality
 6. Never tune speculation на synthetic corpora (corpus acceptance trap)
 7. KL gates пре-регистрируются до просмотра результатов
+
+## 6. Replay-вердикты этой сессии (измерено на свежих трейсах, 2026-12-16)
+
+**Dynamic cache admission — МЁРТВ для нашего режима** (закрывает T1.3):
+replay на natural trace, cap 168: static oracle 54.8% (cheat), static blind 45.7%,
+LRU dynamic 50.3% при **55.7 copies/token**, decayed-LFU 47.7% при 7.4 copies/token.
+Экономика: +2% hits экономит 244MB/token compute, а 7.4 copies стоит 806MB/token
+upload — NET NEGATIVE. Причина расхождения со star1872 (+34-57%): их эксперты
+NVFP4 2.7MB (copies почти бесплатны), наши Q2_K 109MB. Routing near-uniform —
+temporal locality слабая. **Static placement является правильной архитектурой,
+мы в 2% от oracle ceiling. Dynamic admission не реализовывать.**
+
+Следствие для стратегии decode: hit-rate capped ~53-55% VRAM capacity и это
+почти потолок. Оставшиеся рычаги decode — только speculation (linchpin:
+narrow-batch verify cost amortization) или радикально новые идеи.

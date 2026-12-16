@@ -231,6 +231,10 @@ pub struct Cuda {
     /// Every kernel goes to this stream so a decode step can be captured into
     /// a CUDA graph (capture is illegal on the legacy default stream).
     stream: *mut c_void,
+    /// Upload-only stream: expert-weight DMA copies overlap the compute
+    /// stream when synchronized with events, instead of serializing behind
+    /// every kernel.
+    copy_stream: *mut c_void,
     begin_capture: Option<CuStreamBeginCapture>,
     end_capture: Option<CuStreamEndCapture>,
     evt_create: Option<CuEventCreate>,
@@ -502,6 +506,7 @@ impl Cuda {
             // Driver API + PTX module (optional: needs nvcc at build time).
             let mut cu_launch = None;
             let mut stream: *mut c_void = std::ptr::null_mut();
+            let mut copy_stream: *mut c_void = std::ptr::null_mut();
             let mut begin_capture = None;
             let mut end_capture = None;
             let mut evt_create = None;
@@ -530,6 +535,10 @@ impl Cuda {
                             // capture impossible while other threads work.
                             if create_stream(&mut st, 0) == 0 {
                                 stream = st;
+                            }
+                            let mut cst2: *mut c_void = std::ptr::null_mut();
+                            if create_stream(&mut cst2, 0) == 0 {
+                                copy_stream = cst2;
                             }
                             // cuBLAS must use our stream, or its GEMM races
                             // the kernels (f32->f16 conversion) launched there.
@@ -700,6 +709,7 @@ impl Cuda {
                 handle,
                 cu_launch,
                 stream,
+                copy_stream,
                 begin_capture,
                 end_capture,
                 evt_create,
@@ -2196,6 +2206,15 @@ pub fn gemv_batch_dp4a_raw(
         self.stream
     }
 
+    /// The upload stream for overlapped expert DMA pipelines.
+    pub fn copy_stream_raw(&self) -> *mut c_void {
+        if self.copy_stream.is_null() {
+            self.stream
+        } else {
+            self.copy_stream
+        }
+    }
+
     /// Free a pointer from upload_raw_unmanaged.
     pub fn free_raw(&self, ptr: *mut c_void) {
         if !ptr.is_null() {
@@ -3580,6 +3599,65 @@ pub fn gemv_batch_dp4a_raw(
         cache.insert(name.to_string(), w);
         self.weight_gen.fetch_add(1, Ordering::Relaxed);
         Some(w)
+    }
+
+    /// Startup warmup: upload a quantized weight into the device cache ahead
+    /// of first use. Measured motivation: the lazy path pays a synchronous
+    /// pageable cuMemcpy inside the first prefill's attention segment (~1.2 s
+    /// of host time across the 56 layers at width 9, independent of batch
+    /// width — a pure fixed warmup cost). Preloading in parallel threads at
+    /// startup overlaps the disk-bound expert-tier fill, when PCIe would
+    /// otherwise sit idle. Returns true when the cache holds the tensor on
+    /// return (either pre-existing or freshly uploaded).
+    pub fn preload_quant_weight(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+    ) -> bool {
+        {
+            let cache = match self.tensors.lock() {
+                Ok(c) => c,
+                Err(_) => return false,
+            };
+            if let Some(w) = cache.get(name) {
+                if w.rows == rows && w.cols == cols && w.kind == Kind::Quant {
+                    return true;
+                }
+            }
+        }
+        // Upload outside the cache lock: the memcpy dominates and other
+        // preload threads must not serialize behind it. A racing first-use
+        // upload wastes one copy at worst; the replace path frees it.
+        let rb = bytes.len() / rows.max(1);
+        let nb = match (quant::nbytes(dtype, cols), quant::type_size(dtype)) {
+            (Ok(n), Some(ts)) if ts > 0 => n / ts,
+            _ => return false,
+        };
+        let ptr = match self.upload_raw(bytes) {
+            Some(p) => p,
+            None => return false,
+        };
+        let mut cache = match self.tensors.lock() {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if let Some(w) = cache.get(name) {
+            if w.rows == rows && w.cols == cols && w.kind == Kind::Quant {
+                // Lost the race: drop the duplicate allocation.
+                unsafe { (self.free)(ptr) };
+                self.used.fetch_sub(bytes.len(), Ordering::Relaxed);
+                return true;
+            }
+        }
+        cache.insert(
+            name.to_string(),
+            DevTensor { ptr, rows, cols, kind: Kind::Quant, row_bytes: rb, nblocks: nb },
+        );
+        self.weight_gen.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Y[batch, rows] = X[batch, cols] * W^T for a quantized weight matrix.

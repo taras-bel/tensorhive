@@ -1868,6 +1868,9 @@ pub struct Engine {
     gpuw_slab: usize,
     gpuw_slab_bytes: usize,
     gpuw_slab_off: usize,
+    /// Event ring synchronizing copy-stream weight uploads with the compute
+    /// stream in the wide-miss offload pipeline.
+    gpuw_events: Vec<usize>,
     /// RAM-pinned warm-expert cache with frequency admission
     /// (TENSORHIVE_EXPERT_RAM_MB, default 28 GiB).
     ram_experts: Option<RamExpertCache>,
@@ -1947,7 +1950,8 @@ pub static PF_LOADS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static PF_NORMDL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPUW_MEMCPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static PF_GPUW_CHAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_GPUW_WALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PF_GPUW_CHAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPUW_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPUW_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPU_OFFLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2164,6 +2168,7 @@ impl Engine {
                 gpuw_slab: 0,
                 gpuw_slab_bytes: 0,
                 gpuw_slab_off: 0,
+            gpuw_events: Vec::new(),
                 ram_experts: {
                     // The RAM tier turns the expert working set into owned
                     // copies immune to page-cache eviction; combined with the
@@ -2222,6 +2227,69 @@ impl Engine {
                             free_ram_bytes().unwrap_or(0) as f64 / 1e9);
                     }
                 }
+            }
+            // Attention-weight preload: the lazy device-cache path pays a
+            // synchronous pageable cuMemcpy per projection inside the FIRST
+            // prefill's attention segment — a fixed ~1.2 s warmup cost that
+            // does not shrink with batch width. Spawn parallel upload threads
+            // here so the copies overlap the disk-bound ramtier fill below
+            // (PCIe is otherwise idle during it); whatever the race leaves
+            // unfinished falls back to the lazy path at exactly today's cost.
+            if eng.fwd.is_some()
+                && eng.model.gpu.is_some()
+                && std::env::var("TENSORHIVE_NO_ATTN_PRELOAD").is_err()
+            {
+                let model = eng.model.clone();
+                std::thread::spawn(move || {
+                    let t0 = std::time::Instant::now();
+                    let nl = model.cfg.n_layer as usize;
+                    let mut names: Vec<String> = Vec::with_capacity(nl * 4 + 1);
+                    for l in 0..nl {
+                        names.push(format!("blk.{l}.attn_q.weight"));
+                        names.push(format!("blk.{l}.attn_k.weight"));
+                        names.push(format!("blk.{l}.attn_v.weight"));
+                        names.push(format!("blk.{l}.attn_output.weight"));
+                    }
+                    if model.has("output.weight") {
+                        names.push("output.weight".to_string());
+                    }
+                    if !matches!(model.gpu.as_ref(), Some(Gpu::Cuda(_))) {
+                        return;
+                    }
+                    let nthr = 4usize;
+                    let mut handles = Vec::with_capacity(nthr);
+                    let shared_names = std::sync::Arc::new(names);
+                    for part in 0..nthr {
+                        let model = model.clone();
+                        let names = shared_names.clone();
+                        handles.push(std::thread::spawn(move || {
+                            let Some(Gpu::Cuda(cu)) = model.gpu.as_ref() else {
+                                return 0;
+                            };
+                            let mut done = 0usize;
+                            let mut idx = part;
+                            while idx < names.len() {
+                                let name = &names[idx];
+                                if let Ok(t) = model.tensor(name) {
+                                    let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+                                    let cols = t.dims[0] as usize;
+                                    if let Ok(bytes) = model.gguf.tensor_bytes(t) {
+                                        if cu.preload_quant_weight(name, rows, cols, t.dtype, bytes) {
+                                            done += 1;
+                                        }
+                                    }
+                                }
+                                idx += nthr;
+                            }
+                            done
+                        }));
+                    }
+                    let done: usize = handles.into_iter().filter_map(|h| h.join().ok()).sum();
+                    if std::env::var("TENSORHIVE_MEMDEBUG").is_ok() || std::env::var("TENSORHIVE_PHASE").is_ok() {
+                        eprintln!("[preload] attn weights {done}/{} in {:.1} ms",
+                            shared_names.len(), t0.elapsed().as_secs_f64() * 1000.0);
+                    }
+                });
             }
             // Resident miss bytes, in order of preference: anonymous managed
             // copies (TENSORHIVE_RAMTIER, default on in static mode when the
@@ -4352,6 +4420,9 @@ impl Engine {
                         if !(up1 && up2) {
                             bail!("batch expert idx upload failed at layer {l}");
                         }
+                        let evt_chain_start = cu.evt_new();
+                        let evt_chain_end = cu.evt_new();
+                        cu.event_record_on(evt_chain_start, cu.raw_stream());
                         for &e in &hit_ids {
                             let uses = by_expert.remove(&e).unwrap();
                             let w = uses.len();
@@ -4377,6 +4448,10 @@ impl Engine {
                             }
                             PF_GPU_OFFLOAD.fetch_add(w as u64, std::sync::atomic::Ordering::Relaxed);
                         }
+                        cu.event_record_on(evt_chain_end, cu.raw_stream());
+                        cu.sync_stream(cu.raw_stream());
+                        let elms = cu.evt_ms(evt_chain_start, evt_chain_end);
+                        PF_GPUW_WALL.fetch_add((elms as u64) * 1_000_000, std::sync::atomic::Ordering::Relaxed);
                         // keep the host index arrays alive until the stream
                         // copies have certainly retired (the layer ends with a
                         // download sync downstream).
@@ -4500,7 +4575,7 @@ impl Engine {
                         let ptr = (self.gpuw_slab + self.gpuw_slab_off) as *mut std::ffi::c_void;
                         self.gpuw_slab_off += need;
                         let t_mc = std::time::Instant::now();
-                        if !cu.memcpy_async_htod(ptr, bytes.as_ptr() as *const std::ffi::c_void, bytes.len(), cu.raw_stream()) {
+                        if !cu.memcpy_async_htod(ptr, bytes.as_ptr() as *const std::ffi::c_void, bytes.len(), cu.copy_stream_raw()) {
                             allocfail = true;
                             break;
                         }
@@ -4512,6 +4587,30 @@ impl Engine {
                     }
                     if allocfail || devs.len() != 3 {
                         break 'outer;
+                    }
+                    // Copy-compute handshake: the compute stream waits only for
+                    // THIS expert's uploads; the copy stream is already free to
+                    // DMA the next expert while the chain runs.
+                    if self.gpuw_events.len() < 16 {
+                        for _ in 0..16 {
+                            let ev = cu.evt_new();
+                            if ev.is_null() {
+                                break;
+                            }
+                            self.gpuw_events.push(ev as usize);
+                        }
+                    }
+                    if self.gpuw_events.len() == 16 {
+                        let ev = self.gpuw_events[offloaded.len() % 16] as *mut std::ffi::c_void;
+                        cu.event_record_on(ev, cu.copy_stream_raw());
+                        cu.stream_wait_event(cu.raw_stream(), ev);
+                    } else {
+                        // no events available: fall back to stream serialization
+                        // correctness first — the chain must not read weights
+                        // mid-copy, and same-stream ordering provides it only
+                        // if the copies were issued there too. They were not,
+                        // so sync the copy stream conservatively.
+                        cu.sync_stream(cu.copy_stream_raw());
                     }
                     offloaded.push(e);
                     let uses = by_expert.remove(&e).unwrap();
@@ -5856,8 +5955,9 @@ impl Engine {
                 let mce = PF_GPUW_MEMCPY_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
                 let ce = PF_GPUW_CHAIN_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
                 let mb = PF_GPUW_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
+                let gw = PF_GPUW_WALL.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
                 let we = PF_GPUW_EXPERTS.swap(0, std::sync::atomic::Ordering::Relaxed);
-                eprintln!("[prefill] attn-enqueue {att:.0} ms norm-download {ndl:.0} ms gpu-offload-chains {off} route {rt:.0} ms loads {ld:.0} ms | gpuw memcpy-enq {mce:.0} ms chain-enq {ce:.0} ms upbytes {mb:.1} GB experts {we}");
+                eprintln!("[prefill] attn-enqueue {att:.0} ms norm-download {ndl:.0} ms gpu-offload-chains {off} route {rt:.0} ms loads {ld:.0} ms | gpuw-wall {gw:.0} ms memcpy-enq {mce:.0} ms chain-enq {ce:.0} ms upbytes {mb:.1} GB experts {we}");
             }
             eprintln!("[prefill] gemm {:.1} ms in {gc} calls, convert {:.1} ms in {cc} calls, attn {:.1} ms, rmsnorm {:.1} ms",
                     gn as f64 / 1e6, cn as f64 / 1e6, an as f64 / 1e6, en as f64 / 1e6);
