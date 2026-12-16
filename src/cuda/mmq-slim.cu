@@ -29,6 +29,25 @@ INSTANTIATE_MMQ_Q2K(8)
 INSTANTIATE_MMQ_Q2K(16)
 INSTANTIATE_MMQ_Q2K(32)
 
+// q3_K: the MoE down-projection dtype. Same Ampere config table entries
+// (256, 1, 128, J), same GGML_PREC_Q8 activations — but the consumer reads
+// the D4 scale layout, so it pairs with quantize_mmq_d4 below.
+
+#define INSTANTIATE_MMQ_Q3K(J) \
+    template __global__ void mul_mat_q<GGML_TYPE_Q3_K, J, false, GGML_PREC_Q8, false, true, MMQ_ITER_ORDER_IWZJ>( \
+        const char * __restrict__, const char * __restrict__, const int * __restrict__, const int32_t * __restrict__, \
+        const ggml_cuda_mm_id_tile_spec * __restrict__, void * __restrict__, float * __restrict__, \
+        const float * __restrict__, const ggml_glu_op, const float, \
+        const float * __restrict__, const float * __restrict__, \
+        const uint3, const int, const int, const int, const int, const int, \
+        const uint3, const uint3, const int, const int, const int, \
+        const uint3, const uint3, const int, const int, const int, \
+        const uint3, const uint3, const ggml_type);
+
+INSTANTIATE_MMQ_Q3K(8)
+INSTANTIATE_MMQ_Q3K(16)
+INSTANTIATE_MMQ_Q3K(32)
+
 // ---------------------------------------------------------------------------
 // quantize_mmq_d2s6: f32 activations -> block_q8_1_mmq (D2S6 layout for q2_K)
 //
@@ -111,5 +130,69 @@ extern "C" __global__ void quantize_mmq_d2s6(
         if (iqs % 64 == 0) {
             y[ib].d2s6[iqs/64] = __float2half(d);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// quantize_mmq_d4: f32 activations -> block_q8_1_mmq (D4 layout for q3_K)
+//
+// Same block-major transposed layout as the D2S6 variant above, but scales
+// are one float per 32 values and no partial sums are stored — q3_K weight
+// dequantization has no min term, so the consumer never reads them.
+// Exact replica of quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4> upstream logic.
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void quantize_mmq_d4(
+        const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
+        const int64_t ne00, const int64_t s01,
+        const int64_t ne0, const int ne1) {
+
+    const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*4;
+
+    if (i0 >= ne0) {
+        return;
+    }
+
+    const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
+    const int64_t base_idx = i01*s01;
+
+    block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
+
+    const int64_t k_block = i0 / QK8_1_MMQ;
+    const int64_t iqs     = i0 % QK8_1_MMQ;
+
+    float4 xi;
+    if (i0 < ne00) {
+        const float * src = x + base_idx + i0;
+        xi.x = src[0]; xi.y = src[1]; xi.z = src[2]; xi.w = src[3];
+    } else {
+        xi.x = xi.y = xi.z = xi.w = 0.0f;
+    }
+    float amax = fabsf(xi.x);
+    amax = fmaxf(amax, fabsf(xi.y));
+    amax = fmaxf(amax, fabsf(xi.z));
+    amax = fmaxf(amax, fabsf(xi.w));
+
+    // D4: vals_per_scale 32 — reduction across 32/4 = 8 lanes.
+#pragma unroll
+    for (int offset = 32/8; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset, 32));
+    }
+
+    const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+    int qx, qy, qz, qw;
+    qx = (int)roundf(xi.x*d_inv);
+    qy = (int)roundf(xi.y*d_inv);
+    qz = (int)roundf(xi.z*d_inv);
+    qw = (int)roundf(xi.w*d_inv);
+    const float d = d_inv == 0.0f ? 0.0f : 1.0f / d_inv;
+
+    const int64_t ib = k_block*ne1 + blockIdx.x;
+
+    const int qpacked = (qx & 0xFF) | ((qy & 0xFF) << 8) | ((qz & 0xFF) << 16) | ((qw & 0xFF) << 24);
+    memcpy(y[ib].qs + iqs, &qpacked, 4);
+
+    if (iqs % 32 == 0) {
+        y[ib].d4[iqs/32] = d;
     }
 }

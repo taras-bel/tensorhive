@@ -936,6 +936,9 @@ pub struct GpuExpertCache {
     pub batch_downout: Option<DevBuf>,
     pub batch_q8n: Option<DevBuf>,
     pub batch_q8nd: Option<DevBuf>,
+    /// MMQ scratch: per-expert quantized activations in q8_1_mmq D2S6 layout
+    /// (144 bytes per 128-value block per row, rows padded to tile width).
+    pub batch_mmq_yq: Option<DevBuf>,
     pub hits: u64,
     pub misses: u64,
     /// Bytes of one routed expert (gate+up+down); derived from the model, not
@@ -1005,6 +1008,7 @@ impl GpuExpertCache {
             batch_downout: None,
             batch_q8n: None,
             batch_q8nd: None,
+            batch_mmq_yq: None,
             hits: 0,
             misses: 0,
             expert_bytes: 0,
@@ -4444,6 +4448,10 @@ impl Engine {
                             cache.batch_q8n = cu.alloc_buf(pl.batch * embd);
                             cache.batch_q8nd = cu.alloc_buf(pl.batch * (embd / 32) * 4);
                         }
+                        // MMQ activation scratch: (cols_padded/128) blocks x rows
+                        // padded to the widest tile, 144 bytes per block-row.
+                        let mmq_on = std::env::var("TENSORHIVE_NO_MMQ").is_err() && cu.mmq_available();
+                        let mmq3_on = std::env::var("TENSORHIVE_NO_MMQ").is_err() && cu.mmq3_available();
                         let (bi, bw, bd, q8n, q8nd) = match (
                             cache.batch_idx.as_ref(), cache.batch_wgt.as_ref(),
                             cache.batch_downout.as_ref(), cache.batch_q8n.as_ref(), cache.batch_q8nd.as_ref(),
@@ -4498,10 +4506,53 @@ impl Engine {
                             let av = crate::cuda::DevBuf::view(pl.act.ptr(), w * gr * 4);
                             let dv = crate::cuda::DevBuf::view(bd.ptr(), w * embd * 4);
                             let ff_all = crate::cuda::DevBuf::view(pl.ff.ptr(), pl.batch * embd * 4);
-                            let s1 = cu.gemv_batch_q8_idx_raw(gp, grb, gnb, gr, gc, gdt, q8n.ptr(), q8nd.ptr(), &gv, w, idxp);
-                            let s2 = s1 && cu.gemv_batch_q8_idx_raw(upp, urb, unb, ur, uc, udt, q8n.ptr(), q8nd.ptr(), &uv, w, idxp);
+                            // MMQ tensor-core path for wide q2_K experts: the
+                            // activation quantization differs from batchv3's
+                            // (D2S6 per-64 scales vs per-32) so numerics drift
+                            // within fp16-noise, validated in examples/mmqvalid.
+                            // Grow-to-fit MMQ scratch: gate/up quantize embd
+                            // cols, the down projection quantizes expert_ff
+                            // cols — the buffer must cover the largest.
+                            let mmq_cols = gc.max(uc).max(dc);
+                            let mmq_need = ((mmq_cols + 511) & !511) / 128 * (pl.batch + 32) * 144;
+                            if (mmq_on || mmq3_on) && cache.batch_mmq_yq.as_ref().map(|b| b.bytes() < mmq_need).unwrap_or(true) {
+                                cache.batch_mmq_yq = cu.alloc_buf(mmq_need);
+                            }
+                            let use_mmq = mmq_on
+                                && w >= 8
+                                && gdt == crate::quant::GGML_TYPE_Q2_K
+                                && udt == crate::quant::GGML_TYPE_Q2_K
+                                && gr % 128 == 0 && gc % 256 == 0
+                                && ur % 128 == 0 && uc % 256 == 0
+                                && cache.batch_mmq_yq.is_some();
+                            let (s1, s2) = if use_mmq {
+                                let yq = cache.batch_mmq_yq.as_ref().unwrap();
+                                let okq = cu.mmq_quantize_d2s6(pl.norm.ptr(), idxp, yq.ptr(), gc, w, embd);
+                                let g1 = okq && cu.mmq_q2k(gp, yq.ptr(), gv.ptr(), gr, gc, w);
+                                let g2 = g1 && cu.mmq_q2k(upp, yq.ptr(), uv.ptr(), ur, uc, w);
+                                (g1, g2)
+                            } else {
+                                let q1 = cu.gemv_batch_q8_idx_raw(gp, grb, gnb, gr, gc, gdt, q8n.ptr(), q8nd.ptr(), &gv, w, idxp);
+                                let q2 = q1 && cu.gemv_batch_q8_idx_raw(upp, urb, unb, ur, uc, udt, q8n.ptr(), q8nd.ptr(), &uv, w, idxp);
+                                (q1, q2)
+                            };
                             let s3 = s2 && cu.silu_mul_batch(&gv, &uv, &av, gr, w);
-                            let s4 = s3 && cu.gemv_batch_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &av, &dv, w, std::ptr::null_mut());
+                            // q3_K MMQ for the down projection: the silu output
+                            // is already compact per-expert, so no ids gather —
+                            // dense rows of stride gr. Stream ordering makes the
+                            // scratch reuse safe (gate/up reads retire first).
+                            let use_mmq3 = mmq3_on
+                                && w >= 8
+                                && ddt == crate::quant::GGML_TYPE_Q3_K
+                                && dr % 128 == 0 && dc % 256 == 0
+                                && cache.batch_mmq_yq.is_some();
+                            let s4 = if use_mmq3 {
+                                let yq = cache.batch_mmq_yq.as_ref().unwrap();
+                                let okq = cu.mmq_quantize_d4(av.ptr(), std::ptr::null_mut(), yq.ptr(), dc, w, gr);
+                                s3 && okq && cu.mmq_q3k(dp, yq.ptr(), dv.ptr(), dr, dc, w)
+                            } else {
+                                s3 && cu.gemv_batch_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &av, &dv, w, std::ptr::null_mut())
+                            };
                             let s5 = s4 && cu.scatter_axpy_dev(&ff_all, &dv, idxp, wgtp, embd, w);
                             if !s5 {
                                 bail!("batchv3 expert chain failed at layer {l}: gate{s1} up{s2} silu{s3} down{s4} axpy{s5}");
@@ -4746,6 +4797,12 @@ impl Engine {
                         if !(cu.upload_async_dev(bi.ptr(), idx_bytes) && cu.upload_async_dev(bw2.ptr(), wgt_bytes)) {
                             break 'outer;
                         }
+                        // MMQ scratch for the wide-miss chain too: the upload
+                        // path is where most prefill expert compute lands —
+                        // restricting tensor cores to VRAM-resident hits would
+                        // cap the win at the resident minority.
+                        let mmq_on = std::env::var("TENSORHIVE_NO_MMQ").is_err() && cu.mmq_available();
+                        let mmq3_on = std::env::var("TENSORHIVE_NO_MMQ").is_err() && cu.mmq3_available();
                         let idxp = bi.ptr();
                         let wgtp = bw2.ptr();
                         let gv = crate::cuda::DevBuf::view(pl.gate.ptr(), w * gr * 4);
@@ -4753,10 +4810,42 @@ impl Engine {
                         let av = crate::cuda::DevBuf::view(pl.act.ptr(), w * gr * 4);
                         let dv = crate::cuda::DevBuf::view(bd.ptr(), w * embd * 4);
                         let ff_all = crate::cuda::DevBuf::view(pl.ff.ptr(), pl.batch * embd * 4);
-                        let s1 = cu.gemv_batch_q8_idx_raw(gp, grb, gnb, gr, gc, gdt, q8n.ptr(), q8nd.ptr(), &gv, w, idxp);
-                        let s2 = s1 && cu.gemv_batch_q8_idx_raw(up, urb, unb, ur, uc, udt, q8n.ptr(), q8nd.ptr(), &uv, w, idxp);
+                        let mmq_cols = gc.max(uc).max(dc);
+                        let mmq_need = ((mmq_cols + 511) & !511) / 128 * (pl.batch + 32) * 144;
+                        if (mmq_on || mmq3_on) && cache.batch_mmq_yq.as_ref().map(|b| b.bytes() < mmq_need).unwrap_or(true) {
+                            cache.batch_mmq_yq = cu.alloc_buf(mmq_need);
+                        }
+                        let use_mmq = mmq_on
+                            && w >= 8
+                            && gdt == crate::quant::GGML_TYPE_Q2_K
+                            && udt == crate::quant::GGML_TYPE_Q2_K
+                            && gr % 128 == 0 && gc % 256 == 0
+                            && ur % 128 == 0 && uc % 256 == 0
+                            && cache.batch_mmq_yq.is_some();
+                        let (s1, s2) = if use_mmq {
+                            let yq = cache.batch_mmq_yq.as_ref().unwrap();
+                            let okq = cu.mmq_quantize_d2s6(pl.norm.ptr(), idxp, yq.ptr(), gc, w, embd);
+                            let g1 = okq && cu.mmq_q2k(gp, yq.ptr(), gv.ptr(), gr, gc, w);
+                            let g2 = g1 && cu.mmq_q2k(up, yq.ptr(), uv.ptr(), ur, uc, w);
+                            (g1, g2)
+                        } else {
+                            let q1 = cu.gemv_batch_q8_idx_raw(gp, grb, gnb, gr, gc, gdt, q8n.ptr(), q8nd.ptr(), &gv, w, idxp);
+                            let q2 = q1 && cu.gemv_batch_q8_idx_raw(up, urb, unb, ur, uc, udt, q8n.ptr(), q8nd.ptr(), &uv, w, idxp);
+                            (q1, q2)
+                        };
                         let s3 = s2 && cu.silu_mul_batch(&gv, &uv, &av, gr, w);
-                        let s4 = s3 && cu.gemv_batch_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &av, &dv, w, std::ptr::null_mut());
+                        let use_mmq3 = mmq3_on
+                            && w >= 8
+                            && ddt == crate::quant::GGML_TYPE_Q3_K
+                            && dr % 128 == 0 && dc % 256 == 0
+                            && cache.batch_mmq_yq.is_some();
+                        let s4 = if use_mmq3 {
+                            let yq = cache.batch_mmq_yq.as_ref().unwrap();
+                            let okq = cu.mmq_quantize_d4(av.ptr(), std::ptr::null_mut(), yq.ptr(), dc, w, gr);
+                            s3 && okq && cu.mmq_q3k(dp, yq.ptr(), dv.ptr(), dr, dc, w)
+                        } else {
+                            s3 && cu.gemv_batch_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &av, &dv, w, std::ptr::null_mut())
+                        };
                         let s5 = s4 && cu.scatter_axpy_dev(&ff_all, &dv, idxp, wgtp, embd, w);
                         if !s5 {
                             bail!("wide-miss batchv3 chain failed at layer {l}: gate{s1} up{s2} silu{s3} down{s4} axpy{s5}");

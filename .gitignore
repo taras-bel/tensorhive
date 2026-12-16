@@ -15,3 +15,5 @@ route_log.txt
 # Local verification harness (not published)
 verify.ps1
 *.part
+docs/*.obj
+docs/mmq-build-log.txt

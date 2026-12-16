@@ -208,11 +208,262 @@ fn main() {
         }
     }
     println!(
-        "[+] validation: {bad}/{total} bad, maxrel {maxrel:.4} {}",
+        "[+] q2k validation: {bad}/{total} bad, maxrel {maxrel:.4} {}",
         if bad == 0 { "PASS" } else { "FAIL" }
     );
+    let q2k_ok = bad == 0;
+
+    // ------------------------------------------------------------------
+    // q3_K down-projection validation: rows x cols q3_K weights, dense
+    // activation, D4 reference (amax per 32 values).
+    // block_q3_K: hmask[32], qs[64], scales[12], d fp16 — 110 bytes/256 vals.
+    // ------------------------------------------------------------------
+    let q3k_ok = if !cu.mmq3_available() {
+        println!("[!] q3k MMQ kernels not loaded — FAIL");
+        false
+    } else {
+        let rows = 512usize;
+        let cols = 1024usize;
+        let width = 12usize;
+        let blocks_per_row = cols / 256;
+        let mut w = vec![0u8; rows * blocks_per_row * 110];
+        for chunk in w.chunks_exact_mut(110) {
+            for b in chunk.iter_mut().take(109) {
+                *b = rnd();
+            }
+            let d = fp32_to_fp16(0.05f32).to_le_bytes();
+            chunk[108] = d[0];
+            chunk[109] = d[1];
+        }
+        let mut wref = vec![0f32; rows * cols];
+        for r in 0..rows {
+            let rowb = &w[r * blocks_per_row * 110..(r + 1) * blocks_per_row * 110];
+            let mut tmp = vec![0f32; cols];
+            tensorhive::quant::dequant(11, rowb, &mut tmp).expect("q3k dequant");
+            wref[r * cols..(r + 1) * cols].copy_from_slice(&tmp);
+        }
+
+        let mut act = vec![0f32; width * cols];
+        for v in act.iter_mut() {
+            let r = (rnd() as f32 / 255.0) - 0.5;
+            *v = r * 0.6;
+        }
+
+        let dx = cu.alloc_buf(w.len()).expect("dx alloc");
+        let dact = cu.alloc_buf(width * cols * 4).expect("dact alloc");
+        let cols_padded = (cols + 511) & !511;
+        let width_padded = 16usize;
+        let yq_bytes = (cols_padded / 128) * width_padded * 144;
+        let dyq = cu.alloc_buf(yq_bytes).expect("dyq alloc");
+        let ddst = cu.alloc_buf(rows * width_padded * 4).expect("ddst alloc");
+        if !cu.upload_bytes(&dx, &w) || !cu.upload_bytes(&dact, unsafe {
+            std::slice::from_raw_parts(act.as_ptr() as *const u8, act.len() * 4)
+        }) {
+            println!("[!] q3k upload failed");
+            std::process::exit(1);
+        }
+        if !cu.mmq_quantize_d4(dact.ptr(), std::ptr::null_mut(), dyq.ptr(), cols, width, cols) {
+            println!("[!] mmq_quantize_d4 launch failed");
+            std::process::exit(1);
+        }
+        if !cu.mmq_q3k(dx.ptr(), dyq.ptr(), ddst.ptr(), rows, cols, width) {
+            println!("[!] mmq_q3k launch failed");
+            std::process::exit(1);
+        }
+        if !cu.sync_stream(cu.raw_stream()) {
+            println!("[!] stream sync failed");
+            std::process::exit(1);
+        }
+        let mut out = vec![0u8; rows * width_padded * 4];
+        if !cu.download_ptr(ddst.ptr(), &mut out) {
+            println!("[!] download failed");
+            std::process::exit(1);
+        }
+        let outf: &[f32] = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const f32, rows * width_padded) };
+
+        // reference with per-32 quantized-dequantized activations (D4 layout)
+        let mut bad = 0usize;
+        let mut total = 0usize;
+        let mut maxrel = 0.0f64;
+        for c in 0..width {
+            let mut aq = vec![0f32; cols];
+            for kb in 0..cols / 32 {
+                let v0 = kb * 32;
+                let mut amax = 0.0f32;
+                for v in v0..v0 + 32 {
+                    amax = amax.max(act[c * cols + v].abs());
+                }
+                if amax == 0.0 {
+                    amax = 1.0;
+                }
+                let d_inv = 127.0 / amax;
+                let d = 1.0 / d_inv;
+                for v in v0..v0 + 32 {
+                    let q = (act[c * cols + v] * d_inv).round() as i32;
+                    aq[v] = q as f32 * d;
+                }
+            }
+            for r in (0..rows).step_by(7) {
+                let mut acc = 0.0f64;
+                for k in 0..cols {
+                    acc += wref[r * cols + k] as f64 * aq[k] as f64;
+                }
+                let got = outf[c * rows + r] as f64;
+                let denom = if acc.abs() > 1.0 { acc.abs() } else { 1.0 };
+                let rel = (got - acc).abs() / denom;
+                if rel > maxrel {
+                    maxrel = rel;
+                }
+                if rel > 0.02 {
+                    bad += 1;
+                    if bad < 5 {
+                        println!("  q3k c{c} r{r}: got {got:+.4} exp {acc:+.4}");
+                    }
+                }
+                total += 1;
+            }
+        }
+        println!(
+            "[+] q3k validation: {bad}/{total} bad, maxrel {maxrel:.4} {}",
+            if bad == 0 { "PASS" } else { "FAIL" }
+        );
+        bad == 0
+    };
+
+    // ------------------------------------------------------------------
+    // ids-gather validation (the production MoE path): activations live in a
+    // batch slab, each expert sees a gathered subset. quantize_d2s6 with a
+    // device ids array must produce rows matching the gathered reference.
+    // ------------------------------------------------------------------
+    let gather_ok = {
+        let rows = 512usize;
+        let cols = 1024usize;
+        let slab_rows = 32usize; // batch slab rows
+        let width = 12usize;     // gathered expert width
+        // ids: shuffled subset with stride 2 plus a repeat — non-trivial gather
+        let ids_h: Vec<i32> = vec![0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20];
+
+        let blocks_per_row = cols / 256;
+        let mut w = vec![0u8; rows * blocks_per_row * 84];
+        for chunk in w.chunks_exact_mut(84) {
+            for b in chunk.iter_mut().take(80) {
+                *b = rnd();
+            }
+            let d = fp32_to_fp16(0.05f32).to_le_bytes();
+            let dm = fp32_to_fp16(0.01f32).to_le_bytes();
+            chunk[80] = d[0];
+            chunk[81] = d[1];
+            chunk[82] = dm[0];
+            chunk[83] = dm[1];
+        }
+        let mut wref = vec![0f32; rows * cols];
+        for r in 0..rows {
+            for b in 0..blocks_per_row {
+                let off = (r * blocks_per_row + b) * 84;
+                let mut tmp = [0f32; 256];
+                dequant_q2k(&w[off..off + 84], &mut tmp);
+                wref[r * cols + b * 256..r * cols + b * 256 + 256].copy_from_slice(&tmp);
+            }
+        }
+        // slab activations: slab_rows distinct rows
+        let mut slab = vec![0f32; slab_rows * cols];
+        for v in slab.iter_mut() {
+            let r = (rnd() as f32 / 255.0) - 0.5;
+            *v = r * 0.6;
+        }
+
+        let dx = cu.alloc_buf(w.len()).expect("dx alloc");
+        let dslab = cu.alloc_buf(slab_rows * cols * 4).expect("dslab alloc");
+        let dids = cu.alloc_buf(width * 4).expect("dids alloc");
+        let cols_padded = (cols + 511) & !511;
+        let width_padded = 16usize;
+        let yq_bytes = (cols_padded / 128) * width_padded * 144;
+        let dyq = cu.alloc_buf(yq_bytes).expect("dyq alloc");
+        let ddst = cu.alloc_buf(rows * width_padded * 4).expect("ddst alloc");
+        let okup = cu.upload_bytes(&dx, &w)
+            && cu.upload_bytes(&dslab, unsafe {
+                std::slice::from_raw_parts(slab.as_ptr() as *const u8, slab.len() * 4)
+            })
+            && cu.upload_bytes(&dids, unsafe {
+                std::slice::from_raw_parts(ids_h.as_ptr() as *const u8, width * 4)
+            });
+        if !okup {
+            println!("[!] gather upload failed");
+            std::process::exit(1);
+        }
+        if !cu.mmq_quantize_d2s6(dslab.ptr(), dids.ptr(), dyq.ptr(), cols, width, cols) {
+            println!("[!] gather quantize launch failed");
+            std::process::exit(1);
+        }
+        if !cu.mmq_q2k(dx.ptr(), dyq.ptr(), ddst.ptr(), rows, cols, width) {
+            println!("[!] gather mmq launch failed");
+            std::process::exit(1);
+        }
+        if !cu.sync_stream(cu.raw_stream()) {
+            println!("[!] stream sync failed");
+            std::process::exit(1);
+        }
+        let mut out = vec![0u8; rows * width_padded * 4];
+        if !cu.download_ptr(ddst.ptr(), &mut out) {
+            println!("[!] download failed");
+            std::process::exit(1);
+        }
+        let outf: &[f32] = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const f32, rows * width_padded) };
+
+        // reference: token c of the expert = slab row ids[c], per-64 D2S6 quantization
+        let mut bad = 0usize;
+        let mut total = 0usize;
+        let mut maxrel = 0.0f64;
+        for c in 0..width {
+            let src_row = ids_h[c] as usize;
+            let mut aq = vec![0f32; cols];
+            for kb in 0..cols / 128 {
+                for half in 0..2 {
+                    let v0 = kb * 128 + half * 64;
+                    let mut amax = 0.0f32;
+                    for v in v0..v0 + 64 {
+                        amax = amax.max(slab[src_row * cols + v].abs());
+                    }
+                    if amax == 0.0 {
+                        amax = 1.0;
+                    }
+                    let d_inv = 127.0 / amax;
+                    let d = 1.0 / d_inv;
+                    for v in v0..v0 + 64 {
+                        let q = (slab[src_row * cols + v] * d_inv).round() as i32;
+                        aq[v] = q as f32 * d;
+                    }
+                }
+            }
+            for r in (0..rows).step_by(7) {
+                let mut acc = 0.0f64;
+                for k in 0..cols {
+                    acc += wref[r * cols + k] as f64 * aq[k] as f64;
+                }
+                let got = outf[c * rows + r] as f64;
+                let denom = if acc.abs() > 1.0 { acc.abs() } else { 1.0 };
+                let rel = (got - acc).abs() / denom;
+                if rel > maxrel {
+                    maxrel = rel;
+                }
+                if rel > 0.02 {
+                    bad += 1;
+                    if bad < 5 {
+                        println!("  gather c{c} r{r}: got {got:+.4} exp {acc:+.4}");
+                    }
+                }
+                total += 1;
+            }
+        }
+        println!(
+            "[+] gather validation: {bad}/{total} bad, maxrel {maxrel:.4} {}",
+            if bad == 0 { "PASS" } else { "FAIL" }
+        );
+        bad == 0
+    };
+
     let _ = fp32_to_fp16(0.0); // silence unused in case of conditional compilation
-    std::process::exit(if bad == 0 { 0 } else { 1 });
+    std::process::exit(if q2k_ok && q3k_ok && gather_ok { 0 } else { 1 });
 }
 
 fn _unused(_: *mut c_void) {}

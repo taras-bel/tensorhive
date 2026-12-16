@@ -551,3 +551,26 @@ Standalone bench (docs/bench-mmq-q2k.cu, harness pattern: vendored instance obj 
 3. выбрано направление: вариант 1 — PTX в тот же kernels.ptx через build.rs, mangled names извлекаются скриптом при сборке (deterministic для pinned nvcc), runtime проверка + graceful fallback
 
 Ещё нужно: device-side quantize kernel f32→q8_1_mmq D2S6 (маленький, написать самим — логика задокументирована в bench harness), width>=8 dispatch, валидация greedy batch==sequential.
+
+## Сессия 10 — MMQ phase 2: production integration, 2.2x long-prefill (измерено)
+
+**Вердикт: tensor-core MMQ в production — крупнейший prefill-выигрыш проекта.**
+
+Phase 2 завершена по плану из сессии 8-9:
+1. slim instantiation TU (src/cuda/mmq-slim.cu) — J{8,16,32} fallback=false force_tiling=true, 381KB PTX через build.rs, driver-API module в cuda.rs
+2. Rust launcher: fastdiv реплика + config table + shared-mem formulas — validation 0/888 maxrel 0.0041 (examples/mmqvalid.rs)
+3. device quantize f32→q8_1_mmq D2S6 с ids-gather — точная реплика upstream quantize.cu логики
+4. dispatch в batchv3 hit-chain И wide-miss chain при width>=8 за TENSORHIVE_MMQ=1
+
+**Критический интеграционный факт**: wide-miss offload path (RAM/disk-resident эксперты, стримящиеся через gpuw slab) — это большинство prefill compute; интеграция ТОЛЬКО в hit-chain (VRAM-resident) дала бы малую долю выигрыша. Оба пути покрыты.
+
+**End-to-end interleaved A/B, 4029-token prefill (ctx 4200, cache 19968MB, все 448 экспертов resident VRAM+RAM tier — compute-bound режим)**:
+- OFF: 359.8s / 422.7s; ON: 178.2s / 175.9s — **mean 2.21x speedup, тайминги ON стабильны (1.3% спред)**
+- greedy output когерентен; diverges от dp4a только fp-noise уровнем (D2S6 per-64 vs per-32 activation quantization — иное но валидированное округление)
+
+**Архитектурные заметки**:
+- dp4a down-projection (q3_K) после q2_K MMQ становится доминирующим элементом chain: width ~1000 per expert — gate 30ms+up 30ms+down 30ms dp4a-only → 5+5+30 с q2k-MMQ
+- set_attr лимит shared memory: exact 64KB (sm_120 opt-in) — rc=1 без него
+- mmqscratch grow-to-fit per-expert (max cols = expert_ff для down)
+
+**Следующий шаг в работе**: q3_K MMQ instantiation (D4 activation layout, без sums — дешевая реплика) — цепочка до ~5+5+8ms, потенциал ещё ~2x chain-time.

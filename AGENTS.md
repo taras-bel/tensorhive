@@ -222,3 +222,26 @@
   в одинаковой конфигурации (gpuw-wall 3241 vs 7150 — GPU chain execution time itself varies 2x).
   Машина деградирует под серией прогонов (thermals/memory pressure accumulation).
   A/B выводы по long-prefill требуют interleaved повторов; узкий prefill (9tok) стабилен
+
+## MMQ tensor-core интеграция (2026-12-17, сессия 10) — крупнейший prefill-выигрыш
+- Вендоренные llama.cpp MMQ kernels живут в src/cuda/mmq/ (MIT, ATTRIBUTION.md);
+  slim instantiation src/cuda/mmq-slim.cu → mmq.ptx через build.rs (nvcc -ptx -arch=compute_80,
+  compute_80 PTX JIT-ится на sm_120). q2_K=ggml_type10, q3_K=ggml_type11 в mangled names.
+- Rust launchers в cuda.rs: mmq_q2k/mmq_q3k/mmq_quantize_d2s6/mmq_quantize_d4.
+  Критично: cuFuncSetAttribute(f, 8, 64*1024) обязателен — дефолтный 48KB static
+  лимит sm_120 молча-ish отвергает launches (CUresult=1). Shared: q2k nbs_x=128·100·4,
+  q3k 128·84·4 (sram stride таблица mmq-config.cuh).
+- Activation layouts НЕ взаимозаменяемы: q2_K consumers читают D2S6 (half scales per-64
+  + sums per-16), q3_K читают D4 (float scale per-32, без sums — у q3_K нет min-терма).
+  Таблица upstream: quantize.cu mmq_get_q8_1_ds_layout().
+- Интеграция в ОБОИХ chain'ах batchv3: VRAM-hit и wide-miss offload — wide-miss
+  это большинство prefill compute. Dispatch при width>=8 за TENSORHIVE_MMQ=1.
+- Output planes НЕ нужно padding'ить под tile width: kernel маскирует запись
+  (col_high=min(col_low+J, ncols_dst)).
+- Validate: examples/mmqvalid.rs — dense + ids-gather + q3k, reference обязан
+  использовать quantized-dequantized активации (сравнение с fp32-сырыми = phantom FAIL ~20%).
+- Измерено (interleaved A/B, 4029-tok prefill, all-resident compute-bound):
+  q2k-only gate/up: 391s→177s (2.2x); +q3k down: 350s→90s (**3.9x**), greedy output bit-identical.
+- Chain-time model width~1000: dp4a 30+30+30ms → mmq 5+5+7ms — expert compute
+  почти весь critical path в compute-bound prefill; после MMQ квантизация/silu/scatter/attention
+  становятся следующимом.

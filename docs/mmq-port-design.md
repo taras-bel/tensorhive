@@ -163,3 +163,43 @@ Caveat: full instance PTX is 6.7MB / 48 entries. Phase 2 should compile a custom
 slim instantiation TU (only J{8,16,32} x fallback=false x no-fusion + fixups,
 explicit template instantiation of the kernels directly) and/or prefer CUBIN
 for sm_120 over PTX (no startup JIT cost, arch-locked but fallback exists).
+
+## Phase 2 as-built (2026-12-17, validated)
+
+The PTX route worked as designed. Implementation facts beyond the plan:
+
+**Slim instantiation** (`src/cuda/mmq-slim.cu`): explicit template instantiation of
+`mul_mat_q<type, J{8,16,32}, fallback=false, PREC_Q8, fusion=false, force_tiling=true, IWZJ>`
+for q2_K (ggml_type10) AND q3_K (ggml_type11, down-projection). 381KB→larger PTX,
+compiled `nvcc -ptx -arch=compute_80` in build.rs — compute_80 PTX JITs forward to sm_120.
+
+**Activation quantization**: `quantize_mmq_d2s6` (q2_K consumers) and `quantize_mmq_d4`
+(q3_K) — exact replicas of upstream quantize.cu logic, both with ids-gather support.
+q3_K uses D4 layout (one f32 scale per 32 values, no partial sums — q3_K dequant has
+no min term). Layout table upstream: quantize.cu mmq_get_q8_1_ds_layout().
+
+**Driver-API integration** (src/cuda.rs): second module load, mangled-name lookup
+(type10=q2_K, type11=q3_K), `cuFuncSetAttribute(f, 8, 64*1024)` mandatory —
+sm_120 default 48KB static limit rejects the dynamic shared requirement otherwise
+(CUresult=1 at launch). Shared memory: q2_K nbs_x=128·100·4, q3_K nbs_x=128·84·4
+(sram stride formulas mmq-config.cuh), plus nbs_ids=J·4 plus padded nbs_y.
+
+**Launch parameters** (31 positional, order in mul_mat_q signature): strides are
+in type-size units not bytes; y stride `width·cols_padded·36/(32·4)`; output
+token-major `dst[j·stride_col_dst + i]` with stride_col_dst=rows — matches the
+batchv3 token-major plane layout exactly, no transpose pass needed.
+
+**Engine integration** (src/engine.rs): BOTH the VRAM-resident hit chain and the
+wide-miss offload chain dispatch MMQ at width≥8 behind TENSORHIVE_MMQ=1. The
+wide-miss path is where most prefill compute lands — hit-only coverage would cap
+the win at the resident minority. One shared grow-to-fit yq scratch per layer,
+sized for max(gate.cols, up.cols, down.cols)=expert_ff; reuse across quantize/gemm
+stages is safe by in-stream ordering. Down-projection consumes silu output dense
+(already compact per-expert — no ids gather), quantize D4 → mmq_q3k.
+
+**Validation**: examples/mmqvalid.rs — q2k 0/888 maxrel 0.0041, q3k 0/888 maxrel ~0
+(dense random weights/activations, reference uses quantized-dequantized activations,
+width 12 exercises J16 tile padding).
+
+**Measured** (interleaved A/B, 4029-token prefill, compute-bound all-resident config):
+q2_K gate/up MMQ alone (down on dp4a): prefill 391s→177s mean — 2.21x.
