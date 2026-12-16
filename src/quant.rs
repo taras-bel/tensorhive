@@ -1237,6 +1237,11 @@ unsafe fn dot_q2k_q8k_avx2(bytes: &[u8], act: &Q8ActK) -> f32 {
     let m4 = _mm_set1_epi8(0xF);
     let mut acc = _mm256_setzero_ps();
     for (i, blk) in bytes.chunks_exact(84).enumerate() {
+        if pf_enabled() {
+            let pfp = blk.as_ptr().wrapping_add(6 * 84);
+            _mm_prefetch(pfp as *const i8, _MM_HINT_T0);
+            _mm_prefetch(pfp.add(64) as *const i8, _MM_HINT_T0);
+        }
         let d = act.d[i] * f16_at(blk, 80);
         let dmin = -act.d[i] * f16_at(blk, 82);
         let scales128 = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
@@ -1369,6 +1374,101 @@ unsafe fn dot_q2k_q8k_x4_avx2(bytes: &[u8], acts: [&Q8ActK; 4], out: &mut [f32; 
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn dot_q2k_q8k_pf_avx2(bytes: &[u8], act: &Q8ActK) -> f32 {
+    use std::arch::x86_64::*;
+    // Scale-pair shuffles (ggml get_scale_shuffle_q3k rows 0..3): row i fills
+    // the low lane with scale 2i and the high lane with scale 2i+1 of the
+    // active half, so one madd applies the group scales in integer domain.
+    #[rustfmt::skip]
+    static K_SHUFFLE: [u8; 128] = [
+         0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,  2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+         4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,  6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+         8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,
+        12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13, 14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,
+    ];
+    let m3 = _mm256_set1_epi8(3);
+    let m4 = _mm_set1_epi8(0xF);
+    let mut acc = _mm256_setzero_ps();
+    for (i, blk) in bytes.chunks_exact(84).enumerate() {
+        // SW prefetch ~6 superblocks (504B) ahead — covers DRAM latency at
+        // decode streaming rates; T0 hint, cheap when already resident.
+        let pfptr = blk.as_ptr().wrapping_add(6 * 84);
+        if (pfptr as usize) < (bytes.as_ptr() as usize) + bytes.len() {
+            _mm_prefetch(pfptr as *const i8, _MM_HINT_T0);
+            _mm_prefetch(pfptr.add(64) as *const i8, _MM_HINT_T0);
+        }
+        let d = act.d[i] * f16_at(blk, 80);
+        let dmin = -act.d[i] * f16_at(blk, 82);
+        let scales128 = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+        let scales8 = _mm_and_si128(scales128, m4);
+        let mins8 = _mm_and_si128(_mm_srli_epi16(scales128, 4), m4);
+        let mins = _mm256_cvtepi8_epi16(mins8);
+        let bsums = _mm256_loadu_si256(act.bsums.as_ptr().add(i * 16) as *const __m256i);
+        let prod = _mm256_madd_epi16(mins, bsums);
+        acc = _mm256_fmadd_ps(_mm256_broadcast_ss(&dmin), _mm256_cvtepi32_ps(prod), acc);
+        let all_scales = _mm256_cvtepi8_epi16(scales8);
+        let l_scales = _mm256_extracti128_si256(all_scales, 0);
+        let h_scales = _mm256_extracti128_si256(all_scales, 1);
+        let scales = [
+            _mm256_insertf128_si256(_mm256_castsi128_si256(l_scales), l_scales, 1),
+            _mm256_insertf128_si256(_mm256_castsi128_si256(h_scales), h_scales, 1),
+        ];
+        let q2 = blk[16..80].as_ptr();
+        let q8 = act.qs.as_ptr().add(i * 256);
+        let mut sumi = _mm256_setzero_si256();
+        for j in 0..2usize {
+            let q2bits = _mm256_loadu_si256(q2.add(j * 32) as *const __m256i);
+            let q8_0 = _mm256_loadu_si256(q8.add(j * 128) as *const __m256i);
+            let q8_1 = _mm256_loadu_si256(q8.add(j * 128 + 32) as *const __m256i);
+            let q8_2 = _mm256_loadu_si256(q8.add(j * 128 + 64) as *const __m256i);
+            let q8_3 = _mm256_loadu_si256(q8.add(j * 128 + 96) as *const __m256i);
+            let q2_0 = _mm256_and_si256(q2bits, m3);
+            let q2_1 = _mm256_and_si256(_mm256_srli_epi16(q2bits, 2), m3);
+            let q2_2 = _mm256_and_si256(_mm256_srli_epi16(q2bits, 4), m3);
+            let q2_3 = _mm256_and_si256(_mm256_srli_epi16(q2bits, 6), m3);
+            let mut p0 = _mm256_maddubs_epi16(q2_0, q8_0);
+            let mut p1 = _mm256_maddubs_epi16(q2_1, q8_1);
+            let mut p2 = _mm256_maddubs_epi16(q2_2, q8_2);
+            let mut p3 = _mm256_maddubs_epi16(q2_3, q8_3);
+            let sh = |r: usize| _mm256_loadu_si256(K_SHUFFLE.as_ptr().add(r * 32) as *const __m256i);
+            p0 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales[j], sh(0)), p0);
+            p1 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales[j], sh(1)), p1);
+            p2 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales[j], sh(2)), p2);
+            p3 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales[j], sh(3)), p3);
+            let p02 = _mm256_add_epi32(p0, p1);
+            let p23 = _mm256_add_epi32(p2, p3);
+            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p02, p23));
+        }
+        acc = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), acc);
+    }
+    hsum_ps(acc)
+}
+
+
+/// Runtime kill-switch for the software prefetch in decode row kernels
+/// (A/B measurement discipline): set TENSORHIVE_NO_PF=1 to disable.
+#[inline(always)]
+fn pf_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHE: AtomicU8 = AtomicU8::new(0);
+    match CACHE.load(Ordering::Relaxed) {
+        0 => {
+            let v = if std::env::var_os("TENSORHIVE_NO_PF").is_some() { 1 } else { 2 };
+            CACHE.store(v, Ordering::Relaxed);
+            v == 2
+        }
+        1 => false,
+        _ => true,
+    }
+}
+
+/// Prefetch variant of dot_q2k_q8k for bench iteration.
+pub unsafe fn dot_q2k_q8k_pf(bytes: &[u8], act: &Q8ActK) -> f32 {
+    dot_q2k_q8k_pf_avx2(bytes, act)
+}
+
 /// Four-ROW fused Q2_K x Q8_K dot, single activation. The per-superblock
 /// integer pipeline is one serial dependency chain (unpack -> maddubs ->
 /// scale-madd -> accumulate) which leaves most of the SIMD width idle at
@@ -1405,6 +1505,14 @@ unsafe fn dot_q2k_q8k_rows4_avx2(rows: [&[u8]; 4], act: &Q8ActK, out: &mut [f32;
         let sh = |r: usize| _mm256_loadu_si256(K_SHUFFLE.as_ptr().add(r * 32) as *const __m256i);
         for t in 0..4usize {
             let blk = &rows[t][i * 84..];
+            // SW prefetch ~6 superblocks ahead: rows are contiguous in the
+            // tier arena, so overshoot at the row tail lands in the next row
+            // (needed soon anyway); prefetch never faults on x86.
+            if pf_enabled() {
+                let pfp = blk.as_ptr().wrapping_add(6 * 84);
+                _mm_prefetch(pfp as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pfp.add(64) as *const i8, _MM_HINT_T0);
+            }
             let d = ad * f16_at(blk, 80);
             let dmin = -ad * f16_at(blk, 82);
             let scales128 = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
@@ -1522,6 +1630,11 @@ unsafe fn dot_q3k_q8k_avx2(bytes: &[u8], act: &Q8ActK) -> f32 {
     let m32 = _mm_set1_epi8(32);
     let mut acc = _mm256_setzero_ps();
     for (i, blk) in bytes.chunks_exact(110).enumerate() {
+        if pf_enabled() {
+            let pfp = blk.as_ptr().wrapping_add(5 * 110);
+            _mm_prefetch(pfp as *const i8, _MM_HINT_T0);
+            _mm_prefetch(pfp.add(64) as *const i8, _MM_HINT_T0);
+        }
         let d = act.d[i] * f16_at(blk, 108);
         // 12 packed scale bytes -> 16 signed 6-bit scales.
         let aux0 = u32::from_le_bytes([blk[96], blk[97], blk[98], blk[99]]);
@@ -1594,6 +1707,133 @@ unsafe fn dot_q3k_q8k_avx2(bytes: &[u8], act: &Q8ActK) -> f32 {
         acc = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), acc);
     }
     hsum_ps(acc)
+}
+
+
+/// Four-row interleaved Q3_K dot with a single activation (the down-projection
+/// kernel): activation loads hoisted, four independent integer pipelines,
+/// software prefetch per row. Bit-exact per-row with the single-row kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_q3k_q8k_rows4_avx2(rows: [&[u8]; 4], act: &Q8ActK, out: &mut [f32; 4]) {
+    use std::arch::x86_64::*;
+    #[rustfmt::skip]
+    static K_SHUFFLE: [u8; 128] = [
+         0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,  2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+         4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,  6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+         8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,
+        12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13, 14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,
+    ];
+    const KMASK1: u32 = 0x03030303;
+    const KMASK2: u32 = 0x0f0f0f0f;
+    let m3 = _mm256_set1_epi8(3);
+    let mone = _mm256_set1_epi8(1);
+    let m32 = _mm_set1_epi8(32);
+    let nsb = rows[0].len() / 110;
+    let mut accs = [_mm256_setzero_ps(); 4];
+    for i in 0..nsb {
+        let q8 = act.qs.as_ptr().add(i * 256);
+        let q8_0 = _mm256_loadu_si256(q8 as *const __m256i);
+        let q8_1 = _mm256_loadu_si256(q8.add(32) as *const __m256i);
+        let q8_2 = _mm256_loadu_si256(q8.add(64) as *const __m256i);
+        let q8_3 = _mm256_loadu_si256(q8.add(96) as *const __m256i);
+        let q8_4 = _mm256_loadu_si256(q8.add(128) as *const __m256i);
+        let q8_5 = _mm256_loadu_si256(q8.add(160) as *const __m256i);
+        let q8_6 = _mm256_loadu_si256(q8.add(192) as *const __m256i);
+        let q8_7 = _mm256_loadu_si256(q8.add(224) as *const __m256i);
+        let ad = act.d[i];
+        let sh = |r: usize| _mm256_loadu_si256(K_SHUFFLE.as_ptr().add(r * 32) as *const __m256i);
+        for t in 0..4usize {
+            let blk = &rows[t][i * 110..];
+            if pf_enabled() {
+                let pfp = blk.as_ptr().wrapping_add(5 * 110);
+                _mm_prefetch(pfp as *const i8, _MM_HINT_T0);
+                _mm_prefetch(pfp.add(64) as *const i8, _MM_HINT_T0);
+            }
+            let d = ad * f16_at(blk, 108);
+            let aux0 = u32::from_le_bytes([blk[96], blk[97], blk[98], blk[99]]);
+            let aux1 = u32::from_le_bytes([blk[100], blk[101], blk[102], blk[103]]);
+            let aux2 = u32::from_le_bytes([blk[104], blk[105], blk[106], blk[107]]);
+            let scales128 = _mm_set_epi32(
+                (((aux1 >> 4) & KMASK2) | (((aux2 >> 6) & KMASK1) << 4)) as i32,
+                (((aux0 >> 4) & KMASK2) | (((aux2 >> 4) & KMASK1) << 4)) as i32,
+                ((aux1 & KMASK2) | (((aux2 >> 2) & KMASK1) << 4)) as i32,
+                ((aux0 & KMASK2) | ((aux2 & KMASK1) << 4)) as i32,
+            );
+            let scales128 = _mm_sub_epi8(scales128, m32);
+            let all_scales = _mm256_cvtepi8_epi16(scales128);
+            let l_scales = _mm256_extracti128_si256(all_scales, 0);
+            let h_scales = _mm256_extracti128_si256(all_scales, 1);
+            let scales = [
+                _mm256_insertf128_si256(_mm256_castsi128_si256(l_scales), l_scales, 1),
+                _mm256_insertf128_si256(_mm256_castsi128_si256(h_scales), h_scales, 1),
+            ];
+            let hbits = _mm256_loadu_si256(blk.as_ptr() as *const __m256i);
+            let q3 = blk[32..96].as_ptr();
+            let mut sumi = _mm256_setzero_si256();
+            let mut bit = 0i32;
+            for j in 0..2usize {
+                let q3bits = _mm256_loadu_si256(q3.add(j * 32) as *const __m256i);
+                let mut hi = |b: i32| {
+                    let cnt = _mm_cvtsi32_si128(b);
+                    let m = _mm256_sll_epi16(mone, cnt);
+                    let v = _mm256_andnot_si256(hbits, m);
+                    _mm256_slli_epi16(_mm256_srl_epi16(v, cnt), 2)
+                };
+                let q3l_0 = _mm256_and_si256(q3bits, m3);
+                let q3h_0 = hi(bit);
+                bit += 1;
+                let q3l_1 = _mm256_and_si256(_mm256_srli_epi16(q3bits, 2), m3);
+                let q3h_1 = hi(bit);
+                bit += 1;
+                let q3l_2 = _mm256_and_si256(_mm256_srli_epi16(q3bits, 4), m3);
+                let q3h_2 = hi(bit);
+                bit += 1;
+                let q3l_3 = _mm256_and_si256(_mm256_srli_epi16(q3bits, 6), m3);
+                let q3h_3 = hi(bit);
+                bit += 1;
+                let (a0, a1, a2, a3) = if j == 0 { (q8_0, q8_1, q8_2, q8_3) } else { (q8_4, q8_5, q8_6, q8_7) };
+                let q8s_0 = _mm256_maddubs_epi16(q3h_0, a0);
+                let q8s_1 = _mm256_maddubs_epi16(q3h_1, a1);
+                let q8s_2 = _mm256_maddubs_epi16(q3h_2, a2);
+                let q8s_3 = _mm256_maddubs_epi16(q3h_3, a3);
+                let mut p0 = _mm256_maddubs_epi16(q3l_0, a0);
+                let mut p1 = _mm256_maddubs_epi16(q3l_1, a1);
+                let mut p2 = _mm256_maddubs_epi16(q3l_2, a2);
+                let mut p3 = _mm256_maddubs_epi16(q3l_3, a3);
+                p0 = _mm256_sub_epi16(p0, q8s_0);
+                p1 = _mm256_sub_epi16(p1, q8s_1);
+                p2 = _mm256_sub_epi16(p2, q8s_2);
+                p3 = _mm256_sub_epi16(p3, q8s_3);
+                p0 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales[j], sh(0)), p0);
+                p1 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales[j], sh(1)), p1);
+                p2 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales[j], sh(2)), p2);
+                p3 = _mm256_madd_epi16(_mm256_shuffle_epi8(scales[j], sh(3)), p3);
+                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(_mm256_add_epi32(p0, p1), _mm256_add_epi32(p2, p3)));
+            }
+            accs[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), accs[t]);
+        }
+    }
+    for t in 0..4usize {
+        out[t] = hsum_ps(accs[t]);
+    }
+}
+
+/// Runtime-dispatched four-row Q3_K dot with a single activation.
+pub fn dot_q3k_q8k_rows4(rows: [&[u8]; 4], act: &Q8ActK) -> [f32; 4] {
+    let mut out = [0f32; 4];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 was just detected; rows share activation geometry.
+            unsafe { dot_q3k_q8k_rows4_avx2(rows, act, &mut out) };
+            return out;
+        }
+    }
+    for t in 0..4 {
+        out[t] = dot_q3k_q8k(rows[t], act);
+    }
+    out
 }
 
 /// Q3_K row . Q8_K activation entry point with runtime dispatch.

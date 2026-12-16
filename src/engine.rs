@@ -3170,10 +3170,38 @@ impl Engine {
                     let em = &emats[e];
                     let r0 = c * ROWCHUNK;
                     let r1 = (r0 + ROWCHUNK).min(embd);
-                    for r in r0..r1 {
-                        let v = rowdot(em.down, r, &q8acts[e]);
-                        unsafe {
-                            (outs_ptr as *mut f32).add(e * embd + r).write(v);
+                    let q3 = crate::quant::GGML_TYPE_Q3_K;
+                    if em.down.0 == q3 {
+                        let rb = crate::quant::nbytes(q3, em.down.2).unwrap_or(0);
+                        let dw = em.down.3;
+                        let mut r = r0;
+                        while r + 3 < r1 {
+                            let d4 = crate::quant::dot_q3k_q8k_rows4([
+                                &dw[r * rb..(r + 1) * rb],
+                                &dw[(r + 1) * rb..(r + 2) * rb],
+                                &dw[(r + 2) * rb..(r + 3) * rb],
+                                &dw[(r + 3) * rb..(r + 4) * rb],
+                            ], &q8acts[e]);
+                            for t in 0..4 {
+                                unsafe {
+                                    (outs_ptr as *mut f32).add(e * embd + r + t).write(d4[t]);
+                                }
+                            }
+                            r += 4;
+                        }
+                        while r < r1 {
+                            let v = rowdot(em.down, r, &q8acts[e]);
+                            unsafe {
+                                (outs_ptr as *mut f32).add(e * embd + r).write(v);
+                            }
+                            r += 1;
+                        }
+                    } else {
+                        for r in r0..r1 {
+                            let v = rowdot(em.down, r, &q8acts[e]);
+                            unsafe {
+                                (outs_ptr as *mut f32).add(e * embd + r).write(v);
+                            }
                         }
                     }
                 });

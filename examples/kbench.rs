@@ -1,47 +1,88 @@
-// Single-core compute ceiling of the fast integer kernels on L1/L2-resident
-// data: the number that caps batched prefill and speculative verification.
-use tensorhive::quant;
-
-fn bench_k(t: u32, name: &str, cols: usize) {
-    let rb = quant::nbytes(t, cols).unwrap();
-    // 16 rows = fits L1/L2 easily; iterated hot.
-    let rows = 16usize;
-    let mut data = vec![0u8; rb * rows];
-    // nonzero-ish bytes to avoid degenerate zero-only pipelines
-    for i in 0..data.len() {
-        data[i] = (i as u8).wrapping_mul(37).wrapping_add(11);
-    }
-    let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.001).sin()).collect();
-    let act = quant::quantize_act_k256(&x);
-    let dotrow = |row: &[u8]| -> f32 {
-        if t == quant::GGML_TYPE_Q2_K {
-            quant::dot_q2k_q8k(row, &act)
-        } else {
-            quant::dot_q3k_q8k(row, &act)
-        }
-    };
-    let mut acc = 0f32;
-    // warmup
-    for r in 0..rows {
-        acc += dotrow(&data[r * rb..(r + 1) * rb]);
-    }
-    let iters = 2000;
-    let t0 = std::time::Instant::now();
-    for _ in 0..iters {
-        for r in 0..rows {
-            acc += dotrow(&data[r * rb..(r + 1) * rb]);
-        }
-    }
-    let dt = t0.elapsed().as_secs_f64();
-    let macs = (rows * iters) as f64 * cols as f64;
-    println!(
-        "{name} 1-core: {:.1} GMAC/s ({:.1} GB/s weight traffic) acc {acc:.2}",
-        macs / 1e9 / dt,
-        (rb * rows * iters) as f64 / 1e9 / dt
-    );
-}
+// Decode kernel microbenchmark: production-shaped isolated iteration harness.
+// Single-core hot + DRAM-streaming + parallel — the three numbers that decide.
+use rayon::prelude::*;
+use std::time::Instant;
 
 fn main() {
-    bench_k(quant::GGML_TYPE_Q2_K, "q2k", 6144);
-    bench_k(quant::GGML_TYPE_Q3_K, "q3k", 16384);
+    tensorhive::tier::enable_lock_memory_privilege();
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
+    };
+    let size = 8usize << 30;
+    let lpmin = unsafe { windows_sys::Win32::System::Memory::GetLargePageMinimum() } as usize;
+    let total = (size + lpmin - 1) / lpmin * lpmin;
+    let p = unsafe {
+        VirtualAlloc(std::ptr::null(), total, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE)
+    };
+    if p.is_null() { println!("alloc fail"); return; }
+    unsafe {
+        let mut q = p as *mut u8;
+        for i in 0..total / (1 << 20) {
+            q.write_volatile((i % 250 + 1) as u8);
+            q = q.add(1 << 20);
+        }
+    }
+    let cols = 6144usize;
+    let rowb = 2016usize;
+    let h = vec![0.01f32; cols];
+    let q8h = tensorhive::quant::quantize_act_k256(&h);
+    let rows = 16384usize;
+    let mat_bytes = rows * rowb;
+    let base = p as usize;
+    let gate = unsafe { std::slice::from_raw_parts(base as *const u8, mat_bytes) };
+
+    // correctness reference: first rows single dot
+    let mode = std::env::args().nth(1).unwrap_or_else(|| "all".into());
+    if mode == "valid" {
+        for r in [0usize, 1, 100, 5000] {
+            let row = &gate[r * rowb..(r + 1) * rowb];
+            let a = tensorhive::quant::dot_q2k_q8k(row, &q8h);
+            let b = unsafe { tensorhive::quant::dot_q2k_q8k_pf(row, &q8h) };
+            println!("row {r}: base {a:.6} pf {b:.6} diff {:.2e}", (a - b).abs());
+        }
+        return;
+    }
+
+    // parallel DRAM-streaming production shape
+    let pass_par = |label: &str, f: &(dyn Fn(&[u8], &tensorhive::quant::Q8ActK) -> f32 + Sync)| {
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            let nchunk = (rows + 127) / 128;
+            (0..nchunk).into_par_iter().for_each(|c| {
+                let r0 = c * 128;
+                let r1 = (r0 + 128).min(rows);
+                let mut acc = 0f32;
+                for r in r0..r1 {
+                    acc += f(&gate[r * rowb..(r + 1) * rowb], &q8h);
+                }
+                std::hint::black_box(acc);
+            });
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        println!("{label}: {:.1} GB/s parallel", 3.0 * mat_bytes as f64 / 1e9 / dt);
+    };
+    // single-core streaming over distinct rows (DRAM)
+    let pass_1core = |label: &str, f: &(dyn Fn(&[u8], &tensorhive::quant::Q8ActK) -> f32 + Sync)| {
+        let t0 = Instant::now();
+        let mut acc = 0f32;
+        for rep in 0..2 {
+            let step = 4000usize;
+            for s in 0..step {
+                let r = (rep * step + s) % rows;
+                acc += f(&gate[r * rowb..(r + 1) * rowb], &q8h);
+            }
+        }
+        std::hint::black_box(acc);
+        let dt = t0.elapsed().as_secs_f64();
+        println!("{label}: {:.2} GB/s single-core stream", 2.0 * 4000.0 * rowb as f64 / 1e9 / dt);
+    };
+    let base_fn: &(dyn Fn(&[u8], &tensorhive::quant::Q8ActK) -> f32 + Sync) =
+        &|row, act| tensorhive::quant::dot_q2k_q8k(row, act);
+    let pf_fn: &(dyn Fn(&[u8], &tensorhive::quant::Q8ActK) -> f32 + Sync) =
+        &|row, act| unsafe { tensorhive::quant::dot_q2k_q8k_pf(row, act) };
+    pass_1core("base", base_fn);
+    pass_1core("pf  ", pf_fn);
+    pass_par("base", base_fn);
+    pass_par("pf  ", pf_fn);
+    println!("kbench-done");
 }
