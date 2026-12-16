@@ -461,3 +461,49 @@ TMAC/s ceiling for this shape (batchv3 production already optimal within its
 class). All future GPU-side expert-compute effort -> MMQ port for wide widths
 only. Validation harness (docs/bench-q2k-v10real.cu) is the durable artifact:
 numeric correctness checking is now mandatory practice for kernel work.
+
+## Session 7 opening — strategic synthesis: the system is bandwidth-saturated
+
+Cross-checking all floor analyses against each other:
+- decode: 7.9 GB cpu-expert bytes/token at top-2 with 35% gpu-hit; at large-page
+  bandwidth ~58 GB/s the floor is ~136 ms — measured total decode ~117 ms
+  INCLUDING non-expert work means effective bandwidth is even better; decode is
+  AT the memory floor, not near it
+- verify passes: within ~10% of their floor (session 6)
+- hit rate in the resident regime is IRRELEVANT to streaming cost: every expert
+  visit streams 109 MB through the cores whether it was a hit or not — hits only
+  decide disk-vs-RAM, and nearly everything is RAM/VRAM resident now
+- PCIe split-compute dead end confirmed by measurement (8.2 GB/s kernel reads,
+  copy engine starves under CPU memory pressure)
+
+**Bytes/token is the only metric left.** Three ways to move it:
+1. fewer bytes stored per weight — requantization (model-side, quality risk)
+2. more tokens per byte read — speculative decoding amortizes THE FLOOR ITSELF:
+   width-7 verify reads each expert once for up to 7 tokens (0.86 vs 2.0
+   e/tok). This is why speculation is not just latency-hiding here — it divides
+   the bandwidth floor by the amortization factor
+3. top-1 routing at decode — halves bytes, exists (TENSORHIVE_TOPK_DECODE=1)
+
+Consequence for priorities: the remaining high-value research direction is
+ACCEPTANCE-QUALITY speculation on natural/agentic text — longer drafts, better
+draft sources — because every accepted token is pure bandwidth-floor division.
+Copy workloads are already maxed (100%); natural text is the open frontier.
+MMQ remains valid but bounded (12-17% long-prefill, see mmq-port-design.md) —
+it does NOT move the floor because GPU wide-expert GEMM is the one component
+that is not bandwidth-limited in the first place.
+
+## Session 7 — natural-text speculation: the constraint is draft EXISTENCE
+
+Measured on conversational natural text (write+explain prompt, 96 tokens):
+ZERO verify passes — the ngram lookup never fires because natural text does
+not repeat exact 4-token spans within the history window. Decode ran at the
+unspeculated rate (~201 ms/token). The draft mechanism is exact-match lookup
+over full history (prompt+generated): copy/structured workloads fire often,
+conversational text essentially never.
+
+Implication: speculation upside on natural text is gated by draft-source
+quality, not acceptance tuning. Realistic directions: smaller n with
+acceptance-aware tuning (more fires, lower hit rate), repetition-rich
+workload targeting (code/JSON/structured output repeat n-grams naturally),
+or model-based drafting (no small model exists — research-grade effort).
+This is a workload-dependent feature, not a universal decode win.

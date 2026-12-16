@@ -75,3 +75,10 @@ Port shape for tensorhive:
 
 Design only. No code written. The compile-check of vendored files is the
 agreed first implementation step if the user confirms the value tradeoff.
+
+## Compile check — PASSED (the agreed first derisking step)
+
+`mmq-instance-q2_k.cu` compiles for sm_120 with stock nvcc 13.5 + MSVC 2022,
+only requiring `-std=c++17` (fold expressions in common-reduce.cuh). Include
+surface: ggml-cuda/, template-instances/, ggml/include, ggml/src. The vendoring
+path is buildable as-is; integration work can start immediately if chosen.
