@@ -1,9 +1,0 @@
-loading...
-Traceback (most recent call last):
-  File "C:\Users\user\AppData\Local\Temp\microscope.py", line 6, in <module>
-    llm = Llama(model_path=M, n_ctx=64, n_gpu_layers=0, logits_all=True, verbose=False, n_threads=20)
-          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "C:\Users\user\AppData\Local\Programs\Python\Python311\Lib\site-packages\llama_cpp\llama.py", line 208, in __init__
-    llama_cpp.llama_backend_init()
-OSError: [WinError -1073741795] Windows Error 0xc000001d
-EXIT:1

@@ -1,8 +1,0 @@
-[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
-[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
-honest: 64 generated in decode-wall 21.94s = 2.9 tok/s (64 iterations)
-prefill: 6 tok in 2267ms = 2.6 tok/s | decode: 64 tok = 2.92 tok/s | wall 24.20s | kv 224.0MB | device cuda (1 devices, 24462 MB VRAM, 225 tensors resident, 3149 MB used)
-latency p50=337.0ms p95=411.6ms first=381.7ms | experts hit 0 miss 0 evict 0 | gpu-hit 3421 cpu 5203 vram 15.4 GB | predicted useful 0 wasted 0 | draft 0/0
-[moe-prof] layers 4312: router 0.71s load 22.51s compute 18.32s upload 0.00s | gpu-hit 3421 cpu 5203 | attn-side 0.00s
-[moe-layer] ms-per-layer by cpu-count: cpu0 0.46ms (669 layers, 0 experts) cpu1 4.81ms (2083 layers, 2083 experts) cpu2 8.01ms (1560 layers, 3120 experts)
-[moe-cpu] experts 5203: <10ms 4760 10-30ms 443 30-60ms 0 60ms+ 0

@@ -23,7 +23,7 @@ in competitor engines:
 | NVIDIA/CUDA | yes (runtime-loaded) | yes | yes | no | yes |
 | Portable GPU (OpenCL) | yes | no | no | no | Vulkan |
 | Intel NPU | probe + OpenVINO bridge | no | no | no | no |
-| MoE expert tiering | mmap + RAM LRU + `WILLNEED` prefetch | VRAM/RAM/disk | GPU/RAM/SSD prefetch | RAM/disk mmap | mmap |
+| MoE expert tiering | static VRAM placement + zero-copy mmap/overlapped-IO streaming | VRAM/RAM/disk | GPU/RAM/SSD prefetch | RAM/disk mmap | mmap + direct-io cache |
 | int8 KV cache | yes | yes | yes | yes | yes |
 | OpenAI API | yes (streaming + parallel) | yes | yes | yes | yes |
 | Speculative | n-gram prompt lookup | MTP/DFlash | yes | yes | optional |
@@ -198,20 +198,24 @@ layer instead of being copied into RAM as f32.
   is verified end-to-end on CPU; loading GGUF files directly on the NPU is
   blocked by the OpenVINO GGUF frontend's dynamic shapes, which the NPU plugin
   rejects (use an IR export with static shapes).
-- **Expert tiering**: three-tier expert placement — a frequency-admitted VRAM
-  hot-cache (whole expert FFN runs on GPU, hysteresis + decay admission so a
-  rare expert cannot evict a hot one), a RAM copy tier with pressure-adaptive
-  eviction, and the model file itself read with parallel positioned reads
-  instead of demand paging. Experts are cached in their **packed GGML form** (a
-  Q4 expert is ~8x smaller than its f32 copy); misses previously advised the OS
-  (`madvise(WILLNEED)` / `PrefetchVirtualMemory`), now superseded by direct
-  parallel reads where the disk is the bottleneck. All routed experts are
-  resolved before a layer computes, then their FFNs run as one flat row-parallel
-  pool (no nested rayon barriers), dequantizing on the fly with the Q8 integer
-  path or the tiled VNNI GEMM in batches. Hit/miss/eviction counters are printed
-  after generation; `TENSORHIVE_TOKEN_TRACE=1` prints per-token tier state.
-  Dense layers can be read ahead with `--prefetch N` (default 0; useful when
-  weights live on SSD, counterproductive once they are in the page cache).
+- **Expert tiering (static placement + zero-copy streaming)**: the decode path
+  was rebuilt end-to-end after measuring where the time actually goes
+  (see `AGENTS.md` for the machine calibration chain). A fixed set of experts
+  is placed in VRAM once at startup (`TENSORHIVE_STATIC_PER_LAYER`, ~9 s for
+  168 experts) and runs its whole FFN on the GPU permanently — no admission
+  worker, no eviction churn, which measured as a net loss against flat-
+  popularity cyclic MoE routing. Misses compute zero-copy straight off the
+  mmap, so the page cache is the only RAM tier and there are no copies at all
+  in steady state. Cold misses can instead stream through a zero-copy
+  overlapped-IO engine (Windows `FILE_FLAG_OVERLAPPED|NO_BUFFERING`, 16 MiB
+  requests at depth 3) that DMAs directly into aligned pooled expert storage:
+  measured 10.8-15.6 GB/s sequential on the test NVMe vs 6.9 GB/s for mmap
+  demand paging, with size-class memory recycling that removes the ~30 ms of
+  first-touch page faults a fresh 109 MB expert triple otherwise pays.
+  `TENSORHIVE_IO_MODE=sync` selects buffered positioned reads instead;
+  `TENSORHIVE_IO_CHUNK_KB` / `TENSORHIVE_IO_DEPTH` tune the pipeline.
+  `TENSORHIVE_TOKEN_TRACE=1` and `TENSORHIVE_MOE_PROF=1` print per-token and
+  per-phase tier telemetry.
 - **Speculative decoding**: `--speculative` (greedy only) drafts tokens from
   earlier n-grams and verifies them against the target; output is token-identical
   to plain greedy decoding (`--draft-n`, `--draft-k`).
@@ -228,42 +232,46 @@ layer instead of being copied into RAM as f32.
 
 ### MoE tiering: Mixtral-8x22B (141B) Q2_K on 64 GB RAM + 24 GB VRAM
 
-`dolphin-mixtral-8x22b` Q2_K (52.1 GB — larger than free RAM) runs fully tiered
-and is the most-developed path in the engine:
+`dolphin-mixtral-8x22b` Q2_K (52.1 GB — nearly the whole 64 GB host) is the
+most-developed path in the engine. The current decode architecture was
+measured into existence layer by layer; the chain of bottlenecks and the
+measurements behind every decision are in `AGENTS.md` and
+`docs/open-search-port/`:
 
-- **Dense/attention** weights live in VRAM (~3.3 GB), attention and routers run
-  on the GPU.
-- **Expert VRAM hot-cache** (`TENSORHIVE_EXPERT_GPU_MB`, default 16384):
-  frequency-admitted with hysteresis and decay; cached experts run their whole
-  FFN on the GPU. At 15.4 GB resident it covers ~35-40% of routing decisions.
-- **RAM tier** (`TENSORHIVE_EXPERT_RAM_MB`): anonymous copies admitted on miss,
-  shared with the VRAM upload worker, with **pressure-adaptive eviction** —
-  the tier shrinks itself when free RAM drops below 5 GiB instead of pushing
-  the host into swap (measured: the pagefile otherwise peaks at 27 GB).
-- **SSD tier**: misses are read with **parallel positioned file reads**
-  (measured 13.1 GB/s vs 6.9 GB/s for mmap demand paging on the test NVMe),
-  8 MiB chunks across several streams per expert to keep the queue deep;
-  `FILE_FLAG_NO_BUFFERING` was tried and reverted — bypassing the file cache
-  forfeits cross-token expert reuse and measured slower.
+- **Dense/attention** weights live in VRAM (~4-5 GB); attention, routers and
+  norms run on the GPU.
+- **Static expert placement** (`TENSORHIVE_STATIC_PER_LAYER=3` +
+  `TENSORHIVE_EXPERT_GPU_MB=20480` on this machine): 168 of 448 expert keys
+  (18.4 GB VRAM) loaded once at startup; those experts cost ~0.23 ms per
+  layer-visit on-device instead of ~3.3 ms of CPU work.
+- **Zero-copy mmap compute** for misses: no copies, no allocation churn; the
+  page cache serves warm bytes at memory bandwidth (~33 GB/s per expert
+  stream — the measured roofline of this host).
 
-Measured end-to-end (270-token prompt / greedy story generation):
+Measured end-to-end (48 decode tokens, greedy, matched warm state; single-run
+numbers are meaningless here — the model barely fits RAM and page-cache
+residency swings results 2x, so every figure is the warm steady state):
 
-| Phase | Speed | Notes |
+| Configuration | Decode tok/s | Notes |
 |---|---|---|
-| Prefill | **8.2 tok/s** | tiled VNNI GEMM, batch path on by default for K-quants |
-| Decode | **0.75-0.85 tok/s** | disk-bound; was 0.5 before parallel reads, 0.19 originally |
+| **static k=3 VRAM + mmap zero-copy, topk1** | **4.5-4.9** | recommended on this host |
+| **static k=3 VRAM + mmap zero-copy, topk2 (full quality)** | **3.4** | |
+| all-CPU experts, no VRAM placement | 3.4-3.8 (topk1) | page-cache warm |
+| dynamic admission cache (previous design) | 1.1-2.0 | churn cost exceeded hit value |
+| original mmap-collapsed baseline | 0.71-0.76 | starting point of the tiering work |
+| llama.cpp reference point | ~2.8 (real `llama-cli`) | older measurement, mmap-based |
 
-Honest ceiling: Mixtral's routing is nearly uniform (445 of 448 layer/expert
-keys active, top-100 keys cover only 36% of routing mass), so cache hit rates
-are capacity-bound, not policy-bound. Decode is ~90% disk reads (measured
-load:compute = 96.6s:10.3s), so the machine's physical ceiling is ~1.6 tok/s
-even at full 13 GB/s — statistical prefetch does not pay (routing predictability
-38.7% vs 25% random). `TENSORHIVE_TOPK_DECODE=1` halves expert traffic by
-routing to a single expert per layer with renormalized weight — opt-in because
-it changes model quality. Interactive speed on this machine ultimately needs
-either a smaller-resident quant or MTP-style speculative decoding; see
-`AGENTS.md` for the full machine calibration. `TENSORHIVE_TOKEN_TRACE=1` and
-`TENSORHIVE_MOE_PROF=1` print per-token and per-phase tier telemetry.
+Key measured facts behind the design: Mixtral routing is nearly uniform
+(static top-placement captures only +3.3 points over random — the game is
+capacity, not policy); a CPU-miss layer costs 3.3 ms warm vs 9.5 ms cold, so
+residency quality is everything; `TENSORHIVE_TOPK_DECODE=1` halves expert
+traffic by routing to a single expert per layer with renormalized weight —
+opt-in because it changes model quality, but it is the single largest free
+performance lever (disk traffic and CPU bandwidth both halve).
+
+`TENSORHIVE_TOPK_DECODE`, `TENSORHIVE_STATIC_PER_LAYER`,
+`TENSORHIVE_EXPERT_GPU_MB`, `TENSORHIVE_IO_MODE`, `TENSORHIVE_MOE_PROF` are
+the main knobs; see `AGENTS.md` for the full list and the measured constants.
 
 ## Usage
 
@@ -345,9 +353,10 @@ stories15M (falling back to a DoH-resolved address when UDP DNS is blocked).
 
 ## Limitations
 
-- GPU offload: the CUDA device forward covers attention, norms, RoPE and dense
-  FFNs; MoE experts still run in the CPU tier (one activation round trip per
-  MoE layer), and the OpenCL backend offloads only the matrix-vector products.
+- GPU offload: the CUDA device forward covers attention, norms, RoPE, dense
+  FFNs and statically-placed MoE experts; MoE experts outside the VRAM
+  placement still run in the CPU tier (one activation round trip per MoE
+  layer), and the OpenCL backend offloads only the matrix-vector products.
 - Speculative decoding is prompt-lookup n-gram only (no trained MTP head); it is
   exact and helps repetitive output, but can be slower on creative text.
 - Continuous batching interleaves one prompt chunk per step with decode rows;

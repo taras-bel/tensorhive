@@ -1,6 +1,0 @@
-[*] D:\models\dolphin-mixtral-8x22b-q4km\dolphin-Q4KM-merged.gguf | prompt 6 tok | ctx 2048 | kv f32 | expert cache 512 MB | device cuda (1 devices, 24462 MB VRAM, 0 tensors resident, 917 MB used)
-The capital of France is[prefill] batched path failed (batched prefill unsupported for this model), falling back to sequential
- a French-language news portal все
-[moe-cpu] experts 1305: <10ms 0 10-30ms 221 30-60ms 513 60ms+ 571
-[+] 8 tokens in 65.18s (0.12 tok/s) | kv 896.0 MB | experts hit 0 miss 0 evict 0 | expert read-ahead 0.0 MB | layer prefetch 0.0 MB
-EXIT:0

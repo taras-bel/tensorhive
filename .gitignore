@@ -4,6 +4,14 @@
 *.pdb
 *.gguf
 
-# Local verification harness and artifacts (not published)
+# Benchmark/measurement artifacts (regenerable)
+*.log
+*.bin
+*.npy
+trace*.txt
+route_log.txt
+*_results.log
+
+# Local verification harness (not published)
 verify.ps1
 *.part
