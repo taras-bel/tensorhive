@@ -19,15 +19,21 @@ non-pageable by construction — the tier can never be pushed into the
 pagefile. This is the same reason SQL Server and every serious inference
 runtime lock their buffers.
 
-## How to enable (one-time, needs admin)
+## How to enable (one-time)
 
-1. Open `secpol.msc` (Local Security Policy) as administrator.
-2. Local Policies -> User Rights Assignment -> **Lock pages in memory**.
-3. Add your user account.
-4. **Reboot** (or sign out and back in).
+Automated: run the bundled script once **elevated** (right-click PowerShell
+-> Run as administrator), then reboot:
 
-Alternative, one command in an elevated PowerShell (uses ntrights from the
-resource kit or `secedit` export/import — secpol is simpler).
+```
+powershell -ExecutionPolicy Bypass -File tools\grant-large-pages.ps1
+```
+
+It grants `SeLockMemoryPrivilege` to the current user through the LSA API
+directly (no secpol needed, works on Windows Home too). Verify after the
+reboot: `whoami /priv | findstr LockMemory` should list it.
+
+Manual alternative: `secpol.msc` (Pro editions) -> Local Policies -> User
+Rights Assignment -> **Lock pages in memory** -> add your account, reboot.
 
 ## How tensorhive uses it
 
