@@ -302,3 +302,24 @@ examples/wscale.rs / wscalepar.rs, production q2k gate shape (33MB, DRAM streami
   decomposition) is the largest decode lever — bigger than speculation, bigger than
   any expert-path work. Speculation is a multiplier ON TOP of whatever the fixed
   floor is — cutting the floor first multiplies everything
+
+## Update — session 4 final: THE LATENT DEFAULT-CONFIG BUG (biggest find)
+
+**The default engine configuration was silently crippled for the project's entire
+history**: TENSORHIVE_STATIC_PER_LAYER defaulted to 0 → zero static VRAM placement →
+ramtier miss-set estimation covered all 48.9 GB of experts → never fit free RAM with
+the 10 GB reserve → silent fallback to disk-reread zero-copy decode at 0.4-0.8 tok/s.
+Whether any historical run was fast depended on an ENV VAR being set — an undocumented
+activation lottery that explains much of the cross-session decode variance attributed
+to hardware. Fixed: placement depth auto-derives from the VRAM cache budget
+(ceil division), fill is rank-interleaved so budget truncation drops least-popular
+ranks uniformly. Verified default config: 141 static + 307 ramtier experts,
+decode 6.98 tok/s fast-config, prefill 0.8s, coherent full-quality.
+
+**Decode floor decomposition (fixed config, fast mode, ~96-130 ms/token)**:
+- moe host 61-104 ms — CPU-expert compute from ramtier, memory-bandwidth-bound — the whale
+- dl 18-28 ms — per-layer norm download sync latency (~0.4 ms × 56 layers, WDDM pipeline)
+- chain 6-8 ms GPU work — small
+- resolve 0.00 — ramtier absorbs all resolution; the tier architecture is fully operational
+- Speculation copy-test: 237 vs 300 ms/token interleaved (+21%) but prompt did not
+  produce a true copy workload — rigorous re-test still owed
