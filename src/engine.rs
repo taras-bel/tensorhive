@@ -1099,13 +1099,13 @@ impl GpuExpertCache {
         let k = per_layer.min(ne);
         let t0 = std::time::Instant::now();
         // Load all experts in parallel first: the overlapped reader saturates
-        // the disk cold and the page cache serves repeats.
-        let keys: Vec<(usize, usize)> = (0..nl)
-            .flat_map(|l| {
-                pop_ranked(l, k, nl, ne)
-                    .into_iter()
-                    .map(move |e| (l, e))
-            })
+        // the disk cold and the page cache serves repeats. Rank-interleaved
+        // order across layers: every layer's rank-0 expert first, then all
+        // rank-1, so budget exhaustion truncates the least popular ranks
+        // uniformly instead of leaving late layers empty.
+        let ranked: Vec<Vec<usize>> = (0..nl).map(|l| pop_ranked(l, k, nl, ne)).collect();
+        let keys: Vec<(usize, usize)> = (0..k)
+            .flat_map(|r| (0..nl).map(|l| (l, ranked[l][r])).collect::<Vec<_>>())
             .collect();
         let loaded: Vec<((usize, usize), Option<crate::tier::ExpertWeights>)> = keys
             .par_iter()
@@ -2213,10 +2213,42 @@ impl Engine {
                     eng.fwd = FwdState::new(cu, &eng.model, ctx, slots, int8_kv);
                 }
             }
+            // Auto-derive the static placement depth from the VRAM expert-cache
+            // budget when the env override is unset. Without this the default
+            // was ZERO placed experts: the ramtier working-set estimate then
+            // covered all 48.9 GB of experts, never fit free RAM with reserve,
+            // and the engine silently fell back to disk-reread zero-copy decode
+            // (~0.8 tok/s vs 5.3 with placement). The fill is rank-interleaved
+            // and budget-capped internally, so over-requesting is safe; the
+            // 0.9 headroom divisor matches static_fill's own budget gate.
             let static_per_layer: usize = std::env::var("TENSORHIVE_STATIC_PER_LAYER")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
+                .unwrap_or_else(|| {
+                    let cfg = &eng.model.cfg;
+                    if cfg.n_expert == 0 || cfg.n_layer == 0 {
+                        return 0;
+                    }
+                    let per_expert: u64 = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
+                        .iter()
+                        .map(|s| {
+                            eng.model
+                                .tensor(&format!("blk.0.{s}"))
+                                .and_then(|t| eng.model.gguf.tensor_nbytes(t))
+                                .map(|n| n as u64 / cfg.n_expert as u64)
+                                .unwrap_or(0)
+                        })
+                        .sum();
+                    let budget = eng.gpu_experts.as_ref().map(|c| c.budget).unwrap_or(0) as u64;
+                    if per_expert == 0 || budget == 0 {
+                        return 0;
+                    }
+                    let slots = budget * 9 / 10 / per_expert;
+                    // Round up: rank-interleaved truncation makes over-requesting
+                    // safe, and rounding down would strand budget on the floor.
+                    let nl = cfg.n_layer as u64;
+                    ((slots + nl - 1) / nl).min(cfg.n_expert as u64) as usize
+                });
             if static_per_layer > 0 && eng.fwd.is_some() {
                 pop_load(&eng.model);
                 if let (Some(cache), Some(Gpu::Cuda(cu))) =
