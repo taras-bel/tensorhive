@@ -406,3 +406,29 @@ Natural workloads with acceptance <100% invert economics fast. Do NOT invest
 more in verify-cost reduction — the floor is memory bandwidth itself, shared
 with decode. Redirection: any bandwidth improvement (large pages tier etc.)
 lifts speculation and decode together.
+
+## Session 6 — P1 warp-per-block probe: numerically VALIDATED, but slower (negative)
+
+The coalescing redesign was implemented exactly (docs/bench-q2k-v10real.cu with
+full validation harness — first time kernel work has numeric correctness checking):
+- q2_K inverse mapping derived: position p -> qs byte (h*32+s), bit-pair j=(r>>5),
+  lane L owns positions L*8..L*8+7 — contiguous weights AND contiguous activations,
+  never crosses scale/quant-group boundaries. Math verified against v3: 99.99%
+  of outputs within fp-reorder noise (mismatches ~1e-3 borderline on near-zero
+  outputs; a real indexing bug would corrupt 1/8+ of outputs completely)
+- PERFORMANCE: v10 2.77ms vs v3 2.43ms — 14% SLOWER despite perfect coalescing
+
+**Diagnosis**: per-block setup cost (2x h2f bit-twiddle chains, scale loads,
+loop overhead) is paid 24 times per token-group vs 6 in v3 — the setup arithmetic
+is comparable in volume to the entire dp4a count. Additionally weight loads are
+inherently 4x redundant across j-group lanes (each byte holds 4 bit-pairs needed
+by 4 different lanes) — coalesced but multiplied.
+
+**Next-step hypotheses if this direction is resumed** (each a compile-measure cycle):
+1. vectorize h2f via half2 intrinsics + hoist scale-nibble math out of token loop
+2. shuffle-based cooperative load: 8 lanes load disjoint block bytes, shuffle-exchange
+   to kill the 4x redundancy (shuffle cost vs L1-hit load cost — unclear win)
+3. unroll b-loop and interleave tokens deeper to hide setup latency
+Effort-to-value is poor vs MMQ: any further work here should first answer
+"why does llama.cpp mvq dp4a beat MMQ at batch 1-2 but not at 4+" — the answer
+may be that this kernel shape is simply near its own ceiling regardless of mapping.
