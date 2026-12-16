@@ -1,0 +1,77 @@
+# MMQ port — design and honest value assessment (session 7 opening)
+
+## Decision framing
+
+This document exists because the MMQ port is multi-day expert work. It should
+not start without a written value estimate and a concrete vendoring map.
+Everything here is evidence already collected; no new measurements claimed.
+
+## What MMQ would actually buy (honest arithmetic)
+
+- batchv3 dp4a ceiling: ~3.3 TMAC/s flat across widths 4-72 — FINAL, mechanism
+  understood (instruction-issue-bound; coalescing fixed without effect)
+- llama.cpp MMQ crossover on sm_120 (PR#26079): dp4a wins batch 1-2, MMQ wins
+  batch 4-8+. Expected MMQ upside at wide shapes: 2-3x over dp4a (tensor-core
+  int8 throughput class), not more — the exact number is machine-specific and
+  unknown until measured
+- Share of long-prefill time that is GPU wide-expert GEMM (gpuw-wall):
+  ~25% measured on 270-token prompts (3241ms of 12.9s in the good-thermal run)
+- CPU-resident expert compute (the flat sections) is NOT touched by MMQ —
+  those experts never reach the GPU at all
+- Best-case end-to-end effect on long prefill: 2-3x kernel improvement on 25%
+  of the time = **12-17% long-prefill improvement**. Verify passes: useless —
+  per-expert widths 1-2 dominate (measured, session 6), far below the MMQ
+  crossover. Decode: useless by the same token, and dp4a is already optimal there.
+
+## The honest question
+
+12-17% on one workload class (long prefill) for multi-day expert work has poor
+value density compared to what the same effort could buy elsewhere — IF a
+higher-value target exists. The candidate list is short because most directions
+are closed with evidence: dp4a kernels (ceiling), verify cost (memory floor),
+speculation (near ceiling), CPU kernels (memory floor), sync pipelining
+(structurally inherent).
+
+Open higher-value candidates that compete with MMQ for the next multi-day slot:
+1. **Byte reduction** — the only lever that lifts everything (decode AND
+   speculation AND prefill): requantization research (EXL3 / IQn_KT / trellis)
+   or mixed-precision expert storage. Model-side, quality-risky, but attacks
+   the memory floor itself rather than the kernel shape
+2. **Activation-permutation dp4a** — escape (a) from the q2_K structural
+   finding: fold weight-byte-order permutation into the q8 quantization step.
+   Breaks the contiguous-xor-contiguous tension with zero redundancy. BUT: the
+   ncu verdict says instruction volume, not memory pattern, is the limit —
+   expected gain small. Deprioritized by evidence, listed for completeness
+3. MMQ (this document) — real but bounded upside
+
+## If MMQ is chosen anyway — vendoring map (derisked by reading)
+
+Reference implementations on disk, both readable:
+- `D:/infer_research/repos/llama.cpp/ggml/src/ggml-cuda/mmq.cuh` (1287 lines) —
+  dispatch, tile iteration, stream-k-ish scheduling; q2_K MMA path is REAL
+  tensor-core (ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma), not a fallback
+- `mmq-vec-dot.cuh` — q2_K int8 mma vec-dot: unpack-to-int8 tiles in shared
+  memory, ldmatrix + mma.sync, scales applied per-tile in fp32 epilogue
+- `mma.cuh` — tile type system and mma atom wrappers (Ampere-era mma.sync —
+  correct for sm_120; tcgen05 irrelevant, sm_100-only)
+- `mmq-config-blackwell.cuh` — tile size config for this arch class
+- `D:/infer_research/strata_forks/repos/zsariboga/src/prefill/moe_mmq.cu`
+  (752 lines) — the integration pattern for MoE experts: concat expert weight
+  blobs into padded contiguous buffers, one MMQ launch per group,
+  quantize_mmq_q8_1 activation preparation fused with swiglu
+
+Port shape for tensorhive:
+1. vendor mmq infrastructure files MIT-licensed into src/cuda/mmq/ (compile
+   check on sm_120 first — the single biggest derisking step, do FIRST)
+2. target exactly one call site: wide expert batches in moe_ffn_batch for
+   VRAM-resident experts with per-expert width >= 8 (measured crossover)
+3. activation path: the engine already produces q8 activations for batchv3 —
+   needs conversion to the modified q8_1 per-halfblock layout (PR#7921 trick)
+4. numeric validation mandatory: bench harness pattern from bench-q2k-v10real.cu
+   (dp4a reference vs MMQ within fp tolerance), then end-to-end coherence
+5. keep batchv3 for widths below crossover — dp4a is correct there, forever
+
+## Status
+
+Design only. No code written. The compile-check of vendored files is the
+agreed first implementation step if the user confirms the value tradeoff.
