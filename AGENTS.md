@@ -114,3 +114,36 @@
 - tools/grant-large-pages.ps1 — автоматическое назначение права через LSA (проверено, работает)
 - НОВЫЙ ГЛАВНЫЙ BOTTLENECK: per-token ~195ms при expert-path лишь ~73ms — ~120ms вне expert
   compute (~2ms/слой): attention/router/sync/launch overhead — следующая цель
+
+
+## Сессия 3 результаты (2024-12-17, commits 0e1fca0..680ef37)
+- **dp4a v2 gemv kernels (Q2_K/Q3_K/Q5_K)**: warp-per-row, dp4a против q8-активаций —
+  470/683/951 GB/s против 65-480 float fallback; gpu-chain execution 25→13.5ms/токен.
+  Ловушка q3k: hmask 32 байта, не 64 (halves кодируются в БИТАХ); row stride 110 не
+  4-aligned — нужны 16-битные assembly loads как в q6k. Новые kernel'ы надо добавлять
+  в explicit kernel-load list в cuda.rs, иначе молча не грузятся
+- **Decode decomposition (TENSORHIVE_TIME_FWD=1, per-token [tok] print)**: loop ~142ms =
+  chain ~10 + dl 18-23 + moe 107-140 — moe host время доминирует; pipeline-латентность
+  WDDM ~0.9ms/слой была главной ловушкой drain'ов (cudaSetDeviceFlags(ScheduleSpin) +
+  stream flush + pinned download staging помогли частично, 5.0→5.5)
+- **CPU kernel throughput-bound**: dot_q2k_q8k single-core 5.59 GB/s DRAM-streaming ==
+  5.71 hot-cache — память НЕ виновата, kernel dependency-bound; rows4 interleave +21%
+  single-core но НЕЙТРАЛЕН в parallel production (интегрирован, безвреден);
+  dense-load single-core 29.7 GB/s — per-core память может больше, чем kernel ест
+- **Parallel scaling не лечится**: 24 потока при 30GB footprint ~45-55 GB/s — потолок
+  памятной системы при compute-паттерне; 8/12/16 потоков ХУЖЕ (32-38); linear streaming
+  без compute достигает 91 GB/s даже при 30GB — взаимодействие compute+memory неизученно
+- **UVA/Pcie dead ends измерены окончательно**: kernel-reads host памяти 8.2 GB/s;
+  copy-engine из registered large pages 54-55 GB/s СОЛО (cudaHostRegister 30GB работает!),
+  но ~15 GB/s конкурентно с CPU compute — split-compute (TENSORHIVE_SPLIT=1, реализован
+  полностью: ring, events, registration) net-negative — copy engine голодает под
+  memory pressure CPU lane. НЕ возвращаться без смены железа/драйверов
+- **МЕТРИКА**: stderr "[+] N tokens in Ts" включает prefill — decode никогда не деградировал,
+  это была иллюзия смешанной метрики; теперь печатается prefill/decode-sum раздельно;
+  decode пошёл 0.71 → ~8 tok/s за всю историю проекта
+- **PREFILL RAM-TIER FIX (крупный)**: batch expert resolution консультирует ram_experts
+  ПЕРВЫМ — раньше prefill переписывал arena-резидентных экспертов в свежие анонимные
+  копии под тем memory pressure, что сама arena создаёт — prefill 9-токен промпта
+  21.8→7.7s, decode 8.4 tok/s в той же конфигурации
+- zc-vs-tier A/B в warm steady state: tier decode 128ms/токен vs zc 156ms, prefill
+  теперь comparable — tier строго лучше после фикса

@@ -90,7 +90,7 @@ Vulkan backend, same GGUF files, greedy settings:
 | Qwen2.5-Coder-7B Q4_K_M | GPU | 68.1-97 | ~65-100 tok/s (p50 10-16 ms) | 4.2 GB resident in VRAM |
 | Qwen2.5-Coder-7B Q4_K_M | CPU (24 threads) | 10.8 | 2.6 | 4.2x slower |
 | Devstral-Small-2 24B Q4_K_M | GPU | 13.6 | ~7 | 1.9x slower |
-| Mixtral-8x22B Q2_K (tiered) | hybrid | 2.8 (real `llama-cli`) | 0.75-0.85 decode / **8.2 prefill** | disk-bound, see tiering section |
+| Mixtral-8x22B Q2_K (tiered) | hybrid | 2.8 (real `llama-cli`) | **~8 decode** / ~60+ prefill (warm tier) | see tiering section |
 
 Decode captures one step into a CUDA graph and replays it (dense models;
 `TENSORHIVE_NO_CUDA_GRAPH` disables it), which removes the per-kernel launch
@@ -266,7 +266,8 @@ residency swings results 2x, so every figure is the warm steady state):
 
 | Configuration | Decode tok/s | Notes |
 |---|---|---|
-| **+ large-pages RAM tier (default when privilege present), topk1** | **4.6-5.6** | recommended on this host |
+| **+ large-pages RAM tier + dp4a gemv kernels, topk1** | **7.8-8.4** | recommended on this host; prefill of a 9-token prompt ~7.7 s |
+| **same, mmap zero-copy instead of the RAM tier** | **6.4** | prefill 8.2 s |
 | **static k=3 VRAM + mmap zero-copy, topk2 (full quality)** | **3.4** | |
 | all-CPU experts, no VRAM placement | 3.4-3.8 (topk1) | page-cache warm |
 | dynamic admission cache (previous design) | 1.1-2.0 | churn cost exceeded hit value |
@@ -277,13 +278,28 @@ Key measured facts behind the design: host memory bandwidth is not a
 constant — it scales down with the cycling working set (53 GB/s at 4 GB,
 28-30 at the 30 GB the miss tier cycles; examples/bigfootprobe.rs), which
 makes small-page footprint the wall every coprocessor design hits on this
-machine; Mixtral routing is nearly uniform
-(static top-placement captures only +3.3 points over random — the game is
-capacity, not policy); a CPU-miss layer costs 3.3 ms warm vs 9.5 ms cold, so
-residency quality is everything; `TENSORHIVE_TOPK_DECODE=1` halves expert
-traffic by routing to a single expert per layer with renormalized weight —
-opt-in because it changes model quality, but it is the single largest free
-performance lever (disk traffic and CPU bandwidth both halve).
+machine — large pages roughly double the large-footprint figure (~45-55
+GB/s at 30 GB); per-layer routing is NOT uniform — popularity-aware
+placement (persistent `<model>.gguf.pop` table) lifts VRAM hit rate from
+37.7% to 52.8%; the CPU expert kernels are throughput-bound per core
+(~5.6 GB/s/core DRAM-streaming == hot-cache), and the parallel flat pass
+saturates near 45-55 GB/s machine-wide — measured memory-system, not
+instruction, limits; `TENSORHIVE_TOPK_DECODE=1` halves expert traffic by
+routing to a single expert per layer with renormalized weight — opt-in
+because it changes model quality, but it is the single largest free
+performance lever (disk traffic and CPU bandwidth both halve). GPU-side,
+the custom dp4a gemv kernels for Q2_K/Q3_K/Q5_K weights (the dominant
+quant types in this GGUF) read VRAM at 470-950 GB/s vs 65-480 for the
+float fallback — the attention chain execution dropped from 25 ms to
+~12-14 ms per token.
+
+Measured dead ends, so they are not re-attempted: kernel-reads of host
+memory over PCIe (UVA) sustain only 8.2 GB/s; copy-engine DMA streaming
+out of the registered large-page tier hits 55 GB/s solo but collapses to
+~15 GB/s while the CPU lane streams at full intensity, so split-compute
+offload (implemented, `TENSORHIVE_SPLIT=1`) is net-negative on this host;
+speculative n-gram decode inflates distinct-expert traffic more than its
+acceptance rate repays in the bandwidth-bound regime.
 
 `TENSORHIVE_TOPK_DECODE`, `TENSORHIVE_STATIC_PER_LAYER`,
 `TENSORHIVE_EXPERT_GPU_MB`, `TENSORHIVE_IO_MODE`, `TENSORHIVE_MOE_PROF` are
