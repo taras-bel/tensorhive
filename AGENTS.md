@@ -218,3 +218,7 @@
 - Итог: 9-токен prefill 3.9→0.8s; натуральный 334tok prefill fastest 12.9s / full 15.7s
 - ЛОВУШКА: phase-events (evt_ms) в host-bound режиме меряют GPU idle gaps — НЕ чистое
   GPU-время; интерпретировать только после устранения host-блокировок
+- **МЕТРИКА длинных прогонов ненадёжна**: identical long-prefill configs измерены 12.9s и 24.9s
+  в одинаковой конфигурации (gpuw-wall 3241 vs 7150 — GPU chain execution time itself varies 2x).
+  Машина деградирует под серией прогонов (thermals/memory pressure accumulation).
+  A/B выводы по long-prefill требуют interleaved повторов; узкий prefill (9tok) стабилен
