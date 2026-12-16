@@ -82,3 +82,25 @@ agreed first implementation step if the user confirms the value tradeoff.
 only requiring `-std=c++17` (fold expressions in common-reduce.cuh). Include
 surface: ggml-cuda/, template-instances/, ggml/include, ggml/src. The vendoring
 path is buildable as-is; integration work can start immediately if chosen.
+
+## Phase 1 progress — vendoring complete and compile-validated in-repo
+
+36 files vendored into src/cuda/mmq/ (closure computed by recursive include
+scan; includes ggml core headers ggml.h/gguf.h/ggml-impl.h/ggml-common.h).
+Compile validated: mmq-instance-q2_k.cu builds standalone for sm_120.
+ATTRIBUTION.md records MIT provenance.
+
+## Remaining phase-1 work — standalone bench harness (design fixed)
+
+Direct kernel launch, bypassing ggml host context (ggml_backend_cuda_context
+only feeds device info — replaceable):
+1. replicate non-stream-k launch: grid dims from nti/ntj/ntzw, block dims
+   (warp_size, nwarps), shared mem limit via CUDA_SET_SHARED_MEMORY_LIMIT
+2. fastdiv values via init_fastdiv_values (in common-fastdiv.cuh)
+3. activations quantized host-side into block_q8_1_mmq layout (slow but exact;
+   layout in quantize-types.cuh) — device-side quantize_mmq_q8_1_cuda needs
+   quantize.cu which is outside the current closure, defer to phase 2
+4. reference: dp4a batchv3 output on same inputs, fp-tolerance comparison,
+   harness pattern from docs/bench-q2k-v10real.cu
+5. production shapes: rows 16384 cols 6144, batch widths 8/16/32/72
+Template-instantiation compile cycles are minutes each — budget accordingly.
