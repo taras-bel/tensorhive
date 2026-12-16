@@ -9,12 +9,12 @@ fn main() {
         _ => { println!("no cuda"); return; }
     };
     let g = tensorhive::gguf::Gguf::open(std::path::Path::new(&path)).unwrap();
-    for name in ["blk.5.ffn_gate_exps.weight", "blk.5.ffn_down_exps.weight"] {
+    for name in ["blk.5.ffn_gate_exps.weight", "blk.5.ffn_down_exps.weight", "blk.5.attn_output.weight"] {
         let t = g.tensors.iter().find(|t| t.name == name).expect("tensor");
         let cols = t.dims[0] as usize;
         let rows = t.dims[1] as usize;
         let full = g.tensor_bytes(t).unwrap();
-        let per_expert = full.len() / t.dims[2].max(1) as usize;
+        let per_expert = full.len() / t.dims.get(2).copied().unwrap_or(1).max(1) as usize;
         let data = &full[..per_expert];
         let rb = data.len() / rows;
         let nblocks = rb / tensorhive::quant::type_size(t.dtype).unwrap_or(1).max(1);

@@ -396,6 +396,7 @@ fn kernel_name_batch(dtype: u32) -> Option<(&'static str, usize)> {
         GGML_TYPE_Q6_K => ("gemv_q6_k_batch", 210),
         GGML_TYPE_Q2_K => ("gemv_q2_k_batchv3", 84),
         GGML_TYPE_Q3_K => ("gemv_q3_k_batchv3", 110),
+        GGML_TYPE_Q5_K => ("gemv_q5_k_batchv3", 176),
         _ => return None,
     })
 }
@@ -639,6 +640,7 @@ impl Cuda {
                             "gemv_q6_k_batchv3",
                             "gemv_q2_k_batchv3",
                             "gemv_q3_k_batchv3",
+                            "gemv_q5_k_batchv3",
                             "scatter_axpy_f32",
                             "rmsnorm_batch",
                             "add_batch_inplace",
@@ -3646,6 +3648,7 @@ pub fn gemv_batch_dp4a_raw(
             t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => Some("gemv_q6_k_batchv3"),
             t if t == quant::GGML_TYPE_Q2_K && cols % 256 == 0 => Some("gemv_q2_k_batchv3"),
             t if t == quant::GGML_TYPE_Q3_K && cols % 256 == 0 => Some("gemv_q3_k_batchv3"),
+            t if t == quant::GGML_TYPE_Q5_K && cols % 256 == 0 => Some("gemv_q5_k_batchv3"),
             _ => None,
         };
         let fallback = match self.kernels.get(kname) {
@@ -3658,11 +3661,13 @@ pub fn gemv_batch_dp4a_raw(
             fallback
         };
         let q23 = v2name == Some("gemv_q2_k_batchv3") || v2name == Some("gemv_q3_k_batchv3");
-        let v3n = q23 || v2name == Some("gemv_q4_k_batchv3") || v2name == Some("gemv_q6_k_batchv3");
+        let v3n = q23 || v2name == Some("gemv_q4_k_batchv3") || v2name == Some("gemv_q6_k_batchv3")
+            || v2name == Some("gemv_q5_k_batchv3");
         // For q4k/q6k the fallback kernel differs from the v3 one, so the v3
         // grid shape applies only when the v3 kernel was actually selected;
         // for q2k/q3k the v3 kernel is the only batch kernel in existence.
-        let v3 = v3n && std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() && (func != fallback || q23);
+        let q235 = q23 || v2name == Some("gemv_q5_k_batchv3");
+        let v3 = v3n && std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() && (func != fallback || q235);
         let qf = match self.kernels.get("quantize_q8_batch") {
             Some(f) => *f,
             None => return false,

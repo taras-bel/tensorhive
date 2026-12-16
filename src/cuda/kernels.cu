@@ -1521,6 +1521,97 @@ extern "C" __global__ void scatter_axpy_f32(float *__restrict__ ff,
     }
 }
 
+// Q5_K batchv3: warp-per-row, tokens in groups of four; compressed weights
+// decode exactly once per row. Lane map, scale extraction and per-token fp32
+// accumulation sequence match gemv_q5_k_q8v2 bit for bit. Rows are always
+// 16-byte aligned (176-byte superblocks), so int4 loads are legal throughout.
+extern "C" __global__ void gemv_q5_k_batchv3(const unsigned char *__restrict__ w,
+                                             const signed char *__restrict__ q8,
+                                             const float *__restrict__ q8d,
+                                             float *__restrict__ y, int rows,
+                                             int cols, int batch, int row_bytes,
+                                             int nblocks) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    const int nb32 = cols >> 5;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    const int u = lr >> 1;
+    const int h = lr & 1;
+    for (int t0 = 0; t0 < batch; t0 += 4) {
+        const int nt = min(4, batch - t0);
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (int tile = 0; tile * 4 < nblocks; ++tile) {
+            const int b = tile * 4 + sub;
+            if (b < nblocks) {
+                const unsigned char *blk = rp + (long)b * 176;
+                const float d = h2f(blk);
+                const float mn = h2f(blk + 2);
+                const unsigned char *scales = blk + 4;
+                const int4 wv4 = __ldcs(reinterpret_cast<const int4 *>(blk + 48 + u * 32 + h * 16));
+                const int4 qhv4 = *reinterpret_cast<const int4 *>(blk + 16 + h * 16);
+                const long abase = (long)b * 256;
+                // weight-only decode hoisted out of the token loop
+                int wlo_v[4], whi_v[4], pa_v[4], pb_v[4];
+                int sca, mna, scb, mnb;
+                scale_min_k4(2 * u, scales, sca, mna);
+                scale_min_k4(2 * u + 1, scales, scb, mnb);
+                const int *ww = reinterpret_cast<const int *>(&wv4);
+                const int *hh = reinterpret_cast<const int *>(&qhv4);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int t = h * 16 + i * 4;
+                    const int pa = 2 * u * 32 + t;
+                    const int pb = (2 * u + 1) * 32 + t;
+                    const int hia = ((hh[i] >> (2 * u)) & 0x01010101) << 4;
+                    const int hib = ((hh[i] >> (2 * u + 1)) & 0x01010101) << 4;
+                    wlo_v[i] = (ww[i] & 0x0F0F0F0F) + hia;
+                    whi_v[i] = ((ww[i] >> 4) & 0x0F0F0F0F) + hib;
+                    pa_v[i] = pa;
+                    pb_v[i] = pb;
+                }
+#pragma unroll
+                for (int tt = 0; tt < 4; ++tt) {
+                    if (tt >= nt) break;
+                    const int t = t0 + tt;
+                    const signed char *qa = q8 + (long)t * cols;
+                    const float *da = q8d + (long)t * nb32;
+                    float term = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int xa = load_q8_i32(qa + abase + pa_v[i]);
+                        const int xb2 = load_q8_i32(qa + abase + pb_v[i]);
+                        const int ipa = __dp4a(wlo_v[i], xa, 0);
+                        const int ipb = __dp4a(whi_v[i], xb2, 0);
+                        const int qsa = __dp4a(0x01010101, xa, 0);
+                        const int qsb = __dp4a(0x01010101, xb2, 0);
+                        const float da_a = da[b * 8 + (pa_v[i] >> 5)];
+                        const float da_b = da[b * 8 + (pb_v[i] >> 5)];
+                        term += (d * (float)sca * da_a) * (float)ipa - (mn * (float)mna * da_a) * (float)qsa
+                              + (d * (float)scb * da_b) * (float)ipb - (mn * (float)mnb * da_b) * (float)qsb;
+                    }
+                    if (tt == 0) acc0 += term;
+                    else if (tt == 1) acc1 += term;
+                    else if (tt == 2) acc2 += term;
+                    else acc3 += term;
+                }
+            }
+        }
+        acc0 = warp_reduce(acc0);
+        acc1 = warp_reduce(acc1);
+        acc2 = warp_reduce(acc2);
+        acc3 = warp_reduce(acc3);
+        if (lane == 0) {
+            if (t0 + 0 < batch) y[(long)(t0 + 0) * rows + row] = acc0;
+            if (t0 + 1 < batch) y[(long)(t0 + 1) * rows + row] = acc1;
+            if (t0 + 2 < batch) y[(long)(t0 + 2) * rows + row] = acc2;
+            if (t0 + 3 < batch) y[(long)(t0 + 3) * rows + row] = acc3;
+        }
+    }
+}
+
 // q6k batchv2: same warp-per-token structure, but q6k superblocks stay 2-byte
 // aligned even in shared memory (210-byte stride), so the loads keep the
 // 2-byte assembly of the single-token kernel, preserving bit identity.
