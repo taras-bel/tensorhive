@@ -1,0 +1,190 @@
+# Мастер-план tensorhive — синтез всех исследований, статус реализации, остаток
+
+Составлен 2026-12-16 по полному перечитыванию документов `docs/` (~9100 строк,
+8 коллекций портов + 14 standalone-отчётов) и сверке с кодом/git-историей.
+
+## 1. Источники — что за документы и что каждый внёс
+
+| Коллекция | Предмет | Главный вклад в программу |
+|---|---|---|
+| ninfer-port (01–07) | Единственная production-экосистема с SSD expert tier на Windows/RTX 5090 (infernix 177–192 tok/s на 122B MoE) | Архитектура ядра: read-in-place, eviction=discard, demand-на-CPU, decayed-LFU, IOCP/polling-ring, measurement culture |
+| kt-port | ktransformers: MESH (io_uring+O_DIRECT) и GEC (LFU+probation) | Frequency placement как первый шаг; replay-first; negative landmines |
+| exl3-port | exllamav3 форки | paired-row CPU kernels, decode-weighted placement, speculation verify-parity, sm_120 kernel tricks |
+| strata-port | Strata форки | Router lookahead, IO scheduler, exchange rotation, PCIe zero-copy |
+| sglang-port | sglang paged_experts | Референс-реализация дисковых экспертов (~14 tok/s DeepSeek на 16GB); prefill expert-major waves |
+| vllm-port | vLLM форки | Weightless speculation (suffix/ngram), expert slot pager, zero-copy vs bulk-copy contest |
+| trtllm-port | TensorRT-LLM | Лучший production suffix-automaton драфтер; expert telemetry; async staging sync |
+| weaver-port | weaver (Rust, 2-недельный проект) | NVMe roofline corpus, pager blueprint, **prefetch-impossibility** (oracle 1.9% precision) |
+| mlc/mistralrs/modular/lmdeploy/mlxlm/open-search | Вторичные экосистемы | Memory discipline, Rust idioms, negative results по model-based drafting |
+| binarius/krasis/smolmaxxing/strata-qwen4/ort-genai | Standalone движки | expert_split арбитраж, CUDA-graph residency, cache-aware routing, WDDM-константы Microsoft |
+| hako/solomon/squish/openvino/hfscan/lalamo | Negative-space сканы | Подтверждение: ниша disk-bound MoE пуста; entropy-coding мёртв для Q2_K (измерено 2.2%) |
+
+## 2. Что РЕАЛИЗОВАНО — с вердиктом эффективности
+
+### Эффективно (дали измеренный выигрыш)
+
+| Фича | Из документов | Измеренный эффект |
+|---|---|---|
+| Zero-copy overlapped expert IO (polling ring, pooled aligned storage) | ninfer-01 verbatim | 0.71 → 1.38 tok/s — первый большой шаг |
+| Static popularity placement + persistent `.pop` таблица | kt-02, ninfer-02 §8, krasis-1 | hit-rate 37.7% → 52.8%, decode → 4.5–4.9 tok/s |
+| Large pages (2MB) для RAM tier | ninfer/weaver scaling law | bandwidth doubles, tier стал default |
+| dp4a v2 GEMV kernels q2k/q3k/q5k | llama.cpp parity | 7–8× GPU weight-read speedup |
+| Decode pipeline latency pack (spin-sched, stream flush, pinned download) | ninfer-07 | составляющая пути к 8 tok/s |
+| Prefill через RAM tier (arena-resident experts вместо перезаписи) | — | prefill 21.8 → 4.4–7.7s |
+| CPU kernel software prefetch + q3k rows4 | exl3-01 (halfbit) | gateup 1.54→1.41ms, down 1.09→1.02ms; parallel-probe 27→66 GB/s |
+| GPU offload VRAM-resident экспертов в prefill | sglang-06 prefill waves дух | prefill-moe compute 3066→1113ms |
+| Batch routing одним проходом + f32 simd-dot | measure-first | route 4591→70ms |
+| dp4a batched attention fallback | vllm-07 дух | attn-enqueue 7853→2192ms |
+| batchv3 token-grouped expert chains q2k/q3k | thireus rows/CTA дух | prefill 20.9→15.9s |
+| q5k batchv3 (attention output) | то же | attn-enqueue 2980→1665ms |
+| miss-expert GPU offload через batchv3 + copy-stream overlap | ninfer-02 demand-path инверсия | natural prefill 21.2→14.5–14.8s, 304/307 experts на GPU |
+| Replay harness (tools/replay.py) + trace recorder v2 | measure-first всего корпуса | LCNU/LRU/Belady эталоны воспроизведены |
+| CUDA graph decode step | ort-genai/ninfer | в составе decode pipeline |
+
+### Реализовано, но измеренный тупик (зафиксировано, не возвращаться)
+
+| Фича | Почему мертво |
+|---|---|
+| n-gram speculative decode | distinct-expert inflation ~3.3× при uniform routing > acceptance ~1.9×. **ВНИМАНИЕ**: тест был на креативной генерации — документы (ninfer-05: +42–76% на agentic/копирующих нагрузках) говорят, что для повторяющихся текстов вердикт может быть иным. Переизмерить на agentic-workload — единственная уважительная причина вернуться |
+| DMA split-compute (CPU+GPU split expert) | copy engine голодает под CPU memory pressure: 54 GB/s соло → ~15 GB/s конкурентно; окно 2.9ms вместо 0.9. Opt-in оставлен |
+| UVA zero-copy kernel reads | 8.2 GB/s — тупик как у moe-l2; copy-engine HtoD 54.8 GB/s, kernel-reads не достигают |
+| Phase-splitting gate/up для DRAM-локальности | нейтрально в parallel-реальности |
+| Thread-count tuning (8/12/16 vs 24) | 24 оптимальны, гипотеза закрыта |
+| rows4 CPU kernel в parallel production | bit-exact, +21% single-core, но memory-system-bound — нейтрален |
+| Router prediction lookahead | weaver-04: transition-matrix oracle 1.9% precision, информационно мёртв; routing у нас near-uniform — слабая предсказуемость (static top-2 = 38.7%) |
+| Entropy-coding весов | Q2_K на entropy floor — zstd 2.2%, мертво навсегда |
+| Expert pruning | smolmaxxing E164: 98.6% coverage → +34% PPL, мертво навсегда |
+
+### Реализовано частично / требует доработки
+
+- Динамический admission: tier.rs имеет decay/LFU/CRF механизмы, но placement сейчас **статический**; dynamic slots (star1872: +34–57% над static при bounded copies) не включены в production
+- IO: polling ring есть, но **IOCP priority classes** (demand>restore>prefetch, sub-read splitting) нет
+- MMQ tensor-core kernels есть для q8, но **не для q2k/q3k/q5k** batch prefill пути
+
+## 3. Что НЕ реализовано — полный остаток по приоритету ценности
+
+### Tier 1 — большие архитектурные рычаги (потенциал ×2–×5 к decode)
+
+1. **Weightless n-gram speculation — правильно** (ninfer-05, vllm-01, trtllm-01)
+   Статус: код есть, verdict "мёртв" основан на неправильном тесте (креативный текст).
+   По документам: +42% decode на agent replay, +76% на file-return turns; copy-miss
+   backoff делает цену ошибки ~0. Наша целевая нагрузка — agentic/coding — ровно там,
+   где copy-drafting выигрывает. Нужно: verify-parity harness (exl3-04: md5-identity
+   greedy), expert-union cost model, backoff при miss, измерение на repetitive workload.
+   **Это самый большой непроверенный рычаг decode.**
+
+2. **Dynamic expert cache: decayed-LFU admission с copy-cost economics** (ninfer-03)
+   Статус: статический placement работает, но star1872 измерил +34–57% dynamic над
+   static при discipline "hit-rate × bytes − copy-cost" (не hit-rate!). Механизмы в
+   tier.rs частично есть. Нужно: admission cap (≤2/слой/call), ghost counts, замер
+   replay на наших трейсах прежде production. Осторожно: LRU выигрывает hit-rate и
+   проигрывает traffic — replay решает.
+
+3. **CPU/GPU miss-split arbitration — cost model как pure function** (binarius expert_split, capy-flash calibrate)
+   Сейчас: miss-эксперты decode считаются на CPU без арбитража. Нужно: time(split) =
+   max(cpu-time, bus-time), константы измерены на этой машине (bus ~48 GB/s measured,
+   CPU team bandwidth под contention — re-measure), fewest-calls-first ordering,
+   32-token window cap. Unit-testable pure function.
+
+4. **IOCP priority-classed read queue** (ninfer-01B)
+   Demand(8) > Restore(4, 1MiB sub-reads) > Prefetch(1, 256KiB) под total depth 13;
+   sub-read splitting делает приоритет реальным; retry protocol ERROR_NO_SYSTEM_RESOURCES
+   verbatim. Сейчас у нас polling ring без классов — prefetch может душить demand.
+
+### Tier 2 — prefill и residency (потенциал −30–50% prefill)
+
+5. **Prefill streaming breadth: expert-major waves + layer-walk eviction** (sglang-06, binarius)
+   htsglang: 7–16× H2D reduction; 55min→3.4s. Layer-walk eviction override: при prefill
+   каждый слой обходит всех экспертов, LRU выселяет ровно то, что нужно следующему слою —
+   victim = expert чей слой придёт последним. Сейчас prefill streaming есть (GPU offload),
+   но eviction policy не prefill-aware.
+
+6. **batchv3 kernel оптимизация — kernel at 1–3% int8 peak** (свежий замер сессии)
+   Width-72: gate 12.9 GB/s / down 9.7 GB/s weight-traffic; ~1.15 TOPS против 100+
+   потенциальных. Измерено: v3 baseline 2.31ms vs fp-hoist v4 2.57ms (хуже). Гипотезы:
+   activation re-reads (7.2GB L2 traffic per matmul), weight decode redundancy ×18 per row
+   при width 72, fp32 scaling math per (idx,token). Направления: wider token groups,
+   decode-once-smem, tensor-core int8-limb composition (binarius §4). Осторожно:
+   ninfer-06 — "latency-bound kernels don't benefit from fewer instructions" — мерить
+   end-to-end, не microbench.
+
+7. **gpuw-wall gap: 3.84s GPU vs 10.5s compute-ish counter** (свежая находка сессии)
+   GPU chains реально 3.8s из 14.5s prefill. ~10s — CPU-сторона: узкие experts на CPU,
+   attention residue, norm-download sync. Декомпозиция CPU-пути prefill — следующая
+   измерительная задача перед любой оптимизацией.
+
+8. **Layer-sensitive slot allocation** (capy-flash qwen4_slot_curves)
+   Слоты по measured slot-demand curves, не uniform-per-layer. exp(H) per-layer у нас
+   7.32/8 — близко к uniform, но refinement дешёвый.
+
+### Tier 3 — инфраструктура и будущие рычаги
+
+9. **SSD prompt-cache tier (content-addressed)** (vllm-04, mlxlm-03, lmdeploy-04)
+   shivam: cross-session prefill 4.5→2418 tok/s; jsboige post-restart replay 1.41s vs 11s.
+   Для agentic workloads — огромный TTFT рычаг. Включает: sha256 blocks, per-block routing
+   decisions (zero-cost perfect prefetch list при повторном префиксе), KV delta persistence
+   для mutable tail.
+
+10. **KV+MTP snapshot persistence** (strata-08): TTFT −73–90% при повторах.
+
+11. **Cache-aware routing bias — opt-in качество-за-трафик** (smolmaxxing-1)
+    GGML_MOE_BIAS: misses 13%→2%, но +0.7% PPL при bias 0.005 (calibrated per-model).
+    Только за KL-validation harness, opt-in флаг. Не по умолчанию никогда.
+
+12. **fp16 MMA accumulate sm_120** (echowarp, exl3-05): +6% one-liner класса для
+    tensor-core paths. Когда появятся mmq kernels для q2k — включить.
+
+13. **MMQ tensor-core kernels для q2k/q3k** (vllm-07, llama.cpp mmq.cu)
+    "tensor-core mmq not dp4a" — guidance для prefill widths. llama.cpp mmq prefill
+    213→2440 tok/s у jsboige. Большой kernel-проект; batchv3 сейчас dp4a-based.
+
+14. **CUDA-graph dynamic residency: device pointer table** (krasis-2) или VMM arena
+    (ort-genai/ninfer). Для decode graphs с динамическими expert slots. Сейчас decode
+    не использует CUDA graphs для MoE части — предварительное условие.
+
+15. **Decode-phase-weighted placement histograms** (exl3-02, danielusg hit 0.843→0.945)
+    Двойные гистограммы decode/prefill, decay, per-layer quotas. Наш `.pop` — простая
+    версия; refinement: раздельная статистика по фазам.
+
+### Tier 4 — измерительная инфраструктура (precondition ко всему)
+
+16. **Verify-parity harness** (exl3-04): forced-proposal oracle до любого drafting.
+17. **Per-round cost tables + expert-union accounting в replay** (ninfer-05 §2).
+18. **Physical-bound sanity checks в бенчах** (ninfer-06): каждый microbench сверять
+    с roofline; "we measure end-to-end token rate only".
+19. **ABBA ordering + median-of-3 как закон** — частично есть, формализовать в harness.
+
+### Явно отложено / отклонено документами (не делать)
+
+- Persistent cooperative MoE kernels — disk-bound, compute 10% decode (duyyudus дефер)
+- int4 KV attention — KV 224MB, не bottleneck (exl3-08)
+- Model-based drafting (MTP/DFlash trained heads) — lmdeploy rollback verdict, mlc negative
+- Adaptive speculation depth — три независимых negative measurement; adaptive drafter
+  on/off/choice — живо, но после v1
+- Entropy coding, expert pruning, vocab pruning — мертво навсегда
+- mmap+NO_BUFFERING mixing — 4× coherency tax (ninfer-01)
+- fp8 compute paths — tcgen05 sm_100-only, на 5090 бессмысленно (modular-03)
+- AMX/AVX-512 эксперименты — на 285HX нет AVX-512
+
+## 4. Ключевые measured constants из документов для нашей машины
+
+- infernix: decode flat 177–192 tok/s across 4× memory spread — **prefill платит за
+  scarcity, decode нет** → инверсия цели: decode QoS = overlap+cache policy,
+  prefill throughput = streaming breadth
+- capy-flash: CPU lane ~300 experts/MTP-window при 40–50 GB/s — наш потолок CPU:
+  112 visits × 100MB = 11.2 GB/token → ~3.5 tok/s даже с perfect overlap —
+  **CPU lane не может быть primary для нас, это miss-tolerance**
+- hit rate is life: каждый hit экономит 100MB DRAM (CPU) или 100MB NVMe (SSD)
+- Microsoft: CPU-expert thread priority `highest` → +9% decode rounds (one-liner!)
+- smolmaxxing: P-cores only, E-cores на barrier-per-tile дизайнах вредят (285HX гибрид!)
+- Windows NORMAL_PRIORITY_CLASS enforce — BelowNormal стоил −28% CPU (strata-qwen4)
+
+## 5. Методологическая конституция (из всех документов, обязательна)
+
+1. End-to-end token rate — единственная решающая метрика; microbench информирует, не решает
+2. A/B/A чередование, median-of-3, greedy где возможно
+3. Каждый opt-in defaults OFF если не bitwise-identical
+4. Negative results документируются в feature-доке, не забываются
+5. Каждый замер скорости — 2 конфигурации: fastest (TOPK_DECODE=1) и full quality
+6. Never tune speculation на synthetic corpora (corpus acceptance trap)
+7. KL gates пре-регистрируются до просмотра результатов
