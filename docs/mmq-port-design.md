@@ -126,3 +126,27 @@ tmp_fixup nullptr for non-stream-k, has_fusion=false path skips glu args.
 **integration target recap**: only wide expert batches (per-expert width >= 8)
 in moe_ffn_batch for VRAM-resident experts; the bench validates numerics +
 throughput vs dp4a batchv3 at widths 8/16/32/72 before any engine surgery.
+
+## Phase 1 COMPLETE — bench verdict (session 8, commit after e4722ce)
+
+docs/bench-mmq-q2k.cu + build-mmq-bench.bat: standalone harness linking the
+vendored instance object with minimal host-side ggml symbols (context/pool/info
+stubs ~80 lines — documented in-file, reusable for phase 2).
+
+**Numerics VALIDATED**: impulse test 0/131072 exact; dense random 0/1008 bad
+within fp16 noise (maxrel 1.65%). Methodology trap documented: comparing kernel
+output against UNQUANTIZED fp32 activations is wrong — kernel mathematically
+computes against int8-quantized activations, reference must use
+quantized-dequantized values or near-zero outputs show phantom 20%+ errors.
+
+**Throughput at production shape (rows 16384, cols 6144), best-J per width:**
+| width | best J | TMAC/s | vs dp4a batchv3 (3.3) |
+|-------|--------|--------|----------------------|
+| 8     | 8      | 11.1   | 3.4x |
+| 16    | 16     | 18.4   | 5.6x |
+| 32    | 32     | 20.0   | 6.1x |
+| 72    | 32     | 21.2   | 6.4x |
+
+J should track width (padding columns waste compute); wide batches prefer
+J32 tiles over J64+ (SM occupancy). Numbers are kernel-only; activation
+quantization adds small memory-bound cost (activations tiny vs weights).
