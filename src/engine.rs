@@ -246,6 +246,9 @@ struct FwdBatch {
     scores: DevBuf,
     /// f16 attention probabilities for the cuBLAS (tensor-core) path.
     probs: DevBuf,
+    /// Host-computed expert partial sums staged here before the device-side
+    /// merge into ff (VRAM-resident experts accumulate in ff directly).
+    cpuacc: DevBuf,
     /// Single backing allocation for every buffer above, so dropping the
     /// workspace is one free and shrinking it is one malloc.
     _arena: DevBuf,
@@ -264,6 +267,20 @@ struct FwdBatch {
     phase_evts: Vec<usize>,
     /// (event index, tag of the section ending at that boundary), per step.
     phase_log: Vec<(usize, &'static str)>,
+}
+
+/// Device planes the batched MoE path needs for the VRAM-resident expert
+/// offload: resident experts run their chains on the GPU straight out of the
+/// batch norm buffer, accumulating into ff, while the CPU computes the rest.
+pub struct BatchDevPlanes {
+    norm: crate::cuda::DevBuf,
+    ff: crate::cuda::DevBuf,
+    cpuacc: crate::cuda::DevBuf,
+    gate: crate::cuda::DevBuf,
+    up: crate::cuda::DevBuf,
+    act: crate::cuda::DevBuf,
+    embd: usize,
+    batch: usize,
 }
 
 /// TENSORHIVE_PHASE readout: pair consecutive events, aggregate per section.
@@ -333,6 +350,7 @@ impl FwdBatch {
             cap * es * 4,
             cap * cfg.n_head * ctx * 4,
             cap * cfg.n_head * (ctx + 8) * 2,
+            cap * es * 4,
         ];
         let mut total = 0usize;
         for s in sizes {
@@ -359,8 +377,9 @@ impl FwdBatch {
         let ff = next(sizes[10]);
         let scores = next(sizes[11]);
         let probs = next(sizes[12]);
+        let cpuacc = next(sizes[13]);
         Some(Self {
-            x, norm, q, k, v, attn, o, gate, up, act, ff, scores, probs,
+            x, norm, q, k, v, attn, o, gate, up, act, ff, scores, probs, cpuacc,
             _arena: arena,
             cap,
             mixed_graphs: std::collections::HashMap::new(),
@@ -1884,6 +1903,35 @@ pub static PROF_GATEUP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 pub static PROF_DOWN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF_ROUTER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF_TILED_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tiled-GEMM width threshold for batch expert compute, runtime-tunable for
+/// the crossover measurement: TENSORHIVE_TILED_MINW (default 8).
+fn tiled_min_width() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CACHE: AtomicUsize = AtomicUsize::new(0);
+    let v = CACHE.load(Ordering::Relaxed);
+    if v != 0 {
+        return v;
+    }
+    let d = std::env::var("TENSORHIVE_TILED_MINW")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(8)
+        .max(1);
+    CACHE.store(d, Ordering::Relaxed);
+    d
+}
+
+pub static PF_GPU_OFFLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_WIDTH_HIST: [std::sync::atomic::AtomicU64; 9] = [
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
+];
+pub static PF_MOE_RESOLVE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_MOE_COMPUTE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_MOE_TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_MOE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF_ROWDOT_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF_TILED2_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF_ROWDOT2_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4031,7 +4079,8 @@ impl Engine {
     /// loaded once per layer and reused by all tokens that selected it. This
     /// cuts expert I/O from batch*top_k reads per layer to at most n_expert.
 
-    fn moe_ffn_batch(&mut self, l: usize, xs: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+    fn moe_ffn_batch(&mut self, l: usize, xs: &[Vec<f32>], bdev: Option<&BatchDevPlanes>) -> Result<Vec<Vec<f32>>> {
+        let t_batch_start = std::time::Instant::now();
         let cfg = self.model.cfg.clone();
         let k = cfg.n_expert_used.min(cfg.n_expert);
         let mut routes: Vec<Vec<(usize, f32)>> = Vec::with_capacity(xs.len());
@@ -4081,6 +4130,19 @@ impl Engine {
         // RAM-resident regime (Q2_K) copy-tier duplicates the entire 45GB
         // expert set in anonymous memory on first touch, which does not fit
         // and thrashes. The mapping already IS the cache.
+        // Experts resident in VRAM must not be host-loaded at all: their file
+        // pages were dropped at placement time, so loading them re-reads
+        // ~109 MB per expert from disk for work the GPU could do instead.
+        let mut gpu_resident: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        if bdev.is_some() {
+            if let Some(cache) = self.gpu_experts.as_ref() {
+                for &e in &all_experts {
+                    if cache.entries.contains_key(&(l, e)) {
+                        gpu_resident.insert(e);
+                    }
+                }
+            }
+        }
         enum BW {
             Zc(std::sync::Arc<crate::tier::ExpertWeightsZc>),
             Copy(std::sync::Arc<crate::tier::ExpertWeights>),
@@ -4103,7 +4165,7 @@ impl Engine {
                 }
             }
         }
-        let remaining: Vec<usize> = all_experts.iter().copied().filter(|e| !resident.contains(e)).collect();
+        let remaining: Vec<usize> = all_experts.iter().copied().filter(|e| !resident.contains(e) && !gpu_resident.contains(e)).collect();
         if self.moe_zc {
             for e in remaining {
                 let w = crate::tier::ExpertWeightsZc::load(&self.model, l, e)?;
@@ -4131,7 +4193,84 @@ impl Engine {
                 by_expert.entry(*e).or_default().push((t, *weight));
             }
         }
+        // VRAM-resident expert offload: without this, prefill re-read every
+        // resident expert from disk (its pages were dropped from the cache at
+        // placement time) and computed it on the CPU while the GPU sat idle —
+        // measured ~40-47% of all prefill expert work. Here the resident
+        // chains are enqueued on the device straight out of the batch norm
+        // buffer BEFORE the CPU even starts loading the misses, so the two
+        // lanes overlap; results accumulate into the device ff slab and merge
+        // with the CPU part at the end of the pass.
+        let mut gpu_done = false;
+        if let Some(pl) = bdev {
+            if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
+                let ff_all = crate::cuda::DevBuf::view(pl.ff.ptr(), pl.batch * pl.embd * 4);
+                if !cu.fill_zero_dev(&ff_all, pl.batch * pl.embd) {
+                    bail!("batch expert accumulator zeroing failed at layer {l}");
+                }
+            }
+        }
+        if let Some(pl) = bdev {
+            // The scratch pair is lazily allocated on first decode use, but
+            // prefill runs before any decode — materialize it here.
+            if let Some(cache) = self.gpu_experts.as_mut() {
+                if cache.scratch_down.is_none() {
+                    if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
+                        if let Some(s) = cu.alloc_buf(pl.embd * 4) {
+                            cache.scratch_down = Some(s);
+                        }
+                        if cache.scratch_cpu.is_none() {
+                            cache.scratch_cpu = cu.alloc_buf(pl.embd * 4);
+                        }
+                    }
+                }
+            }
+            if let (Some(cache), Some(Gpu::Cuda(cu))) = (self.gpu_experts.as_ref(), self.model.gpu.as_ref()) {
+                let hit_ids: Vec<usize> = by_expert.keys().filter(|e| gpu_resident.contains(*e)).copied().collect();
+                if !hit_ids.is_empty() {
+                    let embd = pl.embd;
+                    let gscr = crate::cuda::DevBuf::view(pl.gate.ptr(), pl.gate.bytes().min(1 << 30));
+                    let uscr = crate::cuda::DevBuf::view(pl.up.ptr(), pl.up.bytes().min(1 << 30));
+                    let ascr = crate::cuda::DevBuf::view(pl.act.ptr(), pl.act.bytes().min(1 << 30));
+                    for &e in &hit_ids {
+                        let uses = by_expert.remove(&e).unwrap();
+                        let ent = cache.entries.get(&(l, e)).unwrap();
+                        let (gp, grb, gnb, gr, gc, gdt) = ent.gate;
+                        let (up, urb, unb, ur, uc, udt) = ent.up;
+                        let (dp, drb, dnb, dr, dc, ddt) = ent.down;
+                        let sd = match cache.scratch_down.as_ref() {
+                            Some(s) => s,
+                            None => bail!("expert scratch missing at layer {l}"),
+                        };
+                        for &(t, w) in &uses {
+                            let xv = crate::cuda::DevBuf::view(
+                                (pl.norm.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
+                                embd * 4,
+                            );
+                            let ffv = crate::cuda::DevBuf::view(
+                                (pl.ff.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
+                                embd * 4,
+                            );
+                            let s1 = cu.gemv_dev_dp4a_raw(gp, grb, gnb, gr, gc, gdt, &xv, &gscr);
+                            let s2 = s1 && cu.gemv_dev_dp4a_raw(up, urb, unb, ur, uc, udt, &xv, &uscr);
+                            let s3 = s2 && cu.silu_mul_dev(&gscr, &uscr, &ascr, gr);
+                            let s4 = s3 && cu.gemv_dev_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &ascr, sd);
+                            let s5 = s4 && cu.axpy_dev(&ffv, sd, w, embd);
+                            if !s5 {
+                                bail!("batch gpu expert chain failed at layer {l}: gate{s1} up{s2} silu{s3} down{s4} axpy{s5}");
+                            }
+                        }
+                        PF_GPU_OFFLOAD.fetch_add(uses.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    gpu_done = true;
+                }
+            }
+        }
+        let _ = gpu_done;
         let mut out: Vec<Vec<f32>> = xs.iter().map(|_| vec![0f32; cfg.n_embd]).collect();
+        let t_resolve_done = std::time::Instant::now();
+        PF_MOE_RESOLVE_NS.fetch_add((t_resolve_done - t_batch_start).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        PF_MOE_EXPERTS.fetch_add(loaded.len() as u64, std::sync::atomic::Ordering::Relaxed);
         // Flat batch expert compute. The previous shape looped experts
         // serially with a rayon pool inside each matvec: cold page-in of the
         // union ran one expert at a time (shallow disk queue) and cores idled
@@ -4146,6 +4285,17 @@ impl Engine {
             down: (u32, usize, usize),
         }
         let mut flat_ok = !by_expert.is_empty();
+        {
+            let mut hist = [0u64; 9];
+            for uses in by_expert.values() {
+                hist[uses.len().min(8)] += 1;
+            }
+            for (w, c) in hist.iter().enumerate().skip(1) {
+                if *c > 0 {
+                    PF_WIDTH_HIST[w].fetch_add(*c, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         let mut ordered: Vec<(usize, Vec<(usize, f32)>)> = by_expert.into_iter().collect();
         ordered.sort_by_key(|(e, _)| *e);
         let mut bexps: Vec<BExp> = Vec::new();
@@ -4233,7 +4383,7 @@ impl Engine {
                 .iter()
                 .zip(exp_acts.iter())
                 .map(|(bx, acts)| {
-                    if bx.gate.0 == crate::quant::GGML_TYPE_Q2_K && acts.len() >= 8 {
+                    if bx.gate.0 == crate::quant::GGML_TYPE_Q2_K && acts.len() >= tiled_min_width() {
                         Some(crate::tiled::ActTiles::build(acts, bx.gate.2))
                     } else {
                         None
@@ -4251,7 +4401,7 @@ impl Engine {
                 let acts = &exp_acts[ei];
                 let use_tiled = bx.gate.0 == crate::quant::GGML_TYPE_Q2_K
                     && bx.up.0 == crate::quant::GGML_TYPE_Q2_K
-                    && acts.len() >= 8
+                    && acts.len() >= tiled_min_width()
                     && (r1 - r0) == ROWCHUNK
                     && exp_at1[ei].is_some();
                 if use_tiled {
@@ -4287,12 +4437,38 @@ impl Engine {
                     return;
                 }
                 PROF_ROWDOT_TASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                for r in r0..r1 {
-                    for (j, (t, _)) in bx.uses.iter().enumerate() {
-                        let g = rowdot(gb, bx.gate, r, &q8xs[*t]);
-                        let u = rowdot(ub, bx.up, r, &q8xs[*t]);
-                        unsafe {
-                            (acts_ptr as *mut f32).add((poff + j) * ffn + r).write(silu(g) * u);
+                // Multi-width row kernels: the weight row decode (extraction,
+                // scale shuffles) is shared across the expert's token lanes —
+                // at the widths prefill actually routes (2-3) this is 30-40%
+                // of the kernel work, previously duplicated per token.
+                let q2 = crate::quant::GGML_TYPE_Q2_K;
+                let lane_acts: Vec<&crate::quant::Q8ActK> = bx.uses.iter().map(|(t, _)| &q8xs[*t]).collect();
+                if bx.gate.0 == q2 && bx.up.0 == q2 && lane_acts.len() <= 4 {
+                    let rbg = crate::quant::nbytes(q2, bx.gate.2).unwrap_or(0);
+                    let gbase = gb as *const u8;
+                    let ubase = ub as *const u8;
+                    let nl = lane_acts.len();
+                    let mut gout = [0f32; 4];
+                    let mut uout = [0f32; 4];
+                    for r in r0..r1 {
+                        let grow = unsafe { std::slice::from_raw_parts(gbase.add(r * rbg), rbg) };
+                        let urow = unsafe { std::slice::from_raw_parts(ubase.add(r * rbg), rbg) };
+                        crate::quant::dot_q2k_q8k_multi(grow, &lane_acts, &mut gout[..nl]);
+                        crate::quant::dot_q2k_q8k_multi(urow, &lane_acts, &mut uout[..nl]);
+                        for j in 0..nl {
+                            unsafe {
+                                (acts_ptr as *mut f32).add((poff + j) * ffn + r).write(silu(gout[j]) * uout[j]);
+                            }
+                        }
+                    }
+                } else {
+                    for r in r0..r1 {
+                        for (j, (t, _)) in bx.uses.iter().enumerate() {
+                            let g = rowdot(gb, bx.gate, r, &q8xs[*t]);
+                            let u = rowdot(ub, bx.up, r, &q8xs[*t]);
+                            unsafe {
+                                (acts_ptr as *mut f32).add((poff + j) * ffn + r).write(silu(g) * u);
+                            }
                         }
                     }
                 }
@@ -4307,7 +4483,7 @@ impl Engine {
                 .iter()
                 .enumerate()
                 .map(|(ei, bx)| {
-                    if (bx.down.0 == crate::quant::GGML_TYPE_Q2_K || bx.down.0 == crate::quant::GGML_TYPE_Q3_K) && bx.uses.len() >= 8 {
+                    if (bx.down.0 == crate::quant::GGML_TYPE_Q2_K || bx.down.0 == crate::quant::GGML_TYPE_Q3_K) && bx.uses.len() >= tiled_min_width() {
                         let refs: Vec<&crate::quant::Q8ActK> = (0..bx.uses.len())
                             .map(|j| &q8acts[pair_off[ei] + j])
                             .collect();
@@ -4330,7 +4506,7 @@ impl Engine {
                 let r1 = (r0 + ROWCHUNK).min(embd);
                 let poff = pair_off[ei];
                 let use_tiled = (bx.down.0 == crate::quant::GGML_TYPE_Q2_K || bx.down.0 == crate::quant::GGML_TYPE_Q3_K)
-                    && bx.uses.len() >= 8
+                    && bx.uses.len() >= tiled_min_width()
                     && (r1 - r0) == ROWCHUNK
                     && exp_at2[ei].is_some();
                 if use_tiled {
@@ -4348,11 +4524,29 @@ impl Engine {
                     return;
                 }
                 PROF_ROWDOT2_TASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                for r in r0..r1 {
-                    for (j, _) in bx.uses.iter().enumerate() {
-                        let v = rowdot(db, bx.down, r, &q8acts[poff + j]);
-                        unsafe {
-                            (outs_ptr as *mut f32).add((poff + j) * embd + r).write(v);
+                let q3 = crate::quant::GGML_TYPE_Q3_K;
+                let nl = bx.uses.len();
+                if bx.down.0 == q3 && nl <= 4 {
+                    let rbd = crate::quant::nbytes(q3, bx.down.2).unwrap_or(0);
+                    let dbase = db as *const u8;
+                    let lane_acts: Vec<&crate::quant::Q8ActK> = (0..nl).map(|j| &q8acts[poff + j]).collect();
+                    let mut dout = [0f32; 4];
+                    for r in r0..r1 {
+                        let drow = unsafe { std::slice::from_raw_parts(dbase.add(r * rbd), rbd) };
+                        crate::quant::dot_q3k_q8k_multi(drow, &lane_acts, &mut dout[..nl]);
+                        for j in 0..nl {
+                            unsafe {
+                                (outs_ptr as *mut f32).add((poff + j) * embd + r).write(dout[j]);
+                            }
+                        }
+                    }
+                } else {
+                    for r in r0..r1 {
+                        for (j, _) in bx.uses.iter().enumerate() {
+                            let v = rowdot(db, bx.down, r, &q8acts[poff + j]);
+                            unsafe {
+                                (outs_ptr as *mut f32).add((poff + j) * embd + r).write(v);
+                            }
                         }
                     }
                 }
@@ -4461,6 +4655,32 @@ impl Engine {
                 let o = &mut out[t];
                 for i in 0..cfg.n_embd {
                     o[i] += sig * shared[i];
+                }
+            }
+        }
+        // Device-side merge: the CPU contributions (everything accumulated in
+        // `out`, shared expert included) are staged into the cpuacc slab and
+        // added into ff with weight 1. Stream ordering places this after every
+        // resident-expert chain enqueued above, so no host sync is needed at
+        // all — the residual add downstream simply consumes ff when ready.
+        if let Some(pl) = bdev {
+            if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
+                let embd = pl.embd;
+                for (t, o) in out.iter().enumerate() {
+                    let cav = crate::cuda::DevBuf::view(
+                        (pl.cpuacc.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
+                        embd * 4,
+                    );
+                    if !cu.upload(&cav, o) {
+                        bail!("cpu expert staging upload failed at layer {l}");
+                    }
+                    let ffv = crate::cuda::DevBuf::view(
+                        (pl.ff.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
+                        embd * 4,
+                    );
+                    if !cu.axpy_dev(&ffv, &cav, 1.0, embd) {
+                        bail!("cpu expert merge axpy failed at layer {l}");
+                    }
                 }
             }
         }
@@ -5190,12 +5410,22 @@ impl Engine {
                     for (t, h) in hs.iter_mut().enumerate() {
                         h.copy_from_slice(&flat[t * es..(t + 1) * es]);
                     }
-                    let ffs = self.moe_ffn_batch(l, &hs)?;
-                    for (t, ff) in ffs.iter().enumerate() {
-                        if !cu.upload(&FwdBatch::at(&b.ff, t, es), ff) {
-                            bail!("expert result upload failed");
-                        }
-                    }
+                    let t_mb = std::time::Instant::now();
+                    let planes = BatchDevPlanes {
+                        norm: crate::cuda::DevBuf::view(b.norm.ptr(), batch * es * 4),
+                        ff: crate::cuda::DevBuf::view(b.ff.ptr(), batch * es * 4),
+                        cpuacc: crate::cuda::DevBuf::view(b.cpuacc.ptr(), batch * es * 4),
+                        gate: crate::cuda::DevBuf::view(b.gate.ptr(), b.gate.bytes()),
+                        up: crate::cuda::DevBuf::view(b.up.ptr(), b.up.bytes()),
+                        act: crate::cuda::DevBuf::view(b.act.ptr(), b.act.bytes()),
+                        embd: es,
+                        batch,
+                    };
+                    let _ffs = self.moe_ffn_batch(l, &hs, Some(&planes))?;
+                    PF_MOE_TOTAL_NS.fetch_add(t_mb.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    // ff is final on device: resident experts accumulated there
+                    // directly, cpu contributions were merged inside the batch
+                    // call — no host round-trip for the results at all.
                 } else {
                     self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_gate.weight"), &b.norm, &b.gate, batch)?;
                     self.dev_gemv_batch(cu, &format!("blk.{l}.ffn_up.weight"), &b.norm, &b.up, batch)?;
@@ -5233,7 +5463,16 @@ impl Engine {
                 let cc = crate::cuda::CONV_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed);
                 let gn = crate::cuda::GEMM_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
                 let gc = crate::cuda::GEMM_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed);
-                eprintln!("[prefill] gemm {:.1} ms in {gc} calls, convert {:.1} ms in {cc} calls, attn {:.1} ms, rmsnorm {:.1} ms",
+                {
+                let rs = PF_MOE_RESOLVE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                let tt = PF_MOE_TOTAL_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+                let ne = PF_MOE_EXPERTS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                PF_MOE_COMPUTE_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("[prefill-moe] total {:.0} ms resolve {:.0} ms compute-ish {:.0} ms, {} expert-loads", tt, rs, tt - rs, ne);
+                let hist: Vec<u64> = PF_WIDTH_HIST.iter().map(|x| x.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+                eprintln!("[prefill-moe] width hist 1..8+: {:?}", hist);
+            }
+            eprintln!("[prefill] gemm {:.1} ms in {gc} calls, convert {:.1} ms in {cc} calls, attn {:.1} ms, rmsnorm {:.1} ms",
                     gn as f64 / 1e6, cn as f64 / 1e6, an as f64 / 1e6, en as f64 / 1e6);
             }
             // Logits for the selected rows only: normalize each requested

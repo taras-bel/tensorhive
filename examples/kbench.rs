@@ -84,5 +84,40 @@ fn main() {
     pass_1core("pf  ", pf_fn);
     pass_par("base", base_fn);
     pass_par("pf  ", pf_fn);
+    // production shape: rows4 over gate+up interleaved per task
+    let up = unsafe { std::slice::from_raw_parts((base + mat_bytes) as *const u8, mat_bytes) };
+    let pass_r4 = |label: &str| {
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            let nchunk = (rows + 127) / 128;
+            (0..nchunk).into_par_iter().for_each(|c| {
+                let r0 = c * 128;
+                let r1 = (r0 + 128).min(rows);
+                let mut acc = 0f32;
+                let mut r = r0;
+                while r + 3 < r1 {
+                    let g4 = tensorhive::quant::dot_q2k_q8k_rows4([
+                        &gate[r * rowb..(r + 1) * rowb],
+                        &gate[(r + 1) * rowb..(r + 2) * rowb],
+                        &gate[(r + 2) * rowb..(r + 3) * rowb],
+                        &gate[(r + 3) * rowb..(r + 4) * rowb],
+                    ], &q8h);
+                    let u4 = tensorhive::quant::dot_q2k_q8k_rows4([
+                        &up[r * rowb..(r + 1) * rowb],
+                        &up[(r + 1) * rowb..(r + 2) * rowb],
+                        &up[(r + 2) * rowb..(r + 3) * rowb],
+                        &up[(r + 3) * rowb..(r + 4) * rowb],
+                    ], &q8h);
+                    acc += g4[0] + u4[0];
+                    r += 4;
+                }
+                std::hint::black_box(acc);
+            });
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        println!("{label}: {:.1} GB/s parallel rows4 prod-shape", 3.0 * 2.0 * mat_bytes as f64 / 1e9 / dt);
+    };
+    pass_r4("rows4");
+    pass_r4("rows4");
     println!("kbench-done");
 }
