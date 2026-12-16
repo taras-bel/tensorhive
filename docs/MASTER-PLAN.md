@@ -275,3 +275,14 @@ The x2 long-run variance is GPU thermal throttling, confirmed by nvidia-smi:
   (3) GPU-heavy prefill offload economics are thermally diminished in sustained use —
   the CPU/GPU expert split optimum shifts toward CPU under thermal saturation;
   (4) perf/WATT becomes a first-class metric on this hardware
+
+### Sustained thermal degradation curve (measured, bench width-72)
+batchv3 throughput under continuous load: t=1s 2.86 TMAC/s @1605MHz degrades to
+t=12s 1.60 @262MHz, then stable plateau **~1.6-1.65 TMAC/s = 56% of burst**.
+Throttle response is immediate (1-2s of sustained load) on a heat-soaked machine.
+- CPU team rate 0.45-0.52 TMAC/s is thermal-independent — sustained GPU advantage is
+  ~3x not 6x, but offload remains correct (upload cost is copy-engine, less affected)
+- ALL kernel microbench numbers in docs are burst-state; multiply by ~0.56 for
+  sustained-production estimates
+- Measurement protocol: GPU benchmarks must report thermal state; A/B comparisons
+  valid only interleaved within the same thermal epoch
