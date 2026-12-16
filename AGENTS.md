@@ -196,3 +196,25 @@
 - Аналитические скрипты (replay, бенчи-парсинг): CPython no-GIL или Rust-примеры
 - В одном репо может быть несколько языков одновременно — это нормально и приветствуется:
   каждую часть писать на том языке, где она выгоднее по скорости с учётом библиотек/экосистемы
+
+## Сессия 4 результата (prefill drain hunt, commit после 3fb4796)
+- **cudaHostRegister 33GB arena — скрытый одноразовый налог 1.4-1.6s на первый sync**:
+  регистрация запускалась безусловно на первом MoE-слое, даже когда ни один эксперт не
+  достигал wide-offload ширины. Device-wide paging стоимость всплывала в первом downstream
+  stream sync и не принадлежала ни одной фазе — невидима во всех фазовых счётчиках.
+  Теперь defer до первого реально широкого эксперта
+- **Методология sync-бисекции (TENSORHIVE_DDL_PROBE)**: sync_dev пробы на границах секций —
+  единственный рабочий способ атрибуции stream-backlog. Двойной download подряд разделяет
+  fixed-cost sync (~0.05ms — дёшево) от work-waiting
+- **Консервация стоимости при удалении sync'ов**: устранение sync-патологии ПЕРЕМЕЩАЕТ
+  ожидание в следующую sync-точку (whack-a-mole) — оценивать только по total prefill
+- **Merge sync batching**: per-token синхронные cuMemcpy в device-merge = batch полных
+  stream-drain'ов на слой (504 sync'а на width-9 prefill, ~1.8s). Один contiguous
+  upload + один wide axpy на слой — фикс
+- **Attention-weight preload при старте** (4 параллельных потока, overlap с disk-bound
+  ramtier fill): attn-enqueue 1230→15ms при width 9. Ленивая загрузка по первому
+  использованию — pageable cuMemcpy внутри attention-сегмента, фиксированная цена
+  независимо от ширины батча
+- Итог: 9-токен prefill 3.9→0.8s; натуральный 334tok prefill fastest 12.9s / full 15.7s
+- ЛОВУШКА: phase-events (evt_ms) в host-bound режиме меряют GPU idle gaps — НЕ чистое
+  GPU-время; интерпретировать только после устранения host-блокировок
