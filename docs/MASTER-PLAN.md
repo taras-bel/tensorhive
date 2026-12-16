@@ -223,3 +223,11 @@ long A/B measurements require interleaved repeats**.
 2. two-stream pipelining: chains on separate stream, norm-download waits only for
    attention (real dependency analysis: ff-add needs chains, norm download does NOT)
 3. speculation verify cost — unverified whether merge-fix changed narrow-width economics
+
+### batchv3 kernel ablation (nvcc microbench, width-72, machine-noise-isolated)
+- v3 baseline 2.81 TMAC/s; v4 coefficient-hoist WORSE (register pressure)
+- v5 drop-qsa-dp4a WORSE — kernel NOT dp4a-throughput-bound; group-sum precompute dead end
+- v6 stripped (loads+dp4a only, no fp scaling) only 3.5 TMAC/s — arithmetic is not the wall;
+  the bottleneck is memory-access/latency structure (per-4-byte activation loads).
+  Future kernel work must target vectorized/widened activation loads and shared-memory
+  staging, NOT arithmetic reduction. fp16 MMA / tensor-core paths do not address the wall.
