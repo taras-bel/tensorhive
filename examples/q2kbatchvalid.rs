@@ -9,7 +9,7 @@ fn main() {
         _ => { println!("no cuda"); return; }
     };
     let g = tensorhive::gguf::Gguf::open(std::path::Path::new(&path)).unwrap();
-    for name in ["blk.5.ffn_gate_exps.weight", "blk.5.ffn_down_exps.weight", "blk.5.attn_output.weight"] {
+    for name in ["blk.5.ffn_gate_exps.weight", "blk.5.ffn_down_exps.weight"] {
         let t = g.tensors.iter().find(|t| t.name == name).expect("tensor");
         let cols = t.dims[0] as usize;
         let rows = t.dims[1] as usize;
@@ -21,7 +21,7 @@ fn main() {
         println!("{name} dtype {} rows {rows} cols {cols} rb {rb} nb {nblocks}", t.dtype);
 
         let wptr = cu.upload_raw_unmanaged(data).expect("weight upload");
-        let batch = 16usize;
+        let batch = std::env::var("BW").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize);
         let mut seed = 7u32;
         let mut rnd = move || { seed = seed.wrapping_mul(1103515245).wrapping_add(12345); ((seed >> 16) as i32 % 1000) as f32 / 1000.0 - 0.5 };
         let x: Vec<f32> = (0..batch * cols).map(|_| rnd()).collect();

@@ -4437,7 +4437,7 @@ impl Engine {
         // weights width times, which saturates the GPU at prefill widths —
         // measured chain-enqueue backpressure 13.8 s on a 322-token prompt.
         let gpuw_minw: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_MINW")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(8usize);
         if gpuw_minw > 0 && bdev.is_some() && !by_expert.is_empty() {
             // One-time setup: register the large-page arena so the uploads
             // run as true async DMA (~54 GB/s measured) instead of staged
@@ -4452,7 +4452,7 @@ impl Engine {
                         }
                     }
                     let slab_mb: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_SLAB_MB")
-                        .ok().and_then(|v| v.parse().ok()).unwrap_or(768usize);
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
                     if let Some(p) = cu.alloc_raw(slab_mb << 20) {
                         self.gpuw_slab = p as usize;
                         self.gpuw_slab_bytes = slab_mb << 20;
@@ -4528,22 +4528,91 @@ impl Engine {
                     let (up, urb, unb, ur, uc, udt) = devs[1];
                     let (dp, drb, dnb, dr, dc, ddt) = devs[2];
                     let t_ce = std::time::Instant::now();
-                    for &(t, wt) in &uses {
-                        let xv = crate::cuda::DevBuf::view(
-                            (pl.norm.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
-                            embd * 4,
-                        );
-                        let ffv = crate::cuda::DevBuf::view(
-                            (pl.ff.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
-                            embd * 4,
-                        );
-                        let s1 = cu.gemv_dev_dp4a_raw(gp, grb, gnb, gr, gc, gdt, &xv, &gscr);
-                        let s2 = s1 && cu.gemv_dev_dp4a_raw(up, urb, unb, ur, uc, udt, &xv, &uscr);
-                        let s3 = s2 && cu.silu_mul_dev(&gscr, &uscr, &ascr, gr);
-                        let s4 = s3 && cu.gemv_dev_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &ascr, sd);
-                        let s5 = s4 && cu.axpy_dev(&ffv, sd, wt, embd);
+                    // Token-grouped batchv3 chain: the uploaded weights stream
+                    // exactly once for the whole width — the property whose
+                    // absence made the first offload experiment drown in
+                    // chain backpressure. Shares the hit path's layer-quantized
+                    // norm activations, materializing them when no VRAM-resident
+                    // expert ran first.
+                    if std::env::var("TENSORHIVE_NO_BATCHV3").is_err() {
+                        let w = uses.len();
+                        let Some(cache) = self.gpu_experts.as_mut() else { break 'outer };
+                        if cache.batch_idx.is_none() {
+                            cache.batch_idx = cu.alloc_buf(w.max(16) * 4);
+                            cache.batch_wgt = cu.alloc_buf(w.max(16) * 4);
+                        }
+                        if cache.batch_downout.is_none() {
+                            cache.batch_downout = cu.alloc_buf(pl.batch * embd * 4);
+                        }
+                        if cache.batch_q8n.is_none() {
+                            cache.batch_q8n = cu.alloc_buf(pl.batch * embd);
+                            cache.batch_q8nd = cu.alloc_buf(pl.batch * (embd / 32) * 4);
+                        }
+                        let (bi, bw2, bd, q8n, q8nd) = match (
+                            cache.batch_idx.as_ref(), cache.batch_wgt.as_ref(),
+                            cache.batch_downout.as_ref(), cache.batch_q8n.as_ref(), cache.batch_q8nd.as_ref(),
+                        ) {
+                            (Some(a), Some(b), Some(c), Some(d), Some(e2)) => (a, b, c, d, e2),
+                            _ => break 'outer,
+                        };
+                        // ensure the layer's quantized norm exists (the hit path
+                        // creates it when it runs first; quantize is idempotent)
+                        let norm_all = crate::cuda::DevBuf::view(pl.norm.ptr(), pl.batch * embd * 4);
+                        if !cu.quantize_q8_batch_to(&norm_all, pl.batch, embd, q8n.ptr(), q8nd.ptr()) {
+                            break 'outer;
+                        }
+                        // hmm — re-quantizing per expert is wasteful but correct;
+                        // the hit path already quantized with identical input so
+                        // this only costs when hits are absent. Optimize later.
+                        let mut idx_h: Vec<i32> = Vec::with_capacity(w);
+                        let mut wgt_h: Vec<f32> = Vec::with_capacity(w);
+                        for &(t, wt) in &uses {
+                            idx_h.push(t as i32);
+                            wgt_h.push(wt);
+                        }
+                        let idx_bytes = unsafe {
+                            std::slice::from_raw_parts(idx_h.as_ptr() as *const u8, idx_h.len() * 4)
+                        };
+                        let wgt_bytes = unsafe {
+                            std::slice::from_raw_parts(wgt_h.as_ptr() as *const u8, wgt_h.len() * 4)
+                        };
+                        if !(cu.upload_async_dev(bi.ptr(), idx_bytes) && cu.upload_async_dev(bw2.ptr(), wgt_bytes)) {
+                            break 'outer;
+                        }
+                        let idxp = bi.ptr();
+                        let wgtp = bw2.ptr();
+                        let gv = crate::cuda::DevBuf::view(pl.gate.ptr(), w * gr * 4);
+                        let uv = crate::cuda::DevBuf::view(pl.up.ptr(), w * gr * 4);
+                        let av = crate::cuda::DevBuf::view(pl.act.ptr(), w * gr * 4);
+                        let dv = crate::cuda::DevBuf::view(bd.ptr(), w * embd * 4);
+                        let ff_all = crate::cuda::DevBuf::view(pl.ff.ptr(), pl.batch * embd * 4);
+                        let s1 = cu.gemv_batch_q8_idx_raw(gp, grb, gnb, gr, gc, gdt, q8n.ptr(), q8nd.ptr(), &gv, w, idxp);
+                        let s2 = s1 && cu.gemv_batch_q8_idx_raw(up, urb, unb, ur, uc, udt, q8n.ptr(), q8nd.ptr(), &uv, w, idxp);
+                        let s3 = s2 && cu.silu_mul_batch(&gv, &uv, &av, gr, w);
+                        let s4 = s3 && cu.gemv_batch_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &av, &dv, w, std::ptr::null_mut());
+                        let s5 = s4 && cu.scatter_axpy_dev(&ff_all, &dv, idxp, wgtp, embd, w);
                         if !s5 {
-                            bail!("wide-miss gpu chain failed at layer {l}");
+                            bail!("wide-miss batchv3 chain failed at layer {l}: gate{s1} up{s2} silu{s3} down{s4} axpy{s5}");
+                        }
+                        let _keepalive = (idx_h, wgt_h);
+                    } else {
+                        for &(t, wt) in &uses {
+                            let xv = crate::cuda::DevBuf::view(
+                                (pl.norm.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
+                                embd * 4,
+                            );
+                            let ffv = crate::cuda::DevBuf::view(
+                                (pl.ff.ptr() as usize + t * embd * 4) as *mut std::ffi::c_void,
+                                embd * 4,
+                            );
+                            let s1 = cu.gemv_dev_dp4a_raw(gp, grb, gnb, gr, gc, gdt, &xv, &gscr);
+                            let s2 = s1 && cu.gemv_dev_dp4a_raw(up, urb, unb, ur, uc, udt, &xv, &uscr);
+                            let s3 = s2 && cu.silu_mul_dev(&gscr, &uscr, &ascr, gr);
+                            let s4 = s3 && cu.gemv_dev_dp4a_raw(dp, drb, dnb, dr, dc, ddt, &ascr, sd);
+                            let s5 = s4 && cu.axpy_dev(&ffv, sd, wt, embd);
+                            if !s5 {
+                                bail!("wide-miss gpu chain failed at layer {l}");
+                            }
                         }
                     }
                     PF_GPUW_CHAIN_NS.fetch_add(t_ce.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
