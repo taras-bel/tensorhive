@@ -1831,6 +1831,11 @@ fn free_ram_bytes() -> Option<u64> {
     }
 }
 
+enum PrefKA {
+    Zc(std::sync::Arc<crate::tier::ExpertWeightsZc>),
+    Copy(std::sync::Arc<crate::tier::ExpertWeights>),
+}
+
 pub struct Engine {
     /// Device buffers must drop before the model that owns the CUDA library,
     /// so this field is declared first (Rust drops fields in order).
@@ -1875,6 +1880,17 @@ pub struct Engine {
     /// Event ring synchronizing copy-stream weight uploads with the compute
     /// stream in the wide-miss offload pipeline.
     gpuw_events: Vec<usize>,
+    gpuw_pass_idx: usize,
+    gpuw_chain_evts: Vec<usize>,
+    gpuw_slot_base: usize,
+    gpuw_slot_bytes: usize,
+    gpuw_slot_off: Vec<usize>,
+    gpuw_slot_pass: Vec<i64>,
+    gpuw_pref_evts: Vec<usize>,
+    gpuw_pref_pass: i64,
+    gpuw_prefetch: std::collections::HashMap<usize, (Vec<(usize, usize, usize, usize, usize, u32)>, usize)>,
+    gpuw_ka_ring: std::collections::VecDeque<(i64, Vec<PrefKA>)>,
+    gpuw_idx_keepalive: Vec<(Vec<i32>, Vec<f32>)>,
     /// RAM-pinned warm-expert cache with frequency admission
     /// (TENSORHIVE_EXPERT_RAM_MB, default 28 GiB).
     ram_experts: Option<RamExpertCache>,
@@ -1958,6 +1974,8 @@ pub static PF_GPUW_WALL: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static PF_GPUW_CHAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPUW_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPUW_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_PREF_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_PREF_PROD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPU_OFFLOAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_WIDTH_HIST: [std::sync::atomic::AtomicU64; 9] = [
     std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
@@ -2195,6 +2213,17 @@ impl Engine {
                 gpuw_slab_bytes: 0,
                 gpuw_slab_off: 0,
             gpuw_events: Vec::new(),
+            gpuw_pass_idx: 0,
+            gpuw_chain_evts: Vec::new(),
+            gpuw_slot_base: 0,
+            gpuw_slot_bytes: 0,
+            gpuw_slot_off: Vec::new(),
+            gpuw_slot_pass: Vec::new(),
+            gpuw_pref_evts: Vec::new(),
+            gpuw_pref_pass: -1,
+            gpuw_prefetch: std::collections::HashMap::new(),
+            gpuw_ka_ring: std::collections::VecDeque::new(),
+            gpuw_idx_keepalive: Vec::new(),
                 ram_experts: {
                     // The RAM tier turns the expert working set into owned
                     // copies immune to page-cache eviction; combined with the
@@ -4237,6 +4266,11 @@ impl Engine {
     /// cuts expert I/O from batch*top_k reads per layer to at most n_expert.
 
     fn moe_ffn_batch(&mut self, l: usize, xs: &[Vec<f32>], bdev: Option<&BatchDevPlanes>) -> Result<Vec<Vec<f32>>> {
+        // Safe retirement point for the previous layer's upload-source arrays:
+        // entering this call means the norm download of this layer already
+        // drained the compute stream, so every async idx/wgt upload of the
+        // last layer has retired and the backing Vec memory may be freed.
+        self.gpuw_idx_keepalive.clear();
         let t_batch_start = std::time::Instant::now();
         let cfg = self.model.cfg.clone();
         let k = cfg.n_expert_used.min(cfg.n_expert);
@@ -4568,12 +4602,17 @@ impl Engine {
                             PF_GPU_OFFLOAD.fetch_add(w as u64, std::sync::atomic::Ordering::Relaxed);
                         }
                         cu.event_record_on(evt_chain_end, cu.raw_stream());
-                        // TENSORHIVE_HITCHAIN_NOSYNC: experiment — the sync is
-                        // load-bearing for the host index arrays' lifetime, so
-                        // the experiment leaks them intentionally (few KB per
-                        // layer, bounded by the measurement process length).
-                        let nosync = std::env::var("TENSORHIVE_HITCHAIN_NOSYNC").is_ok();
-                        if !nosync {
+                        // The hit-chain sync is gone: the only thing it
+                        // protected was the host index arrays backing the
+                        // async idx/wgt uploads, and those now retire through
+                        // the engine-level keepalive (cleared at next layer's
+                        // post-drain entry). Removing the drain lets the copy
+                        // engine and the compute stream pipeline across layers
+                        // — the experiment that proved this safe in numerics
+                        // was TENSORHIVE_HITCHAIN_NOSYNC; the leak it needed is
+                        // what the keepalive replaces. TENSORHIVE_HITCHAIN_SYNC
+                        // restores the old drain for regression bisection.
+                        if std::env::var("TENSORHIVE_HITCHAIN_SYNC").is_ok() {
                             cu.sync_stream(cu.raw_stream());
                         }
                         let elms = cu.evt_ms(evt_chain_start, evt_chain_end);
@@ -4583,11 +4622,7 @@ impl Engine {
                         // download sync downstream). In the nosync experiment
                         // they are intentionally leaked instead: bounded by
                         // the measurement process length, few KB per layer.
-                        if nosync {
-                            std::mem::forget((idx_h, wgt_h));
-                        } else {
-                            let _keepalive = (idx_h, wgt_h);
-                        }
+                        self.gpuw_idx_keepalive.push((idx_h, wgt_h));
                         gpu_done = true;
                         PF_HITCHAIN_NS.fetch_add(t_hit0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     } else {
@@ -4638,8 +4673,60 @@ impl Engine {
         // chains, and the host-side CPU compute of the remaining experts
         // overlaps both. Device allocations are freed at the next pass, by
         // which point the interleaving download sync guarantees completion.
-        // Reset the bump pointer: the norm-download sync since the last pass
-        // means every chain fed by the slab has retired.
+        // Ring-slab pipeline: the slab is split into NSLOTS layer-sized slots.
+        // Pass i writes slot i%NSLOTS; before the copy stream overwrites it,
+        // it waits (device-side, no host involvement) on the chain-end event
+        // recorded on the compute stream at the end of the pass that last used
+        // the slot — streaming of the next layer therefore overlaps the compute
+        // of the current one, instead of the old full-drain-per-layer reset.
+        let nslots: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_NSLOTS")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(2usize);
+        let ring_on = nslots >= 2 && self.gpuw_slab_bytes >= 2 * (1024usize << 20);
+        let cur_pass: i64 = self.gpuw_pass_idx as i64;
+        if ring_on {
+            if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
+                while self.gpuw_chain_evts.len() < nslots {
+                    let ev = cu.evt_new();
+                    if ev.is_null() { break; }
+                    self.gpuw_chain_evts.push(ev as usize);
+                }
+                while self.gpuw_slot_off.len() < nslots {
+                    self.gpuw_slot_off.push(0);
+                    self.gpuw_slot_pass.push(-1);
+                }
+                // keepalive retirement: the DMA reads of a pass's prefetched
+                // experts complete before that pass's chains, which complete
+                // before its chain-end event; four passes of slack covers every
+                // ordering the streams can produce.
+                while let Some((p, _)) = self.gpuw_ka_ring.front() {
+                    if cur_pass - *p >= 4 {
+                        self.gpuw_ka_ring.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let slot = (cur_pass as usize) % nslots;
+                let slot_bytes = self.gpuw_slab_bytes / nslots;
+                if self.gpuw_slot_pass[slot] != cur_pass {
+                    // the slot was not pre-filled by the previous pass's
+                    // prefetch: start filling it now — ring-wait first so the
+                    // copy stream cannot overwrite weights whose chains have
+                    // not retired.
+                    if cur_pass >= nslots as i64 && self.gpuw_chain_evts.len() == nslots {
+                        let ev = self.gpuw_chain_evts[slot] as *mut std::ffi::c_void;
+                        cu.stream_wait_event(cu.copy_stream_raw(), ev);
+                    }
+                    self.gpuw_slot_off[slot] = 0;
+                    self.gpuw_slot_pass[slot] = cur_pass;
+                }
+                self.gpuw_slot_base = self.gpuw_slab + slot * slot_bytes;
+                self.gpuw_slot_bytes = slot_bytes;
+                self.gpuw_pass_idx += 1;
+            }
+        } else {
+            self.gpuw_slot_base = self.gpuw_slab;
+            self.gpuw_slot_bytes = self.gpuw_slab_bytes;
+        }
         self.gpuw_slab_off = 0;
         // Opt-in pending the batched kernel: per-token chains re-read the
         // weights width times, which saturates the GPU at prefill widths —
@@ -4701,6 +4788,21 @@ impl Engine {
                         ],
                     };
                     let mut devs: Vec<(*mut std::ffi::c_void, usize, usize, usize, usize, u32)> = Vec::new();
+                    // Prefetch consumption: the previous pass already streamed
+                    // this expert into the ring slot while its own compute ran
+                    // — skip the upload entirely, just order the compute stream
+                    // behind the persistent per-expert copy event.
+                    let mut pref_hit = false;
+                    if self.gpuw_pref_pass == cur_pass {
+                        if let Some((pdevs, evtidx)) = self.gpuw_prefetch.remove(&e) {
+                            let ev = self.gpuw_pref_evts[evtidx] as *mut std::ffi::c_void;
+                            cu.stream_wait_event(cu.raw_stream(), ev);
+                            devs = pdevs.into_iter().map(|(p2, rb, nb, r, c2, dt)| (p2 as *mut std::ffi::c_void, rb, nb, r, c2, dt)).collect();
+                            pref_hit = true;
+                            PF_PREF_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    if !pref_hit {
                     let mut allocfail = false;
                     for (dt, cols, rows, bytes) in &mats {
                         // Only dtypes with a validated dp4a kernel can run
@@ -4710,12 +4812,19 @@ impl Engine {
                             break;
                         }
                         let need = (bytes.len() + 255) & !255;
-                        if self.gpuw_slab == 0 || self.gpuw_slab_off + need > self.gpuw_slab_bytes {
+                        let use_ring = ring_on && !self.gpuw_slot_off.is_empty();
+                        let sl = (cur_pass as usize) % nslots.max(1);
+                        let cur_off = if use_ring { self.gpuw_slot_off[sl] } else { self.gpuw_slab_off };
+                        if self.gpuw_slot_base == 0 || cur_off + need > self.gpuw_slot_bytes {
                             allocfail = true;
                             break;
                         }
-                        let ptr = (self.gpuw_slab + self.gpuw_slab_off) as *mut std::ffi::c_void;
-                        self.gpuw_slab_off += need;
+                        let ptr = (self.gpuw_slot_base + cur_off) as *mut std::ffi::c_void;
+                        if use_ring {
+                            self.gpuw_slot_off[sl] = cur_off + need;
+                        } else {
+                            self.gpuw_slab_off = cur_off + need;
+                        }
                         let t_mc = std::time::Instant::now();
                         if !cu.memcpy_async_htod(ptr, bytes.as_ptr() as *const std::ffi::c_void, bytes.len(), cu.copy_stream_raw()) {
                             allocfail = true;
@@ -4753,6 +4862,7 @@ impl Engine {
                         // if the copies were issued there too. They were not,
                         // so sync the copy stream conservatively.
                         cu.sync_stream(cu.copy_stream_raw());
+                    }
                     }
                     offloaded.push(e);
                     let uses = by_expert.remove(&e).unwrap();
@@ -4820,6 +4930,7 @@ impl Engine {
                         if !(cu.upload_async_dev(bi.ptr(), idx_bytes) && cu.upload_async_dev(bw2.ptr(), wgt_bytes)) {
                             break 'outer;
                         }
+
                         // MMQ scratch for the wide-miss chain too: the upload
                         // path is where most prefill expert compute lands —
                         // restricting tensor cores to VRAM-resident hits would
@@ -4873,7 +4984,12 @@ impl Engine {
                         if !s5 {
                             bail!("wide-miss batchv3 chain failed at layer {l}: gate{s1} up{s2} silu{s3} down{s4} axpy{s5}");
                         }
-                        let _keepalive = (idx_h, wgt_h);
+                        // The uploads are async on the compute stream and read
+                        // the host arrays when the stream reaches them, long
+                        // after this iteration ends — the Vecs must outlive the
+                        // DMA. Kept engine-side; cleared at the start of the
+                        // next layer, ordered behind the norm-download drain.
+                        self.gpuw_idx_keepalive.push((idx_h, wgt_h));
                     } else {
                         for &(t, wt) in &uses {
                             let xv = crate::cuda::DevBuf::view(
@@ -4897,6 +5013,124 @@ impl Engine {
                     PF_GPUW_CHAIN_NS.fetch_add(t_ce.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     PF_GPU_OFFLOAD.fetch_add(uses.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     PF_GPUW_EXPERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if ring_on && self.gpuw_chain_evts.len() == nslots {
+                    if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
+                        let slot = (self.gpuw_pass_idx - 1) % nslots;
+                        let ev = self.gpuw_chain_evts[slot] as *mut std::ffi::c_void;
+                        cu.event_record_on(ev, cu.raw_stream());
+                    }
+                }
+                // Prefetch-ahead: stream the NEXT pass's experts into its ring
+                // slot while this pass's compute occupies the GPU. The copies
+                // depend on nothing but slot availability (device-side ring
+                // wait), so the copy engine runs a full layer ahead and the
+                // compute stream never stalls on weight streaming. At decode
+                // widths nothing qualifies and the machinery stays inert.
+                let prefetch_on = ring_on
+                    && std::env::var("TENSORHIVE_NO_PREFETCH").is_err()
+                    && xs.len() >= 64;
+                if prefetch_on {
+                    let next_pass = cur_pass + 1;
+                    let next_l = if l + 1 < cfg.n_layer { l + 1 } else { 0 };
+                    let nslot = (next_pass as usize) % nslots;
+                    let slot_bytes = self.gpuw_slot_bytes;
+                    let sbase = self.gpuw_slab + nslot * slot_bytes;
+                    if self.gpuw_slot_pass.len() == nslots && self.gpuw_slot_pass[nslot] != next_pass {
+                        if next_pass >= nslots as i64 && self.gpuw_chain_evts.len() == nslots {
+                            let ev = self.gpuw_chain_evts[nslot] as *mut std::ffi::c_void;
+                            cu.stream_wait_event(cu.copy_stream_raw(), ev);
+                        }
+                        self.gpuw_slot_off[nslot] = 0;
+                        self.gpuw_slot_pass[nslot] = next_pass;
+                    }
+                    while self.gpuw_pref_evts.len() < 8 {
+                        let ev = cu.evt_new();
+                        if ev.is_null() { break; }
+                        self.gpuw_pref_evts.push(ev as usize);
+                    }
+                    if self.gpuw_pref_evts.len() == 8 && self.gpuw_slot_pass.len() == nslots {
+                        self.gpuw_prefetch.clear();
+                        let mut kas: Vec<PrefKA> = Vec::new();
+                        let mut produced = 0usize;
+                        'pref: for e in 0..8usize {
+                            if let Some(cache) = self.gpu_experts.as_ref() {
+                                if cache.entries.contains_key(&(next_l, e)) {
+                                    continue;
+                                }
+                            }
+                            let bwr: Option<BW> = if let Some(rc) = self.ram_experts.as_ref() {
+                                rc.entries.get(&(next_l, e)).map(|ew| BW::Copy(ew.clone()))
+                            } else {
+                                None
+                            };
+                            let bwr = match bwr {
+                                Some(x) => Some(x),
+                                None => {
+                                    if self.moe_zc {
+                                        match crate::tier::ExpertWeightsZc::load(&self.model, next_l, e) {
+                                            Ok(w) => Some(BW::Zc(std::sync::Arc::new(w))),
+                                            Err(_) => None,
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                            let Some(bw) = bwr else { continue };
+                            let mats: Vec<(u32, usize, usize, *const u8, usize)> = match &bw {
+                                BW::Zc(zw) => vec![
+                                    (zw.gate.dtype, zw.gate.cols, zw.gate.rows, zw.gate.data_slice().as_ptr(), zw.gate.data_slice().len()),
+                                    (zw.up.dtype, zw.up.cols, zw.up.rows, zw.up.data_slice().as_ptr(), zw.up.data_slice().len()),
+                                    (zw.down.dtype, zw.down.cols, zw.down.rows, zw.down.data_slice().as_ptr(), zw.down.data_slice().len()),
+                                ],
+                                BW::Copy(cw) => vec![
+                                    (cw.gate.dtype, cw.gate.cols, cw.gate.rows, cw.gate.data.as_ptr(), cw.gate.data.len()),
+                                    (cw.up.dtype, cw.up.cols, cw.up.rows, cw.up.data.as_ptr(), cw.up.data.len()),
+                                    (cw.down.dtype, cw.down.cols, cw.down.rows, cw.down.data.as_ptr(), cw.down.data.len()),
+                                ],
+                            };
+                            let mut devs: Vec<(usize, usize, usize, usize, usize, u32)> = Vec::new();
+                            let mut ok = true;
+                            for (dt, cols, rows, bp, blen) in &mats {
+                                if !matches!(*dt, crate::quant::GGML_TYPE_Q2_K | crate::quant::GGML_TYPE_Q3_K | crate::quant::GGML_TYPE_Q4_K | crate::quant::GGML_TYPE_Q5_K | crate::quant::GGML_TYPE_Q6_K) {
+                                    ok = false;
+                                    break;
+                                }
+                                let need = (blen + 255) & !255;
+                                let off = self.gpuw_slot_off[nslot];
+                                if off + need > slot_bytes {
+                                    ok = false;
+                                    break;
+                                }
+                                let ptr = (sbase + off) as *mut std::ffi::c_void;
+                                if !cu.memcpy_async_htod(ptr, *bp as *const std::ffi::c_void, *blen, cu.copy_stream_raw()) {
+                                    ok = false;
+                                    break;
+                                }
+                                self.gpuw_slot_off[nslot] = off + need;
+                                let rb = crate::quant::nbytes(*dt, *cols).unwrap_or(0);
+                                let nb = rb / crate::quant::type_size(*dt).unwrap_or(1).max(1);
+                                devs.push((ptr as usize, rb, nb, *rows, *cols, *dt));
+                            }
+                            if !ok || devs.len() != 3 {
+                                break 'pref;
+                            }
+                            let ev = self.gpuw_pref_evts[e] as *mut std::ffi::c_void;
+                            cu.event_record_on(ev, cu.copy_stream_raw());
+                            self.gpuw_prefetch.insert(e, (devs, e));
+                            kas.push(match &bw {
+                                BW::Zc(z) => PrefKA::Zc(z.clone()),
+                                BW::Copy(cw) => PrefKA::Copy(cw.clone()),
+                            });
+                            produced += 1;
+                            PF_PREF_PROD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if produced > 0 {
+                            self.gpuw_pref_pass = next_pass;
+                            self.gpuw_ka_ring.push_back((next_pass, kas));
+                        }
+                    }
                 }
                 let _ = &offloaded;
                 }
@@ -6309,6 +6543,8 @@ impl Engine {
                 let mb = PF_GPUW_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
                 let gw = PF_GPUW_WALL.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
                 let we = PF_GPUW_EXPERTS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let pfh = PF_PREF_HIT.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let pfp = PF_PREF_PROD.swap(0, std::sync::atomic::Ordering::Relaxed);
                 if !layer_ms.is_empty() {
                     let tot: f64 = layer_ms.iter().map(|x| x.3).sum();
                     let mut top: Vec<(usize, f64, f64, f64)> = layer_ms.clone();
@@ -6316,7 +6552,7 @@ impl Engine {
                     let t5: Vec<String> = top.iter().take(5).map(|x| format!("l{} {:.0}(a{:.0}/m{:.0})", x.0, x.3, x.1, x.2)).collect();
                     eprintln!("[prefill] layerloop {:.0} ms measured-sum {:.0} ms | slowest: {}", t_layerloop.elapsed().as_secs_f64() * 1000.0, tot, t5.join(" "));
                 }
-                eprintln!("[prefill] attn-enqueue {att:.0} ms norm-download {ndl:.0} ms gpu-offload-chains {off} route {rt:.0} ms loads {ld:.0} ms | gpuw-wall {gw:.0} ms memcpy-enq {mce:.0} ms chain-enq {ce:.0} ms upbytes {mb:.1} GB experts {we}");
+                eprintln!("[prefill] attn-enqueue {att:.0} ms norm-download {ndl:.0} ms gpu-offload-chains {off} route {rt:.0} ms loads {ld:.0} ms | gpuw-wall {gw:.0} ms memcpy-enq {mce:.0} ms chain-enq {ce:.0} ms upbytes {mb:.1} GB experts {we} pref {pfh}/{pfp}");
             }
             eprintln!("[prefill] gemm {:.1} ms in {gc} calls, convert {:.1} ms in {cc} calls, attn {:.1} ms, rmsnorm {:.1} ms",
                     gn as f64 / 1e6, cn as f64 / 1e6, an as f64 / 1e6, en as f64 / 1e6);
