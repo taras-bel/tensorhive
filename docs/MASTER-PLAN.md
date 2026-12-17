@@ -34,6 +34,36 @@ Decode статус: 5-6 tok/s (moe host 140-175ms/tok) — large pages fragment
 (err 1450) стоит 2x arena bandwidth, reboot восстанавливает. Decode moe-path —
 отдельная большая сессия, не тронута.
 
+## 0.1 Session-7 update (decode levers — speculation flipped + large pages без reboot)
+
+Два крупных decode-выигрыша, оба validated interleaved и запушены:
+
+**Speculative decoding ON by default (59347e8)**: retest на правильной нагрузке
+(repeat-back agentic workload) опроверг старый creative-text вердикт «мёртв»:
++43-54% decode (4.84-4.91 → 6.92-7.54 tok/s, draft-k 8-12), acceptance 100%,
+output bit-identical. Adaptive suppression ограничивает creative downside до
+~3% (одно measurement window), поэтому включено по умолчанию для greedy с
+`--no-speculative` opt-out. Defaults draft-n 4 draft-k 8. Server continuous
+batching НЕ покрыт — per-sequence draft divergence не ложится в lockstep.
+
+**Multi-arena large pages (1200b08)**: single-alloc ceiling был 16GB, но
+multi-chunk cumulative даёт 23.6-27GB на этой aged машине — фрагментация
+обойдена БЕЗ reboot. Greedy descending chunks + stride-exact accounting +
+per-span cudaHostRegister. Production: ~25-27GB large covering ~75% tier.
+Validated: decode +13% mean (3/3 interleaved pairs), prefill тоже улучшился
+(замер в процессе). Reboot всё ещё ценен: полное покрытие + bigger chunks.
+
+Decode-декомпозиция под новым режимом (moe-prof): load:compute ~52:48,
+streaming уже у large-page roofline (7.3GB/token cpu-lane, ~126ms при 58 GB/s).
+**Дальнейший decode выигрыш = уменьшение байтов, не bandwidth**: VRAM-hit-rate
+(40%, headroom ~5GB есть но рискован), полное large coverage post-reboot.
+Attention/router overhead ~10+7ms/tok — вторично.
+
+Методологические ловушки сессии: python text-mode write на Windows молча
+конвертирует LF→CRLF (full-file diff noise — fixed, .gitattributes pinned);
+heredoc backslash collapse делает replace silent no-op; tier.rs имел raw NUL
+byte (git binary) — fixed.
+
 ## 1. Источники — что за документы и что каждый внёс
 
 | Коллекция | Предмет | Главный вклад в программу |

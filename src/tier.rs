@@ -313,7 +313,7 @@ impl AlignedBytes {
                 let mut large_bytes = 0usize;
                 // Descending chunk targets: big chunks while the pool is
                 // contiguous, small ones once fragmentation bites.
-                for target in [8usize << 30, 4 << 30, 2 << 30, 1 << 30, 512 << 20, 256 << 20] {
+                for target in [8usize << 30, 4 << 30, 2 << 30, 1 << 30, 512 << 20, 256 << 20, 128 << 20, 64 << 20] {
                     while fit < n_experts {
                         let per = (target / stride).max(1);
                         let k = per.min(n_experts - fit);
