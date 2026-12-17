@@ -17,3 +17,6 @@ verify.ps1
 *.part
 docs/*.obj
 docs/mmq-build-log.txt
+
+# Session working memory (local only — never commit)
+WORKLOG.md
