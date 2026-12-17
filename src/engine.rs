@@ -1904,6 +1904,9 @@ pub struct Engine {
     gpuw_pref_pass: i64,
     gpuw_prefetch: std::collections::HashMap<usize, (Vec<(usize, usize, usize, usize, usize, u32)>, usize)>,
     gpuw_ka_ring: std::collections::VecDeque<(i64, Vec<PrefKA>)>,
+    batch_hs_reuse: Vec<Vec<f32>>,
+    batch_flat_reuse: Vec<f32>,
+    batch_out_reuse: Vec<Vec<f32>>,
     gpuw_idx_keepalive: Vec<(Vec<i32>, Vec<f32>)>,
     /// RAM-pinned warm-expert cache with frequency admission
     /// (TENSORHIVE_EXPERT_RAM_MB, default 28 GiB).
@@ -2020,6 +2023,7 @@ fn warm_pool() -> &'static WarmPool {
                         p += 4096;
                     }
                     std::hint::black_box(acc);
+                    WARM_BYTES_DONE.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
                 }
             });
         }
@@ -2028,11 +2032,17 @@ fn warm_pool() -> &'static WarmPool {
 }
 
 /// Queue an mmap-backed byte range for warming ahead of its HtoD copy.
+static WARM_ZC_PROD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WARM_COPY_PROD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WARM_BYTES_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WARM_BYTES_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn warm_range(base: *const u8, len: usize) {
     if len == 0 || std::env::var("TENSORHIVE_NO_WARM").is_ok() { return }
     let wp = warm_pool();
     if let Ok(mut g) = wp.q.lock() {
         g.push_back((base as usize, len));
+        WARM_BYTES_QUEUED.fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
         drop(g);
         wp.cv.notify_one();
     }
@@ -2045,6 +2055,9 @@ pub static PF_ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 pub static PF_GPUW_MEMCPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPUW_WALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PF_GPUW_CHAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PF_HOSTPREP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PF_POSTMOE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PF_HSSPLIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPUW_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPUW_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_PREF_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2343,7 +2356,10 @@ impl Engine {
             gpuw_pref_pass: -1,
             gpuw_prefetch: std::collections::HashMap::new(),
             gpuw_ka_ring: std::collections::VecDeque::new(),
-            gpuw_idx_keepalive: Vec::new(),
+            batch_hs_reuse: Vec::new(),
+            batch_flat_reuse: Vec::new(),
+            batch_out_reuse: Vec::new(),
+                gpuw_idx_keepalive: Vec::new(),
                 ram_experts: {
                     // The RAM tier turns the expert working set into owned
                     // copies immune to page-cache eviction; combined with the
@@ -4393,7 +4409,13 @@ impl Engine {
         self.gpuw_idx_keepalive.clear();
         let t_batch_start = std::time::Instant::now();
         let cfg = self.model.cfg.clone();
-        let k = cfg.n_expert_used.min(cfg.n_expert);
+        // MEASUREMENT-ONLY knob: topk reduction in prefill destroys output
+        // quality but halves expert MACs — used to discriminate kernel-bound
+        // vs serialization-bound wall structure.
+        let k = std::env::var("TENSORHIVE_TOPK_PREFILL")
+            .ok().and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(cfg.n_expert_used)
+            .min(cfg.n_expert);
         let t_route0 = std::time::Instant::now();
         let mut routes: Vec<Vec<(usize, f32)>> = Vec::with_capacity(xs.len());
         let mut all_experts = Vec::new();
@@ -5211,9 +5233,12 @@ impl Engine {
                                 ],
                             };
                             if matches!(&bw, BW::Zc(_)) {
+                                WARM_ZC_PROD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 for (_, _, _, bp, blen) in &mats {
                                     warm_range(*bp, *blen);
                                 }
+                            } else {
+                                WARM_COPY_PROD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                             let mut devs: Vec<(usize, usize, usize, usize, usize, u32)> = Vec::new();
                             let mut ok = true;
@@ -5263,7 +5288,14 @@ impl Engine {
             }
         }
         PF_WIDEOFF_NS.fetch_add(t_wide0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        let mut out: Vec<Vec<f32>> = xs.iter().map(|_| vec![0f32; cfg.n_embd]).collect();
+        // Reused across layers: the 50 MB vec-of-vecs costs ~10 ms/layer in
+        // malloc+zeroing. Rows are rewritten by the merge every layer anyway.
+        let mut out = std::mem::take(&mut self.batch_out_reuse);
+        if out.len() != xs.len() || out.first().map(|h| h.len()) != Some(cfg.n_embd) {
+            out = xs.iter().map(|_| vec![0f32; cfg.n_embd]).collect();
+        } else {
+            for h in out.iter_mut() { h.iter_mut().for_each(|v| *v = 0.0); }
+        }
         let t_resolve_done = std::time::Instant::now();
         PF_MOE_RESOLVE_NS.fetch_add((t_resolve_done - t_batch_start).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         PF_MOE_EXPERTS.fetch_add(loaded.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -5813,6 +5845,7 @@ impl Engine {
                 eprintln!("[syncprobe] l0 post-moe drain2 {:.2} ms", ts2.elapsed().as_secs_f64() * 1000.0);
             }
         }
+        self.batch_out_reuse = std::mem::take(&mut out);
         Ok(out)
     }
 
@@ -6579,8 +6612,17 @@ impl Engine {
                         let _ = cu.sync_dev();
                         eprintln!("[syncprobe] l{l} post-attn drain {:.2} ms", ts.elapsed().as_secs_f64() * 1000.0);
                     }
-                    let mut hs = vec![vec![0f32; es]; batch];
-                    let mut flat = vec![0f32; batch * es];
+                    let t_prep = std::time::Instant::now();
+                    // Reused across layers: the 2048-row vec-of-vecs plus the
+                    // 50 MB flat staging cost ~25 ms/layer in malloc+zeroing.
+                    let mut hs = std::mem::take(&mut self.batch_hs_reuse);
+                    if hs.len() != batch || hs.first().map(|h| h.len()) != Some(es) {
+                        hs = vec![vec![0f32; es]; batch];
+                    }
+                    let mut flat = std::mem::take(&mut self.batch_flat_reuse);
+                    if flat.len() != batch * es {
+                        flat = vec![0f32; batch * es];
+                    }
                     let skip_ddl = std::env::var("TENSORHIVE_SKIP_NORMDL").is_ok();
                     let t_ndl = std::time::Instant::now();
                     if !skip_ddl && !cu.download(&b.norm, &mut flat) { bail!("activation download failed"); }
@@ -6593,9 +6635,12 @@ impl Engine {
                         eprintln!("[ddl] first {:.2} ms second {:.2} ms",
                             t_ndl.elapsed().as_secs_f64() * 1000.0, t2.elapsed().as_secs_f64() * 1000.0);
                     }
+                    let t_split = std::time::Instant::now();
                     for (t, h) in hs.iter_mut().enumerate() {
                         h.copy_from_slice(&flat[t * es..(t + 1) * es]);
                     }
+                    PF_HSSPLIT_NS.fetch_add(t_split.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    PF_HOSTPREP_NS.fetch_add(t_prep.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     let t_mb = std::time::Instant::now();
                     let planes = BatchDevPlanes {
                         norm: crate::cuda::DevBuf::view(b.norm.ptr(), batch * es * 4),
@@ -6608,6 +6653,8 @@ impl Engine {
                         batch,
                     };
                     let _ffs = self.moe_ffn_batch(l, &hs, Some(&planes))?;
+                    self.batch_hs_reuse = hs;
+                    self.batch_flat_reuse = flat;
                     PF_MOE_TOTAL_NS.fetch_add(t_mb.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     // ff is final on device: resident experts accumulated there
                     // directly, cpu contributions were merged inside the batch
@@ -6695,7 +6742,9 @@ impl Engine {
                     let t5: Vec<String> = top.iter().take(5).map(|x| format!("l{} {:.0}(a{:.0}/m{:.0})", x.0, x.3, x.1, x.2)).collect();
                     eprintln!("[prefill] layerloop {:.0} ms measured-sum {:.0} ms | slowest: {}", t_layerloop.elapsed().as_secs_f64() * 1000.0, tot, t5.join(" "));
                 }
-                eprintln!("[prefill] attn-enqueue {att:.0} ms norm-download {ndl:.0} ms gpu-offload-chains {off} route {rt:.0} ms loads {ld:.0} ms | gpuw-wall {gw:.0} ms memcpy-enq {mce:.0} ms chain-enq {ce:.0} ms upbytes {mb:.1} GB experts {we} pref {pfh}/{pfp}");
+                let wq = WARM_BYTES_QUEUED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
+                let wd = WARM_BYTES_DONE.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
+                eprintln!("[prefill] attn-enqueue {att:.0} ms norm-download {ndl:.0} ms gpu-offload-chains {off} route {rt:.0} ms loads {ld:.0} ms | gpuw-wall {gw:.0} ms memcpy-enq {mce:.0} ms chain-enq {ce:.0} ms upbytes {mb:.1} GB experts {we} pref {pfh}/{pfp} warm {wd:.1}/{wq:.1} GB zc{} cp{} prep{:.0} split{:.0}", WARM_ZC_PROD.swap(0, std::sync::atomic::Ordering::Relaxed), WARM_COPY_PROD.swap(0, std::sync::atomic::Ordering::Relaxed), PF_HOSTPREP_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, PF_HSSPLIT_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
             }
             eprintln!("[prefill] gemm {:.1} ms in {gc} calls, convert {:.1} ms in {cc} calls, attn {:.1} ms, rmsnorm {:.1} ms",
                     gn as f64 / 1e6, cn as f64 / 1e6, an as f64 / 1e6, en as f64 / 1e6);
