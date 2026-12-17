@@ -1,0 +1,7 @@
+# Repo convention is LF (83/85 source files). Python text-mode writes on
+# Windows silently convert to CRLF — pin the endings so diffs stay readable.
+*.rs   text eol=lf
+*.md   text eol=lf
+*.toml text eol=lf
+*.cu   text eol=lf
+*.py   text eol=lf
