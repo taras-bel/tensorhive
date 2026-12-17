@@ -4069,8 +4069,8 @@ impl Engine {
                     s.copy_from_slice(&n);
                 }
             }
-            rope(&mut q, cfg.n_head, hd, pos, cfg.rope_theta);
-            rope(&mut k, cfg.n_head_kv, hd, pos, cfg.rope_theta);
+            rope_mode(&mut q, cfg.n_head, hd, pos, cfg.rope_theta, cfg.rope_neox);
+            rope_mode(&mut k, cfg.n_head_kv, hd, pos, cfg.rope_theta, cfg.rope_neox);
             self.kv[l].put(phys(pos), &k, &v);
 
             let mut attn = vec![0f32; cfg.n_head * hd];
@@ -4192,6 +4192,12 @@ impl Engine {
                 }
             }
             let capturing = graph_mode && f.graph.is_none() && !f.graph_failed && f.decode_steps > 1;
+            // The whole fallible step body is wrapped so a kernel failure
+            // mid-capture falls back to uncaptured execution instead of
+            // killing the generation: stream capture can be invalidated by
+            // operations legal outside it, and the failure surfaces as a
+            // launch error (rc 901) at an arbitrary later kernel.
+            let step_res: Result<()> = (|| {
             let mut acc_chain = 0u128;
             let mut acc_dl = 0u128;
             let mut acc_moe = 0u128;
@@ -4246,7 +4252,7 @@ impl Engine {
                         bail!("qk-norm kernel failed at layer {l}");
                     }
                 }
-                if !cu.rope_dev(&f.q, &f.k, &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta)
+                if !cu.rope_dev(&f.q, &f.k, &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta, cfg.rope_neox)
                 {
                     bail!("rope kernel failed at layer {l}");
                 }
@@ -4409,6 +4415,18 @@ impl Engine {
                 "token_embd.weight"
             };
             self.dev_gemv(cu, head, &f.norm, &f.logits)?;
+            Ok(())
+            })();
+            if let Err(e) = step_res {
+                if capturing {
+                    // Discard the partial capture, latch the failure and
+                    // re-run the step uncaptured below.
+                    let _ = cu.end_capture_instantiate();
+                    f.graph_failed = true;
+                    continue;
+                }
+                return Err(e);
+            }
             if capturing {
                 let cap_result = cu.end_capture_instantiate();
                 match cap_result {
@@ -6520,7 +6538,7 @@ impl Engine {
                     }
                 }
                 if !cu.rope_batch_pos(&b.q, &b.k, &f.pos_multi, cfg.n_head, cfg.n_head_kv,
-                                      hd, cfg.rope_theta, batch) {
+                                      hd, cfg.rope_theta, batch, cfg.rope_neox) {
                     bail!("rope_batch_pos failed at layer {l}");
                 }
                 if int8_kv {
@@ -7347,19 +7365,27 @@ fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
 }
 
 fn rope(v: &mut [f32], heads: usize, hd: usize, pos: usize, theta: f32) {
+    rope_mode(v, heads, hd, pos, theta, false)
+}
+
+fn rope_mode(v: &mut [f32], heads: usize, hd: usize, pos: usize, theta: f32, neox: bool) {
     // GGML_ROPE_TYPE_NORMAL (llama arch in llama.cpp): consecutive pairs
     // (2j, 2j+1) rotated with freq theta^(-2j/hd). GGUF q/k weights are
     // permuted at conversion time so this reproduces HF's rotate_half.
+    // GGML_ROPE_TYPE_NEOX (qwen/gptneox/falcon/phi): weights ship unpermuted
+    // and the rotation pairs (j, j+hd/2) directly — the frequency index is
+    // the same, only the pairing differs.
     for h in 0..heads {
         let base = h * hd;
         for j in 0..hd / 2 {
             let freq = 1.0 / theta.powf(2.0 * j as f32 / hd as f32);
             let angle = pos as f32 * freq;
             let (s, c) = angle.sin_cos();
-            let x0 = v[base + 2 * j];
-            let x1 = v[base + 2 * j + 1];
-            v[base + 2 * j] = x0 * c - x1 * s;
-            v[base + 2 * j + 1] = x0 * s + x1 * c;
+            let (i0, i1) = if neox { (j, j + hd / 2) } else { (2 * j, 2 * j + 1) };
+            let x0 = v[base + i0];
+            let x1 = v[base + i1];
+            v[base + i0] = x0 * c - x1 * s;
+            v[base + i1] = x0 * s + x1 * c;
         }
     }
 }

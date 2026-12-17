@@ -26,6 +26,13 @@ pub struct Config {
     /// Explicit head sizes when they differ from n_embd/n_head (Qwen4, MLA).
     pub key_len: Option<usize>,
     pub value_len: Option<usize>,
+    /// NeoX-style rope pairing (x[j], x[j+hd/2]) instead of the llama-family
+    /// adjacent pairs (x[2j], x[2j+1]). GGUF conversion permutes q/k weights
+    /// only for llama-arch models; qwen/gptneox/falcon/phi ship unpermuted
+    /// weights and need the rotate-half pairing. The wrong pairing silently
+    /// corrupts attention at every position > 0 (position 0 is rotation
+    /// invariant, so models still produce fluent-looking garbage).
+    pub rope_neox: bool,
 }
 
 impl Config {
@@ -80,8 +87,15 @@ impl Config {
         // vocab from token_embd dims [n_embd, vocab]
         let emb = g.tensor("token_embd.weight").context("missing token_embd.weight")?;
         let vocab = *emb.dims.get(1).context("token_embd has no vocab dim")? as usize;
+        let rope_neox = matches!(
+            arch.as_str(),
+            "qwen2" | "qwen2moe" | "qwen2vl" | "qwen3" | "qwen3moe"
+                | "gptneox" | "gptj" | "gpt2" | "falcon" | "phi" | "phi2" | "phi3"
+                | "stablelm" | "openelm" | "olmo" | "olmo2"
+        );
         Ok(Self {
             arch,
+            rope_neox,
             n_layer,
             n_embd,
             n_head,

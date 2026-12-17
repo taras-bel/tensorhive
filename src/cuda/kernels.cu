@@ -1814,7 +1814,7 @@ extern "C" __global__ void silu_mul_batch(const float *__restrict__ g,
 
 extern "C" __global__ void rope_batch(float *__restrict__ q, float *__restrict__ k,
                                       int pos0, int n_head, int n_kv, int hd,
-                                      float theta) {
+                                      float theta, int neox) {
     const int half = hd >> 1;
     const int total = (n_head + n_kv) * half;
     const int t = blockIdx.y;
@@ -1829,10 +1829,12 @@ extern "C" __global__ void rope_batch(float *__restrict__ q, float *__restrict__
         const float angle = (float)(pos0 + t) * freq;
         float s, c;
         sincosf(angle, &s, &c);
-        const float x0 = v[2 * i];
-        const float x1 = v[2 * i + 1];
-        v[2 * i] = x0 * c - x1 * s;
-        v[2 * i + 1] = x0 * s + x1 * c;
+        const int p0 = neox ? i : 2 * i;
+        const int p1 = neox ? i + half : 2 * i + 1;
+        const float x0 = v[p0];
+        const float x1 = v[p1];
+        v[p0] = x0 * c - x1 * s;
+        v[p1] = x0 * s + x1 * c;
     }
 }
 
@@ -1974,7 +1976,7 @@ extern "C" __global__ void rmsnorm_add(float *__restrict__ x,
 // In-place RoPE for q (n_head) and k (n_kv), llama/GPT-J half-split layout.
 extern "C" __global__ void rope(float *__restrict__ q, float *__restrict__ k,
                                const int *__restrict__ pos_ptr, int n_head, int n_kv,
-                               int hd, float theta) {
+                               int hd, float theta, int neox) {
     // The position lives in device memory so one captured CUDA graph can be
     // replayed for every token.
     const int pos = *pos_ptr;
@@ -1989,10 +1991,12 @@ extern "C" __global__ void rope(float *__restrict__ q, float *__restrict__ k,
         const float angle = (float)pos * freq;
         float s, c;
         sincosf(angle, &s, &c);
-        const float x0 = v[2 * i];
-        const float x1 = v[2 * i + 1];
-        v[2 * i] = x0 * c - x1 * s;
-        v[2 * i + 1] = x0 * s + x1 * c;
+        const int p0 = neox ? i : 2 * i;
+        const int p1 = neox ? i + half : 2 * i + 1;
+        const float x0 = v[p0];
+        const float x1 = v[p1];
+        v[p0] = x0 * c - x1 * s;
+        v[p1] = x0 * s + x1 * c;
     }
 }
 
@@ -2515,7 +2519,7 @@ extern "C" __global__ void rope_batch_pos(float *__restrict__ q,
                                           float *__restrict__ k,
                                           const int *__restrict__ positions,
                                           int n_head, int n_kv, int hd,
-                                          float theta) {
+                                          float theta, int neox) {
     const int half = hd >> 1;
     const int total = (n_head + n_kv) * half;
     const int t = blockIdx.y;
@@ -2531,10 +2535,12 @@ extern "C" __global__ void rope_batch_pos(float *__restrict__ q,
         const float angle = (float)pos * freq;
         float s, c;
         sincosf(angle, &s, &c);
-        const float x0 = v[2 * i];
-        const float x1 = v[2 * i + 1];
-        v[2 * i] = x0 * c - x1 * s;
-        v[2 * i + 1] = x0 * s + x1 * c;
+        const int p0 = neox ? i : 2 * i;
+        const int p1 = neox ? i + half : 2 * i + 1;
+        const float x0 = v[p0];
+        const float x1 = v[p1];
+        v[p0] = x0 * c - x1 * s;
+        v[p1] = x0 * s + x1 * c;
     }
 }
 

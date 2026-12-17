@@ -459,6 +459,8 @@ fn kernel_name_batch(dtype: u32) -> Option<(&'static str, usize)> {
     })
 }
 
+static CUDA_CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn kernel_name(dtype: u32) -> Option<(&'static str, usize)> {
     use quant::*;
     Some(match dtype {
@@ -1718,6 +1720,9 @@ impl Cuda {
     }
 
     pub fn alloc_raw(&self, bytes: usize) -> Option<*mut c_void> {
+        if CUDA_CAPTURING.load(Ordering::Relaxed) {
+            eprintln!("[capbug] alloc_raw {} bytes DURING CAPTURE", bytes);
+        }
         let mut p: *mut c_void = std::ptr::null_mut();
         // SAFETY: cudaMalloc writes the pointer; on error it stays null.
         let rc = unsafe { (self.malloc)(&mut p, bytes) };
@@ -1730,6 +1735,9 @@ impl Cuda {
 
     fn upload_raw(&self, bytes: &[u8]) -> Option<*mut c_void> {
         let need = bytes.len();
+        if CUDA_CAPTURING.load(Ordering::Relaxed) {
+            eprintln!("[capbug] upload_raw {} bytes DURING CAPTURE", need);
+        }
         if !self.reserve(need) {
             return None;
         }
@@ -2323,6 +2331,9 @@ impl Cuda {
     }
 
     pub fn upload(&self, dst: &DevBuf, src: &[f32]) -> bool {
+        if CUDA_CAPTURING.load(Ordering::Relaxed) {
+            eprintln!("[capbug] upload {} floats DURING CAPTURE", src.len());
+        }
         if src.len() * 4 > dst.bytes {
             return false;
         }
@@ -3212,6 +3223,7 @@ pub fn gemv_batch_dp4a_raw(
                     eprintln!("[graph] begin_capture rc={rc} mode={mode}");
                     return false;
                 }
+                CUDA_CAPTURING.store(true, Ordering::Relaxed);
                 true
             }
             None => false,
@@ -3223,6 +3235,7 @@ pub fn gemv_batch_dp4a_raw(
         match self.end_capture {
             Some(f) => {
                 let rc = unsafe { f(self.stream, &mut g) };
+                CUDA_CAPTURING.store(false, Ordering::Relaxed);
                 if rc != 0 {
                     eprintln!("[graph] end_capture rc={rc}");
                     return std::ptr::null_mut();
@@ -3377,11 +3390,13 @@ pub fn gemv_batch_dp4a_raw(
         n_kv: usize,
         hd: usize,
         theta: f32,
+        neox: bool,
     ) -> bool {
         let (mut a_q, mut a_k) = (q.ptr(), k.ptr());
         let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
             (pos.ptr(), n_head as i32, n_kv as i32, hd as i32);
         let mut a_theta = theta;
+        let mut a_neox = neox as i32;
         let mut args = [
             Self::arg_ptr(&mut a_q),
             Self::arg_ptr(&mut a_k),
@@ -3390,6 +3405,7 @@ pub fn gemv_batch_dp4a_raw(
             Self::arg_i32(&mut a_nkv),
             Self::arg_i32(&mut a_hd),
             Self::arg_f32(&mut a_theta),
+            Self::arg_i32(&mut a_neox),
         ];
         let total = (n_head + n_kv) * (hd / 2);
         let grid = ((total + 255) / 256) as u32;
@@ -3593,15 +3609,16 @@ pub fn gemv_batch_dp4a_raw(
 
     #[allow(clippy::too_many_arguments)]
     pub fn rope_batch(&self, q: &DevBuf, k: &DevBuf, pos0: usize, n_head: usize,
-                      n_kv: usize, hd: usize, theta: f32, batch: usize) -> bool {
+                      n_kv: usize, hd: usize, theta: f32, batch: usize, neox: bool) -> bool {
         let (mut a_q, mut a_k) = (q.ptr(), k.ptr());
         let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
             (pos0 as i32, n_head as i32, n_kv as i32, hd as i32);
         let mut a_theta = theta;
+        let mut a_neox = neox as i32;
         let mut args = [
             Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_k), Self::arg_i32(&mut a_pos),
             Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd),
-            Self::arg_f32(&mut a_theta),
+            Self::arg_f32(&mut a_theta), Self::arg_i32(&mut a_neox),
         ];
         let total = (n_head + n_kv) * hd / 2;
         self.launch_2d("rope_batch", ((total + 255) / 256) as u32, batch as u32, 256, &mut args)
@@ -3624,14 +3641,15 @@ pub fn gemv_batch_dp4a_raw(
     #[allow(clippy::too_many_arguments)]
     pub fn rope_batch_pos(&self, q: &DevBuf, k: &DevBuf, positions: &DevBuf,
                           n_head: usize, n_kv: usize, hd: usize, theta: f32,
-                          batch: usize) -> bool {
+                          batch: usize, neox: bool) -> bool {
         let (mut a_q, mut a_k, mut a_pos) = (q.ptr(), k.ptr(), positions.ptr());
         let (mut a_nh, mut a_nkv, mut a_hd) = (n_head as i32, n_kv as i32, hd as i32);
         let mut a_theta = theta;
+        let mut a_neox = neox as i32;
         let mut args = [
             Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_k), Self::arg_ptr(&mut a_pos),
             Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd),
-            Self::arg_f32(&mut a_theta),
+            Self::arg_f32(&mut a_theta), Self::arg_i32(&mut a_neox),
         ];
         let total = (n_head + n_kv) * hd / 2;
         self.launch_2d("rope_batch_pos", ((total + 255) / 256) as u32, batch as u32, 256, &mut args)
@@ -4884,7 +4902,7 @@ pub fn gemv_batch_dp4a_raw(
         if dbg_flag("TENSORHIVE_GPU_DEBUG") {
             eprintln!("[gpu-gemv] {name} {rows}x{cols}");
         }
-        unsafe {
+        let rc = unsafe {
             cu_launch(
                 func,
                 grid,
@@ -4897,8 +4915,12 @@ pub fn gemv_batch_dp4a_raw(
                 self.stream,
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
-            ) == 0
+            )
+        };
+        if rc != 0 && dbg_flag("TENSORHIVE_GPU_DEBUG") {
+            eprintln!("[gpu-gemv] {name} LAUNCH FAILED rc={rc} kname={kname} grid={grid} warps={warps} xptr={:?} yptr={:?}", x.ptr(), y.ptr());
         }
+        rc == 0
     }
 }
 
@@ -5047,7 +5069,7 @@ mod tests {
         let dev_k = cu.alloc_buf(q.len() * 4).unwrap();
         assert!(cu.upload(&dev_q, &q));
         assert!(cu.upload(&dev_k, &q));
-        assert!(cu.rope_dev(&dev_q, &dev_k, &pos_buf(&cu, 3), 1, 1, hd, 10000.0));
+        assert!(cu.rope_dev(&dev_q, &dev_k, &pos_buf(&cu, 3), 1, 1, hd, 10000.0, false));
         assert!(cu.sync_dev());
         let mut got_q = vec![0f32; hd];
         assert!(cu.download(&dev_q, &mut got_q));
