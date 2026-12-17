@@ -719,11 +719,17 @@ fn split_ensure(cu: &crate::cuda::Cuda) -> Option<(usize, usize, usize, [usize; 
     }
     // first call: build it
     let built = (|| {
-        let (abase, atotal) = crate::tier::arena_span()?;
-        let rc = cu.host_register(abase as *mut std::ffi::c_void, atotal);
-        if rc != 0 {
-            eprintln!("[split] cudaHostRegister(arena {:.1}GB) failed rc={rc} — split off", atotal as f64 / 1e9);
+        let spans = crate::tier::arena_spans();
+        if spans.is_empty() {
             return None;
+        }
+        let total_gb: f64 = spans.iter().map(|&(_, t)| t as f64 / 1e9).sum();
+        for (abase, atotal) in &spans {
+            let rc = cu.host_register(*abase as *mut std::ffi::c_void, *atotal);
+            if rc != 0 {
+                eprintln!("[split] cudaHostRegister(arena span {:.1}GB) failed rc={rc} — split off", *atotal as f64 / 1e9);
+                return None;
+            }
         }
         // one slot covers the largest down matrix with slack; two slots let
         // a top-2 layer offload both experts.
@@ -731,7 +737,7 @@ fn split_ensure(cu: &crate::cuda::Cuda) -> Option<(usize, usize, usize, [usize; 
         let ring = cu.alloc_raw(2 * slot_bytes)?;
         let copy_stream = cu.create_stream()?;
         let evts = [cu.evt_new() as usize, cu.evt_new() as usize];
-        eprintln!("[split] arena registered, ring {}MB — down-proj offload active", (2 * slot_bytes) >> 20);
+        eprintln!("[split] {} arena span(s) ({:.1}GB) registered, ring {}MB — down-proj offload active", spans.len(), total_gb, (2 * slot_bytes) >> 20);
         Some(SplitState {
             ring: ring as usize,
             ring_slot_bytes: slot_bytes,
@@ -1527,7 +1533,35 @@ impl RamExpertCache {
         }
         let regions: Vec<usize> = lens.iter().map(|&l| crate::tier::AlignedBytes::alloc_total(l)).collect();
         let stride: usize = regions.iter().sum();
-        let arena = crate::tier::AlignedBytes::arena(stride * keys.len());
+        // Multi-arena backing: greedy large-page chunks plus a regular
+        // remainder (aged hosts cannot supply one contiguous 30+ GB large
+        // allocation but still have most of the pool in smaller chunks —
+        // the TLB cure applies to every byte that lands in them). Experts
+        // are bin-packed in order and never straddle arenas.
+        let arenas = crate::tier::AlignedBytes::arena_multi(keys.len(), stride);
+        let mut placements: Vec<(usize, usize)> = Vec::with_capacity(keys.len());
+        {
+            let mut ai = 0usize;
+            let mut off = 0usize;
+            for _ in keys {
+                while ai < arenas.len() && off + stride > arenas[ai].total {
+                    ai += 1;
+                    off = 0;
+                }
+                if ai >= arenas.len() {
+                    break;
+                }
+                placements.push((ai, off));
+                off += stride;
+            }
+        }
+        if placements.len() < keys.len() {
+            eprintln!(
+                "[ramtier] WARNING: arena packing fit only {}/{} experts — arena tail waste exceeded slack",
+                placements.len(),
+                keys.len(),
+            );
+        }
         // Four concurrent expert loads keep the overlapped queues deep
         // without inflight memory ballooning: 4 x 109 MB live at once.
         let loaded: Vec<((usize, usize), Option<std::sync::Arc<crate::tier::ExpertWeights>>)> = keys
@@ -1535,9 +1569,12 @@ impl RamExpertCache {
             .with_max_len(4)
             .enumerate()
             .map(|(ei, &key)| {
-                let base = ei * stride;
+                if ei >= placements.len() {
+                    return (key, None);
+                }
+                let (ai, base) = placements[ei];
                 let offs = [base, base + regions[0], base + regions[0] + regions[1]];
-                let w = crate::tier::load_expert_copy_direct_arena(model, key.0, key.1, &arena, offs)
+                let w = crate::tier::load_expert_copy_direct_arena(model, key.0, key.1, &arenas[ai], offs)
                     .ok()
                     .map(std::sync::Arc::new);
                 (key, w)
@@ -2649,10 +2686,19 @@ impl Engine {
             // user already pays once per process.
             if eng.fwd.is_some() && eng.gpuw_slab == 0 {
                 if let Some(Gpu::Cuda(cu)) = eng.model.gpu.as_ref() {
-                    if let Some((abase, atotal)) = crate::tier::arena_span() {
-                        let rc = cu.host_register(abase as *mut std::ffi::c_void, atotal);
-                        if rc == 0 {
-                            eprintln!("[gpuw] arena registered for async offload DMA");
+                    {
+                        let spans = crate::tier::arena_spans();
+                        let mut nreg = 0usize;
+                        for (abase, atotal) in &spans {
+                            let rc = cu.host_register(*abase as *mut std::ffi::c_void, *atotal);
+                            if rc == 0 {
+                                nreg += 1;
+                            } else {
+                                eprintln!("[gpuw] arena span {:x}+{:#x} register failed rc={rc}", abase, atotal);
+                            }
+                        }
+                        if nreg > 0 {
+                            eprintln!("[gpuw] {nreg}/{} arena span(s) registered for async offload DMA", spans.len());
                         }
                     }
                     let slab_mb: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_SLAB_MB")
@@ -3396,7 +3442,7 @@ impl Engine {
                     && std::env::var("TENSORHIVE_NO_SPLIT").is_err();
                 if split_enabled {
                     if let Some((ring, ring_slot_bytes, copy_stream, evts)) = split_ensure(cu) {
-                        if let Some((abase, atotal)) = crate::tier::arena_span() {
+                        {
                             t_dma_enq = std::time::Instant::now();
                             for (e, em) in emats.iter().enumerate() {
                                 let (dt, rows, cols, bytes) = em.down;
@@ -3405,7 +3451,7 @@ impl Engine {
                                     continue;
                                 }
                                 let src = bytes.as_ptr() as usize;
-                                if src < abase || src + len > abase + atotal {
+                                if !crate::tier::arena_contains_range(src, len) {
                                     continue;
                                 }
                                 let slot = e;
@@ -4919,10 +4965,19 @@ impl Engine {
             // through. Both are cheap no-ops after the first layer.
             if wide_count > 0 && self.gpuw_slab == 0 {
                 if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
-                    if let Some((abase, atotal)) = crate::tier::arena_span() {
-                        let rc = cu.host_register(abase as *mut std::ffi::c_void, atotal);
-                        if rc == 0 {
-                            eprintln!("[gpuw] arena registered for async offload DMA");
+                    {
+                        let spans = crate::tier::arena_spans();
+                        let mut nreg = 0usize;
+                        for (abase, atotal) in &spans {
+                            let rc = cu.host_register(*abase as *mut std::ffi::c_void, *atotal);
+                            if rc == 0 {
+                                nreg += 1;
+                            } else {
+                                eprintln!("[gpuw] arena span {:x}+{:#x} register failed rc={rc}", abase, atotal);
+                            }
+                        }
+                        if nreg > 0 {
+                            eprintln!("[gpuw] {nreg}/{} arena span(s) registered for async offload DMA", spans.len());
                         }
                     }
                     let slab_mb: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_SLAB_MB")
