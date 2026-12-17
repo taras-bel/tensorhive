@@ -346,7 +346,9 @@ impl FwdBatch {
         // ever run narrow. This takes the two largest batch planes out of the
         // width x ctx memory blowup: at cap 2048/ctx 4200 scores+probs alone
         // were 1.65 GB, now fixed at ~100 MB.
-        let scap = cap.min(64);
+        let scap_cfg: usize = std::env::var("TENSORHIVE_ATTN_SCAP")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+        let scap = cap.min(scap_cfg);
         let sizes = [
             cap * es * 4,
             cap * es * 4,
@@ -2221,9 +2223,10 @@ impl Engine {
                 .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
             // batch activation planes: gate/up/act n_ff x width f32 plus the
             // ff/x/norm family — empirically padded; scores scale with ctx.
+            let scap = chunk.min(64);
             let planes = 3 * cfg.n_ff * chunk * 4
-                + 6 * cfg.n_embd * chunk * 4
-                + cfg.n_head * ctx * 4 * 2
+                + 7 * cfg.n_embd * chunk * 4
+                + scap * cfg.n_head * (ctx * 4 + (ctx + 8) * 2)
                 + cfg.vocab * chunk.min(256) * 4;
             let headroom = 1400usize << 20; // driver ctx, scratch, fragmentation
             let reserved = dense_bytes + kv_bytes + (slab_mb << 20) + planes + headroom;
