@@ -49,6 +49,12 @@ struct FwdState {
     ffn_norm: Vec<DevBuf>,
     q_norm: Vec<Option<DevBuf>>,
     k_norm: Vec<Option<DevBuf>>,
+    /// Gemma sandwich norms: applied to the attention/FFN OUTPUT before the
+    /// residual add. None for archs without them.
+    post_attn_norm: Vec<Option<DevBuf>>,
+    post_ffw_norm: Vec<Option<DevBuf>>,
+    /// n_embd scratch for normed sublayer outputs (post-norm archs).
+    scr: DevBuf,
     q_bias: Vec<Option<DevBuf>>,
     k_bias: Vec<Option<DevBuf>>,
     v_bias: Vec<Option<DevBuf>>,
@@ -125,6 +131,8 @@ impl FwdState {
         let mut q_bias = Vec::with_capacity(cfg.n_layer);
         let mut k_bias = Vec::with_capacity(cfg.n_layer);
         let mut v_bias = Vec::with_capacity(cfg.n_layer);
+        let mut post_attn_norm = Vec::with_capacity(cfg.n_layer);
+        let mut post_ffw_norm = Vec::with_capacity(cfg.n_layer);
         // The device path handles Q/K/V biases; anything else falls back.
         for l in 0..cfg.n_layer {
             for suffix in ["ffn_gate.bias", "ffn_up.bias", "ffn_down.bias", "attn_output.bias"] {
@@ -172,6 +180,8 @@ impl FwdState {
             upload_opt(format!("blk.{l}.attn_q.bias"), &mut q_bias)?;
             upload_opt(format!("blk.{l}.attn_k.bias"), &mut k_bias)?;
             upload_opt(format!("blk.{l}.attn_v.bias"), &mut v_bias)?;
+            upload_opt(format!("blk.{l}.post_attention_norm.weight"), &mut post_attn_norm)?;
+            upload_opt(format!("blk.{l}.post_ffw_norm.weight"), &mut post_ffw_norm)?;
         }
         let on = model.small("output_norm.weight")?;
         let out_norm = cu.alloc_buf(on.len() * 4)?;
@@ -207,6 +217,9 @@ impl FwdState {
             ffn_norm,
             q_norm,
             k_norm,
+            post_attn_norm,
+            post_ffw_norm,
+            scr: alloc(cfg.n_embd)?,
             q_bias,
             k_bias,
             v_bias,
@@ -634,6 +647,18 @@ impl KernelTuning {
 /// once per model instead of rebuilding tensor names on every decode step.
 fn batch_supported_model(model: &Model) -> bool {
     let cfg = &model.cfg;
+    // Archs whose batch-prefill path does not implement their semantics fall
+    // back to per-row CPU prefill (correct, slower): sandwich post-norms,
+    // gelu FFN, sliding-window attention, embedding scaling. Decode still
+    // runs on the device — only the KV production is CPU.
+    if cfg.activation != "silu"
+        || cfg.embedding_scale != 1.0
+        || cfg.sliding_window > 0
+        || model.has("blk.0.post_attention_norm.weight")
+        || model.has("blk.0.post_ffw_norm.weight")
+    {
+        return false;
+    }
     let supported = |t: &crate::gguf::TensorInfo| {
         t.dims.len() >= 2
             && (matches!(
@@ -2883,8 +2908,9 @@ impl Engine {
         let gate = self.model.matvec(&format!("blk.{l}.ffn_gate.weight"), x)?;
         let up = self.model.matvec(&format!("blk.{l}.ffn_up.weight"), x)?;
         let mut act = vec![0f32; gate.len()];
+        let use_gelu = self.model.cfg.activation == "gelu";
         for i in 0..gate.len() {
-            act[i] = silu(gate[i]) * up[i];
+            act[i] = if use_gelu { gelu(gate[i]) } else { silu(gate[i]) } * up[i];
         }
         self.model.matvec(&format!("blk.{l}.ffn_down.weight"), &act)
     }
@@ -4095,6 +4121,11 @@ impl Engine {
         let cfg = self.model.cfg.clone();
         let hd = cfg.head_dim();
         let mut x = self.model.embedding(token)?;
+        if cfg.embedding_scale != 1.0 {
+            for v in x.iter_mut() {
+                *v *= cfg.embedding_scale;
+            }
+        }
         let scale = 1.0 / (hd as f32).sqrt();
 
         for l in 0..cfg.n_layer {
@@ -4141,9 +4172,10 @@ impl Engine {
                     s.copy_from_slice(&n);
                 }
             }
-            rope_full(&mut q, cfg.n_head, hd, pos, cfg.rope_theta, cfg.rope_neox,
+            let theta = cfg.rope_theta_layer(l);
+            rope_full(&mut q, cfg.n_head, hd, pos, theta, cfg.rope_neox,
                       &cfg.rope_scale_type, cfg.rope_factor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
-            rope_full(&mut k, cfg.n_head_kv, hd, pos, cfg.rope_theta, cfg.rope_neox,
+            rope_full(&mut k, cfg.n_head_kv, hd, pos, theta, cfg.rope_neox,
                       &cfg.rope_scale_type, cfg.rope_factor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
             self.kv[l].put(phys(pos), &k, &v);
 
@@ -4153,19 +4185,34 @@ impl Engine {
             // Heads are independent; parallelize over them and keep each
             // head's output slice private (no allocation inside the loops).
             use rayon::prelude::*;
+            // Sliding-window layers attend only to the last sliding_window
+            // positions: [pos+1-window, pos]. llama.cpp drops older entries
+            // from the KV entirely; masking the same positions is equivalent.
+            let pstart = if cfg.is_swa(l) && pos + 1 > cfg.sliding_window {
+                pos + 1 - cfg.sliding_window
+            } else {
+                0
+            };
             attn.par_chunks_mut(hd).enumerate().for_each(|(h, out)| {
                 let kvh = h / kv_group;
                 let qh = &q[h * hd..(h + 1) * hd];
-                let mut scores = vec![0f32; pos + 1];
-                for (p, s) in scores.iter_mut().enumerate() {
+                let nscore = pos + 1 - pstart;
+                let mut scores = vec![0f32; nscore];
+                for (s, p) in scores.iter_mut().zip(pstart..=pos) {
                     *s = kv.dot_k(phys(p), kvh, qh) * scale;
                 }
                 softmax(&mut scores);
-                for (p, w) in scores.iter().enumerate() {
-                    kv.add_v(phys(p), kvh, *w, out);
+                for (i, w) in scores.iter().enumerate() {
+                    kv.add_v(phys(pstart + i), kvh, *w, out);
                 }
             });
-            let o = self.model.matvec(&format!("blk.{l}.attn_output.weight"), &attn)?;
+            let mut o = self.model.matvec(&format!("blk.{l}.attn_output.weight"), &attn)?;
+            // Gemma sandwich norm: the attention output is normed BEFORE the
+            // residual add (post_attention_norm), unlike llama-family archs
+            // where the residual is added raw.
+            if let Some(pn) = self.model.small(&format!("blk.{l}.post_attention_norm.weight")) {
+                o = rmsnorm(&o, pn, cfg.eps);
+            }
             for i in 0..cfg.n_embd {
                 x[i] += o[i];
             }
@@ -4175,11 +4222,14 @@ impl Engine {
                 .small(&format!("blk.{l}.ffn_norm.weight"))
                 .ok_or_else(|| anyhow::anyhow!("missing ffn_norm for layer {l}"))?;
             let h = rmsnorm(&x, ffn_norm, cfg.eps);
-            let ff = if cfg.is_moe() && self.model.has(&format!("blk.{l}.ffn_gate_exps.weight")) {
+            let mut ff = if cfg.is_moe() && self.model.has(&format!("blk.{l}.ffn_gate_exps.weight")) {
                 self.moe_ffn(l, &h)?
             } else {
                 self.dense_ffn(l, &h)?
             };
+            if let Some(pn) = self.model.small(&format!("blk.{l}.post_ffw_norm.weight")) {
+                ff = rmsnorm(&ff, pn, cfg.eps);
+            }
             for i in 0..cfg.n_embd {
                 x[i] += ff[i];
             }
@@ -4233,7 +4283,12 @@ impl Engine {
             if !cu.upload_bytes(&f.pos, &(self.pos as i32).to_le_bytes()) {
                 bail!("pos upload failed");
             }
-            let emb = model.embedding(token)?;
+            let mut emb = model.embedding(token)?;
+            if cfg.embedding_scale != 1.0 {
+                for v in emb.iter_mut() {
+                    *v *= cfg.embedding_scale;
+                }
+            }
             if !cu.upload(&f.x, &emb) {
                 bail!("GPU upload of the token embedding failed");
             }
@@ -4331,7 +4386,7 @@ impl Engine {
                         bail!("qk-norm kernel failed at layer {l}");
                     }
                 }
-                if !cu.rope_dev(&f.q, &f.k, &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta, cfg.rope_neox, rope_scaling_args(&cfg))
+                if !cu.rope_dev(&f.q, &f.k, &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta_layer(l), cfg.rope_neox, rope_scaling_args(&cfg))
                 {
                     bail!("rope kernel failed at layer {l}");
                 }
@@ -4348,7 +4403,7 @@ impl Engine {
                     if !cu.attn_paged_int8_batch(
                         &f.q, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
                         &f.attn, &f.scores, &f.pos, &f.table_dev, 0, cfg.n_head,
-                        cfg.n_head_kv, hd, scale, 1, self.ctx, KV_SHIFT,
+                        cfg.n_head_kv, hd, scale, 1, self.ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
                     ) {
                         bail!("attention(int8) kernel failed at layer {l}");
                     }
@@ -4364,7 +4419,7 @@ impl Engine {
                     if !cu.attn_paged_batch(
                         &f.q, &f.kv[l].0, &f.kv[l].1, &f.attn, &f.scores, &f.pos,
                         &f.table_dev, 0, cfg.n_head, cfg.n_head_kv, hd, scale, 1, self.ctx,
-                        KV_SHIFT,
+                        KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
                     ) {
                         bail!("attention kernel failed at layer {l}");
                     }
@@ -4373,9 +4428,20 @@ impl Engine {
                 if !abl.contains("nogemv") {
                     self.dev_gemv(cu, &format!("blk.{l}.attn_output.weight"), &f.attn, &f.o)?;
                 }
+                // Gemma sandwich norm: the attention output is normed BEFORE
+                // the residual add. scr holds the normed output; the fused
+                // residual+norm kernel then consumes scr instead of o.
+                let residual_src = if let Some(pn) = &f.post_attn_norm[l] {
+                    if !cu.rmsnorm_dev(&f.o, pn, &f.scr, cfg.n_embd, cfg.eps) {
+                        bail!("post-attention norm failed at layer {l}");
+                    }
+                    &f.scr
+                } else {
+                    &f.o
+                };
                 // Residual add and the following RMSNorm share the same data,
                 // so they run as one kernel with one pass over x.
-                if !cu.rmsnorm_add_dev(&f.x, &f.o, &f.ffn_norm[l], &f.norm, cfg.n_embd, cfg.eps) {
+                if !cu.rmsnorm_add_dev(&f.x, residual_src, &f.ffn_norm[l], &f.norm, cfg.n_embd, cfg.eps) {
                     bail!("rmsnorm_add kernel failed at layer {l}");
                 }
                 cu.flush_stream();
@@ -4454,11 +4520,23 @@ impl Engine {
                 } else {
                     self.dev_gemv(cu, &format!("blk.{l}.ffn_gate.weight"), &f.norm, &f.gate)?;
                     self.dev_gemv(cu, &format!("blk.{l}.ffn_up.weight"), &f.norm, &f.up)?;
-                    if !cu.silu_mul_dev(&f.gate, &f.up, &f.act, cfg.n_ff) {
-                        bail!("silu kernel failed at layer {l}");
+                    let act_ok = if cfg.activation == "gelu" {
+                        cu.gelu_mul_dev(&f.gate, &f.up, &f.act, cfg.n_ff)
+                    } else {
+                        cu.silu_mul_dev(&f.gate, &f.up, &f.act, cfg.n_ff)
+                    };
+                    if !act_ok {
+                        bail!("activation kernel failed at layer {l}");
                     }
                     self.dev_gemv(cu, &format!("blk.{l}.ffn_down.weight"), &f.act, &f.ff)?;
-                    if !cu.add_dev(&f.x, &f.ff, cfg.n_embd) {
+                    if let Some(pn) = &f.post_ffw_norm[l] {
+                        if !cu.rmsnorm_dev(&f.ff, pn, &f.scr, cfg.n_embd, cfg.eps) {
+                            bail!("post-ffw norm failed at layer {l}");
+                        }
+                        if !cu.add_dev(&f.x, &f.scr, cfg.n_embd) {
+                            bail!("ffn residual add failed at layer {l}");
+                        }
+                    } else if !cu.add_dev(&f.x, &f.ff, cfg.n_embd) {
                         bail!("ffn residual add failed at layer {l}");
                     }
                 }
@@ -6647,13 +6725,13 @@ impl Engine {
                         cu.attn_paged_int8_batch(
                             &b.q, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
                             &b.attn, &b.scores, &f.pos_multi, &f.tbl_multi, table_stride,
-                            cfg.n_head, cfg.n_head_kv, hd, scale, batch, ctx, KV_SHIFT,
+                            cfg.n_head, cfg.n_head_kv, hd, scale, batch, ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
                         )
                     } else {
                         cu.attn_paged_batch(
                             &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn, &b.scores,
                             &f.pos_multi, &f.tbl_multi, table_stride, cfg.n_head,
-                            cfg.n_head_kv, hd, scale, batch, ctx, KV_SHIFT,
+                            cfg.n_head_kv, hd, scale, batch, ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
                         )
                     };
                     if !ok {
@@ -6675,12 +6753,12 @@ impl Engine {
                             cu.attn_paged_int8_batch(
                                 &qv, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
                                 &ov, &sv, &posv, &tdv, 0,
-                                cfg.n_head, cfg.n_head_kv, hd, scale, 1, ctx, KV_SHIFT,
+                                cfg.n_head, cfg.n_head_kv, hd, scale, 1, ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
                             )
                         } else {
                             cu.attn_paged_batch(
                                 &qv, &f.kv[l].0, &f.kv[l].1, &ov, &sv, &posv, &tdv, 0,
-                                cfg.n_head, cfg.n_head_kv, hd, scale, 1, ctx, KV_SHIFT,
+                                cfg.n_head, cfg.n_head_kv, hd, scale, 1, ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
                             )
                         };
                         if !ok {
@@ -7512,6 +7590,20 @@ fn rope_full(v: &mut [f32], heads: usize, hd: usize, pos: usize, theta: f32, neo
             v[base + i1] = x0 * s + x1 * c;
         }
     }
+}
+
+/// Exact-erf gelu (ggml_gelu semantics — llama.cpp uses this for gemma even
+/// though HF uses the tanh approximation; the difference is small but we
+/// validate against llama.cpp).
+fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + erf(x / std::f32::consts::SQRT_2))
+}
+
+fn erf(x: f32) -> f32 {
+    // Abramowitz & Stegun 7.1.26 — max error ~1.5e-7, plenty for f32 inference.
+    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
+    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-x * x).exp();
+    if x >= 0.0 { y } else { -y }
 }
 
 fn silu(x: f32) -> f32 {

@@ -49,6 +49,23 @@ pub struct Config {
     pub expert_weights_norm: bool,
     /// DeepSeek-style constant multiplier on routing weights (1.0 = none).
     pub expert_weights_scale: f32,
+    /// Sliding-window attention size (0 = full attention on every layer).
+    /// Gemma2/3, Mistral, some long-context qwen2. Layers alternate with
+    /// full-attention layers per swa_pattern.
+    pub sliding_window: usize,
+    /// Sliding-window pattern: layers where `il % swa_pattern == swa_pattern - 1`
+    /// are global (full attention, global rope theta), the rest are local
+    /// (sliding window, swa rope theta). Gemma3 uses 6 (5 local : 1 global).
+    pub swa_pattern: usize,
+    /// rope theta for sliding-window (local) layers — gemma3 uses 10k locally
+    /// vs 1M globally. Equals rope_theta when the arch has no split.
+    pub rope_theta_swa: f32,
+    /// FFN activation: "silu" (llama/qwen/mixtral default) or "gelu" (gemma
+    /// family, exact erf per llama.cpp ggml_gelu semantics).
+    pub activation: String,
+    /// Multiplier applied to token embeddings at lookup: gemma scales by
+    /// sqrt(n_embd) at runtime (NOT folded into the GGUF weights); 1.0 elsewhere.
+    pub embedding_scale: f32,
 }
 
 impl Config {
@@ -107,7 +124,7 @@ impl Config {
             arch.as_str(),
             "qwen2" | "qwen2moe" | "qwen2vl" | "qwen3" | "qwen3moe"
                 | "gptneox" | "gptj" | "gpt2" | "falcon" | "phi" | "phi2" | "phi3"
-                | "stablelm" | "openelm" | "olmo" | "olmo2"
+                | "stablelm" | "openelm" | "olmo" | "olmo2" | "gemma" | "gemma2" | "gemma3"
         );
         let rope_scale_type = g
             .get_str(&format!("{arch}.rope.scaling.type"))
@@ -136,7 +153,27 @@ impl Config {
         let expert_weights_scale = g
             .get_f32(&format!("{arch}.expert_weights_scale"))
             .unwrap_or(1.0);
+        let sliding_window = get("attention.sliding_window").unwrap_or(0) as usize;
+        let swa_pattern = get("attention.sliding_window_pattern")
+            .unwrap_or(if sliding_window > 0 && arch.starts_with("gemma") { 6 } else { 0 }) as usize;
+        // Local layers of hybrid-SWA archs use a different rope base than the
+        // global ones (gemma3: 10k local / 1M global). The GGUF key is often
+        // absent — llama.cpp hardcodes the same 10k default.
+        let rope_theta_swa = g
+            .get_f32(&format!("{arch}.rope.freq_base_swa"))
+            .unwrap_or(10_000.0);
+        let activation = if arch.starts_with("gemma") { "gelu" } else { "silu" }.to_string();
+        let embedding_scale = if arch.starts_with("gemma") {
+            (n_embd as f32).sqrt()
+        } else {
+            1.0
+        };
         Ok(Self {
+            sliding_window,
+            swa_pattern,
+            rope_theta_swa,
+            activation,
+            embedding_scale,
             arch,
             rope_neox: if std::env::var("TENSORHIVE_ROPE_LLAMA").is_ok() { false } else if std::env::var("TENSORHIVE_ROPE_NEOX").is_ok() { true } else { rope_neox },
             rope_scale_type,
@@ -167,6 +204,18 @@ impl Config {
     }
     pub fn is_moe(&self) -> bool {
         self.n_expert > 0 && self.n_expert_used > 0
+    }
+    /// Sliding-window (local) layer? dense_first=false semantics matching
+    /// llama.cpp: `il % pattern < pattern - 1` is local; layers where
+    /// `il % pattern == pattern - 1` are global full-attention.
+    pub fn is_swa(&self, l: usize) -> bool {
+        self.sliding_window > 0
+            && self.swa_pattern > 0
+            && l % self.swa_pattern < self.swa_pattern - 1
+    }
+    /// rope theta for a layer — split for hybrid-SWA archs.
+    pub fn rope_theta_layer(&self, l: usize) -> f32 {
+        if self.is_swa(l) { self.rope_theta_swa } else { self.rope_theta }
     }
     pub fn params_estimate(&self, tensors: &[TensorInfo]) -> u64 {
         tensors

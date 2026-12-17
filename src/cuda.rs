@@ -842,6 +842,7 @@ impl Cuda {
                             "attn_softmax_f16",
                             "add_inplace",
                             "silu_mul",
+                            "gelu_mul",
                         ] {
                             let cname = format!("{name}\0");
                             let mut f: *mut c_void = std::ptr::null_mut();
@@ -3624,6 +3625,18 @@ pub fn gemv_batch_dp4a_raw(
         self.launch("silu_mul", ((n + 255) / 256) as u32, 256, 0, &mut args)
     }
 
+    /// Exact-erf gelu x up — gemma-family FFN activation (ggml_gelu semantics).
+    pub fn gelu_mul_dev(&self, gate: &DevBuf, up: &DevBuf, out: &DevBuf, n: usize) -> bool {
+        let (mut a_g, mut a_u, mut a_o, mut a_n) = (gate.ptr(), up.ptr(), out.ptr(), n as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_g),
+            Self::arg_ptr(&mut a_u),
+            Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_n),
+        ];
+        self.launch("gelu_mul", ((n + 255) / 256) as u32, 256, 0, &mut args)
+    }
+
     pub fn rmsnorm_batch(&self, x: &DevBuf, w: &DevBuf, out: &DevBuf, n: usize, batch: usize, eps: f32) -> bool {
         let (mut a_x, mut a_w, mut a_o) = (x.ptr(), w.ptr(), out.ptr());
         let (mut a_n, mut a_eps) = (n as i32, eps);
@@ -3803,7 +3816,7 @@ pub fn gemv_batch_dp4a_raw(
                             out: &DevBuf, scores: &DevBuf, positions: &DevBuf,
                             tables: &DevBuf, table_stride: usize, n_head: usize,
                             n_kv: usize, hd: usize, scale: f32, batch: usize,
-                            scores_stride: usize, bs_shift: usize) -> bool {
+                            scores_stride: usize, bs_shift: usize, win: usize) -> bool {
         let (mut a_q, mut a_kc, mut a_vc, mut a_o, mut a_s) =
             (q.ptr(), kc.ptr(), vc.ptr(), out.ptr(), scores.ptr());
         let (mut a_pos, mut a_tbl) = (positions.ptr(), tables.ptr());
@@ -3811,12 +3824,13 @@ pub fn gemv_batch_dp4a_raw(
             (table_stride as i32, n_head as i32, n_kv as i32, hd as i32,
              scores_stride as i32, bs_shift as i32);
         let mut a_scale = scale;
+        let mut a_win = win as i32;
         let mut args = [
             Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_kc), Self::arg_ptr(&mut a_vc),
             Self::arg_ptr(&mut a_o), Self::arg_ptr(&mut a_s), Self::arg_ptr(&mut a_pos),
             Self::arg_ptr(&mut a_tbl), Self::arg_i32(&mut a_ts), Self::arg_i32(&mut a_nh),
             Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd), Self::arg_f32(&mut a_scale),
-            Self::arg_i32(&mut a_ss), Self::arg_i32(&mut a_sh),
+            Self::arg_i32(&mut a_ss), Self::arg_i32(&mut a_sh), Self::arg_i32(&mut a_win),
         ];
         let t = std::time::Instant::now();
         let r = self.launch_2d("attn_paged_batch", n_head as u32, batch as u32, 128, &mut args);
@@ -3832,7 +3846,7 @@ pub fn gemv_batch_dp4a_raw(
                                  tables: &DevBuf, table_stride: usize,
                                  n_head: usize, n_kv: usize, hd: usize, scale: f32,
                                  batch: usize, scores_stride: usize,
-                                 bs_shift: usize) -> bool {
+                                 bs_shift: usize, win: usize) -> bool {
         let (mut a_q, mut a_k8, mut a_v8, mut a_ks, mut a_vs, mut a_o, mut a_s) =
             (q.ptr(), k8.ptr(), v8.ptr(), ks.ptr(), vs.ptr(), out.ptr(), scores.ptr());
         let (mut a_pos, mut a_tbl) = (positions.ptr(), tables.ptr());
@@ -3840,13 +3854,14 @@ pub fn gemv_batch_dp4a_raw(
             (table_stride as i32, n_head as i32, n_kv as i32, hd as i32,
              scores_stride as i32, bs_shift as i32);
         let mut a_scale = scale;
+        let mut a_win = win as i32;
         let mut args = [
             Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_k8), Self::arg_ptr(&mut a_v8),
             Self::arg_ptr(&mut a_ks), Self::arg_ptr(&mut a_vs), Self::arg_ptr(&mut a_o),
             Self::arg_ptr(&mut a_s), Self::arg_ptr(&mut a_pos), Self::arg_ptr(&mut a_tbl),
             Self::arg_i32(&mut a_ts), Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv),
             Self::arg_i32(&mut a_hd), Self::arg_f32(&mut a_scale), Self::arg_i32(&mut a_ss),
-            Self::arg_i32(&mut a_sh),
+            Self::arg_i32(&mut a_sh), Self::arg_i32(&mut a_win),
         ];
         let t = std::time::Instant::now();
         let r = self.launch_2d("attn_paged_int8_batch", n_head as u32, batch as u32, 128, &mut args);

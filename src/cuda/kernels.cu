@@ -2223,6 +2223,17 @@ extern "C" __global__ void silu_mul(const float *__restrict__ gate,
     }
 }
 
+// Exact-erf gelu (ggml_gelu semantics) x up — gemma-family FFN activation.
+extern "C" __global__ void gelu_mul(const float *__restrict__ gate,
+                                    const float *__restrict__ up,
+                                    float *__restrict__ out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float g = gate[i];
+        out[i] = (0.5f * g * (1.0f + erff(g * 0.70710678f))) * up[i];
+    }
+}
+
 // Q4_1: d, m, 16 nibble bytes; value = d * nibble + m.
 extern "C" __global__ void gemv_q4_1(const unsigned char *__restrict__ w,
                                      const float *__restrict__ x,
@@ -2677,16 +2688,18 @@ extern "C" __global__ void attn_paged_batch(const float *__restrict__ q,
                                             const int *__restrict__ tables,
                                             int table_stride, int n_head,
                                             int n_kv, int hd, float scale,
-                                            int scores_stride, int bs_shift) {
+                                            int scores_stride, int bs_shift, int win) {
     __shared__ float red[32];
     const int h = blockIdx.x;
     const int row = blockIdx.y;
     const int pos = positions[row];
+    // Sliding-window attention: positions below lo are masked (win <= 0 = full).
+    const int lo = (win > 0 && pos + 1 > win) ? pos + 1 - win : 0;
     const int kvh = h / (n_head / n_kv);
     const int tid = threadIdx.x;
     const float *qh = q + ((long)row * n_head + h) * hd;
     float *sp = scores + ((long)row * n_head + h) * scores_stride;
-    for (int p = tid; p <= pos; p += blockDim.x) {
+    for (int p = lo + tid; p <= pos; p += blockDim.x) {
         const long phys = kv_phys_pos(tables, table_stride, row, p, bs_shift);
         const float *kp = kc + (phys * n_kv + kvh) * hd;
         float s = 0.0f;
@@ -2695,7 +2708,7 @@ extern "C" __global__ void attn_paged_batch(const float *__restrict__ q,
     }
     __syncthreads();
     float lmax = -INFINITY;
-    for (int p = tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, sp[p]);
+    for (int p = lo + tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, sp[p]);
     lmax = warp_max(lmax);
     if ((tid & 31) == 0) red[tid >> 5] = lmax;
     __syncthreads();
@@ -2707,7 +2720,7 @@ extern "C" __global__ void attn_paged_batch(const float *__restrict__ q,
     __syncthreads();
     const float mx = red[0];
     float lsum = 0.0f;
-    for (int p = tid; p <= pos; p += blockDim.x) {
+    for (int p = lo + tid; p <= pos; p += blockDim.x) {
         const float e = expf(sp[p] - mx);
         sp[p] = e;
         lsum += e;
@@ -2723,12 +2736,12 @@ extern "C" __global__ void attn_paged_batch(const float *__restrict__ q,
     }
     __syncthreads();
     const float inv = red[0];
-    for (int p = tid; p <= pos; p += blockDim.x) sp[p] *= inv;
+    for (int p = lo + tid; p <= pos; p += blockDim.x) sp[p] *= inv;
     __syncthreads();
     float *oh = out + ((long)row * n_head + h) * hd;
     for (int d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
-        for (int p = 0; p <= pos; ++p) {
+        for (int p = lo; p <= pos; ++p) {
             const long phys = kv_phys_pos(tables, table_stride, row, p, bs_shift);
             acc += sp[p] * vc[(phys * n_kv + kvh) * hd + d];
         }
@@ -2747,16 +2760,18 @@ extern "C" __global__ void attn_paged_int8_batch(const float *__restrict__ q,
                                                  const int *__restrict__ tables,
                                                  int table_stride, int n_head,
                                                  int n_kv, int hd, float scale,
-                                                 int scores_stride, int bs_shift) {
+                                                 int scores_stride, int bs_shift, int win) {
     __shared__ float red[32];
     const int h = blockIdx.x;
     const int row = blockIdx.y;
     const int pos = positions[row];
+    // Sliding-window attention: positions below lo are masked (win <= 0 = full).
+    const int lo = (win > 0 && pos + 1 > win) ? pos + 1 - win : 0;
     const int kvh = h / (n_head / n_kv);
     const int tid = threadIdx.x;
     const float *qh = q + ((long)row * n_head + h) * hd;
     float *sp = scores + ((long)row * n_head + h) * scores_stride;
-    for (int p = tid; p <= pos; p += blockDim.x) {
+    for (int p = lo + tid; p <= pos; p += blockDim.x) {
         const long phys = kv_phys_pos(tables, table_stride, row, p, bs_shift);
         const signed char *kp = k8 + (phys * n_kv + kvh) * hd;
         float s = 0.0f;
@@ -2765,7 +2780,7 @@ extern "C" __global__ void attn_paged_int8_batch(const float *__restrict__ q,
     }
     __syncthreads();
     float lmax = -INFINITY;
-    for (int p = tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, sp[p]);
+    for (int p = lo + tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, sp[p]);
     lmax = warp_max(lmax);
     if ((tid & 31) == 0) red[tid >> 5] = lmax;
     __syncthreads();
@@ -2777,7 +2792,7 @@ extern "C" __global__ void attn_paged_int8_batch(const float *__restrict__ q,
     __syncthreads();
     const float mx = red[0];
     float lsum = 0.0f;
-    for (int p = tid; p <= pos; p += blockDim.x) {
+    for (int p = lo + tid; p <= pos; p += blockDim.x) {
         const float e = expf(sp[p] - mx);
         sp[p] = e;
         lsum += e;
@@ -2793,12 +2808,12 @@ extern "C" __global__ void attn_paged_int8_batch(const float *__restrict__ q,
     }
     __syncthreads();
     const float inv = red[0];
-    for (int p = tid; p <= pos; p += blockDim.x) sp[p] *= inv;
+    for (int p = lo + tid; p <= pos; p += blockDim.x) sp[p] *= inv;
     __syncthreads();
     float *oh = out + ((long)row * n_head + h) * hd;
     for (int d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
-        for (int p = 0; p <= pos; ++p) {
+        for (int p = lo; p <= pos; ++p) {
             const long phys = kv_phys_pos(tables, table_stride, row, p, bs_shift);
             acc += sp[p] * vs[phys * n_kv + kvh] *
                    (float)v8[(phys * n_kv + kvh) * hd + d];
