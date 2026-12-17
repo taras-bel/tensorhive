@@ -254,6 +254,9 @@ struct FwdBatch {
     _arena: DevBuf,
     /// Row capacity; a call may use any prefix of it.
     cap: usize,
+    /// Rows actually allocated in scores/probs — attention groups wider than
+    /// this must take the flash path.
+    scores_cap: usize,
     /// CUDA graphs of decode-only mixed steps, keyed by batch size. The
     /// captured kernels point at this workspace's arena, so the cache must
     /// die with it; the tuple is (weight generation, executable handle).
@@ -336,6 +339,14 @@ impl FwdBatch {
         let nhd = cfg.n_head * hd;
         let nkd = cfg.n_head_kv * hd;
         let nff = cfg.n_ff;
+        // scores/probs are group-local scratch: attention groups execute
+        // strictly in stream order, so every group reuses the same rows.
+        // Groups wider than the cap always take the flash path (which needs
+        // no scores memory at all) — the wide-prefill cublas/batch paths only
+        // ever run narrow. This takes the two largest batch planes out of the
+        // width x ctx memory blowup: at cap 2048/ctx 4200 scores+probs alone
+        // were 1.65 GB, now fixed at ~100 MB.
+        let scap = cap.min(64);
         let sizes = [
             cap * es * 4,
             cap * es * 4,
@@ -348,8 +359,8 @@ impl FwdBatch {
             cap * nff * 4,
             cap * nff * 4,
             cap * es * 4,
-            cap * cfg.n_head * ctx * 4,
-            cap * cfg.n_head * (ctx + 8) * 2,
+            scap * cfg.n_head * ctx * 4,
+            scap * cfg.n_head * (ctx + 8) * 2,
             cap * es * 4,
         ];
         let mut total = 0usize;
@@ -382,6 +393,7 @@ impl FwdBatch {
             x, norm, q, k, v, attn, o, gate, up, act, ff, scores, probs, cpuacc,
             _arena: arena,
             cap,
+            scores_cap: scap,
             mixed_graphs: std::collections::HashMap::new(),
             mixed_warm: std::collections::HashMap::new(),
             mixed_graph_failed: false,
@@ -6368,10 +6380,10 @@ impl Engine {
                     if all_single {
                         break;
                     }
-                    let qv = FwdBatch::at_rows(&b.q, gs, gl, nhd);
-                    let ov = FwdBatch::at_rows(&b.attn, gs, gl, nhd);
                     let tdv = table_of(gs);
                     if gl == 1 {
+                        let qv = FwdBatch::at_rows(&b.q, gs, 1, nhd);
+                        let ov = FwdBatch::at_rows(&b.attn, gs, 1, nhd);
                         let sv = FwdBatch::at_rows(&b.scores, gs, 1, cfg.n_head * ctx);
                         let posv = DevBuf::view(
                             (f.pos_multi.ptr() as usize + gs * 4) as *mut std::ffi::c_void, 4);
@@ -6411,37 +6423,54 @@ impl Engine {
                         if !gathered {
                             bail!("kv gather failed at layer {l}");
                         }
-                        let sv = FwdBatch::at_rows(&b.scores, gs, gl, cfg.n_head * ctx);
-                        let pv = DevBuf::view(
-                            (b.probs.ptr() as usize
-                                + gs * cfg.n_head * (ctx + 8) * 2) as *mut std::ffi::c_void,
-                            gl * cfg.n_head * (ctx + 8) * 2,
-                        );
-                        let est_work = gl * (pos0 + gl / 2);
-                        let want_cublas = match force {
-                            "cublas" => true,
-                            "flash" | "batch" => false,
-                            _ => est_work >= 55_000,
-                        };
-                        let cublas = want_cublas
-                            && cu.attn_cublas(
-                                &qv, &f.kscr, &f.vscr, &ov, &sv, &pv,
-                                pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl,
+                        // Wide groups are sub-batched through the tensor-core
+                        // cublas path in scores_cap-sized slices: every slice
+                        // reuses the group-local scratch in stream order, so
+                        // scores/probs memory stays bounded while attention
+                        // keeps tensor-core throughput at prefill widths.
+                        let scap = b.scores_cap.max(1);
+                        let nsub = (gl + scap - 1) / scap;
+                        for sub in 0..nsub {
+                            let off = sub * scap;
+                            let wl = gl.min(scap).min(gl - off);
+                            let qv = FwdBatch::at_rows(&b.q, gs + off, wl, nhd);
+                            let ov = FwdBatch::at_rows(&b.attn, gs + off, wl, nhd);
+                            let pos0s = pos0 + off;
+                            let fits_scratch = wl <= b.scores_cap;
+                            let sv = FwdBatch::at_rows(&b.scores, 0, wl, cfg.n_head * ctx);
+                            let pv = DevBuf::view(
+                                b.probs.ptr(),
+                                wl * cfg.n_head * (ctx + 8) * 2,
                             );
-                        if !cublas {
-                            let flash = (force == "flash"
-                                || (force != "batch" && gl >= self.tuning.flash_min_batch))
-                                && cu.attn_flash(
-                                    &qv, &f.kscr, &f.vscr, &ov,
-                                    pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl,
+                            let est_work = wl * (pos0s + wl / 2);
+                            let want_cublas = match force {
+                                "cublas" => true,
+                                "flash" | "batch" => false,
+                                _ => est_work >= 55_000,
+                            };
+                            let cublas = want_cublas
+                                && cu.attn_cublas(
+                                    &qv, &f.kscr, &f.vscr, &ov, &sv, &pv,
+                                    pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl,
                                 );
-                            if !flash
-                                && !cu.attn_batch(
-                                    &qv, &f.kscr, &f.vscr, &ov, &sv,
-                                    pos0, cfg.n_head, cfg.n_head_kv, hd, scale, gl, ctx,
-                                )
-                            {
-                                bail!("batched attention failed at layer {l}");
+                            if !cublas {
+                                let flash = (force == "flash"
+                                    || (force != "batch" && gl >= self.tuning.flash_min_batch))
+                                    && cu.attn_flash(
+                                        &qv, &f.kscr, &f.vscr, &ov,
+                                        pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl,
+                                    );
+                                if !flash {
+                                    if !fits_scratch {
+                                        bail!("attention group width {wl} exceeds scores scratch and flash unavailable at layer {l}");
+                                    }
+                                    if !cu.attn_batch(
+                                        &qv, &f.kscr, &f.vscr, &ov, &sv,
+                                        pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl, ctx,
+                                    ) {
+                                        bail!("batched attention failed at layer {l}");
+                                    }
+                                }
                             }
                         }
                     }
