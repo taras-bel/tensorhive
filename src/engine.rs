@@ -3752,7 +3752,31 @@ impl Engine {
                 }
             }
         }
-        if cpu_jobs.is_empty() {
+        // Shared expert (Qwen2-MoE): always active, sigmoid-gated. Computed
+        // on the host and folded into the CPU contribution — it is small
+        // (a few thousand wide) and off the GPU expert cache's critical path.
+        let has_shared = self.model.small(&format!("blk.{l}.ffn_gate_inp_shexp.weight")).is_some();
+        if has_shared {
+            if let Some(gin) = self.model.small(&format!("blk.{l}.ffn_gate_inp_shexp.weight")) {
+                let g = crate::simd::dot(gin, h);
+                let sig = 1.0 / (1.0 + (-g).exp());
+                let gate = self
+                    .model
+                    .matvec(&format!("blk.{l}.ffn_gate_shexp.weight"), h)?;
+                let up = self.model.matvec(&format!("blk.{l}.ffn_up_shexp.weight"), h)?;
+                let mut act = vec![0f32; gate.len()];
+                for i in 0..gate.len() {
+                    act[i] = silu(gate[i]) * up[i];
+                }
+                let down = self
+                    .model
+                    .matvec(&format!("blk.{l}.ffn_down_shexp.weight"), &act)?;
+                for i in 0..embd {
+                    cpu_out[i] += sig * down[i];
+                }
+            }
+        }
+        if cpu_jobs.is_empty() && !has_shared {
             MOE_LAYER_REG[0].fetch_add(t_mixed.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             MOE_LAYER_REG[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(());
@@ -3926,6 +3950,28 @@ impl Engine {
             for (weight, down) in parts {
                 for i in 0..cfg.n_embd {
                     out[i] += weight * down[i];
+                }
+            }
+            // Shared expert (Qwen2-MoE): always active, sigmoid-gated. The
+            // zero-copy path returned early without this term for its whole
+            // existence — qwen2moe lost ~40% of every FFN output magnitude
+            // and degenerated into repetitive garbage.
+            if let Some(gin) = self.model.small(&format!("blk.{l}.ffn_gate_inp_shexp.weight")) {
+                let g = crate::simd::dot(gin, x);
+                let sig = 1.0 / (1.0 + (-g).exp());
+                let gate = self
+                    .model
+                    .matvec(&format!("blk.{l}.ffn_gate_shexp.weight"), x)?;
+                let up = self.model.matvec(&format!("blk.{l}.ffn_up_shexp.weight"), x)?;
+                let mut act = vec![0f32; gate.len()];
+                for i in 0..gate.len() {
+                    act[i] = silu(gate[i]) * up[i];
+                }
+                let down = self
+                    .model
+                    .matvec(&format!("blk.{l}.ffn_down_shexp.weight"), &act)?;
+                for i in 0..cfg.n_embd {
+                    out[i] += sig * down[i];
                 }
             }
             if l == 0 && std::env::var("TENSORHIVE_MOE_DUMP").is_ok() {
@@ -4146,6 +4192,11 @@ impl Engine {
                 if l + 1 == cfg.n_layer {
                     CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+            }
+            if std::env::var("TENSORHIVE_DUMP_HIDDEN").is_ok() {
+                use std::io::Write;
+                let mut f = std::fs::File::create(format!("hidden_l{l}_p{pos}.bin")).unwrap();
+                for v in &x { f.write_all(&v.to_le_bytes()).unwrap(); }
             }
         }
         Ok(x)

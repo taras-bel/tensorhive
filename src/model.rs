@@ -138,7 +138,7 @@ impl Config {
             .unwrap_or(1.0);
         Ok(Self {
             arch,
-            rope_neox,
+            rope_neox: if std::env::var("TENSORHIVE_ROPE_LLAMA").is_ok() { false } else if std::env::var("TENSORHIVE_ROPE_NEOX").is_ok() { true } else { rope_neox },
             rope_scale_type,
             expert_weights_norm,
             expert_weights_scale,
