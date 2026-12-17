@@ -1979,6 +1979,65 @@ fn tiled_min_width() -> usize {
     d
 }
 
+/// mmap page-warming pool: the prefill copy stream faults expert file pages
+/// one at a time on a single thread — measured 1.6 GB/s vs 10.5 GB/s when the
+/// same pages are faulted by 8 threads in parallel (faultprobe). Workers race
+/// ahead of the copy stream touching one word per page, so the HtoD copies
+/// find every page already resident. Purely opportunistic: pages the warmers
+/// do not reach in time are faulted by the copy exactly as before.
+struct WarmPool {
+    q: std::sync::Mutex<std::collections::VecDeque<(usize, usize)>>,
+    cv: std::sync::Condvar,
+}
+
+static WARM_POOL: std::sync::OnceLock<&'static WarmPool> = std::sync::OnceLock::new();
+
+fn warm_pool() -> &'static WarmPool {
+    WARM_POOL.get_or_init(|| {
+        let wp: &'static WarmPool = Box::leak(Box::new(WarmPool {
+            q: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            cv: std::sync::Condvar::new(),
+        }));
+        let nt: usize = std::env::var("TENSORHIVE_WARM_THREADS")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        for _ in 0..nt.max(1) {
+            std::thread::spawn(move || loop {
+                let job = {
+                    let mut g = wp.q.lock().unwrap();
+                    loop {
+                        if let Some(j) = g.pop_front() { break Some(j) }
+                        g = wp.cv.wait(g).unwrap();
+                    }
+                };
+                if let Some((base, len)) = job {
+                    // One volatile read per 4K page; the fault is the work,
+                    // the data read itself is incidental.
+                    let mut p = base;
+                    let end = base + len;
+                    let mut acc = 0u64;
+                    while p < end {
+                        unsafe { acc = acc.wrapping_add((p as *const u64).read_volatile()) };
+                        p += 4096;
+                    }
+                    std::hint::black_box(acc);
+                }
+            });
+        }
+        wp
+    })
+}
+
+/// Queue an mmap-backed byte range for warming ahead of its HtoD copy.
+fn warm_range(base: *const u8, len: usize) {
+    if len == 0 || std::env::var("TENSORHIVE_NO_WARM").is_ok() { return }
+    let wp = warm_pool();
+    if let Ok(mut g) = wp.q.lock() {
+        g.push_back((base as usize, len));
+        drop(g);
+        wp.cv.notify_one();
+    }
+}
+
 pub static PF_ROUTE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_LOADS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_NORMDL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5151,6 +5210,11 @@ impl Engine {
                                     (cw.down.dtype, cw.down.cols, cw.down.rows, cw.down.data.as_ptr(), cw.down.data.len()),
                                 ],
                             };
+                            if matches!(&bw, BW::Zc(_)) {
+                                for (_, _, _, bp, blen) in &mats {
+                                    warm_range(*bp, *blen);
+                                }
+                            }
                             let mut devs: Vec<(usize, usize, usize, usize, usize, u32)> = Vec::new();
                             let mut ok = true;
                             for (dt, cols, rows, bp, blen) in &mats {
@@ -5169,6 +5233,7 @@ impl Engine {
                                     ok = false;
                                     break;
                                 }
+                                PF_GPUW_BYTES.fetch_add(*blen as u64, std::sync::atomic::Ordering::Relaxed);
                                 self.gpuw_slot_off[nslot] = off + need;
                                 let rb = crate::quant::nbytes(*dt, *cols).unwrap_or(0);
                                 let nb = rb / crate::quant::type_size(*dt).unwrap_or(1).max(1);

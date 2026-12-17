@@ -1,5 +1,28 @@
 # Porting playbook — Magnitude + Strata research (2024-12-17)
 
+> ## ⚠ CORRECTION (session 5, 2024-12-17) — layer-major МЁРТВ, читать с поправкой
+>
+> Центральная рекомендация этого документа (layer-major prefill по Strata lm_run)
+> **опровергнута измерением на нашей машине**: single-pass c4096 ≈ c2048 на полном
+> prefill (interleaved, noise ±3s). Причина расхождения со Strata: их bottleneck —
+> re-streaming volume (у них experts маленькие, cyclic redundancy — чистая цена);
+> наш bottleneck — COLD first-touch page faults уникальных байт (1.6-3 GB/s против
+> 10.5 возможных). Re-streaming тёплых страниц при втором pass почти бесплатен,
+> поэтому его устранение ничего не даёт. Layer-major также имеет скрытую цену у нас:
+> planes scaling с шириной (частично снято scap-фиксом, но gate/up/act остаются).
+>
+> Что из этого документа ОСТАЁТСЯ валидным и ценным:
+> - readiness-tier ordering (resident первыми, streamed упорядоченно)
+> - prefetch-all+skip для wide passes — наш prefetch-ahead это частный случай
+> - WDDM sparse events discipline
+> - cost-model gates Magnitude для любых speculative reads
+> - device-spin exchange для decode (будущее)
+>
+> Правильная цель атаки (не было известно на момент написания): streaming pipeline
+> parallelism — GPU starved at 1% utilization, streaming 3.05 GB/s fault-bound.
+> См. MASTER-PLAN session-5 update.
+
+
 Источники: `D:\kali_blackarch_tools\research\magnitude` (Rust, MoE streaming)
 и `D:\kali_blackarch_tools\research\Strata` (C++/CUDA, layer-major MMQ prefill).
 Оба проекта решают ту же проблему, что tensorhive: большие MoE на машине,

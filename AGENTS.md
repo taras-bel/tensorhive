@@ -295,3 +295,22 @@
 - ЛОВУШКИ: ring требует slab >= 2GB (TENSORHIVE_GPU_OFFLOAD_SLAB_MB=2048+), иначе fallback
   на старое поведение; slot_bytes должен покрывать худший слой (~872MB при нуле static);
   prefetch gated xs.len()>=64 (decode не затрагивается); TENSORHIVE_NO_PREFETCH для A/B.
+
+
+## Сессия 5 — bottleneck reversal (2024-12-17): GPU starved, стена в fault-bound streaming
+
+- **nvidia-smi под нагрузкой prefill: SM util 1%, power 37W** — GPU почти пустой.
+  Kernel-efficiency гипотезы мертвы для prefill до устранения starvation.
+- **Streaming rate production: 3.05 GB/s** (35.9 GB/pass за 11.8s при c2048).
+  Потолки: disk 13.4, copy engine 54, mmap single-thread fault 1.6 GB/s.
+- **Parallel mmap faulting scales** (examples/faultprobe.rs): 1t 1.61 / 4t 8.62 / 8t 10.51 GB/s —
+  warming threads законный рычаг; TENSORHIVE_WARM_THREADS (default 6), TENSORHIVE_NO_WARM off-switch.
+- Re-streaming тёплых страниц почти бесплатен: c4096 == c2048 (single-pass не помогает) —
+  цена стриминга в COLD first-touch уникальных байт, не в объёме. Layer-major мёртв.
+- VRAM planes: scores/probs capped at TENSORHIVE_ATTN_SCAP (default 64) rows; wide attention
+  sub-batched через cublas — scap256 быстрее scap64 на ~3s/prompt (interleaved).
+  flash fp32-scalar на wide катастрофичен (+25s) — не форсить.
+- chunk optimum c2048; slab optimum 2048MB (4096 хуже — cache squeeze);
+  cache extremes 4G→58s vs 15.5G→28s — резидентность важна, но marginal в рабочей зоне.
+- Noise discipline: машина троттлит ВСЕГДА (охлаждение не справляется, пользовательское
+  ограничение) — noise band ±3s на полном prefill; только interleaved A/B median-of-3.

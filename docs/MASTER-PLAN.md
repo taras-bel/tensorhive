@@ -639,3 +639,74 @@ removed — re-measure!), (b) SM clocks 1785 MHz vs boost ~2900 at only
 Width is the strongest throughput lever visible: the layer-major
 restructure (all chunks per expert in one pass, widths 1000+) attacks
 exactly this curve AND the per-chunk fixed costs simultaneously.
+
+
+## Update — session 5 (2024-12-17, commits 389efd3..cafb23d+): MMQ завершён, стена перенесена в streaming
+
+### Что реализовано за сессию (закрывает Tier-2.6, Tier-2.7, Tier-3.13 плана)
+
+| Фича | Коммит | Измеренный эффект |
+|---|---|---|
+| MMQ q2_K/q3_K tensor-core expert chains (width>=8), vendored llama.cpp | 81b5fa4 | dp4a 350s → MMQ 88s на 4029-token prefill — **4.1x**, greedy bit-identical |
+| MMQ q5_K dense projections + attention dispatch | a6cd44b | в составе пути |
+| MMQ q8_0 для attn_k/attn_v | 523507d | prefill 30s → 22s (эпоха до prefetch) |
+| Prefetch-ahead expert streaming + ring slots + hit-chain sync removal | b1cb0b3 | короткий probe 18.1 → 7.5s |
+| VRAM auto-sizing expert cache vs ctx/slab/planes/dense | 5dd3fca | убивает overcommit-ловушку при больших ctx |
+| Attention scores/probs cap 64 rows + sub-batched cublas | 678bb2d | -1.6GB planes при c2048; c2048 стал лучшим чанком |
+| TENSORHIVE_ATTN_SCAP=256 | cafb23d | interleaved: 19.7s vs 22.6s (scap64) на полном prefill |
+| mmap page-warming pool (6 threads) в prefetch production | uncommitted | НЕВАЛИДИРОВАНО — первый A/B неубедителен |
+
+### ПЕРЕВОРОТ ПОНИМАНИЯ BOTTLENECK — GPU starving, не kernel-bound
+
+Измерения полного prefill (4029 токенов, ctx 4200, c2048, slab 2048):
+
+1. **GPU SM utilization 1%, power 37W** (nvidia-smi, 3 сэмпла mid-prefill) — GPU простаивает
+   почти всё время. Kernel-floor гипотеза МЕРТВА: MMQ уже быстрый, ядра успевают.
+2. **Streaming rate 3.05 GB/s** (upbytes 35.9 GB за pass 11.8s) — вот реальная стена.
+   Для сравнения: диск 13.4 GB/s, copy engine 54 GB/s, mmap single-thread fault 1.6 GB/s.
+3. **Fault scaling подтверждён** (examples/faultprobe.rs): 1 поток 1.61 → 4 потока 8.62 →
+   8 потоков 10.51 GB/s. Параллельный faulting масштабируется почти до дискового потолка.
+   Copy stream фолтит страницы последовательно одним потоком — вот почему 3 GB/s.
+4. **c4096 ≈ c2048** (24-27s interleaved, noise ±3s) — halving streaming volume НЕ помогает.
+   Объяснение: стоимость стриминга — COLD first-touch faults уникальных байт; pass-2
+   при c2048 рестримит уже тёплые страницы (дёшево). Циклическая избыточность дешёвая,
+   уникальный холодный объём одинаков при любом чанке → **layer-major restructure МЁРТВ
+   как ценность** (его главный выигрыш — устранение re-streaming — ничего не стоит).
+5. cache extremes: 4GB → 58s vs 15.5GB → 28s — резидентность всё же важна: resident
+   эксперты вообще не платят fault-cost. Но marginal gains малы в рабочей зоне.
+
+### Скорректированные приоритеты (заменяют Tier-1/2 для prefill)
+
+1. **Streaming pipeline parallelization — ГЛАВНЫЙ и почти единственный рычаг prefill**
+   Цель: 3 → 10+ GB/s. Пути:
+   a. mmap warming threads (реализовано, валидация) — fault вперёд copy stream.
+   b. Direct-IO overlapped reads в pinned staging (инфраструктура tier.rs есть,
+      13.4 GB/s measured) + DMA copies без staging — окончательная форма если
+      warming недостаточен.
+   c. Readahead ordering: sequential locality важнее queue depth (27MB random blocks
+      1.89 GB/s vs sequential 15.6) — очередь warming должна группировать по
+      file-offset, не по expert-id порядку. НЕ реализовано — потенциально важно.
+2. **Resident coverage** — каждый resident эксперт нулевой fault-cost. VRAM budget
+   auto-sizing есть; дальше — только качественно новые идеи (сжатие?).
+3. Router-on-device (download 50MB→2MB/слой) — ~1s/prompt класс, второстепенно.
+4. Kernel work — ЗАКРЫТО для prefill: GPU starved, ядра не при чём.
+
+### Dead list additions (доказано этой сессией)
+
+- **Layer-major prefill restructure** — c4096 single-pass не быстрее c2048; re-streaming
+  дешёвый потому что тёплый. Не делать никогда в текущей memory-иерархии.
+- **MMQ width-efficiency tuning** — GPU utilization 1%: ядра не bottleneck. Все kernel
+  проекты для prefill закрыты до устранения starvation.
+- **slab 4096 / deeper ring** — 36s vs 22-27s при slab 2048 — хуже (cache squeeze).
+  Ring depth 2 достаточно.
+- **CPU+GPU hybrid split prefill** — CPU lane 0.45 TMAC/s vs GPU MMQ 10+ TMAC/s —
+  4% максимум; не стоит сложности.
+
+### Методологические добавления
+
+- Машина ВСЕГДА троттлит (охлаждение не справляется — пользовательское ограничение);
+  абсолютные замеры сравнивать только interleaved/within-session, noise band ±3s
+  на полном prefill. Не использовать троттлинг как объяснение — он baseline.
+- nvidia-smi utilization/power — обязательный первый замер любого bottleneck-анализа;
+  1% utilization полностью инвертировал картину этой сессии.
+- upbytes instrumentation обязана считать ВСЕ пути копий (prefetch production был слепым).
