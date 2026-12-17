@@ -42,6 +42,13 @@ pub struct Config {
     pub rope_low_freq: f32,
     pub rope_high_freq: f32,
     pub rope_orig_len: f32,
+    /// MoE routing: renormalize the selected expert weights to sum to 1.
+    /// Mixtral always does (and its GGUFs carry no key — hardcoded by arch);
+    /// qwen2moe does NOT (norm_topk_prob=false), qwen3moe does. Wrong choice
+    /// scales every expert contribution by up to ~2-3x for high-topk archs.
+    pub expert_weights_norm: bool,
+    /// DeepSeek-style constant multiplier on routing weights (1.0 = none).
+    pub expert_weights_scale: f32,
 }
 
 impl Config {
@@ -122,10 +129,19 @@ impl Config {
         if rope_scale_type != "none" && rope_scale_type != "linear" && rope_scale_type != "llama3" {
             eprintln!("[model] WARNING: rope scaling type '{rope_scale_type}' unsupported — rope will be wrong past the original context length");
         }
+        let expert_weights_norm = match g.get(&format!("{arch}.expert_weights_norm")) {
+            Some(crate::gguf::MetaValue::Bool(b)) => *b,
+            _ => arch == "mixtral" || arch == "qwen3moe" || arch == "grok",
+        };
+        let expert_weights_scale = g
+            .get_f32(&format!("{arch}.expert_weights_scale"))
+            .unwrap_or(1.0);
         Ok(Self {
             arch,
             rope_neox,
             rope_scale_type,
+            expert_weights_norm,
+            expert_weights_scale,
             rope_factor,
             rope_low_freq,
             rope_high_freq,

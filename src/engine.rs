@@ -2960,7 +2960,11 @@ impl Engine {
         // probability mass). Skipping this scales every expert contribution
         // down by the unselected mass and destroys the hidden state.
         let wsum: f32 = order.iter().map(|&e| probs[e]).sum();
-        let wnorm = if wsum > 0.0 { wsum } else { 1.0 };
+        let wnorm = if cfg.expert_weights_norm {
+            if wsum > 0.0 { wsum } else { 1.0 }
+        } else {
+            1.0
+        };
         self.tier.observe(l, &order);
         self.trace_route(b'D', self.pos, l, &order);
         if let Some(cache) = self.gpu_experts.as_mut() {
@@ -3150,12 +3154,12 @@ impl Engine {
                         ent.uses += 1;
                     }
                     cache.hits += 1;
-                    gpu_keys.push((e, probs[e] / wnorm));
+                    gpu_keys.push((e, probs[e] * cfg.expert_weights_scale / wnorm));
                     if prof {
                         MOE_GPU_HIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 } else {
-                    cpu_jobs.push((e, probs[e] / wnorm));
+                    cpu_jobs.push((e, probs[e] * cfg.expert_weights_scale / wnorm));
                     cache.misses += 1;
                     if prof {
                         MOE_GPU_MISS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3829,8 +3833,12 @@ impl Engine {
         // Mixtral renormalizes the selected expert weights so they sum to 1
         // (the qwen2moe norm_w = false note does not apply to this arch).
         let norm: f32 = {
-            let s: f32 = order.iter().map(|&e| probs[e]).sum();
-            if s > 0.0 { s } else { 1.0 }
+            if cfg.expert_weights_norm {
+                let s: f32 = order.iter().map(|&e| probs[e]).sum();
+                if s > 0.0 { s } else { 1.0 }
+            } else {
+                1.0
+            }
         };
         // Load every routed expert first (the prefetch above already started
         // the reads), then compute them in parallel: each expert is an
@@ -3870,7 +3878,7 @@ impl Engine {
                 .iter()
                 .map(|&e| {
                     let w = crate::tier::ExpertWeightsZc::load(&self.model, l, e)?;
-                    Ok((probs[e] / norm, std::sync::Arc::new(w)))
+                    Ok((probs[e] * cfg.expert_weights_scale / norm, std::sync::Arc::new(w)))
                 })
                 .collect();
             let loaded = loaded?;
@@ -3917,7 +3925,7 @@ impl Engine {
         self.tier.begin_batch(order.len(), est);
         let loaded: Result<Vec<(f32, std::sync::Arc<crate::tier::ExpertWeights>)>> = order
             .iter()
-            .map(|&e| Ok((probs[e] / norm, self.tier.get_or_load(&self.model, l, e)?)))
+            .map(|&e| Ok((probs[e] * cfg.expert_weights_scale / norm, self.tier.get_or_load(&self.model, l, e)?)))
             .collect();
         self.tier.end_batch();
         let loaded = loaded?;
@@ -4560,8 +4568,12 @@ impl Engine {
             order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
             order.truncate(k);
             let wsum: f32 = order.iter().map(|&e| probs[e]).sum();
-            let wnorm = if wsum > 0.0 { wsum } else { 1.0 };
-            let picked: Vec<(usize, f32)> = order.iter().map(|&e| (e, probs[e] / wnorm)).collect();
+            let wnorm = if cfg.expert_weights_norm {
+                if wsum > 0.0 { wsum } else { 1.0 }
+            } else {
+                1.0
+            };
+            let picked: Vec<(usize, f32)> = order.iter().map(|&e| (e, probs[e] * cfg.expert_weights_scale / wnorm)).collect();
             for (e, _) in &picked {
                 if !all_experts.contains(e) {
                     all_experts.push(*e);

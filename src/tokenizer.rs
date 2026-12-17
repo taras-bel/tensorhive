@@ -119,7 +119,9 @@ impl Tokenizer {
                 r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
             }
             other => {
+                if !spm {
                 eprintln!("[tokenizer] WARNING: unknown pre-tokenizer '{other}' — falling back to gpt2; numbers/punctuation may tokenize wrong");
+                }
                 r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
             }
         };
