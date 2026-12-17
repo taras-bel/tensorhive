@@ -1965,6 +1965,13 @@ pub static PF_WIDTH_HIST: [std::sync::atomic::AtomicU64; 9] = [
     std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0),
 ];
 pub static PF_MOE_RESOLVE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_RESOLVE_LOOP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_RESOLVE_TIER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_RESOLVE_TIER_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_HITCHAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_WIDEOFF_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_ROUTE_TOPK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PF_ALLOC_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_MOE_COMPUTE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_MOE_TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_MOE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -4427,6 +4434,7 @@ impl Engine {
             }
             if let (Some(cache), Some(Gpu::Cuda(cu))) = (self.gpu_experts.as_mut(), self.model.gpu.as_ref()) {
                 let hit_ids: Vec<usize> = by_expert.keys().filter(|e| gpu_resident.contains(*e)).copied().collect();
+                let t_hit0 = std::time::Instant::now();
                 if !hit_ids.is_empty() {
                     let embd = pl.embd;
                     // Token-grouped batch chains: the expert's weight rows stream
@@ -4581,6 +4589,7 @@ impl Engine {
                             let _keepalive = (idx_h, wgt_h);
                         }
                         gpu_done = true;
+                        PF_HITCHAIN_NS.fetch_add(t_hit0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     } else {
                         let gscr = crate::cuda::DevBuf::view(pl.gate.ptr(), pl.gate.bytes().min(1 << 30));
                         let uscr = crate::cuda::DevBuf::view(pl.up.ptr(), pl.up.bytes().min(1 << 30));
@@ -4637,6 +4646,7 @@ impl Engine {
         // measured chain-enqueue backpressure 13.8 s on a 322-token prompt.
         let gpuw_minw: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_MINW")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(8usize);
+        let t_wide0 = std::time::Instant::now();
         if gpuw_minw > 0 && bdev.is_some() && !by_expert.is_empty() {
             // Compute the wide set FIRST: the one-time setup below pins the
             // whole 33 GB arena (cudaHostRegister) and allocates a 1 GB
@@ -4892,6 +4902,7 @@ impl Engine {
                 }
             }
         }
+        PF_WIDEOFF_NS.fetch_add(t_wide0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let mut out: Vec<Vec<f32>> = xs.iter().map(|_| vec![0f32; cfg.n_embd]).collect();
         let t_resolve_done = std::time::Instant::now();
         PF_MOE_RESOLVE_NS.fetch_add((t_resolve_done - t_batch_start).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -5982,6 +5993,9 @@ impl Engine {
                 }
             }
             first = false;
+            let t_layerloop = std::time::Instant::now();
+            let mut layer_ms: Vec<(usize, f64, f64, f64)> = Vec::with_capacity(cfg.n_layer as usize);
+            let mut t_layer = std::time::Instant::now();
             for l in 0..cfg.n_layer {
                 let t_attn_seg = std::time::Instant::now();
                 if !cu.rmsnorm_batch(&b.x, &f.attn_norm[l], &b.norm, es, batch, cfg.eps) {
@@ -6169,6 +6183,7 @@ impl Engine {
                     cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
                     b.phase_log.push((idx, "oproj"));
                 }
+                let attn_ms = t_layer.elapsed().as_secs_f64() * 1000.0;
                 if !cu.rmsnorm_batch(&b.x, &f.ffn_norm[l], &b.norm, es, batch, cfg.eps) {
                     bail!("rmsnorm_batch failed at layer {l}");
                 }
@@ -6189,8 +6204,9 @@ impl Engine {
                     }
                     let mut hs = vec![vec![0f32; es]; batch];
                     let mut flat = vec![0f32; batch * es];
+                    let skip_ddl = std::env::var("TENSORHIVE_SKIP_NORMDL").is_ok();
                     let t_ndl = std::time::Instant::now();
-                    if !cu.download(&b.norm, &mut flat) { bail!("activation download failed"); }
+                    if !skip_ddl && !cu.download(&b.norm, &mut flat) { bail!("activation download failed"); }
                     PF_NORMDL_NS.fetch_add(t_ndl.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     if std::env::var("TENSORHIVE_DDL_PROBE").is_ok() {
                         // Second consecutive download: the stream is now empty,
@@ -6248,6 +6264,9 @@ impl Engine {
                     cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
                     b.phase_log.push((idx, "down"));
                 }
+                let lms = t_layer.elapsed().as_secs_f64() * 1000.0;
+                layer_ms.push((l, attn_ms, lms - attn_ms, lms));
+                t_layer = std::time::Instant::now();
             }
             if self.tuning.time_fwd {
                 let an = crate::cuda::ATTN_NS.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -6262,6 +6281,12 @@ impl Engine {
                 let ne = PF_MOE_EXPERTS.swap(0, std::sync::atomic::Ordering::Relaxed);
                 PF_MOE_COMPUTE_NS.store(0, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("[prefill-moe] total {:.0} ms resolve {:.0} ms compute-ish {:.0} ms, {} expert-loads", tt, rs, tt - rs, ne);
+                {
+                    use std::sync::atomic::Ordering::Relaxed as R;
+                    let hit = PF_HITCHAIN_NS.swap(0, R) as f64 / 1e6;
+                    let wide = PF_WIDEOFF_NS.swap(0, R) as f64 / 1e6;
+                    eprintln!("[prefill-moe] front-section: hit-chain {:.0} ms wide-offload {:.0} ms", hit, wide);
+                }
                 let hist: Vec<u64> = PF_WIDTH_HIST.iter().map(|x| x.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
                 eprintln!("[prefill-moe] width hist 1..8+: {:?}", hist);
                 {
@@ -6284,6 +6309,13 @@ impl Engine {
                 let mb = PF_GPUW_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
                 let gw = PF_GPUW_WALL.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
                 let we = PF_GPUW_EXPERTS.swap(0, std::sync::atomic::Ordering::Relaxed);
+                if !layer_ms.is_empty() {
+                    let tot: f64 = layer_ms.iter().map(|x| x.3).sum();
+                    let mut top: Vec<(usize, f64, f64, f64)> = layer_ms.clone();
+                    top.sort_by(|x, y| y.3.partial_cmp(&x.3).unwrap_or(std::cmp::Ordering::Equal));
+                    let t5: Vec<String> = top.iter().take(5).map(|x| format!("l{} {:.0}(a{:.0}/m{:.0})", x.0, x.3, x.1, x.2)).collect();
+                    eprintln!("[prefill] layerloop {:.0} ms measured-sum {:.0} ms | slowest: {}", t_layerloop.elapsed().as_secs_f64() * 1000.0, tot, t5.join(" "));
+                }
                 eprintln!("[prefill] attn-enqueue {att:.0} ms norm-download {ndl:.0} ms gpu-offload-chains {off} route {rt:.0} ms loads {ld:.0} ms | gpuw-wall {gw:.0} ms memcpy-enq {mce:.0} ms chain-enq {ce:.0} ms upbytes {mb:.1} GB experts {we}");
             }
             eprintln!("[prefill] gemm {:.1} ms in {gc} calls, convert {:.1} ms in {cc} calls, attn {:.1} ms, rmsnorm {:.1} ms",
