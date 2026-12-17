@@ -64,6 +64,35 @@ Attention/router overhead ~10+7ms/tok — вторично.
 heredoc backslash collapse делает replace silent no-op; tier.rs имел raw NUL
 byte (git binary) — fixed.
 
+## 0.2 Session-8 update — universal-model проект: arch-support matrix
+
+### Validated working (against llama.cpp, на этой машине)
+- **llama/mistral/mixtral** — flagship, все оптимизации
+- **llama-3.x** (scaling llama3), **qwen2 dense, qwen3 dense** (qk-norm + neox rope) —
+  исправлены в сессии 8, token-id exact + correct generation
+
+### Arch-coverage реализованная ранее (перечит показал — не дублировать!)
+- qk-norm per-head перед rope — CPU/device/batch все пути
+- shared expert qwen2moe-style sigmoid-gated — decode + batch
+- qkv biases, tied embeddings, key/value_len, BOS==EOS arch-aware
+- hybrid SSM/GDN refusal внятный (check_runnable)
+
+### Пробелы по приоритету (подтверждены чтением кода)
+1. **expert_weights_norm** — hardcoded mixtral-renorm; qwen2moe НЕВЕРЕН
+   (нужен parse bool + expert_weights_scale; qwen3moe norm=true, qwen2moe false)
+2. **gemma-family pack**: embedding scale sqrt(embd), gelu-tanh вместо silu,
+   sliding window (5:1 pattern local:global), per-layer rope theta,
+   attention scale override — ломает gemma3 даже на коротких промптах
+3. **sliding window attention** — mistral/qwen2-longctx тоже, не только gemma
+4. **deepseek routing** — sigmoid scores + expert bias + group topk + scaling;
+   MLA attention — большой проект
+5. phi3 fused qkv, yarn scaling, IQ1-3 quants, softcapping (gemma2)
+
+### Методология correctness-bisect (золотой стандарт сессии)
+examples/qwendump.rs деquant->f32 + numpy reference forward в ggml semantics
+-> сравнение logits/topk -> flip одной rope/arch гипотезы за раз.
+qwen2 root cause найден за час: conversion permutes q/k только для llama-arch.
+
 ## 1. Источники — что за документы и что каждый внёс
 
 | Коллекция | Предмет | Главный вклад в программу |
