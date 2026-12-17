@@ -3,6 +3,37 @@
 Составлен 2026-12-16 по полному перечитыванию документов `docs/` (~9100 строк,
 8 коллекций портов + 14 standalone-отчётов) и сверке с кодом/git-историей.
 
+## 0. Session-6 update (prefill endgame — стена теперь честно compute)
+
+Prefill 4029-tok prompt ctx 4200: **28.2 → 19.1s** best-interleaved за сессию.
+Дорожка: ring-slab pipeline + prefetch-ahead (b1cb0b3 эпоха) → planes/scap sizing
+→ host-fix pack → async merge → eager registration. Финальная структура стены
+uniform per-layer ~135-175ms:
+
+- **expert chains ~90-100ms/слой** — MMQ q2k+q3k tensor-core, effective 13.8-15.7
+  TMAC/s vs isolated bench 21. Bench plateau уже при width 32 — width НЕ проблема.
+  Gap = sustained clocks + chain elementwise overhead (quantize/silu/accumulate
+  ~260MB traffic per expert vs 109MB weights — но HBM-fast, sub-ms) + q3k down
+  kernel незамерен отдельно. Kernel micro — rabbit hole на отдельную сессию.
+- **attention path ~20-36ms/слой** (qkv 11 + attn-core 7-18 + oproj 6.7) —
+  attn-core растёт с depth позиций. scap256 optimum (шире хуже — score-matrix
+  traffic). Flash-proper — чистый kernel project, ~2s/prompt потенциал.
+- **host-serial ~20ms/слой** — в основном norm-download (50MB pageable DtoH,
+  fixed 5ms staging + wait). Router-on-device — умеренный проект (~1s/prompt).
+
+Убитые этой сессией serialization drains (оба!): merge-upload sync был вторым
+скрытым drain'ом на слой; lazy cudaHostRegister 36GB arena (1.4-1.6s) сидел
+внутри pass-1 — теперь eager в startup (pass1 wide-offload 2869→30ms).
+
+Ключевые negative-факты сессии: warming/page-cache irrelevant (всё arena-resident,
+диска в prefill нет вообще); c4096 single-pass хуже структурно (397ms/слой planes
+pressure); slab4096/deeper-ring хуже; scap512+ хуже; prodmc ~0 (copies never block);
+registered-regular-pages DMA 42.9 GB/s — копии никогда не были стеной после arena.
+
+Decode статус: 5-6 tok/s (moe host 140-175ms/tok) — large pages fragmentation
+(err 1450) стоит 2x arena bandwidth, reboot восстанавливает. Decode moe-path —
+отдельная большая сессия, не тронута.
+
 ## 1. Источники — что за документы и что каждый внёс
 
 | Коллекция | Предмет | Главный вклад в программу |
@@ -59,7 +90,7 @@
 
 - Динамический admission: tier.rs имеет decay/LFU/CRF механизмы, но placement сейчас **статический**; dynamic slots (star1872: +34–57% над static при bounded copies) не включены в production
 - IO: polling ring есть, но **IOCP priority classes** (demand>restore>prefetch, sub-read splitting) нет
-- MMQ tensor-core kernels есть для q8, но **не для q2k/q3k/q5k** batch prefill пути
+- ~~MMQ tensor-core kernels~~ — ЗАВЕРШЕНО (session 6): q2k+q3k MMQ полный tensor-core expert chain, см. секцию session-6 ниже
 
 ## 3. Что НЕ реализовано — полный остаток по приоритету ценности
 
