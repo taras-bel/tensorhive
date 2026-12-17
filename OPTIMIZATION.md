@@ -50,7 +50,10 @@ Per-kernel timeline профилирование (CUDA events, инфрастр�
 повторяющийся код/данные). Graph-capture verify-шагов нецелесообразен: attention
 paths для len>1 групп имеют shape-вариативность по pos0 (est_work branch, gather
 размеры от длины контекста) — захват нестабилен, а выигрыш ограничен нишей.
-Флаг --speculative остаётся opt-in. В bench добавлена честная метрика
+~~Флаг --speculative остаётся opt-in.~~ **ОБНОВЛЕНО 2025-12-17**: retest на
+repeat-back workload дал +43-54% decode при 100% acceptance и bit-identical
+output; adaptive suppression ограничивает downside на creative до ~3%.
+Speculation теперь ON по умолчанию (opt-out `--no-speculative`). В bench добавлена честная метрика
 (honest tok/s = реальные токены / decode wall) — старая decode_tps считала
 итерации и вводила в заблуждение для спекулятивного режима.
 

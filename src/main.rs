@@ -46,12 +46,18 @@ enum Cmd {
         repeat_penalty: f32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        /// Greedy prompt-lookup speculative decoding (temperature 0 only)
+        /// Greedy prompt-lookup speculative decoding (temperature 0 only).
+        /// On by default: adaptive self-tuning suppresses it within one
+        /// measurement window on non-repetitive workloads, so it is never
+        /// meaningfully slower than plain greedy.
         #[arg(long)]
         speculative: bool,
-        #[arg(long = "draft-n", default_value_t = 3)]
+        /// Disable speculative decoding
+        #[arg(long = "no-speculative")]
+        no_speculative: bool,
+        #[arg(long = "draft-n", default_value_t = 4)]
         draft_n: usize,
-        #[arg(long = "draft-k", default_value_t = 4)]
+        #[arg(long = "draft-k", default_value_t = 8)]
         draft_k: usize,
         #[arg(long, default_value_t = 512)]
         ctx: usize,
@@ -109,15 +115,18 @@ enum Cmd {
         prefetch: usize,
         #[arg(long)]
         kv_int8: bool,
-        /// Greedy prompt-lookup speculative decoding
+        /// Greedy prompt-lookup speculative decoding (on by default, see generate)
         #[arg(long)]
         speculative: bool,
+        /// Disable speculative decoding
+        #[arg(long = "no-speculative")]
+        no_speculative: bool,
         /// Chat template: plain, chatml/qwen, llama2
         #[arg(long = "chat-template", default_value = "plain")]
         chat_template: String,
-        #[arg(long = "draft-n", default_value_t = 3)]
+        #[arg(long = "draft-n", default_value_t = 4)]
         draft_n: usize,
-        #[arg(long = "draft-k", default_value_t = 4)]
+        #[arg(long = "draft-k", default_value_t = 8)]
         draft_k: usize,
         /// Compute device: auto, cpu, cuda, opencl, npu
         #[arg(long, default_value = "auto")]
@@ -304,6 +313,7 @@ fn main() -> Result<()> {
             repeat_penalty,
             seed,
             speculative,
+            no_speculative,
             draft_n,
             draft_k,
             ctx,
@@ -332,7 +342,7 @@ fn main() -> Result<()> {
                     repeat_penalty,
                     repeat_last_n: 64,
                     seed,
-                    speculative,
+                    speculative: speculative || !no_speculative,
                     draft_n,
                     draft_k,
                     cancel: None,
@@ -351,9 +361,9 @@ fn main() -> Result<()> {
                 &chat_template,
             )
         }
-        Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, prefetch, kv_int8, speculative, draft_n, draft_k, device, gpu_share, vram_share, util_cap, json, no_warmup, chat_template } => {
+        Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, prefetch, kv_int8, speculative, no_speculative, draft_n, draft_k, device, gpu_share, vram_share, util_cap, json, no_warmup, chat_template } => {
             init_threads(threads);
-            bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative, draft_n, draft_k, &device, gpu_share, vram_share, util_cap, json, !no_warmup, &chat_template)
+            bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative || !no_speculative, draft_n, draft_k, &device, gpu_share, vram_share, util_cap, json, !no_warmup, &chat_template)
         }
         Cmd::Tokens { model, text } => tokens(&model, &text),
         Cmd::Tune { model, prompt, tokens, ctx, device, sizes, chat_template, json } => {

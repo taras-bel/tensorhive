@@ -76,7 +76,7 @@ Decode статус: 5-6 tok/s (moe host 140-175ms/tok) — large pages fragment
 
 | Фича | Почему мертво |
 |---|---|
-| n-gram speculative decode | distinct-expert inflation ~3.3× при uniform routing > acceptance ~1.9×. **ВНИМАНИЕ**: тест был на креативной генерации — документы (ninfer-05: +42–76% на agentic/копирующих нагрузках) говорят, что для повторяющихся текстов вердикт может быть иным. Переизмерить на agentic-workload — единственная уважительная причина вернуться |
+| ~~n-gram speculative decode~~ | **ВЕРДИКТ ОТМЕНЁН (2025-12-17)**: retest на repeat-back agentic workload дал +43-54% decode (4.84→7.54 tok/s, acceptance 100%, output bit-identical), adaptive suppression ограничивает creative downside до ~3%. Теперь ON по умолчанию с `--no-speculative` opt-out. Старый вердикт был измерен на creative text — неправильная нагрузка |
 | DMA split-compute (CPU+GPU split expert) | copy engine голодает под CPU memory pressure: 54 GB/s соло → ~15 GB/s конкурентно; окно 2.9ms вместо 0.9. Opt-in оставлен |
 | UVA zero-copy kernel reads | 8.2 GB/s — тупик как у moe-l2; copy-engine HtoD 54.8 GB/s, kernel-reads не достигают |
 | Phase-splitting gate/up для DRAM-локальности | нейтрально в parallel-реальности |

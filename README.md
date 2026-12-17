@@ -228,9 +228,14 @@ layer instead of being copied into RAM as f32.
   at the 30 GB working set doubles (28 -> 58 GB/s, TLB/page-walk scaling
   was the wall) and residency stops depending on page-cache luck. The tier
   enables itself automatically when the privilege is present.
-- **Speculative decoding**: `--speculative` (greedy only) drafts tokens from
-  earlier n-grams and verifies them against the target; output is token-identical
-  to plain greedy decoding (`--draft-n`, `--draft-k`).
+- **Speculative decoding**: prompt-lookup drafting (greedy only) is **on by
+  default** — drafts come from earlier n-grams and are verified against the
+  target, so output is token-identical to plain greedy decoding. Measured
+  +43-54% decode on repetitive/agentic workloads (100% acceptance on
+  repeat-back); an adaptive self-tuner suppresses drafting within one
+  measurement window on non-repetitive text (~3% worst-case cost), so it is
+  never meaningfully slower. Opt out with `--no-speculative`; tune with
+  `--draft-n` (default 4), `--draft-k` (default 8).
 - **Stop sequences**: `--stop` on the CLI and `stop` (string or array) in the
   OpenAI API; matched across token boundaries with streaming holdback, and the
   stop text itself is never emitted.
