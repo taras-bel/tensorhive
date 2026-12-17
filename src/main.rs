@@ -1136,6 +1136,10 @@ async fn serve(
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        // Permissive CORS: the server only ever binds localhost, and the
+        // Tauri webview origin differs from 127.0.0.1 — without this the
+        // GUI's fetch() calls are blocked as cross-origin.
+        .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(state);
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
