@@ -2550,7 +2550,7 @@ impl Engine {
         };
         let budget = cu.budget_mb() as u64 * 1048576;
         let prefill_chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(512usize);
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
         let opts = crate::memplan::MemoryOptions {
             ctx: self.ctx,
             slots: self.slots,
@@ -5537,7 +5537,7 @@ impl Engine {
     /// the whole prompt; only the per-launch batch size is bounded.
     pub fn prefill_batched(&mut self, prompt: &[u32]) -> Result<Vec<f32>> {
         let chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(512usize).max(1);
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize).max(1);
         let mut logits = Vec::new();
         let dbg = std::env::var("TENSORHIVE_PHASE").is_ok();
         for part in prompt.chunks(chunk) {
@@ -5697,7 +5697,7 @@ impl Engine {
         }
         self.grow_seq(seq, seq.len + tokens.len())?;
         let chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(512usize).max(1);
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize).max(1);
         let mut logits = Vec::new();
         for part in tokens.chunks(chunk) {
             let pos0 = seq.len;

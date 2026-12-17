@@ -574,3 +574,31 @@ Phase 2 завершена по плану из сессии 8-9:
 - mmqscratch grow-to-fit per-expert (max cols = expert_ff для down)
 
 **Следующий шаг в работе**: q3_K MMQ instantiation (D4 activation layout, без sums — дешевая реплика) — цепочка до ~5+5+8ms, потенциал ещё ~2x chain-time.
+
+
+## Post-MMQ prefill decomposition (2024-12-17, commits post-81b5fa4)
+
+**Measurement hygiene restored.** The original A/B (90s vs 350s, 4.1x) and
+later same-binary runs (34-43s) disagreed in absolute terms; a same-session
+control puts dp4a-OFF at 305s vs MMQ-ON 43s — the speedup ratio is 4-7x
+depending on machine state (the dp4a baseline is far more sensitive to host
+memory contention because it moves more bytes through CPU compute). Absolute
+prefill times are not portable across sessions; only same-session ratios are.
+
+**Dense attention projections**: measured as large phase-times (qkv 10-20ms,
+oproj 9-18ms per layer/chunk) but MMQ-izing them is performance-neutral —
+the phase events measure stream-idle, not compute; at width>=512 weight reads
+amortize and dp4a batchv3 was never the critical path. Infrastructure kept
+(validated). Lesson: CUDA-event section timings on a starved stream measure
+host/dma dependencies, not kernel cost — never optimize them directly.
+
+**Prefill chunk width is structural**: default 512 -> 1024 gives 42.6 -> 29.7-34.0s
+(~30%). Hypothesis: wide-miss experts re-stream RAM->VRAM per chunk with zero
+cross-chunk persistence, so streaming volume scales with chunk count (8x
+redundancy at 512 for a 4K prompt). chunk 2048 degenerates to 213s —
+uninvestigated capacity interaction, do not cherry-pick chunk sizes blindly.
+The endgame fix is the layer-major restructure (batch all chunks' tokens
+through each expert in one pass — streaming redundancy eliminated by
+construction, plus maximal expert widths), but overlap quality and the true
+DMA-vs-compute split must be measured first (PF_GPUW_BYTES / gpuw-wall
+counters exist for exactly this).
