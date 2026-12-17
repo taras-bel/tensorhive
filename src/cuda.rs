@@ -843,6 +843,7 @@ impl Cuda {
                             "add_inplace",
                             "silu_mul",
                             "gelu_mul",
+                            "gelu_mul_batch",
                         ] {
                             let cname = format!("{name}\0");
                             let mut f: *mut c_void = std::ptr::null_mut();
@@ -3675,6 +3676,15 @@ pub fn gemv_batch_dp4a_raw(
         ];
         self.launch_2d("silu_mul_batch", ((n + 255) / 256) as u32, batch as u32, 256, &mut args)
     }
+    /// Batched gelu(exact-erf) multiply for gemma-family FFNs.
+    pub fn gelu_mul_batch(&self, g: &DevBuf, u: &DevBuf, o: &DevBuf, n: usize, batch: usize) -> bool {
+        let (mut a_g, mut a_u, mut a_o, mut a_n) = (g.ptr(), u.ptr(), o.ptr(), n as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_g), Self::arg_ptr(&mut a_u), Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_n),
+        ];
+        self.launch_2d("gelu_mul_batch", ((n + 255) / 256) as u32, batch as u32, 256, &mut args)
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub fn rope_batch(&self, q: &DevBuf, k: &DevBuf, pos0: usize, n_head: usize,
@@ -3872,17 +3882,18 @@ pub fn gemv_batch_dp4a_raw(
     #[allow(clippy::too_many_arguments)]
     pub fn attn_batch(&self, q: &DevBuf, kc: &DevBuf, vc: &DevBuf, out: &DevBuf,
                       scores: &DevBuf, pos0: usize, n_head: usize, n_kv: usize,
-                      hd: usize, scale: f32, batch: usize, scores_stride: usize) -> bool {
+                      hd: usize, scale: f32, batch: usize, scores_stride: usize, win: usize) -> bool {
         let (mut a_q, mut a_kc, mut a_vc, mut a_o, mut a_s) =
             (q.ptr(), kc.ptr(), vc.ptr(), out.ptr(), scores.ptr());
         let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd, mut a_ss) =
             (pos0 as i32, n_head as i32, n_kv as i32, hd as i32, scores_stride as i32);
         let mut a_scale = scale;
+        let mut a_win = win as i32;
         let mut args = [
             Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_kc), Self::arg_ptr(&mut a_vc),
             Self::arg_ptr(&mut a_o), Self::arg_ptr(&mut a_s), Self::arg_i32(&mut a_pos),
             Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd),
-            Self::arg_f32(&mut a_scale), Self::arg_i32(&mut a_ss),
+            Self::arg_f32(&mut a_scale), Self::arg_i32(&mut a_ss), Self::arg_i32(&mut a_win),
         ];
         let t = std::time::Instant::now();
         let r = self.launch_2d("attn_batch", n_head as u32, batch as u32, 128, &mut args);
@@ -3895,7 +3906,7 @@ pub fn gemv_batch_dp4a_raw(
     #[allow(clippy::too_many_arguments)]
     pub fn attn_flash(&self, q: &DevBuf, kc: &DevBuf, vc: &DevBuf, out: &DevBuf,
                       pos0: usize, n_head: usize, n_kv: usize, hd: usize,
-                      scale: f32, batch: usize) -> bool {
+                      scale: f32, batch: usize, win: usize) -> bool {
         if hd != 128 {
             return false;
         }
@@ -3903,11 +3914,12 @@ pub fn gemv_batch_dp4a_raw(
         let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd, mut a_b) =
             (pos0 as i32, n_head as i32, n_kv as i32, hd as i32, batch as i32);
         let mut a_scale = scale;
+        let mut a_win = win as i32;
         let mut args = [
             Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_kc), Self::arg_ptr(&mut a_vc),
             Self::arg_ptr(&mut a_o), Self::arg_i32(&mut a_pos), Self::arg_i32(&mut a_nh),
             Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd), Self::arg_f32(&mut a_scale),
-            Self::arg_i32(&mut a_b),
+            Self::arg_i32(&mut a_b), Self::arg_i32(&mut a_win),
         ];
         let grid_y = ((batch + 7) / 8) as u32;
         self.launch_2d("attn_flash", n_head as u32, grid_y, 128, &mut args)
@@ -4129,6 +4141,7 @@ pub fn gemv_batch_dp4a_raw(
         hd: usize,
         scale: f32,
         batch: usize,
+        win: usize,
     ) -> bool {
         let sm = match self.kernels.get("attn_softmax_f16") {
             Some(f) => *f,
@@ -4205,6 +4218,7 @@ pub fn gemv_batch_dp4a_raw(
         let (mut a_b, mut a_pl, mut a_pos, mut a_rs, mut a_ps) =
             (batch as i32, p_len as i32, pos0 as i32, batch as i32, p_pad as i32);
         let mut a_scale = scale;
+        let mut a_win = win as i32;
         let mut sargs = [
             Self::arg_ptr(&mut a_sc),
             Self::arg_ptr(&mut a_p),
@@ -4214,6 +4228,7 @@ pub fn gemv_batch_dp4a_raw(
             Self::arg_i32(&mut a_rs),
             Self::arg_i32(&mut a_ps),
             Self::arg_f32(&mut a_scale),
+            Self::arg_i32(&mut a_win),
         ];
         unsafe {
             if launch(sm, n_head as u32, batch as u32, 1, 128, 1, 1, 0,
@@ -5545,13 +5560,13 @@ mod tests {
         let reps = 20;
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
-            assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx));
+            assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0));
         }
         assert!(cu.sync_dev());
         let t_batch = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
         let t1 = std::time::Instant::now();
         for _ in 0..reps {
-            assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch));
+            assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch, 0));
         }
         assert!(cu.sync_dev());
         let t_flash = t1.elapsed().as_secs_f64() * 1000.0 / reps as f64;
@@ -5664,22 +5679,22 @@ mod tests {
         assert!(cu.upload(&d_k, &kc));
         assert!(cu.upload(&d_v, &vc));
         assert!(cu.upload(&d_q, &q));
-        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx));
+        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0));
         // Warm up every kernel (cuBLAS picks an algorithm on first call).
-        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx));
-        assert!(cu.attn_cublas(&d_q, &d_k, &d_v, &d_o2, &d_s, &d_pr, pos0, nh, nkv, hd, scale, batch));
-        assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch));
+        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0));
+        assert!(cu.attn_cublas(&d_q, &d_k, &d_v, &d_o2, &d_s, &d_pr, pos0, nh, nkv, hd, scale, batch, 0));
+        assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch, 0));
         assert!(cu.sync_dev());
         let reps = 10;
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
-            assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx));
+            assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0));
         }
         assert!(cu.sync_dev());
         let t_ref = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
         let t1 = std::time::Instant::now();
         for it in 0..reps {
-            let ok = cu.attn_cublas(&d_q, &d_k, &d_v, &d_o2, &d_s, &d_pr, pos0, nh, nkv, hd, scale, batch);
+            let ok = cu.attn_cublas(&d_q, &d_k, &d_v, &d_o2, &d_s, &d_pr, pos0, nh, nkv, hd, scale, batch, 0);
             if !ok {
                 eprintln!("[ac] iteration {it} failed");
                 panic!("attn_cublas failed");
@@ -5689,7 +5704,7 @@ mod tests {
         let t_new = t1.elapsed().as_secs_f64() * 1000.0 / reps as f64;
         let t2 = std::time::Instant::now();
         for _ in 0..reps {
-            assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch));
+            assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch, 0));
         }
         assert!(cu.sync_dev());
         let t_flash = t2.elapsed().as_secs_f64() * 1000.0 / reps as f64;

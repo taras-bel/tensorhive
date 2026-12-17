@@ -867,16 +867,19 @@ extern "C" __global__ void attn_softmax_f16(const float *__restrict__ scores,
                                             __half *__restrict__ probs,
                                             int B, int P, int pos0,
                                             int rows_stride, int p_stride,
-                                            float scale) {
+                                            float scale, int win) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int pos = pos0 + t;
+    // Sliding-window attention (gemma): keys older than win positions are
+    // masked out; the window includes the query position itself.
+    const int lo = win > 0 && pos + 1 > win ? pos + 1 - win : 0;
     const float *sp = scores + (long)h * rows_stride * P + (long)t * P;
     __half *pp = probs + ((long)h * B + t) * p_stride;
     __shared__ float red[32];
     const int tid = threadIdx.x;
     float mx = -INFINITY;
-    for (int p = tid; p <= pos; p += blockDim.x) mx = fmaxf(mx, sp[p] * scale);
+    for (int p = lo + tid; p <= pos; p += blockDim.x) mx = fmaxf(mx, sp[p] * scale);
     mx = warp_max(mx);
     if ((tid & 31) == 0) red[tid >> 5] = mx;
     __syncthreads();
@@ -888,7 +891,7 @@ extern "C" __global__ void attn_softmax_f16(const float *__restrict__ scores,
     __syncthreads();
     const float m = red[0];
     float sum = 0.f;
-    for (int p = tid; p <= pos; p += blockDim.x) sum += expf(sp[p] * scale - m);
+    for (int p = lo + tid; p <= pos; p += blockDim.x) sum += expf(sp[p] * scale - m);
     sum = warp_reduce(sum);
     __syncthreads();
     if ((tid & 31) == 0) red[tid >> 5] = sum;
@@ -901,7 +904,9 @@ extern "C" __global__ void attn_softmax_f16(const float *__restrict__ scores,
     __syncthreads();
     const float inv = red[0];
     for (int p = tid; p <= pos; p += blockDim.x) {
-        pp[p] = __float2half(expf(sp[p] * scale - m) * inv);
+        // Positions below the sliding window read stale scores: write zero
+        // probability explicitly so the PV gemm never picks them up.
+        pp[p] = p < lo ? __float2half(0.f) : __float2half(expf(sp[p] * scale - m) * inv);
     }
     for (int p = pos + 1 + tid; p < P; p += blockDim.x) pp[p] = __float2half(0.f);
 }
@@ -921,7 +926,7 @@ extern "C" __global__ void attn_flash(const float *__restrict__ q,
                                       const float *__restrict__ vc,
                                       float *__restrict__ out, int pos0,
                                       int n_head, int n_kv, int hd,
-                                      float scale, int batch) {
+                                      float scale, int batch, int win) {
     __shared__ float qall[FA_QT][128];
     __shared__ float kt[128][FA_KT + 1];
     __shared__ float vt[FA_KT][128];
@@ -986,10 +991,15 @@ extern "C" __global__ void attn_flash(const float *__restrict__ q,
             for (int d = 0; d < 128; ++d) s = fmaf(qall[qi][d], kt[d][lane], s);
             s *= scale;
             if (lane >= nvalid) s = -INFINITY;
+            // Sliding-window mask (gemma): keys older than the window are
+            // excluded per query position.
+            if (win > 0 && p0 + lane < pos + 1 - win) s = -INFINITY;
             const float mx = __shfl_sync(0xffffffffu, warp_max(s), 0);
             const float m_new = fmaxf(m[j], mx);
-            const float alpha = expf(m[j] - m_new);
-            const float pv = expf(s - m_new);
+            // Tiles fully below the window leave m_new at -inf: the naive
+            // expf(-inf - -inf) is NaN and would poison the accumulators.
+            const float alpha = m_new == -INFINITY ? 1.f : expf(m[j] - m_new);
+            const float pv = m_new == -INFINITY ? 0.f : expf(s - m_new);
             const float sum = __shfl_sync(0xffffffffu, warp_reduce(pv), 0);
             l[j] = l[j] * alpha + sum;
             #pragma unroll 4
@@ -1830,6 +1840,17 @@ extern "C" __global__ void silu_mul_batch(const float *__restrict__ g,
     }
 }
 
+// gelu exact-erf variant of silu_mul_batch (gemma FFN).
+extern "C" __global__ void gelu_mul_batch(const float *__restrict__ g,
+                                          const float *__restrict__ u,
+                                          float *__restrict__ o, int n) {
+    const long i = (long)blockIdx.y * n + (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (long)(blockIdx.y + 1) * n) {
+        const float v = g[i];
+        o[i] = (0.5f * v * (1.0f + erff(v * 0.70710678f))) * u[i];
+    }
+}
+
 extern "C" __global__ void rope_batch(float *__restrict__ q, float *__restrict__ k,
                                       int pos0, int n_head, int n_kv, int hd,
                                       float theta, int neox, int stype, float sfactor,
@@ -1879,18 +1900,20 @@ extern "C" __global__ void attn_batch(const float *__restrict__ q,
                                       float *__restrict__ out,
                                       float *__restrict__ scores, int pos0,
                                       int n_head, int n_kv, int hd,
-                                      float scale, int scores_stride) {
+                                      float scale, int scores_stride, int win) {
     __shared__ float red[32];
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int pos = pos0 + t;
+    // Sliding-window attention (gemma): keys below pos+1-win are masked.
+    const int lo = win > 0 && pos + 1 > win ? pos + 1 - win : 0;
     const int kvh = h / (n_head / n_kv);
     const int tid = threadIdx.x;
     const float *qh = q + ((long)t * n_head + h) * hd;
     // Each (token, head) block owns its scores slice: sharing one slice
     // across heads lets concurrent blocks overwrite each other's softmax.
     float *sp = scores + ((long)t * n_head + h) * scores_stride;
-    for (int p = tid; p <= pos; p += blockDim.x) {
+    for (int p = lo + tid; p <= pos; p += blockDim.x) {
         const float *kp = kc + ((long)p * n_kv + kvh) * hd;
         float s = 0.0f;
         for (int i = 0; i < hd; ++i) s += qh[i] * kp[i];
@@ -1898,7 +1921,7 @@ extern "C" __global__ void attn_batch(const float *__restrict__ q,
     }
     __syncthreads();
     float lmax = -INFINITY;
-    for (int p = tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, sp[p]);
+    for (int p = lo + tid; p <= pos; p += blockDim.x) lmax = fmaxf(lmax, sp[p]);
     lmax = warp_max(lmax);
     if ((tid & 31) == 0) red[tid >> 5] = lmax;
     __syncthreads();
@@ -1910,7 +1933,7 @@ extern "C" __global__ void attn_batch(const float *__restrict__ q,
     __syncthreads();
     const float mx = red[0];
     float lsum = 0.0f;
-    for (int p = tid; p <= pos; p += blockDim.x) {
+    for (int p = lo + tid; p <= pos; p += blockDim.x) {
         const float e = expf(sp[p] - mx);
         sp[p] = e;
         lsum += e;
@@ -1928,12 +1951,13 @@ extern "C" __global__ void attn_batch(const float *__restrict__ q,
     // red[0] already holds the full sum: reducing red[] again would add the
     // stale per-warp partials and under-scale the output.
     const float inv = 1.0f / red[0];
-    for (int p = tid; p <= pos; p += blockDim.x) sp[p] *= inv;
+    for (int p = lo + tid; p <= pos; p += blockDim.x) sp[p] *= inv;
     __syncthreads();
     float *oh = out + ((long)t * n_head + h) * hd;
     for (int d = tid; d < hd; d += blockDim.x) {
         float acc = 0.0f;
-        for (int p = 0; p <= pos; ++p)
+        // Scores below the window were never written: accumulate only [lo, pos].
+        for (int p = lo; p <= pos; ++p)
             acc += sp[p] * vc[((long)p * n_kv + kvh) * hd + d];
         oh[d] = acc;
     }

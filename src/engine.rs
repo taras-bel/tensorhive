@@ -647,18 +647,9 @@ impl KernelTuning {
 /// once per model instead of rebuilding tensor names on every decode step.
 fn batch_supported_model(model: &Model) -> bool {
     let cfg = &model.cfg;
-    // Archs whose batch-prefill path does not implement their semantics fall
-    // back to per-row CPU prefill (correct, slower): sandwich post-norms,
-    // gelu FFN, sliding-window attention, embedding scaling. Decode still
-    // runs on the device — only the KV production is CPU.
-    if cfg.activation != "silu"
-        || cfg.embedding_scale != 1.0
-        || cfg.sliding_window > 0
-        || model.has("blk.0.post_attention_norm.weight")
-        || model.has("blk.0.post_ffw_norm.weight")
-    {
-        return false;
-    }
+    // gemma-family semantics (sandwich post-norms, gelu FFN, embedding scale,
+    // per-layer rope theta) are implemented in the batch path; sliding-window
+    // attention is exact for positions inside the window and guarded per-call.
     let supported = |t: &crate::gguf::TensorInfo| {
         t.dims.len() >= 2
             && (matches!(
@@ -6491,7 +6482,13 @@ impl Engine {
             // Embeddings -> x[batch, n_embd].
             for (t, r) in rows.iter().enumerate() {
                 let emb = model.embedding(r.token)?;
-                if !cu.upload(&FwdBatch::at(&b.x, t, es), &emb) {
+                if cfg.embedding_scale != 1.0 {
+                    // gemma scales embeddings by sqrt(n_embd) at runtime.
+                    let scaled: Vec<f32> = emb.iter().map(|v| v * cfg.embedding_scale).collect();
+                    if !cu.upload(&FwdBatch::at(&b.x, t, es), &scaled) {
+                        bail!("GPU upload of the token embedding failed");
+                    }
+                } else if !cu.upload(&FwdBatch::at(&b.x, t, es), &emb) {
                     bail!("GPU upload of the token embedding failed");
                 }
             }
@@ -6699,7 +6696,7 @@ impl Engine {
                     }
                 }
                 if !cu.rope_batch_pos(&b.q, &b.k, &f.pos_multi, cfg.n_head, cfg.n_head_kv,
-                                      hd, cfg.rope_theta, batch, cfg.rope_neox, rope_scaling_args(&cfg)) {
+                                      hd, cfg.rope_theta_layer(l), batch, cfg.rope_neox, rope_scaling_args(&cfg)) {
                     bail!("rope_batch_pos failed at layer {l}");
                 }
                 if int8_kv {
@@ -6810,17 +6807,18 @@ impl Engine {
                                 "flash" | "batch" => false,
                                 _ => est_work >= 55_000,
                             };
+                            let win = if cfg.is_swa(l) { cfg.sliding_window } else { 0 };
                             let cublas = want_cublas
                                 && cu.attn_cublas(
                                     &qv, &f.kscr, &f.vscr, &ov, &sv, &pv,
-                                    pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl,
+                                    pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl, win,
                                 );
                             if !cublas {
                                 let flash = (force == "flash"
                                     || (force != "batch" && gl >= self.tuning.flash_min_batch))
                                     && cu.attn_flash(
                                         &qv, &f.kscr, &f.vscr, &ov,
-                                        pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl,
+                                        pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl, win,
                                     );
                                 if !flash {
                                     if !fits_scratch {
@@ -6828,7 +6826,7 @@ impl Engine {
                                     }
                                     if !cu.attn_batch(
                                         &qv, &f.kscr, &f.vscr, &ov, &sv,
-                                        pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl, ctx,
+                                        pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl, ctx, win,
                                     ) {
                                         bail!("batched attention failed at layer {l}");
                                     }
@@ -6848,6 +6846,12 @@ impl Engine {
                     b.phase_log.push((idx, "attn"));
                 }
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_output.weight"), &b.attn, &b.o, batch)?;
+                if let Some(pn) = &f.post_attn_norm[l] {
+                    // gemma sandwich: the sublayer output is normed before the residual.
+                    if !cu.rmsnorm_batch(&b.o, pn, &b.o, es, batch, cfg.eps) {
+                        bail!("post-attn norm failed at layer {l}");
+                    }
+                }
                 if !cu.add_batch(&b.x, &b.o, es, batch) { bail!("add_batch failed at layer {l}"); }
                 if phase {
                     let idx = b.phase_log.len();
@@ -6928,8 +6932,13 @@ impl Engine {
                         cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
                         b.phase_log.push((idx, "gateup"));
                     }
-                    if !cu.silu_mul_batch(&b.gate, &b.up, &b.act, cfg.n_ff, batch) {
-                        bail!("silu_mul_batch failed at layer {l}");
+                    let act_ok = if cfg.activation == "gelu" {
+                        cu.gelu_mul_batch(&b.gate, &b.up, &b.act, cfg.n_ff, batch)
+                    } else {
+                        cu.silu_mul_batch(&b.gate, &b.up, &b.act, cfg.n_ff, batch)
+                    };
+                    if !act_ok {
+                        bail!("activation_mul_batch failed at layer {l}");
                     }
                     if phase && l == 0 {
                         let idx = b.phase_log.len();
@@ -6941,6 +6950,11 @@ impl Engine {
                         let idx = b.phase_log.len();
                         cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
                         b.phase_log.push((idx, "l0down"));
+                    }
+                }
+                if let Some(pn) = &f.post_ffw_norm[l] {
+                    if !cu.rmsnorm_batch(&b.ff, pn, &b.ff, es, batch, cfg.eps) {
+                        bail!("post-ffw norm failed at layer {l}");
                     }
                 }
                 if !cu.add_batch(&b.x, &b.ff, es, batch) { bail!("add_batch failed at layer {l}"); }
