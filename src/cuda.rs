@@ -140,6 +140,16 @@ pub static GEMM_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 pub static GEMM_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 const PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels.ptx"));
+// Baseline-arch build (compute_61): everything except the sm_80 int8
+// tensor-core GEMM. Loaded instead of PTX on pre-Ampere devices where the
+// compute_80 PTX cannot JIT.
+const BASE_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/kernels-base.ptx"));
+/// Arch floor the base module was actually compiled at (build-time cascade
+/// winner, e.g. 61 on CUDA 12, 75 on CUDA 13; 999 when unavailable).
+fn base_arch() -> i32 {
+    include_str!(concat!(env!("OUT_DIR"), "/base_arch.txt"))
+        .trim().parse().unwrap_or(999)
+}
 const MMQ_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mmq.ptx"));
 
 // Mangled names of the slim q2_K MMQ instantiations (see src/cuda/mmq-slim.cu;
@@ -557,6 +567,20 @@ impl Cuda {
             if mem_get_info(&mut free_bytes, &mut total).failed() {
                 return None;
             }
+            // Compute capability drives the PTX module selection below:
+            // the full kernels.ptx is compiled at compute_80 (Ampere) and
+            // cannot JIT on Turing/Pascal at all, while kernels-base.ptx at
+            // compute_61 JITs everywhere from sm_61 forward but lacks the
+            // int8 tensor-core GEMM. Unknown cc (query missing) keeps the
+            // historical optimistic behavior: try the full module.
+            let mut cc_major = 0i32;
+            let mut cc_minor = 0i32;
+            if let Ok(get_attr) = cudart_lib.get::<unsafe extern "C" fn(*mut i32, i32, i32) -> i32>(b"cudaDeviceGetAttribute ") {
+                unsafe {
+                    let _ = get_attr(&mut cc_major, 75, 0); // cudaDevAttrComputeCapabilityMajor
+                    let _ = get_attr(&mut cc_minor, 76, 0); // cudaDevAttrComputeCapabilityMinor
+                }
+            }
             let budget = (free_bytes as f64 * vram_share.clamp(0.1, 0.99) as f64) as usize;
 
             // Driver API + PTX module (optional: needs nvcc at build time).
@@ -619,9 +643,28 @@ impl Cuda {
                         evt_elapsed = drv.get::<CuEventElapsed>(b"cuEventElapsedTime\0").ok().map(|f| *f);
                         evt_destroy = drv.get::<CuEventDestroy>(b"cuEventDestroy_v2\0")
                             .or_else(|_| drv.get::<CuEventDestroy>(b"cuEventDestroy\0")).ok().map(|f| *f);
-                        let mut ptx = PTX.as_bytes().to_vec();
+                        let cc = cc_major * 10 + cc_minor;
+                        let chosen = if cc > 0 && cc < base_arch().min(61) {
+                            // Below even the dp4a floor: cuBLAS f16 only.
+                            ""
+                        } else if cc > 0 && cc < base_arch() {
+                            // Between the absolute floor and what the build
+                            // toolchain could target (e.g. Pascal with a
+                            // CUDA-13-built binary): no JIT possible.
+                            ""
+                        } else if (cc >= base_arch() && cc < 80
+                            || std::env::var("TENSORHIVE_FORCE_BASE_ARCH").is_ok())
+                            && !BASE_PTX.trim().is_empty() {
+                            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+                                eprintln!("[gpu] cc {cc_major}.{cc_minor} pre-Ampere: base-arch kernels");
+                            }
+                            BASE_PTX
+                        } else {
+                            PTX
+                        };
+                        let mut ptx = chosen.as_bytes().to_vec();
                         ptx.push(0);
-                        let rc = load(&mut module, ptx.as_ptr() as *const c_void);
+                        let rc = if chosen.is_empty() { -1i32 } else { load(&mut module, ptx.as_ptr() as *const c_void) };
                         if rc.failed() || module.is_null() {
                             if dbg_flag("TENSORHIVE_GPU_DEBUG") {
                                 eprintln!("[gpu] cuModuleLoadData failed: CUresult={rc}");
@@ -805,6 +848,12 @@ impl Cuda {
                             if get_fn(&mut f, module, cname.as_ptr() as *const i8).failed()
                                 || f.is_null()
                             {
+                                // gemm_q8_batch is sm_80-only and absent from
+                                // the base-arch module by design; every use
+                                // site already falls back when it is missing.
+                                if name == "gemm_q8_batch" {
+                                    continue;
+                                }
                                 ptx_ready = false;
                                 break;
                             }

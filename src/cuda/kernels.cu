@@ -2303,6 +2303,10 @@ extern "C" __global__ void rmsnorm_heads(float *__restrict__ x,
     for (int i = tid; i < hd; i += blockDim.x) xh[i] = xh[i] * scale * w[i];
 }
 
+// sm_80+ only: mma.sync.m16n8k32 and cp.async do not exist below Ampere.
+// The base-arch build (compute_61) compiles this section out; cuda.rs then
+// treats the missing gemm_q8_batch as unavailable and falls back to dp4a.
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
 // ---------------------------------------------------------------------------
 // Int8 tensor-core GEMM for prefill: random-access Q8 weights (one f32 scale
 // per 32 values) times Q8 activations through mma.sync.m16n8k32 s8. This is
@@ -2445,6 +2449,8 @@ extern "C" __global__ void gemm_q8_batch(const signed char *__restrict__ w,
     }
 }
 
+
+#endif // __CUDA_ARCH__ >= 800
 
 // Fused ggml block -> Q8 (symmetric int8, one f32 scale per 32 values).
 // The int8 weight replica used to be built by dequantizing to a transient

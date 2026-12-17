@@ -2348,6 +2348,32 @@ impl Engine {
                 freeb as f64 / 1e9, reserved as f64 / 1e9, dense_bytes as f64 / 1e9, kv_bytes as f64 / 1e9, slab_mb, planes as f64 / 1e9, mb);
             mb
         })();
+        // RAM-expert-tier auto-sizing: the useful ceiling is the expert bytes
+        // the VRAM cache cannot hold — anything beyond that is pure memory
+        // pressure. The floor is what the host can spare after the
+        // proportional OS reserve (hwprobe). On the 64 GB development machine
+        // this reproduces the historical ~28 GiB behavior automatically;
+        // small laptops get a few GiB, big servers scale up.
+        // TENSORHIVE_EXPERT_RAM_MB overrides.
+        let ram_tier_auto_mb: usize = (|| {
+            let mut expert_bytes: u64 = 0;
+            for t in &model.gguf.tensors {
+                if t.name.contains("_exps") {
+                    expert_bytes += model.gguf.tensor_nbytes(t).unwrap_or(0) as u64;
+                }
+            }
+            if expert_bytes == 0 {
+                return 0usize; // dense model: the tier has nothing to hold
+            }
+            let vram_bytes = (vram_cache_auto_mb as u64) << 20;
+            let need = expert_bytes.saturating_sub(vram_bytes);
+            let free = crate::hwprobe::free_ram_bytes().unwrap_or(0);
+            let spare = free.saturating_sub(crate::hwprobe::os_reserve_bytes());
+            let mb = need.min(spare) >> 20;
+            eprintln!("[ram-auto] experts {:.1} GB vram-cover {:.1} GB -> need {:.1} GB, host spare {:.1} GB -> tier {} MB",
+                expert_bytes as f64 / 1e9, vram_bytes as f64 / 1e9, need as f64 / 1e9, spare as f64 / 1e9, mb);
+            mb as usize
+        })();
         let model_for_warm = model.clone();
         let tuning = KernelTuning::from_env();
         let batch_ok = batch_supported_model(&model);
@@ -2404,19 +2430,10 @@ impl Engine {
                 ram_experts: {
                     // The RAM tier turns the expert working set into owned
                     // copies immune to page-cache eviction; combined with the
-                    // VRAM tier the whole MoE fits memory-resident on a 64 GB
-                    // host, so no expert read ever touches the SSD twice.
-                    // Default 28 GiB, capped so at least 8 GiB of physical
-                    // memory stays free for the OS and the page cache.
-                    let mut mb = std::env::var("TENSORHIVE_EXPERT_RAM_MB")
-                        .ok().and_then(|v| v.parse().ok()).unwrap_or(28672usize);
-                    if let Some(free) = free_ram_bytes() {
-                        let reserve = 8u64 << 30;
-                        let cap_mb = free.saturating_sub(reserve) / (1 << 20);
-                        if (mb as u64) > cap_mb {
-                            mb = cap_mb as usize;
-                        }
-                    }
+                    // VRAM tier the whole MoE fits memory-resident, so no
+                    // expert read ever touches the SSD twice.
+                    let mb = std::env::var("TENSORHIVE_EXPERT_RAM_MB")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(ram_tier_auto_mb);
                     if mb > 256 { Some(RamExpertCache::new(mb)) } else { None }
                 },
                 warmpool: if std::env::var("TENSORHIVE_MOE_ZC").is_ok() || std::env::var("TENSORHIVE_MOE_COPY").is_err() {

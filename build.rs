@@ -143,6 +143,71 @@ fn main() {
         std::fs::write(&dst, b"").expect("writing empty ptx");
     }
 
+    // kernels-base.ptx — the same sources at compute_61 (dp4a floor, Pascal
+    // GP100-excluded). The sm_80-only tensor-core GEMM is guarded out by
+    // __CUDA_ARCH__ in the source. cuda.rs picks this module on pre-Ampere
+    // devices where the compute_80 PTX cannot JIT at all — turning "no
+    // custom kernels" into "everything except the int8 tensor-core GEMM".
+    println!("cargo:rerun-if-changed=src/cuda/kernels.cu");
+    let base_dst = out.join("kernels-base.ptx");
+    // The base-arch floor depends on the build toolkit: CUDA 12 can still
+    // target compute_61 (Pascal), CUDA 13 dropped everything below Turing
+    // (compute_75). Try candidates lowest-first and keep the first one the
+    // nvcc at hand accepts — the binary then covers the widest device range
+    // the toolchain allows, automatically.
+    let mut bok = false;
+    for cand in ["compute_61", "compute_70", "compute_75"] {
+        let mut bcmd = Command::new(&nvcc);
+        bcmd.args([
+            "-ptx",
+            &format!("-arch={cand}"),
+            "-O3",
+            "--std=c++17",
+            "-I",
+            "src",
+            "-o",
+            &base_dst.to_string_lossy(),
+            &src.to_string_lossy(),
+        ]);
+        #[cfg(windows)]
+        {
+            if let Some(bin) = msvc_bin() {
+                let cur = env::var("PATH").unwrap_or_default();
+                bcmd.env("PATH", format!("{};{cur}", bin.display()));
+            }
+        }
+        match bcmd.output() {
+            Ok(o) if o.status.success() => {
+                println!("cargo:warning=base-arch kernels compiled at {cand}");
+                // Record the winning arch for the runtime module picker:
+                // loading a compute_75 base on a Pascal sm_61 device would
+                // fail the JIT anyway, but skipping it deliberately gives a
+                // clean fallback instead of a wasted driver round-trip.
+                let num = cand.trim_start_matches("compute_");
+                std::fs::write(out.join("base_arch.txt"), num).expect("writing base_arch");
+                bok = true;
+                break;
+            }
+            Ok(o) => {
+                let msg = String::from_utf8_lossy(&o.stderr).to_string();
+                if !msg.contains("Unsupported gpu architecture") {
+                    let err: String = msg
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    println!("cargo:warning=nvcc base-arch {cand} failed (trying next): {err}");
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !bok {
+        std::fs::write(&base_dst, b"").expect("writing empty base ptx");
+        std::fs::write(out.join("base_arch.txt"), b"999").expect("writing base_arch");
+    }
+
     // mmq.ptx - vendored llama.cpp q2_K tensor-core kernels (slim instantiation).
     // Needs c++17 and a separate module; empty file when nvcc is missing so
     // cuda.rs treats MMQ as unavailable and falls back to dp4a.

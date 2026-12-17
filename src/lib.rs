@@ -2,6 +2,7 @@ pub mod cuda;
 pub mod cont;
 pub mod engine;
 pub mod gguf;
+pub mod hwprobe;
 pub mod gpu;
 pub mod memplan;
 pub mod model;

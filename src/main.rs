@@ -955,10 +955,18 @@ fn tokens(path: &PathBuf, text: &str) -> Result<()> {
 
 /// Probe every backend and report what this machine can actually use.
 fn devices() -> Result<()> {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    println!("cpu    : {} ({} lanes) simd={}", std::env::consts::ARCH, cores, simd_lanes());
+    let hw = tensorhive::hwprobe::probe();
+    println!("cpu    : {} ({} lanes) simd={}", hw.arch, hw.logical_cores, hw.simd);
+    match (hw.ram_total, hw.ram_free) {
+        (Some(t), Some(f)) => println!(
+            "ram    : {:.1} GB total, {:.1} GB free — os-reserve {:.1} GB, auto expert tier {:.1} GB",
+            t as f64 / (1u64 << 30) as f64,
+            f as f64 / (1u64 << 30) as f64,
+            tensorhive::hwprobe::os_reserve_bytes() as f64 / (1u64 << 30) as f64,
+            tensorhive::hwprobe::auto_ram_tier_bytes() as f64 / (1u64 << 30) as f64,
+        ),
+        _ => println!("ram    : unknown (OS probe failed)"),
+    }
     match tensorhive::cuda::Cuda::load() {
         Some(c) => println!(
             "cuda   : ready, {} device(s), {} MB VRAM, budget {} MB",

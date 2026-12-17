@@ -6,6 +6,7 @@ fn main() {
     let path = &args[1];
     let outdir = &args[2];
     std::fs::create_dir_all(outdir).unwrap();
+    let filt = args.get(3).cloned();
     let model = tensorhive::model::Model::open(&std::path::PathBuf::from(path)).unwrap();
     let cfg = &model.cfg;
     eprintln!("arch {} layers {} embd {} heads {}/{} ffn {} theta {} eps {} vocab {}",
@@ -26,6 +27,9 @@ fn main() {
     writeln!(cf, "value_len {:?}", cfg.value_len).unwrap();
     // dump every tensor as <name>.f32 with a dims sidecar
     for t in &model.gguf.tensors {
+        if let Some(f) = &filt {
+            if !t.name.contains(f.as_str()) { continue; }
+        }
         let bytes = model.gguf.tensor_bytes(t).unwrap();
         let n: usize = t.dims.iter().product::<u64>() as usize;
         let mut buf = vec![0f32; n];
