@@ -1907,6 +1907,7 @@ pub struct Engine {
     batch_hs_reuse: Vec<Vec<f32>>,
     batch_flat_reuse: Vec<f32>,
     batch_out_reuse: Vec<Vec<f32>>,
+    batch_merge_keepalive: Vec<Vec<f32>>,
     gpuw_idx_keepalive: Vec<(Vec<i32>, Vec<f32>)>,
     /// RAM-pinned warm-expert cache with frequency admission
     /// (TENSORHIVE_EXPERT_RAM_MB, default 28 GiB).
@@ -2055,6 +2056,7 @@ pub static PF_ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 pub static PF_GPUW_MEMCPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PF_GPUW_WALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PF_GPUW_CHAIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PF_PROD_MEMCPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PF_HOSTPREP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PF_POSTMOE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PF_HSSPLIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2359,6 +2361,7 @@ impl Engine {
             batch_hs_reuse: Vec::new(),
             batch_flat_reuse: Vec::new(),
             batch_out_reuse: Vec::new(),
+            batch_merge_keepalive: Vec::new(),
                 gpuw_idx_keepalive: Vec::new(),
                 ram_experts: {
                     // The RAM tier turns the expert working set into owned
@@ -4407,6 +4410,10 @@ impl Engine {
         // drained the compute stream, so every async idx/wgt upload of the
         // last layer has retired and the backing Vec memory may be freed.
         self.gpuw_idx_keepalive.clear();
+        // Safe to retire the merge staging of the previous layer here too:
+        // the norm download drained the compute stream, so the async upload
+        // has long completed.
+        self.batch_merge_keepalive.clear();
         let t_batch_start = std::time::Instant::now();
         let cfg = self.model.cfg.clone();
         // MEASUREMENT-ONLY knob: topk reduction in prefill destroys output
@@ -5242,6 +5249,7 @@ impl Engine {
                             }
                             let mut devs: Vec<(usize, usize, usize, usize, usize, u32)> = Vec::new();
                             let mut ok = true;
+                            let t_pmc = std::time::Instant::now();
                             for (dt, cols, rows, bp, blen) in &mats {
                                 if !matches!(*dt, crate::quant::GGML_TYPE_Q2_K | crate::quant::GGML_TYPE_Q3_K | crate::quant::GGML_TYPE_Q4_K | crate::quant::GGML_TYPE_Q5_K | crate::quant::GGML_TYPE_Q6_K) {
                                     ok = false;
@@ -5267,6 +5275,7 @@ impl Engine {
                             if !ok || devs.len() != 3 {
                                 break 'pref;
                             }
+                            PF_PROD_MEMCPY_NS.fetch_add(t_pmc.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                             let ev = self.gpuw_pref_evts[e] as *mut std::ffi::c_void;
                             cu.event_record_on(ev, cu.copy_stream_raw());
                             self.gpuw_prefetch.insert(e, (devs, e));
@@ -5786,24 +5795,20 @@ impl Engine {
                 let cav = crate::cuda::DevBuf::view(pl.cpuacc.ptr(), n * 4);
                 let probe = std::env::var("TENSORHIVE_DDL_PROBE").is_ok() && l == 0;
                 let t_up = std::time::Instant::now();
-                if std::env::var("TENSORHIVE_MERGE_ASYNC").is_ok() {
-                    // Stream-ordered upload: no implicit device sync, and the
-                    // layer-end activation download guarantees retirement
-                    // before the next layer reuses the slab. The staging
-                    // vector is intentionally leaked per layer in probe mode
-                    // — a bounded test-only cost.
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts(staged.as_ptr() as *const u8, n * 4)
-                    };
-                    if !cu.upload_async_dev(cav.ptr(), bytes) {
-                        bail!("cpu expert staging async upload failed at layer {l}");
-                    }
-                    std::mem::forget(staged);
-                } else {
-                    if !cu.upload(&cav, &staged) {
-                        bail!("cpu expert staging upload failed at layer {l}");
-                    }
+                // Stream-ordered async upload always: the synchronous upload
+                // was a hidden second drain per layer — the host blocked right
+                // after enqueueing the expert chains, so no overlap with the
+                // next layer's attention/resolution ever materialized. The
+                // staging vector is kept alive until the next layer's norm
+                // download drain guarantees retirement (same argument as the
+                // idx/wgt upload keepalive).
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(staged.as_ptr() as *const u8, n * 4)
+                };
+                if !cu.upload_async_dev(cav.ptr(), bytes) {
+                    bail!("cpu expert staging async upload failed at layer {l}");
                 }
+                self.batch_merge_keepalive.push(staged);
                 if probe {
                     eprintln!("[syncprobe] l0 merge-upload host {:.2} ms", t_up.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -6744,7 +6749,7 @@ impl Engine {
                 }
                 let wq = WARM_BYTES_QUEUED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
                 let wd = WARM_BYTES_DONE.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
-                eprintln!("[prefill] attn-enqueue {att:.0} ms norm-download {ndl:.0} ms gpu-offload-chains {off} route {rt:.0} ms loads {ld:.0} ms | gpuw-wall {gw:.0} ms memcpy-enq {mce:.0} ms chain-enq {ce:.0} ms upbytes {mb:.1} GB experts {we} pref {pfh}/{pfp} warm {wd:.1}/{wq:.1} GB zc{} cp{} prep{:.0} split{:.0}", WARM_ZC_PROD.swap(0, std::sync::atomic::Ordering::Relaxed), WARM_COPY_PROD.swap(0, std::sync::atomic::Ordering::Relaxed), PF_HOSTPREP_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, PF_HSSPLIT_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+                eprintln!("[prefill] attn-enqueue {att:.0} ms norm-download {ndl:.0} ms gpu-offload-chains {off} route {rt:.0} ms loads {ld:.0} ms | gpuw-wall {gw:.0} ms memcpy-enq {mce:.0} ms chain-enq {ce:.0} ms upbytes {mb:.1} GB experts {we} pref {pfh}/{pfp} warm {wd:.1}/{wq:.1} GB zc{} cp{} prep{:.0} split{:.0} prodmc{:.0}", WARM_ZC_PROD.swap(0, std::sync::atomic::Ordering::Relaxed), WARM_COPY_PROD.swap(0, std::sync::atomic::Ordering::Relaxed), PF_HOSTPREP_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, PF_HSSPLIT_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, PF_PROD_MEMCPY_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
             }
             eprintln!("[prefill] gemm {:.1} ms in {gc} calls, convert {:.1} ms in {cc} calls, attn {:.1} ms, rmsnorm {:.1} ms",
                     gn as f64 / 1e6, cn as f64 / 1e6, an as f64 / 1e6, en as f64 / 1e6);
