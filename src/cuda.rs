@@ -3391,12 +3391,14 @@ pub fn gemv_batch_dp4a_raw(
         hd: usize,
         theta: f32,
         neox: bool,
+        scaling: (i32, f32, f32, f32, f32),
     ) -> bool {
         let (mut a_q, mut a_k) = (q.ptr(), k.ptr());
         let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
             (pos.ptr(), n_head as i32, n_kv as i32, hd as i32);
         let mut a_theta = theta;
         let mut a_neox = neox as i32;
+        let (mut a_st, mut a_sf, mut a_sl, mut a_sh, mut a_so) = scaling;
         let mut args = [
             Self::arg_ptr(&mut a_q),
             Self::arg_ptr(&mut a_k),
@@ -3406,6 +3408,11 @@ pub fn gemv_batch_dp4a_raw(
             Self::arg_i32(&mut a_hd),
             Self::arg_f32(&mut a_theta),
             Self::arg_i32(&mut a_neox),
+            Self::arg_i32(&mut a_st),
+            Self::arg_f32(&mut a_sf),
+            Self::arg_f32(&mut a_sl),
+            Self::arg_f32(&mut a_sh),
+            Self::arg_f32(&mut a_so),
         ];
         let total = (n_head + n_kv) * (hd / 2);
         let grid = ((total + 255) / 256) as u32;
@@ -3609,16 +3616,20 @@ pub fn gemv_batch_dp4a_raw(
 
     #[allow(clippy::too_many_arguments)]
     pub fn rope_batch(&self, q: &DevBuf, k: &DevBuf, pos0: usize, n_head: usize,
-                      n_kv: usize, hd: usize, theta: f32, batch: usize, neox: bool) -> bool {
+                      n_kv: usize, hd: usize, theta: f32, batch: usize, neox: bool,
+                      scaling: (i32, f32, f32, f32, f32)) -> bool {
         let (mut a_q, mut a_k) = (q.ptr(), k.ptr());
         let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd) =
             (pos0 as i32, n_head as i32, n_kv as i32, hd as i32);
         let mut a_theta = theta;
         let mut a_neox = neox as i32;
+        let (mut a_st, mut a_sf, mut a_sl, mut a_sh, mut a_so) = scaling;
         let mut args = [
             Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_k), Self::arg_i32(&mut a_pos),
             Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd),
             Self::arg_f32(&mut a_theta), Self::arg_i32(&mut a_neox),
+            Self::arg_i32(&mut a_st), Self::arg_f32(&mut a_sf), Self::arg_f32(&mut a_sl),
+            Self::arg_f32(&mut a_sh), Self::arg_f32(&mut a_so),
         ];
         let total = (n_head + n_kv) * hd / 2;
         self.launch_2d("rope_batch", ((total + 255) / 256) as u32, batch as u32, 256, &mut args)
@@ -3641,15 +3652,19 @@ pub fn gemv_batch_dp4a_raw(
     #[allow(clippy::too_many_arguments)]
     pub fn rope_batch_pos(&self, q: &DevBuf, k: &DevBuf, positions: &DevBuf,
                           n_head: usize, n_kv: usize, hd: usize, theta: f32,
-                          batch: usize, neox: bool) -> bool {
+                          batch: usize, neox: bool,
+                          scaling: (i32, f32, f32, f32, f32)) -> bool {
         let (mut a_q, mut a_k, mut a_pos) = (q.ptr(), k.ptr(), positions.ptr());
         let (mut a_nh, mut a_nkv, mut a_hd) = (n_head as i32, n_kv as i32, hd as i32);
         let mut a_theta = theta;
         let mut a_neox = neox as i32;
+        let (mut a_st, mut a_sf, mut a_sl, mut a_sh, mut a_so) = scaling;
         let mut args = [
             Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_k), Self::arg_ptr(&mut a_pos),
             Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd),
             Self::arg_f32(&mut a_theta), Self::arg_i32(&mut a_neox),
+            Self::arg_i32(&mut a_st), Self::arg_f32(&mut a_sf), Self::arg_f32(&mut a_sl),
+            Self::arg_f32(&mut a_sh), Self::arg_f32(&mut a_so),
         ];
         let total = (n_head + n_kv) * hd / 2;
         self.launch_2d("rope_batch_pos", ((total + 255) / 256) as u32, batch as u32, 256, &mut args)
@@ -4491,6 +4506,9 @@ pub fn gemv_batch_dp4a_raw(
             };
             self.used.fetch_sub(old_bytes, Ordering::Relaxed);
         }
+        if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+            eprintln!("[gpu-upload] {name} rows={rows} cols={cols}");
+        }
         let w = DevTensor { ptr, rows, cols, kind: want, row_bytes, nblocks };
         cache.insert(name.to_string(), w);
         self.weight_gen.fetch_add(1, Ordering::Relaxed);
@@ -5069,7 +5087,7 @@ mod tests {
         let dev_k = cu.alloc_buf(q.len() * 4).unwrap();
         assert!(cu.upload(&dev_q, &q));
         assert!(cu.upload(&dev_k, &q));
-        assert!(cu.rope_dev(&dev_q, &dev_k, &pos_buf(&cu, 3), 1, 1, hd, 10000.0, false));
+        assert!(cu.rope_dev(&dev_q, &dev_k, &pos_buf(&cu, 3), 1, 1, hd, 10000.0, false, (0, 1.0, 1.0, 4.0, 8192.0)));
         assert!(cu.sync_dev());
         let mut got_q = vec![0f32; hd];
         assert!(cu.download(&dev_q, &mut got_q));

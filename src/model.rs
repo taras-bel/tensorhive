@@ -33,6 +33,15 @@ pub struct Config {
     /// corrupts attention at every position > 0 (position 0 is rotation
     /// invariant, so models still produce fluent-looking garbage).
     pub rope_neox: bool,
+    /// rope frequency scaling: "none"/"linear"/"llama3" (yarn unsupported).
+    /// factor <= 1.0 means no scaling. llama3 is wavelength-dependent:
+    /// freq divided by factor for wavelengths above orig_len/low_freq,
+    /// untouched below orig_len/high_freq, smooth interpolation between.
+    pub rope_scale_type: String,
+    pub rope_factor: f32,
+    pub rope_low_freq: f32,
+    pub rope_high_freq: f32,
+    pub rope_orig_len: f32,
 }
 
 impl Config {
@@ -93,9 +102,34 @@ impl Config {
                 | "gptneox" | "gptj" | "gpt2" | "falcon" | "phi" | "phi2" | "phi3"
                 | "stablelm" | "openelm" | "olmo" | "olmo2"
         );
+        let rope_scale_type = g
+            .get_str(&format!("{arch}.rope.scaling.type"))
+            .unwrap_or("none")
+            .to_string();
+        let rope_factor = g
+            .get_f32(&format!("{arch}.rope.scaling.factor"))
+            .unwrap_or(1.0);
+        let rope_low_freq = g
+            .get_f32(&format!("{arch}.rope.scaling.low_freq_factor"))
+            .unwrap_or(1.0);
+        let rope_high_freq = g
+            .get_f32(&format!("{arch}.rope.scaling.high_freq_factor"))
+            .unwrap_or(4.0);
+        let rope_orig_len = g
+            .get_f32(&format!("{arch}.rope.scaling.original_context_length"))
+            .or_else(|| get("rope.scaling.original_context_length").map(|v| v as f32))
+            .unwrap_or(8192.0);
+        if rope_scale_type != "none" && rope_scale_type != "linear" && rope_scale_type != "llama3" {
+            eprintln!("[model] WARNING: rope scaling type '{rope_scale_type}' unsupported — rope will be wrong past the original context length");
+        }
         Ok(Self {
             arch,
             rope_neox,
+            rope_scale_type,
+            rope_factor,
+            rope_low_freq,
+            rope_high_freq,
+            rope_orig_len,
             n_layer,
             n_embd,
             n_head,

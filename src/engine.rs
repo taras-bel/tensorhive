@@ -75,8 +75,9 @@ struct FwdState {
     graph: Option<usize>,
     /// Weight-cache generation the graph was captured against.
     graph_gen: u64,
-    /// Capture failed: never try again for this state.
-    graph_failed: bool,
+    /// Capture failure count: retried a few times (invalidation is often
+    /// a transient race with warmup copies), then latched off.
+    graph_failed: u32,
     /// Decode steps run so far; capture waits until the caches settle.
     decode_steps: usize,
 }
@@ -222,7 +223,7 @@ impl FwdState {
             pos: alloc(1)?,
             graph: None,
             graph_gen: 0,
-            graph_failed: false,
+            graph_failed: 0,
             decode_steps: 0,
         })
     }
@@ -4069,8 +4070,10 @@ impl Engine {
                     s.copy_from_slice(&n);
                 }
             }
-            rope_mode(&mut q, cfg.n_head, hd, pos, cfg.rope_theta, cfg.rope_neox);
-            rope_mode(&mut k, cfg.n_head_kv, hd, pos, cfg.rope_theta, cfg.rope_neox);
+            rope_full(&mut q, cfg.n_head, hd, pos, cfg.rope_theta, cfg.rope_neox,
+                      &cfg.rope_scale_type, cfg.rope_factor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
+            rope_full(&mut k, cfg.n_head_kv, hd, pos, cfg.rope_theta, cfg.rope_neox,
+                      &cfg.rope_scale_type, cfg.rope_factor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
             self.kv[l].put(phys(pos), &k, &v);
 
             let mut attn = vec![0f32; cfg.n_head * hd];
@@ -4166,7 +4169,7 @@ impl Engine {
             if let Some(exec) = f.graph {
                 if !cu.launch_graph(exec) {
                     f.graph = None;
-                    f.graph_failed = true;
+                    f.graph_failed += 1;
                 } else {
                     if !cu.sync_dev() {
                         bail!("GPU sync failed");
@@ -4184,14 +4187,14 @@ impl Engine {
             // The first decode step after prefill is the one that converts
             // weights back from f16, so wait until step two.
             let mut guard = None;
-            let capturing = graph_mode && f.graph.is_none() && !f.graph_failed && f.decode_steps > 1;
+            let capturing = graph_mode && f.graph.is_none() && f.graph_failed < 4 && f.decode_steps > 1;
             if capturing {
                 guard = Some(cu.capture_lock());
                 if !cu.begin_capture() {
-                    f.graph_failed = true;
+                    f.graph_failed += 1;
                 }
             }
-            let capturing = graph_mode && f.graph.is_none() && !f.graph_failed && f.decode_steps > 1;
+            let capturing = graph_mode && f.graph.is_none() && f.graph_failed < 4 && f.decode_steps > 1;
             // The whole fallible step body is wrapped so a kernel failure
             // mid-capture falls back to uncaptured execution instead of
             // killing the generation: stream capture can be invalidated by
@@ -4252,7 +4255,7 @@ impl Engine {
                         bail!("qk-norm kernel failed at layer {l}");
                     }
                 }
-                if !cu.rope_dev(&f.q, &f.k, &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta, cfg.rope_neox)
+                if !cu.rope_dev(&f.q, &f.k, &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta, cfg.rope_neox, rope_scaling_args(&cfg))
                 {
                     bail!("rope kernel failed at layer {l}");
                 }
@@ -4422,7 +4425,7 @@ impl Engine {
                     // Discard the partial capture, latch the failure and
                     // re-run the step uncaptured below.
                     let _ = cu.end_capture_instantiate();
-                    f.graph_failed = true;
+                    f.graph_failed += 1;
                     continue;
                 }
                 return Err(e);
@@ -4436,10 +4439,10 @@ impl Engine {
                         // Captured launches are not executed: replay them.
                         if !cu.launch_graph(exec) {
                             f.graph = None;
-                            f.graph_failed = true;
+                            f.graph_failed += 1;
                         }
                     }
-                    None => f.graph_failed = true,
+                    None => f.graph_failed += 1,
                 }
                 if f.graph.is_none() {
                     // Re-run the step without capture.
@@ -6538,7 +6541,7 @@ impl Engine {
                     }
                 }
                 if !cu.rope_batch_pos(&b.q, &b.k, &f.pos_multi, cfg.n_head, cfg.n_head_kv,
-                                      hd, cfg.rope_theta, batch, cfg.rope_neox) {
+                                      hd, cfg.rope_theta, batch, cfg.rope_neox, rope_scaling_args(&cfg)) {
                     bail!("rope_batch_pos failed at layer {l}");
                 }
                 if int8_kv {
@@ -7368,7 +7371,48 @@ fn rope(v: &mut [f32], heads: usize, hd: usize, pos: usize, theta: f32) {
     rope_mode(v, heads, hd, pos, theta, false)
 }
 
+/// rope frequency with optional length scaling applied. linear: uniform
+/// division. llama3: wavelength-dependent — untouched below orig_len/high,
+/// divided by factor above orig_len/low, smooth interpolation between.
+pub fn rope_freq_scaled(theta: f32, j: usize, hd: usize, stype: &str, factor: f32,
+                        low: f32, high: f32, orig_len: f32) -> f32 {
+    let base = 1.0 / theta.powf(2.0 * j as f32 / hd as f32);
+    if factor > 1.0 && stype == "linear" {
+        return base / factor;
+    }
+    if factor > 1.0 && stype == "llama3" {
+        let wavelen = 2.0 * std::f32::consts::PI / base;
+        let low_wlen = orig_len / low;
+        let high_wlen = orig_len / high;
+        if wavelen < high_wlen {
+            return base;
+        }
+        if wavelen > low_wlen {
+            return base / factor;
+        }
+        let smooth = (orig_len / wavelen - low) / (high - low);
+        return base * ((1.0 - smooth) / factor + smooth);
+    }
+    base
+}
+
 fn rope_mode(v: &mut [f32], heads: usize, hd: usize, pos: usize, theta: f32, neox: bool) {
+    rope_full(v, heads, hd, pos, theta, neox, "none", 1.0, 1.0, 4.0, 8192.0)
+}
+
+/// Kernel-side encoding of the rope scaling config: (type, factor, low, high, orig_len).
+pub fn rope_scaling_args(cfg: &crate::model::Config) -> (i32, f32, f32, f32, f32) {
+    let st = match cfg.rope_scale_type.as_str() {
+        "linear" => 1,
+        "llama3" => 2,
+        _ => 0,
+    };
+    (st, cfg.rope_factor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rope_full(v: &mut [f32], heads: usize, hd: usize, pos: usize, theta: f32, neox: bool,
+             stype: &str, factor: f32, low: f32, high: f32, orig_len: f32) {
     // GGML_ROPE_TYPE_NORMAL (llama arch in llama.cpp): consecutive pairs
     // (2j, 2j+1) rotated with freq theta^(-2j/hd). GGUF q/k weights are
     // permuted at conversion time so this reproduces HF's rotate_half.
@@ -7378,7 +7422,7 @@ fn rope_mode(v: &mut [f32], heads: usize, hd: usize, pos: usize, theta: f32, neo
     for h in 0..heads {
         let base = h * hd;
         for j in 0..hd / 2 {
-            let freq = 1.0 / theta.powf(2.0 * j as f32 / hd as f32);
+            let freq = rope_freq_scaled(theta, j, hd, stype, factor, low, high, orig_len);
             let angle = pos as f32 * freq;
             let (s, c) = angle.sin_cos();
             let (i0, i1) = if neox { (j, j + hd / 2) } else { (2 * j, 2 * j + 1) };

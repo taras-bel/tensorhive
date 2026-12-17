@@ -6,7 +6,7 @@
 
 use crate::gguf::Gguf;
 use anyhow::{bail, Result};
-use regex::Regex;
+use fancy_regex::Regex;
 use std::collections::HashMap;
 
 fn byte_to_unicode() -> ([char; 256], HashMap<char, u8>) {
@@ -95,7 +95,35 @@ impl Tokenizer {
         };
         let bos = g.get_u64("tokenizer.ggml.bos_token_id").map(|v| v as u32);
         let eos = g.get_u64("tokenizer.ggml.eos_token_id").map(|v| v as u32);
-        let pre = Regex::new(r"'(?:s|t|re|ve|m|ll|d)| ?[A-Za-z]+| ?[0-9]+| ?[^\sA-Za-z0-9]+|\s+")?;
+        // Pretokenizer regex per GGUF tokenizer.ggml.pre — llama.cpp uses
+        // distinct patterns per family and the differences are load-bearing:
+        // llama3 groups digits in runs of up to 3 (\p{N}{1,3}), qwen2 splits
+        // every digit (\p{N}), gpt2 groups whole runs. Numbers, punctuation
+        // and newline-adjacent whitespace tokenize WRONG under the wrong
+        // pattern even though plain prose looks identical.
+        let pre_name = g.get_str("tokenizer.ggml.pre").unwrap_or("gpt2");
+        let pattern = match pre_name {
+            "llama-bpe" | "llama3" | "llama-v" | "llama4" => {
+                r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^
+\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[
+]*|\s*[
+]+|\s+(?!\S)|\s+"
+            }
+            "qwen2" | "qwen2.5" | "qwen3" | "deepseek-llm" | "deepseek-coder" | "bailingmoe" => {
+                r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^
+\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[
+]*|\s*[
+]+|\s+(?!\S)|\s+"
+            }
+            "gpt2" | "mpt" | "olmo" | "jais" | "refact" | "starcoder" => {
+                r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+            }
+            other => {
+                eprintln!("[tokenizer] WARNING: unknown pre-tokenizer '{other}' — falling back to gpt2; numbers/punctuation may tokenize wrong");
+                r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+            }
+        };
+        let pre = Regex::new(pattern)?;
         let (byte_fwd, byte_rev) = byte_to_unicode();
         Ok(Self {
             tokens,
@@ -155,7 +183,7 @@ impl Tokenizer {
             return self.spm_encode(text);
         }
         let mut ids = Vec::new();
-        for m in self.pre.find_iter(text) {
+        for m in self.pre.find_iter(text).flatten() {
             let piece = m.as_str();
             // bytes -> byte-level unicode chars
             let encoded: String = piece

@@ -76,6 +76,24 @@ __device__ __forceinline__ float warp_max(float v) {
     }
 
 // F32/F16: contiguous reads, warp-per-row with lane striding is already coalesced.
+__device__ __forceinline__ float rope_freq_scaled(float theta, int j, int hd,
+                                                  int stype, float factor,
+                                                  float low, float high,
+                                                  float orig_len) {
+    const float base = 1.0f / powf(theta, 2.0f * (float)j / (float)hd);
+    if (factor > 1.0f && stype == 1) { return base / factor; }
+    if (factor > 1.0f && stype == 2) {
+        const float wavelen = 6.28318530718f / base;
+        const float low_wlen = orig_len / low;
+        const float high_wlen = orig_len / high;
+        if (wavelen < high_wlen) { return base; }
+        if (wavelen > low_wlen) { return base / factor; }
+        const float smooth = (orig_len / wavelen - low) / (high - low);
+        return base * ((1.0f - smooth) / factor + smooth);
+    }
+    return base;
+}
+
 extern "C" __global__ void gemv_f32(const unsigned char *__restrict__ w,
                                     const float *__restrict__ x,
                                     float *__restrict__ y, int rows, int cols,
@@ -1814,7 +1832,8 @@ extern "C" __global__ void silu_mul_batch(const float *__restrict__ g,
 
 extern "C" __global__ void rope_batch(float *__restrict__ q, float *__restrict__ k,
                                       int pos0, int n_head, int n_kv, int hd,
-                                      float theta, int neox) {
+                                      float theta, int neox, int stype, float sfactor,
+                                      float slow, float shigh, float sorig) {
     const int half = hd >> 1;
     const int total = (n_head + n_kv) * half;
     const int t = blockIdx.y;
@@ -1825,7 +1844,7 @@ extern "C" __global__ void rope_batch(float *__restrict__ q, float *__restrict__
         const int which = idx / half;
         const int i = idx % half;
         float *v = (which < n_head) ? q + qo + which * hd : k + ko + (which - n_head) * hd;
-        const float freq = 1.0f / powf(theta, 2.0f * (float)i / (float)hd);
+        const float freq = rope_freq_scaled(theta, i, hd, stype, sfactor, slow, shigh, sorig);
         const float angle = (float)(pos0 + t) * freq;
         float s, c;
         sincosf(angle, &s, &c);
@@ -1974,9 +1993,11 @@ extern "C" __global__ void rmsnorm_add(float *__restrict__ x,
 }
 
 // In-place RoPE for q (n_head) and k (n_kv), llama/GPT-J half-split layout.
+
 extern "C" __global__ void rope(float *__restrict__ q, float *__restrict__ k,
                                const int *__restrict__ pos_ptr, int n_head, int n_kv,
-                               int hd, float theta, int neox) {
+                               int hd, float theta, int neox, int stype, float sfactor,
+                               float slow, float shigh, float sorig) {
     // The position lives in device memory so one captured CUDA graph can be
     // replayed for every token.
     const int pos = *pos_ptr;
@@ -1987,7 +2008,7 @@ extern "C" __global__ void rope(float *__restrict__ q, float *__restrict__ k,
         const int which = idx / half;
         const int i = idx % half;
         float *v = (which < n_head) ? q + which * hd : k + (which - n_head) * hd;
-        const float freq = 1.0f / powf(theta, 2.0f * (float)i / (float)hd);
+        const float freq = rope_freq_scaled(theta, i, hd, stype, sfactor, slow, shigh, sorig);
         const float angle = (float)pos * freq;
         float s, c;
         sincosf(angle, &s, &c);
@@ -2519,7 +2540,8 @@ extern "C" __global__ void rope_batch_pos(float *__restrict__ q,
                                           float *__restrict__ k,
                                           const int *__restrict__ positions,
                                           int n_head, int n_kv, int hd,
-                                          float theta, int neox) {
+                                          float theta, int neox, int stype, float sfactor,
+                                          float slow, float shigh, float sorig) {
     const int half = hd >> 1;
     const int total = (n_head + n_kv) * half;
     const int t = blockIdx.y;
@@ -2531,7 +2553,7 @@ extern "C" __global__ void rope_batch_pos(float *__restrict__ q,
         const int which = idx / half;
         const int i = idx % half;
         float *v = (which < n_head) ? q + qo + which * hd : k + ko + (which - n_head) * hd;
-        const float freq = 1.0f / powf(theta, 2.0f * (float)i / (float)hd);
+        const float freq = rope_freq_scaled(theta, i, hd, stype, sfactor, slow, shigh, sorig);
         const float angle = (float)pos * freq;
         float s, c;
         sincosf(angle, &s, &c);
