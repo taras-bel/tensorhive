@@ -4560,13 +4560,26 @@ impl Engine {
                             PF_GPU_OFFLOAD.fetch_add(w as u64, std::sync::atomic::Ordering::Relaxed);
                         }
                         cu.event_record_on(evt_chain_end, cu.raw_stream());
-                        cu.sync_stream(cu.raw_stream());
+                        // TENSORHIVE_HITCHAIN_NOSYNC: experiment — the sync is
+                        // load-bearing for the host index arrays' lifetime, so
+                        // the experiment leaks them intentionally (few KB per
+                        // layer, bounded by the measurement process length).
+                        let nosync = std::env::var("TENSORHIVE_HITCHAIN_NOSYNC").is_ok();
+                        if !nosync {
+                            cu.sync_stream(cu.raw_stream());
+                        }
                         let elms = cu.evt_ms(evt_chain_start, evt_chain_end);
                         PF_GPUW_WALL.fetch_add((elms as u64) * 1_000_000, std::sync::atomic::Ordering::Relaxed);
                         // keep the host index arrays alive until the stream
                         // copies have certainly retired (the layer ends with a
-                        // download sync downstream).
-                        let _keepalive = (idx_h, wgt_h);
+                        // download sync downstream). In the nosync experiment
+                        // they are intentionally leaked instead: bounded by
+                        // the measurement process length, few KB per layer.
+                        if nosync {
+                            std::mem::forget((idx_h, wgt_h));
+                        } else {
+                            let _keepalive = (idx_h, wgt_h);
+                        }
                         gpu_done = true;
                     } else {
                         let gscr = crate::cuda::DevBuf::view(pl.gate.ptr(), pl.gate.bytes().min(1 << 30));

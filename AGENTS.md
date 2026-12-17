@@ -245,3 +245,24 @@
 - Chain-time model width~1000: dp4a 30+30+30ms → mmq 5+5+7ms — expert compute
   почти весь critical path в compute-bound prefill; после MMQ квантизация/silu/scatter/attention
   становятся следующимом.
+
+## MMQ tensor-core post-integration findings (2024-12-17, commits 81b5fa4..c616915)
+- MMQ prefill speedup ratio is 4-7x machine-state-dependent (dp4a baseline far
+  more sensitive to host memory contention); absolute times not portable across
+  sessions — only same-session ratios are meaningful
+- CUDA-event phase timings ([prof] step_gpu qkv/down) measure STREAM time
+  including idle — on a host-starved stream they are NOT kernel cost.
+  Dense attention MMQ (q5_K+DS4 implemented, fully validated) moved nothing:
+  proof that qkv/oproj phases were never compute. Never optimize phase-times.
+- Validation metric trap (second instance, now in design doc): fp16 activation
+  scale noise amplified by output cancellation — use RSS-of-products denominator
+- Prefill decomposition puzzle (4K prompt, chunk 1024, ~30s wall): gpuw expert
+  chain GPU-execution total only 1.3s, DMA upload 33.6GB but copy-engine time
+  trivial, host MoE resolution+compute ~5s, attention enqueue negligible —
+  over 60% of wall unaccounted by existing counters. Per-layer pipeline drains
+  (hit-chain sync_stream, norm-download sync) are prime suspects; chunk width
+  scaling (512→1024 = 30% win) implies per-chunk fixed costs dominate.
+  NEXT: instrument host walltime inside the MoE section per phase, or test
+  TENSORHIVE_HITCHAIN_NOSYNC experiment (added this session).
+- TENSORHIVE_PREFILL_CHUNK default now 1024; 2048 degenerates 6x for unknown
+  reasons — capacity interaction uninvestigated
