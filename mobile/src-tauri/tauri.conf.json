@@ -13,8 +13,8 @@
     "windows": [
       {
         "title": "TensorHive",
-        "width": 420,
-        "height": 860,
+        "width": 1100,
+        "height": 720,
         "resizable": true
       }
     ],

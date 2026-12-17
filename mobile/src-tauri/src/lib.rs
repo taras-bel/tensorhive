@@ -1,5 +1,8 @@
 //! TensorHive mobile shell: launches the engine and streams output.
 
+pub mod engine;
+pub mod models;
+
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -217,6 +220,113 @@ fn stop_job(state: State<'_, JobState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn scan_models() -> Vec<models::LocalModel> {
+    models::scan_local()
+}
+
+#[tauri::command]
+fn hf_catalog() -> Result<Vec<models::CatalogModel>, String> {
+    // RAM total drives the fit labels; env override wins when set.
+    let ram_gb = probe_ram_gb().unwrap_or(16.0);
+    Ok(models::catalog(ram_gb))
+}
+
+fn probe_ram_gb() -> Option<f64> {
+    if let Ok(v) = std::env::var("TENSORHIVE_RAM_GB") {
+        return v.parse().ok();
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
+            for line in s.lines() {
+                if line.starts_with("MemTotal:") {
+                    let kb: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
+                    return Some(kb / 1e6);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemStat {
+            len: u32,
+            load: u32,
+            total_phys: u64,
+            avail_phys: u64,
+            total_page: u64,
+            avail_page: u64,
+            total_virt: u64,
+            avail_virt: u64,
+            avail_ext: u64,
+        }
+        extern "system" {
+            fn GlobalMemoryStatusEx(buf: *mut MemStat) -> i32;
+        }
+        unsafe {
+            let mut st: MemStat = std::mem::zeroed();
+            st.len = std::mem::size_of::<MemStat>() as u32;
+            if GlobalMemoryStatusEx(&mut st) != 0 {
+                return Some(st.total_phys as f64 / 1e9);
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+fn download_model(app: AppHandle, repo: String, file: String) -> Result<(), String> {
+    if repo.contains("..") || file.contains("..") || repo.is_empty() || file.is_empty() {
+        return Err("bad repo/file".into());
+    }
+    let dir = models::download_dir();
+    std::thread::spawn(move || {
+        let app2 = app.clone();
+        let emit = move |p: models::DownloadProgress| {
+            let _ = app2.emit("download-progress", p);
+        };
+        let _ = models::download(&repo, &file, &dir, emit);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn model_dirs() -> Vec<String> {
+    models::model_dirs()
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect()
+}
+
+#[tauri::command]
+fn load_engine_model(
+    app: AppHandle,
+    state: State<'_, std::sync::Arc<engine::EngineState>>,
+    path: String,
+    arch: String,
+) -> Result<(), String> {
+    let bin = engine_path(&app)
+        .ok_or_else(|| "TensorHive engine not found (set TENSORHIVE_BIN)".to_string())?;
+    engine::load(app, state.inner().clone(), bin, path, arch)
+}
+
+#[tauri::command]
+fn unload_engine(
+    app: AppHandle,
+    state: State<'_, std::sync::Arc<engine::EngineState>>,
+) -> Result<(), String> {
+    state.stop(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn engine_status(
+    state: State<'_, std::sync::Arc<engine::EngineState>>,
+) -> engine::EngineStatus {
+    state.current()
+}
+
+#[tauri::command]
 fn export_log(app: AppHandle, text: String) -> Result<String, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -233,11 +343,26 @@ fn export_log(app: AppHandle, text: String) -> Result<String, String> {
 pub fn run() {
     let result = tauri::Builder::default()
         .manage(JobState::default())
-        .invoke_handler(tauri::generate_handler![start_job, stop_job, export_log])
-        .run(tauri::generate_context!());
-    if let Err(e) = result {
-        eprintln!("tensorhive-mobile: {e}");
-        std::process::exit(1);
+        .manage(std::sync::Arc::new(engine::EngineState::default()))
+        .invoke_handler(tauri::generate_handler![start_job, stop_job, export_log, scan_models, hf_catalog, download_model, model_dirs, load_engine_model, unload_engine, engine_status])
+        .build(tauri::generate_context!());
+    match result {
+        Ok(app) => app.run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                // Orphaned serve children hold their model in RAM and their
+                // port — kill ours when the shell exits. Crashes still leak,
+                // but free_port() scanning keeps later runs unaffected.
+                let arc = app_handle
+                    .state::<std::sync::Arc<engine::EngineState>>()
+                    .inner()
+                    .clone();
+                arc.kill_child();
+            }
+        }),
+        Err(e) => {
+            eprintln!("tensorhive-mobile: {e}");
+            std::process::exit(1);
+        }
     }
 }
 

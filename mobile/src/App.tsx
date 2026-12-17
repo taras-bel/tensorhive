@@ -1,184 +1,452 @@
-import { createSignal, For, Show, onMount, onCleanup } from "solid-js";
+import { createSignal, For, Show, onMount, onCleanup, createEffect } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
-type Line = { line: string; kind: string };
+// ---------- types ----------
 
-const ACTIONS = ["generate", "bench", "info"];
+type LocalModel = { path: string; name: string; size_bytes: number; arch: string; template: string };
+type CatalogModel = {
+  name: string; repo: string; arch: string; params_b: number; note: string;
+  moe: boolean; files: string[]; est_q4_gb: number; fit: string;
+};
+type DownloadProgress = {
+  id: string; file: string; downloaded: number; total: number;
+  status: string; dest: string; error: string | null;
+};
+type EngineStatus = {
+  state: string; model: string | null; arch: string | null; port: number; detail: string;
+};
+type Msg = { role: "user" | "assistant" | "system"; content: string };
+type Convo = { id: string; title: string; messages: Msg[] };
+
+// ---------- chat templates per architecture ----------
+
+function renderChat(template: string, messages: Msg[]): { prompt: string; stop: string[] } {
+  const sys = messages.filter((m) => m.role === "system").map((m) => m.content).join("\n");
+  const turns = messages.filter((m) => m.role !== "system");
+
+  if (template === "chatml") {
+    let s = sys ? `<|im_start|>system\n${sys}<|im_end|>\n` : "";
+    for (const m of turns) s += `<|im_start|>${m.role}\n${m.content}<|im_end|>\n`;
+    s += "<|im_start|>assistant\n";
+    return { prompt: s, stop: ["<|im_end|>"] };
+  }
+
+  if (template === "llama3") {
+    // llama-3.x header format; BOS is added by the engine.
+    let s = "";
+    if (sys) s += `<|start_header_id|>system<|end_header_id|>\n\n${sys}<|eot_id|>`;
+    for (const m of turns)
+      s += `<|start_header_id|>${m.role}<|end_header_id|>\n\n${m.content}<|eot_id|>`;
+    s += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+    return { prompt: s, stop: ["<|eot_id|>"] };
+  }
+
+  if (template === "gemma") {
+    // gemma has no system role — fold it into the first user turn.
+    let s = "";
+    let sysPending = sys;
+    for (const m of turns) {
+      const role = m.role === "assistant" ? "model" : "user";
+      const content = sysPending && role === "user" ? `${sysPending}\n\n${m.content}` : m.content;
+      if (role === "user") sysPending = "";
+      s += `<start_of_turn>${role}\n${content}<end_of_turn>\n`;
+    }
+    s += "<start_of_turn>model\n";
+    return { prompt: s, stop: ["<end_of_turn>"] };
+  }
+
+  if (template === "mistral") {
+    let s = "";
+    let prefix = sys ? sys + " " : "";
+    for (const m of turns) {
+      if (m.role === "user") {
+        s += `[INST] ${prefix}${m.content} [/INST]`;
+        prefix = "";
+      } else {
+        s += ` ${m.content} </s>`;
+      }
+    }
+    return { prompt: s, stop: [] };
+  }
+
+  // plain fallback
+  let s = sys ? sys + "\n" : "";
+  for (const m of turns) s += (m.role === "user" ? "User: " : "Assistant: ") + m.content + "\n";
+  s += "Assistant: ";
+  return { prompt: s, stop: [] };
+}
+
+// ---------- streaming client ----------
+
+async function streamCompletion(
+  port: number,
+  prompt: string,
+  stop: string[],
+  onToken: (t: string) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  const resp = await fetch(`http://127.0.0.1:${port}/v1/completions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      prompt,
+      stream: true,
+      max_tokens: 512,
+      temperature: 0.7,
+      top_p: 0.9,
+      stop,
+    }),
+    signal,
+  });
+  if (!resp.ok || !resp.body) throw new Error("engine HTTP " + resp.status);
+  const reader = resp.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf("\n\n")) >= 0) {
+      const frame = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      for (const line of frame.split("\n")) {
+        if (!line.startsWith("data: ")) continue;
+        const data = line.slice(6);
+        if (data === "[DONE]") return;
+        try {
+          const j = JSON.parse(data);
+          const t = j.choices?.[0]?.text ?? j.choices?.[0]?.delta?.content ?? "";
+          if (t) onToken(t);
+        } catch { /* partial frame — ignore */ }
+      }
+    }
+  }
+}
+
+// ---------- app ----------
+
+const fmtGb = (b: number) => (b / 1e9).toFixed(1) + " GB";
+const shortName = (p: string) => p.split(/[\\/]/).pop() ?? p;
 
 export default function App() {
-  const [model, setModel] = createSignal("/sdcard/Download/stories15M-q4_0.gguf");
-  const [action, setAction] = createSignal("generate");
-  const [prompt, setPrompt] = createSignal("Once upon a time");
-  const [maxTokens, setMaxTokens] = createSignal(64);
-  const [temp, setTemp] = createSignal(0.8);
-  const [topK, setTopK] = createSignal(40);
-  const [topP, setTopP] = createSignal(0.95);
-  const [ctx, setCtx] = createSignal(512);
-  const [cacheMb, setCacheMb] = createSignal(256);
-  const [threads, setThreads] = createSignal(0);
-  const [kvInt8, setKvInt8] = createSignal(false);
-  const [speculative, setSpeculative] = createSignal(false);
-  const [prefetch, setPrefetch] = createSignal(1);
-  const [device, setDevice] = createSignal("auto");
-  const [noBos, setNoBos] = createSignal(false);
-
-  const [running, setRunning] = createSignal(false);
-  const [status, setStatus] = createSignal("idle");
-  const [lines, setLines] = createSignal<Line[]>([]);
-  const [exportPath, setExportPath] = createSignal("");
-
-  let unlisten: (() => void) | undefined;
-  onMount(async () => {
-    const u1 = await listen<Line>("job-line", (e) => setLines((l) => [...l, e.payload]));
-    const u2 = await listen<string>("job-status", (e) => setStatus(e.payload));
-    const u3 = await listen<string>("job-finished", (e) => {
-      setRunning(false);
-      setStatus(e.payload ? "error: " + e.payload : "finished");
-    });
-    unlisten = () => { u1(); u2(); u3(); };
+  const [engine, setEngine] = createSignal<EngineStatus>({
+    state: "idle", model: null, arch: null, port: 8489, detail: "",
   });
-  onCleanup(() => unlisten?.());
+  const [localModels, setLocalModels] = createSignal<LocalModel[]>([]);
+  const [catalog, setCatalog] = createSignal<CatalogModel[]>([]);
+  const [downloads, setDownloads] = createSignal<Record<string, DownloadProgress>>({});
+  const [quantChoice, setQuantChoice] = createSignal<Record<string, string>>({});
+  const [catalogOpen, setCatalogOpen] = createSignal(false);
 
-  async function start() {
-    setLines([]);
-    setExportPath("");
-    setRunning(true);
-    setStatus("starting...");
+  const [convos, setConvos] = createSignal<Convo[]>([{ id: "c1", title: "New chat", messages: [] }]);
+  const [activeId, setActiveId] = createSignal("c1");
+  const [input, setInput] = createSignal("");
+  const [generating, setGenerating] = createSignal(false);
+
+  let abortCtrl: AbortController | undefined;
+  let chatEndRef: HTMLDivElement | undefined;
+
+  const active = () => convos().find((c) => c.id === activeId());
+
+  // persist conversations locally
+  createEffect(() => {
+    try { localStorage.setItem("th-convos", JSON.stringify(convos())); } catch {}
+  });
+
+  onMount(async () => {
     try {
-      await invoke("start_job", {
-        cfg: {
-          model: model(),
-          action: action(),
-          prompt: prompt(),
-          maxTokens: maxTokens(),
-          temp: temp(),
-          topK: topK(),
-          topP: topP(),
-          ctx: ctx(),
-          cacheMb: cacheMb(),
-          threads: threads(),
-          kvInt8: kvInt8(),
-          speculative: speculative(),
-          prefetch: prefetch(),
-          device: device(),
-          noBos: noBos(),
-        },
-      });
+      const saved = localStorage.getItem("th-convos");
+      if (saved) {
+        const arr = JSON.parse(saved);
+        if (Array.isArray(arr) && arr.length) {
+          setConvos(arr);
+          setActiveId(arr[0].id);
+        }
+      }
+    } catch {}
+
+    const u1 = await listen<EngineStatus>("engine-status", (e) => setEngine(e.payload));
+    const u2 = await listen<DownloadProgress>("download-progress", (e) => {
+      setDownloads((d) => ({ ...d, [e.payload.id]: e.payload }));
+      if (e.payload.status === "done") refreshModels();
+    });
+    onCleanup(() => { u1(); u2(); });
+
+    // pick up an engine that may already be running
+    try {
+      const st = await invoke<EngineStatus>("engine_status");
+      setEngine(st);
+    } catch {}
+    refreshModels();
+    refreshCatalog();
+  });
+
+  async function refreshModels() {
+    try { setLocalModels(await invoke<LocalModel[]>("scan_models")); } catch (e) { console.error(e); }
+  }
+
+  async function refreshCatalog() {
+    try { setCatalog(await invoke<CatalogModel[]>("hf_catalog")); } catch (e) { console.error(e); }
+  }
+
+  async function downloadModel(repo: string) {
+    const file = quantChoice()[repo] ?? "";
+    if (!file) return;
+    try { await invoke("download_model", { repo, file }); } catch (e) { console.error(e); }
+  }
+
+  async function loadModel(m: LocalModel) {
+    if (engine().state === "loading") return;
+    try {
+      await invoke("load_engine_model", { path: m.path, arch: m.template + "|" + m.arch });
     } catch (e) {
-      setRunning(false);
-      setStatus("error: " + String(e));
+      console.error(e);
     }
   }
 
-  async function stop() {
-    await invoke("stop_job");
-    setStatus("stopping...");
+  async function unload() {
+    try { await invoke("unload_engine"); } catch {}
   }
 
-  async function exportLog() {
-    const text = lines().map((l) => l.line).join("\n");
-    const path = await invoke<string>("export_log", { text });
-    setExportPath(path);
+  function updateActive(fn: (c: Convo) => Convo) {
+    setConvos((cs) => cs.map((c) => (c.id === activeId() ? fn(c) : c)));
   }
+
+  function newChat() {
+    const id = "c" + Date.now();
+    setConvos((cs) => [{ id, title: "New chat", messages: [] }, ...cs]);
+    setActiveId(id);
+  }
+
+  async function send() {
+    const text = input().trim();
+    if (!text || generating() || engine().state !== "ready") return;
+    setInput("");
+    const c = active();
+    if (!c) return;
+    const userMsg: Msg = { role: "user", content: text };
+    const asstMsg: Msg = { role: "assistant", content: "" };
+    updateActive((cv) => ({
+      ...cv,
+      title: cv.messages.length === 0 ? text.slice(0, 40) : cv.title,
+      messages: [...cv.messages, userMsg, asstMsg],
+    }));
+    setGenerating(true);
+    abortCtrl = new AbortController();
+
+    const history = [...c.messages, userMsg];
+    const tmpl = (engine().arch ?? "").split("|")[0] || "plain"; const { prompt, stop } = renderChat(tmpl, history);
+    try {
+      await streamCompletion(engine().port, prompt, stop, (tok) => {
+        updateActive((cv) => {
+          const msgs = [...cv.messages];
+          const last = msgs[msgs.length - 1];
+          if (last?.role === "assistant") {
+            msgs[msgs.length - 1] = { ...last, content: last.content + tok };
+          }
+          return { ...cv, messages: msgs };
+        });
+        chatEndRef?.scrollIntoView({ behavior: "smooth", block: "end" });
+      }, abortCtrl.signal);
+    } catch (e) {
+      if (!abortCtrl.signal.aborted) {
+        updateActive((cv) => {
+          const msgs = [...cv.messages];
+          const last = msgs[msgs.length - 1];
+          if (last?.role === "assistant") {
+            msgs[msgs.length - 1] = { ...last, content: last.content + `\n[error: ${e}]` };
+          }
+          return { ...cv, messages: msgs };
+        });
+      }
+    }
+    setGenerating(false);
+  }
+
+  function stopGen() {
+    abortCtrl?.abort();
+    setGenerating(false);
+  }
+
+  function fitTag(fit: string) {
+    if (fit.startsWith("comfortable")) return "fit ok";
+    if (fit.startsWith("tight")) return "fit tight";
+    return "fit disk";
+  }
+
+  const stateLabel = () => {
+    const e = engine();
+    if (e.state === "ready") return shortName(e.model ?? "");
+    if (e.state === "loading") return "loading…";
+    if (e.state === "error") return "engine error";
+    return "no model";
+  };
 
   return (
-    <main>
-      <header>
-        <h1>TensorHive</h1>
-        <p class="sub">GGUF engine · RAM/SSD experts</p>
-      </header>
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <span class="logo">TensorHive</span>
+          <button class="newchat" onClick={newChat}>+ new chat</button>
+        </div>
 
-      <section class="card">
-        <label>Model path (GGUF)
-          <input value={model()} onInput={(e) => setModel(e.currentTarget.value)}
-            autocapitalize="off" spellcheck={false} />
-        </label>
-        <div class="chips">
-          <For each={ACTIONS}>
-            {(a) => (
-              <button class={action() === a ? "chip on" : "chip"} onClick={() => setAction(a)}>{a}</button>
+        <div class="convos">
+          <For each={convos()}>
+            {(c) => (
+              <div
+                class={c.id === activeId() ? "convo sel" : "convo"}
+                onClick={() => setActiveId(c.id)}
+              >
+                {c.title || "New chat"}
+              </div>
             )}
           </For>
         </div>
-        <Show when={action() !== "info"}>
-          <label>Prompt
-            <input value={prompt()} onInput={(e) => setPrompt(e.currentTarget.value)}
-              autocapitalize="off" spellcheck={false} />
-          </label>
-          <div class="row">
-            <label>Max tokens
-              <input type="number" min="1" value={maxTokens()}
-                onInput={(e) => setMaxTokens(+e.currentTarget.value || 64)} />
-            </label>
-            <label>Context
-              <input type="number" min="16" value={ctx()}
-                onInput={(e) => setCtx(+e.currentTarget.value || 512)} />
-            </label>
-          </div>
-          <div class="row">
-            <label>Temp
-              <input type="number" step="0.05" value={temp()}
-                onInput={(e) => setTemp(+e.currentTarget.value)} />
-            </label>
-            <label>Top-k
-              <input type="number" min="0" value={topK()}
-                onInput={(e) => setTopK(+e.currentTarget.value || 40)} />
-            </label>
-            <label>Top-p
-              <input type="number" step="0.01" value={topP()}
-                onInput={(e) => setTopP(+e.currentTarget.value)} />
-            </label>
+
+        <div class="side-section">
+          <div class="side-head">Models</div>
+          <Show when={localModels().length > 0} fallback={<div class="dim small">no local .gguf yet — download below</div>}>
+            <For each={localModels()}>
+              {(m) => {
+                const isActive = () => engine().model === m.path;
+                return (
+                  <div
+                    class={isActive() ? "model sel" : "model"}
+                    onClick={() => loadModel(m)}
+                    title={m.path}
+                  >
+                    <div class="model-name">{m.name}</div>
+                    <div class="model-meta">
+                      {fmtGb(m.size_bytes)} · {m.arch}
+                      <Show when={isActive()}> · loaded</Show>
+                    </div>
+                  </div>
+                );
+              }}
+            </For>
+          </Show>
+        </div>
+
+        <Show when={Object.keys(downloads()).length > 0}>
+          <div class="side-section">
+            <div class="side-head">Downloads</div>
+            <For each={Object.values(downloads())}>
+              {(d) => (
+                <div class="dl">
+                  <div class="model-name">{d.file}</div>
+                  <div class="bar">
+                    <div class="barfill" style={{ width: (d.total > 0 ? (100 * d.downloaded / d.total) : 0) + "%" }} />
+                  </div>
+                  <div class="dim small">
+                    {d.status}{d.error ? ": " + d.error : ""} — {fmtGb(d.downloaded)} / {d.total > 0 ? fmtGb(d.total) : "?"}
+                  </div>
+                </div>
+              )}
+            </For>
           </div>
         </Show>
-        <div class="row">
-          <label>Prefetch layers
-            <input type="number" min="0" value={prefetch()}
-              onInput={(e) => setPrefetch(+e.currentTarget.value || 0)} />
-          </label>
-          <label>Expert cache MB
-            <input type="number" min="0" value={cacheMb()}
-              onInput={(e) => setCacheMb(+e.currentTarget.value || 0)} />
-          </label>
-          <label>Threads (0 = auto)
-            <input type="number" min="0" value={threads()}
-              onInput={(e) => setThreads(+e.currentTarget.value || 0)} />
-          </label>
-          <label>Device
-            <select value={device()} onChange={(e) => setDevice(e.currentTarget.value)}>
-              <option value="auto">auto</option>
-              <option value="cpu">cpu</option>
-              <option value="cuda">cuda</option>
-              <option value="opencl">opencl</option>
-            </select>
-          </label>
-        </div>
-        <div class="row checks">
-          <label><input type="checkbox" checked={kvInt8()} onChange={(e) => setKvInt8(e.currentTarget.checked)} /> int8 KV</label>
-          <label><input type="checkbox" checked={noBos()} onChange={(e) => setNoBos(e.currentTarget.checked)} /> no BOS</label>
-          <label><input type="checkbox" checked={speculative()} onChange={(e) => setSpeculative(e.currentTarget.checked)} /> speculative</label>
-        </div>
-        <div class="row">
-          <button class="primary" disabled={running() || !model()} onClick={start}>Run</button>
-          <button disabled={!running()} onClick={stop}>Stop</button>
-        </div>
-        <p class="status">status: {status()}</p>
-      </section>
 
-      <section class="card">
-        <div class="row between">
-          <h2>Output ({lines().length})</h2>
-          <button disabled={lines().length === 0} onClick={exportLog}>Export</button>
+        <div class="side-section grow">
+          <div class="side-head clickable" onClick={() => setCatalogOpen(!catalogOpen())}>
+            HuggingFace catalog {catalogOpen() ? "▲" : "▼"}
+          </div>
+          <Show when={catalogOpen()}>
+            <Show when={catalog().length > 0} fallback={<div class="dim small">loading…</div>}>
+              <div class="catlist">
+                <For each={catalog()}>
+                  {(c) => (
+                    <div class="cat">
+                      <div class="cat-top">
+                        <span class="model-name">{c.name}</span>
+                        <span class={fitTag(c.fit)}>{c.fit === "comfortable" ? "fits" : c.fit === "tight" ? "tight" : "disk-tier"}</span>
+                      </div>
+                      <div class="dim small">{c.arch} · ~{c.est_q4_gb.toFixed(1)} GB</div>
+                      <div class="cat-row">
+                        <select
+                          value={quantChoice()[c.repo] ?? c.files[0] ?? ""}
+                          onChange={(e) => setQuantChoice((q) => ({ ...q, [c.repo]: e.currentTarget.value }))}
+                        >
+                          <For each={c.files}>{(f) => <option value={f}>{f}</option>}</For>
+                        </select>
+                        <button class="dlbtn" disabled={c.files.length === 0} onClick={() => downloadModel(c.repo)}>
+                          get
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </Show>
+          </Show>
         </div>
-        <Show when={exportPath()}><p class="path">{exportPath()}</p></Show>
-        <Show when={lines().length > 0} fallback={<p class="empty">Nothing yet.</p>}>
-          <pre class="log">
-            <For each={lines()}>{(l) => <span class={l.kind === "err" ? "err" : ""}>{l.line}{"\n"}</span>}</For>
-          </pre>
-        </Show>
-      </section>
+      </aside>
 
-      <footer>The model stays on your device.</footer>
-    </main>
+      <main class="main">
+        <div class="topbar">
+          <div class="topmodel">
+            <span class={"dot " + engine().state} />
+            <span class="topname">{stateLabel()}</span>
+            <Show when={engine().detail}>
+              <span class="dim small"> — {engine().detail}</span>
+            </Show>
+          </div>
+          <Show when={engine().state === "ready" || engine().state === "loading"}>
+            <button class="unload" onClick={unload}>unload</button>
+          </Show>
+        </div>
+
+        <div class="chat">
+          <Show
+            when={active() && active()!.messages.length > 0}
+            fallback={
+              <div class="empty-chat">
+                <div class="empty-title">TensorHive</div>
+                <div class="dim">
+                  {engine().state === "ready"
+                    ? "model loaded — ask anything"
+                    : "pick a model on the left to load it, or download one from the HuggingFace catalog"}
+                </div>
+              </div>
+            }
+          >
+            <For each={active()!.messages}>
+              {(m) => (
+                <div class={"msg " + m.role}>
+                  <div class="bubble">{m.content || (generating() ? "…" : "")}</div>
+                </div>
+              )}
+            </For>
+            <div ref={chatEndRef} />
+          </Show>
+        </div>
+
+        <div class="composer">
+          <textarea
+            value={input()}
+            onInput={(e) => setInput(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                send();
+              }
+            }}
+            placeholder={engine().state === "ready" ? "message…  (enter to send)" : "load a model first"}
+            disabled={engine().state !== "ready"}
+            rows={2}
+          />
+          <Show when={!generating()} fallback={<button class="stopbtn" onClick={stopGen}>stop</button>}>
+            <button
+              class="sendbtn"
+              disabled={!input().trim() || engine().state !== "ready"}
+              onClick={send}
+            >
+              send
+            </button>
+          </Show>
+        </div>
+      </main>
+    </div>
   );
 }
