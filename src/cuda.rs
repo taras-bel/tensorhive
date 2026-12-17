@@ -154,6 +154,11 @@ const MMQ3_NAME_J8: &[u8] = b"_Z9mul_mat_qIL9ggml_type11ELi8ELb0EL9ggml_prec30EL
 const MMQ3_NAME_J16: &[u8] = b"_Z9mul_mat_qIL9ggml_type11ELi16ELb0EL9ggml_prec30ELb0ELb1EL14mmq_iter_order0EEvPKcS4_PKiS6_PK25ggml_cuda_mm_id_tile_specPvPfPKf11ggml_glu_opfSD_SD_5uint3iiiiiSF_SF_iiiSF_SF_iiiSF_SF_S0_\0";
 const MMQ3_NAME_J32: &[u8] = b"_Z9mul_mat_qIL9ggml_type11ELi32ELb0EL9ggml_prec30ELb0ELb1EL14mmq_iter_order0EEvPKcS4_PKiS6_PK25ggml_cuda_mm_id_tile_specPvPfPKf11ggml_glu_opfSD_SD_5uint3iiiiiSF_SF_iiiSF_SF_iiiSF_SF_S0_\0";
 const MMQ_NAME_QUANT_D4: &[u8] = b"quantize_mmq_d4\0";
+// q5_K instantiation (ggml_type13) — dense attention-output projection.
+const MMQ5_NAME_J8: &[u8] = b"_Z9mul_mat_qIL9ggml_type13ELi8ELb0EL9ggml_prec30ELb0ELb1EL14mmq_iter_order0EEvPKcS4_PKiS6_PK25ggml_cuda_mm_id_tile_specPvPfPKf11ggml_glu_opfSD_SD_5uint3iiiiiSF_SF_iiiSF_SF_iiiSF_SF_S0_\0";
+const MMQ5_NAME_J16: &[u8] = b"_Z9mul_mat_qIL9ggml_type13ELi16ELb0EL9ggml_prec30ELb0ELb1EL14mmq_iter_order0EEvPKcS4_PKiS6_PK25ggml_cuda_mm_id_tile_specPvPfPKf11ggml_glu_opfSD_SD_5uint3iiiiiSF_SF_iiiSF_SF_iiiSF_SF_S0_\0";
+const MMQ5_NAME_J32: &[u8] = b"_Z9mul_mat_qIL9ggml_type13ELi32ELb0EL9ggml_prec30ELb0ELb1EL14mmq_iter_order0EEvPKcS4_PKiS6_PK25ggml_cuda_mm_id_tile_specPvPfPKf11ggml_glu_opfSD_SD_5uint3iiiiiSF_SF_iiiSF_SF_iiiSF_SF_S0_\0";
+const MMQ_NAME_QUANT_DS4: &[u8] = b"quantize_mmq_ds4\0";
 
 // init_fastdiv_values from llama.cpp common-fastdiv.cuh — exact replication.
 fn mmq_fastdiv(d: u32) -> [u32; 3] {
@@ -229,6 +234,8 @@ struct Scratch {
     cap_bq: usize,
     cap_x: usize,
     cap_y: usize,
+    mmq_yq: *mut c_void,
+    cap_mmq_yq: usize,
 }
 
 pub struct Cuda {
@@ -289,6 +296,10 @@ pub struct Cuda {
     mmq3_j16: *mut c_void,
     mmq3_j32: *mut c_void,
     mmq_quant_d4: *mut c_void,
+    mmq5_j8: *mut c_void,
+    mmq5_j16: *mut c_void,
+    mmq5_j32: *mut c_void,
+    mmq_quant_ds4: *mut c_void,
     total_vram: usize,
     budget: usize,
     used: std::sync::Arc<AtomicUsize>,
@@ -627,6 +638,10 @@ impl Cuda {
             let mut mmq3_j16: *mut c_void = std::ptr::null_mut();
             let mut mmq3_j32: *mut c_void = std::ptr::null_mut();
             let mut mmq_quant_d4: *mut c_void = std::ptr::null_mut();
+            let mut mmq5_j8: *mut c_void = std::ptr::null_mut();
+            let mut mmq5_j16: *mut c_void = std::ptr::null_mut();
+            let mut mmq5_j32: *mut c_void = std::ptr::null_mut();
+            let mut mmq_quant_ds4: *mut c_void = std::ptr::null_mut();
             if !MMQ_PTX.trim().is_empty() && ptx_ready {
                 if let Some(drv) = &cuda_lib {
                     if let (Ok(load), Ok(get_fn), Ok(set_attr)) = (
@@ -660,6 +675,10 @@ impl Cuda {
                             mmq3_j16 = grab(MMQ3_NAME_J16);
                             mmq3_j32 = grab(MMQ3_NAME_J32);
                             mmq_quant_d4 = grab(MMQ_NAME_QUANT_D4);
+                            mmq5_j8 = grab(MMQ5_NAME_J8);
+                            mmq5_j16 = grab(MMQ5_NAME_J16);
+                            mmq5_j32 = grab(MMQ5_NAME_J32);
+                            mmq_quant_ds4 = grab(MMQ_NAME_QUANT_DS4);
                             if dbg_flag("TENSORHIVE_GPU_DEBUG") {
                                 eprintln!(
                                     "[gpu] mmq module: j8={} j16={} j32={} quant={}",
@@ -827,6 +846,10 @@ impl Cuda {
                 mmq3_j16,
                 mmq3_j32,
                 mmq_quant_d4,
+                mmq5_j8,
+                mmq5_j16,
+                mmq5_j32,
+                mmq_quant_ds4,
                 total_vram: total,
                 budget,
                 used: std::sync::Arc::new(AtomicUsize::new(0)),
@@ -853,6 +876,8 @@ impl Cuda {
                     cap_bq: 0,
                     cap_x: 0,
                     cap_y: 0,
+                    mmq_yq: std::ptr::null_mut(),
+                    cap_mmq_yq: 0,
                 }),
                 device_count: count,
                 ptx_ready,
@@ -1264,6 +1289,199 @@ impl Cuda {
             );
             if dbg_flag("TENSORHIVE_GPU_DEBUG") && rc != 0 {
                 eprintln!("[gpu] mmq_q3k launch failed: CUresult={rc} rows={rows} cols={cols} width={width} j={j}");
+            }
+            rc == 0
+        }
+    }
+
+    /// True when the q5_K MMQ kernels (dense attention-output) are loaded.
+    pub fn mmq5_available(&self) -> bool {
+        !self.mmq5_j8.is_null() && !self.mmq5_j16.is_null() && !self.mmq5_j32.is_null() && !self.mmq_quant_ds4.is_null()
+    }
+
+    /// DS4-layout variant for q5_K consumers: half2 (scale, sum) per 32 values.
+    pub fn mmq_quantize_ds4(
+        &self,
+        x: *mut c_void,
+        ids: *mut c_void,
+        yq: *mut c_void,
+        cols: usize,
+        width: usize,
+        row_stride: usize,
+    ) -> bool {
+        if self.mmq_quant_ds4.is_null() || width == 0 {
+            return false;
+        }
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let cols_padded = (cols + 511) & !511;
+        let mut xarg = x as usize;
+        let mut idsarg = ids as usize;
+        let mut yqarg = yq as usize;
+        let mut ne00 = cols as i64;
+        let mut s01 = row_stride as i64;
+        let mut ne0 = cols_padded as i64;
+        let mut ne1 = width as i32;
+        let mut params: [*mut c_void; 7] = [
+            &mut xarg as *mut usize as *mut c_void,
+            &mut idsarg as *mut usize as *mut c_void,
+            &mut yqarg as *mut usize as *mut c_void,
+            &mut ne00 as *mut i64 as *mut c_void,
+            &mut s01 as *mut i64 as *mut c_void,
+            &mut ne0 as *mut i64 as *mut c_void,
+            &mut ne1 as *mut i32 as *mut c_void,
+        ];
+        unsafe {
+            let rc = cu_launch(
+                self.mmq_quant_ds4,
+                width.max(1) as u32,
+                (cols_padded / 512).max(1) as u32,
+                1,
+                128,
+                1,
+                1,
+                0,
+                self.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if dbg_flag("TENSORHIVE_GPU_DEBUG") && rc != 0 {
+                eprintln!("[gpu] mmq_quantize_ds4 launch failed: CUresult={rc} cols={cols} width={width}");
+            }
+            rc == 0
+        }
+    }
+
+    /// q5_K x q8_1_mmq(DS4) tiled tensor-core GEMM — dense attention-output
+    /// projections. SRAM stride 76 ints (Q8_1 layout, mmq-config.cuh).
+    pub fn mmq_q5k(
+        &self,
+        x: *mut c_void,
+        y: *mut c_void,
+        dst: *mut c_void,
+        rows: usize,
+        cols: usize,
+        width: usize,
+    ) -> bool {
+        if width == 0 || rows == 0 || rows % 128 != 0 || cols % 256 != 0 {
+            return false;
+        }
+        let (j, func) = if width <= 8 {
+            (8usize, self.mmq5_j8)
+        } else if width <= 16 {
+            (16usize, self.mmq5_j16)
+        } else {
+            (32usize, self.mmq5_j32)
+        };
+        if func.is_null() {
+            return false;
+        }
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+
+        let blocks_per_row = cols / 256;
+        let ntj = width.div_ceil(j);
+        let nti = rows / 128;
+        if nti > 65535 {
+            return false;
+        }
+
+        let nbs_ids = j * 4;
+        let nbs_x = 128 * 76 * 4;
+        let nbs_y = j * 144;
+        let nbs_y_pad = nbs_y.div_ceil(1024) * 1024;
+        let shared = (nbs_ids + nbs_x + nbs_y_pad) as u32;
+
+        let fd_blocks = mmq_fastdiv(blocks_per_row as u32);
+        let fd_one = mmq_fastdiv(1);
+        let fd_ntj = mmq_fastdiv(ntj as u32);
+        let zero3 = [0u32; 3];
+
+        let mut p_x = x as usize;
+        let mut p_xgate = 0usize;
+        let mut p_y = y as usize;
+        let mut p_ids = 0usize;
+        let mut p_spec = 0usize;
+        let mut p_dst = dst as usize;
+        let mut p_fixup = 0usize;
+        let mut p_yscale = 0usize;
+        let mut v_gluop = 0i32;
+        let mut v_glulim = 0.0f32;
+        let mut p_xscale = 0usize;
+        let mut p_gscale = 0usize;
+        let mut v_bpne = fd_blocks;
+        let mut v_nrows = rows as i32;
+        let mut v_ncolsdst = width as i32;
+        let mut v_srowx = blocks_per_row as i32;
+        let mut v_ncolsy = width as i32;
+        let mut v_scoldst = rows as i32;
+        let mut v_ratio = fd_one;
+        let mut v_nchy = fd_one;
+        let mut v_schx = (blocks_per_row * rows) as i32;
+        let mut v_schy = (width * ((cols + 511) & !511) * 36 / (32 * 4)) as i32;
+        let mut v_schdst = (rows * width) as i32;
+        let mut v_sratio = fd_one;
+        let mut v_nspy = fd_one;
+        let mut v_sspx = v_schx;
+        let mut v_sspy = v_schy;
+        let mut v_sspdst = v_schdst;
+        let mut v_ntj = fd_ntj;
+        let mut v_ntizw = zero3;
+        let mut v_tdst = 0i32; // GGML_TYPE_F32
+
+        let mut params: [*mut c_void; 31] = [
+            &mut p_x as *mut usize as *mut c_void,
+            &mut p_xgate as *mut usize as *mut c_void,
+            &mut p_y as *mut usize as *mut c_void,
+            &mut p_ids as *mut usize as *mut c_void,
+            &mut p_spec as *mut usize as *mut c_void,
+            &mut p_dst as *mut usize as *mut c_void,
+            &mut p_fixup as *mut usize as *mut c_void,
+            &mut p_yscale as *mut usize as *mut c_void,
+            &mut v_gluop as *mut i32 as *mut c_void,
+            &mut v_glulim as *mut f32 as *mut c_void,
+            &mut p_xscale as *mut usize as *mut c_void,
+            &mut p_gscale as *mut usize as *mut c_void,
+            &mut v_bpne as *mut [u32; 3] as *mut c_void,
+            &mut v_nrows as *mut i32 as *mut c_void,
+            &mut v_ncolsdst as *mut i32 as *mut c_void,
+            &mut v_srowx as *mut i32 as *mut c_void,
+            &mut v_ncolsy as *mut i32 as *mut c_void,
+            &mut v_scoldst as *mut i32 as *mut c_void,
+            &mut v_ratio as *mut [u32; 3] as *mut c_void,
+            &mut v_nchy as *mut [u32; 3] as *mut c_void,
+            &mut v_schx as *mut i32 as *mut c_void,
+            &mut v_schy as *mut i32 as *mut c_void,
+            &mut v_schdst as *mut i32 as *mut c_void,
+            &mut v_sratio as *mut [u32; 3] as *mut c_void,
+            &mut v_nspy as *mut [u32; 3] as *mut c_void,
+            &mut v_sspx as *mut i32 as *mut c_void,
+            &mut v_sspy as *mut i32 as *mut c_void,
+            &mut v_sspdst as *mut i32 as *mut c_void,
+            &mut v_ntj as *mut [u32; 3] as *mut c_void,
+            &mut v_ntizw as *mut [u32; 3] as *mut c_void,
+            &mut v_tdst as *mut i32 as *mut c_void,
+        ];
+        unsafe {
+            let rc = cu_launch(
+                func,
+                ntj as u32,
+                nti as u32,
+                1,
+                32,
+                8,
+                1,
+                shared,
+                self.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if dbg_flag("TENSORHIVE_GPU_DEBUG") && rc != 0 {
+                eprintln!("[gpu] mmq_q5k launch failed: CUresult={rc} rows={rows} cols={cols} width={width} j={j}");
             }
             rc == 0
         }
@@ -4164,6 +4382,75 @@ pub fn gemv_batch_dp4a_raw(
     /// Y[batch, rows] = X[batch, cols] * W^T for a quantized weight matrix.
     /// The row's weights are loaded into shared memory once, then reused by
     /// every token in the batch (the same weight-reuse trick as ggml's mmq).
+    /// Dense tensor-core GEMM through the vendored MMQ path: quantize the
+    /// batch activations once into the matching q8_1_mmq layout, then run the
+    /// tiled int8-mma kernel. q2_K/q5_K only; the caller keeps its dp4a
+    /// fallbacks for everything else. Writes token-major output rows exactly
+    /// like gemv_dev_batch (token c occupies dst[c*rows..(c+1)*rows)).
+    pub fn gemv_mmq_batch(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+        x: &DevBuf,
+        y: &DevBuf,
+        batch: usize,
+    ) -> bool {
+        if batch < 8 || rows % 128 != 0 || cols % 256 != 0 {
+            return false;
+        }
+        let use2 = dtype == quant::GGML_TYPE_Q2_K && self.mmq_available();
+        let use5 = dtype == quant::GGML_TYPE_Q5_K && self.mmq5_available();
+        if !use2 && !use5 {
+            return false;
+        }
+        let w = match self.weight_ref(name, rows, cols, dtype, bytes, Kind::Quant) {
+            Some(w) => w,
+            None => return false,
+        };
+        // grow-to-fit activation scratch
+        let cols_padded = (cols + 511) & !511;
+        let width_padded = batch + 32;
+        let need = (cols_padded / 128) * width_padded * 144;
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if s.cap_mmq_yq < need {
+            self.cached_free(s.mmq_yq, s.cap_mmq_yq);
+            s.mmq_yq = std::ptr::null_mut();
+            s.cap_mmq_yq = 0;
+            match self.cached_alloc(need) {
+                Some(p) => {
+                    s.mmq_yq = p;
+                    s.cap_mmq_yq = need;
+                }
+                None => return false,
+            }
+        }
+        let yq = s.mmq_yq;
+        drop(s);
+        let okq = if use2 {
+            self.mmq_quantize_d2s6(x.ptr(), std::ptr::null_mut(), yq, cols, batch, cols)
+        } else {
+            self.mmq_quantize_ds4(x.ptr(), std::ptr::null_mut(), yq, cols, batch, cols)
+        };
+        if !okq {
+            return false;
+        }
+        let ok = if use2 {
+            self.mmq_q2k(w.ptr, yq, y.ptr(), rows, cols, batch)
+        } else {
+            self.mmq_q5k(w.ptr, yq, y.ptr(), rows, cols, batch)
+        };
+        if crate::cuda::debug_enabled() {
+            eprintln!("[mmq-dense] {name} q2={use2} b{batch} ok={ok}");
+        }
+        ok
+    }
+
     /// Returns false for dtypes without a batch kernel; the caller falls back
     /// to per-token GEMV in that case.
     pub fn gemv_dev_batch(

@@ -5510,6 +5510,16 @@ impl Engine {
         {
             return Ok(());
         }
+        // Dense tensor-core MMQ for the quantized attention projections:
+        // in this MoE family attn_q is q2_K and attn_output q5_K, shapes
+        // 6144x6144 — deep MMQ territory at prefill chunk widths, while the
+        // dp4a batchv3 kernels cap at the measured ~3.3 TMAC/s wall.
+        if batch >= 8
+            && std::env::var("TENSORHIVE_NO_MMQ").is_err()
+            && cu.gemv_mmq_batch(name, rows, cols, t.dtype, data, x, y, batch)
+        {
+            return Ok(());
+        }
         if cu.gemv_dev_batch(name, rows, cols, t.dtype, data, x, y, batch) {
             return Ok(());
         }

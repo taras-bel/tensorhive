@@ -203,3 +203,31 @@ width 12 exercises J16 tile padding).
 
 **Measured** (interleaved A/B, 4029-token prefill, compute-bound all-resident config):
 q2_K gate/up MMQ alone (down on dp4a): prefill 391s→177s mean — 2.21x.
+
+
+## Dense-projection extension (2024-12-17, post-81b5fa4)
+
+The dense attention projections in this MoE family never reached any fast path:
+`dev_gemv_batch` gates the f16/q8 tensor-core paths behind `!is_moe()`, so
+attn_q (q2_K 6144x6144) and attn_output (q5_K 6144x6144) ran the dp4a batchv3
+kernels at the ~3.3 TMAC/s ceiling for the whole prefill. MMQ now dispatches
+them through `gemv_mmq_batch` (batch >= 8): q2_K reuses the expert-path
+kernels + D2S6 activations; q5_K needed a new instantiation (ggml_type13,
+SRAM_LAYOUT_Q8_1 stride 76 ints) plus the third activation variant
+`quantize_mmq_ds4` — half2(scale, sum) per 32 values, sums required because
+q5_K dequant carries min terms.
+
+### Validation-methodology lesson — the phantom-error trap, second instance
+
+q5_K dense validation initially "failed" at maxrel 0.14 with errors growing
+linearly in cols. Bisect probes: impulse PASS exact, uniform-block PASS exact,
+single-block fp-exact (0.018%), dense random — errors ~0.1 ABSOLUTE on outputs
+of magnitude ~200-400, i.e. 0.02-0.05% relative — exactly fp16 activation-scale
+noise (2^-11). The naive relative-error metric divides by |output|, which
+cancellation drives near zero for random-sign data, amplifying fp noise into
+phantom structural "failures". Correct metric: error relative to the
+root-sum-square of the products. With it: 0/888 bad, maxrel 0.0008.
+Same trap as the q2_K dense-validation episode — now documented twice;
+any future MMQ validation must use the RSS metric from the start.
+Also: harness fp32->fp16 helper must round-to-nearest-even, not truncate —
+truncation injected its own coherent bias and invalidated a control experiment.
