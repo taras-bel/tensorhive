@@ -2642,6 +2642,28 @@ impl Engine {
             if let Some(rc) = eng.ram_experts.as_mut() {
                 rc.spawn_worker(eng.model.clone(), 2);
             }
+            // Eager offload setup: pinning the 36 GB arena (cudaHostRegister)
+            // plus the slab allocation costs 1.4-1.6 s of device-wide paging.
+            // Done lazily at the first wide layer it lands inside the first
+            // pass's critical path; here it overlaps with the startup the
+            // user already pays once per process.
+            if eng.fwd.is_some() && eng.gpuw_slab == 0 {
+                if let Some(Gpu::Cuda(cu)) = eng.model.gpu.as_ref() {
+                    if let Some((abase, atotal)) = crate::tier::arena_span() {
+                        let rc = cu.host_register(abase as *mut std::ffi::c_void, atotal);
+                        if rc == 0 {
+                            eprintln!("[gpuw] arena registered for async offload DMA");
+                        }
+                    }
+                    let slab_mb: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_SLAB_MB")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
+                    if let Some(p) = cu.alloc_raw(slab_mb << 20) {
+                        eng.gpuw_slab = p as usize;
+                        eng.gpuw_slab_bytes = slab_mb << 20;
+                        eprintln!("[gpuw] offload slab {slab_mb} MB");
+                    }
+                }
+            }
             eng
         })
     }
