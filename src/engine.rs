@@ -2175,6 +2175,52 @@ impl Engine {
         let mut tier = ExpertTier::new(cache_mb);
         // Start the background expert loader so prefetch overlaps with compute.
         tier.attach_model(model.clone());
+        // VRAM-expert-cache auto-sizing: the static placement budget must
+        // account for everything else the card has to hold — dense tensors
+        // already resident, the KV pool (scales with ctx x slots), the
+        // offload slab, the batch activation planes and driver/scratch
+        // headroom. The fixed 16 GiB default overcommitted VRAM at long ctx
+        // (measured: ctx-4200 prefill 19.7s vs 7.5s at ctx-2100 on the same
+        // prompt — WDDM paging, not compute). Query free memory now (dense
+        // weights are already placed, so the query sees them) and reserve
+        // the rest analytically.
+        let vram_cache_auto_mb: usize = (|| {
+            let cfg = &model.cfg;
+            let Some(Gpu::Cuda(cu)) = model.gpu.as_ref() else { return 16384usize };
+            let Some((freeb, _tot)) = cu.mem_free_total() else { return 16384usize };
+            let hd: usize = if cfg.n_head > 0 { cfg.n_embd / cfg.n_head } else { 128 };
+            let kv_bytes = if int8_kv {
+                cfg.n_layer * (ctx * slots * cfg.n_head_kv * hd * 2 + ctx * slots * cfg.n_head_kv * 4 * 2)
+            } else {
+                cfg.n_layer * ctx * slots * cfg.n_head_kv * hd * 4 * 2
+            };
+            // Dense device-resident weights are not yet uploaded at this
+            // point, so the free-memory query cannot see them — reserve
+            // analytically: every non-expert tensor the device path loads.
+            let mut dense_bytes: usize = 0;
+            for t in &model.gguf.tensors {
+                if !t.name.contains("_exps") {
+                    dense_bytes += model.gguf.tensor_nbytes(t).unwrap_or(0);
+                }
+            }
+            let slab_mb: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_SLAB_MB")
+                .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
+            let chunk: usize = std::env::var("TENSORHIVE_PREFILL_CHUNK")
+                .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
+            // batch activation planes: gate/up/act n_ff x width f32 plus the
+            // ff/x/norm family — empirically padded; scores scale with ctx.
+            let planes = 3 * cfg.n_ff * chunk * 4
+                + 6 * cfg.n_embd * chunk * 4
+                + cfg.n_head * ctx * 4 * 2
+                + cfg.vocab * chunk.min(256) * 4;
+            let headroom = 1400usize << 20; // driver ctx, scratch, fragmentation
+            let reserved = dense_bytes + kv_bytes + (slab_mb << 20) + planes + headroom;
+            let avail = freeb.saturating_sub(reserved);
+            let mb = avail >> 20;
+            eprintln!("[vram-auto] free {:.1} GB reserved {:.1} GB (dense {:.1} kv {:.1} slab {} planes {:.1}) -> expert cache {} MB",
+                freeb as f64 / 1e9, reserved as f64 / 1e9, dense_bytes as f64 / 1e9, kv_bytes as f64 / 1e9, slab_mb, planes as f64 / 1e9, mb);
+            mb
+        })();
         let model_for_warm = model.clone();
         let tuning = KernelTuning::from_env();
         let batch_ok = batch_supported_model(&model);
@@ -2206,7 +2252,7 @@ impl Engine {
                     // of VRAM for hot experts — every resident expert saves a
                     // 100 MB RAM/disk read per use.
                     let mb = std::env::var("TENSORHIVE_EXPERT_GPU_MB")
-                        .ok().and_then(|v| v.parse().ok()).unwrap_or(16384usize);
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(vram_cache_auto_mb);
                     if mb > 0 { Some(GpuExpertCache::new(mb)) } else { None }
                 },
                 gpuw_slab: 0,

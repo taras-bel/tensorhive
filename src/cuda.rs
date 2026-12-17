@@ -3077,6 +3077,14 @@ pub fn gemv_batch_dp4a_raw(
     }
 
     /// The upload stream for overlapped expert DMA pipelines.
+    /// Free/total VRAM in bytes, queried live from the runtime.
+    pub fn mem_free_total(&self) -> Option<(usize, usize)> {
+        let mut freeb = 0usize;
+        let mut total = 0usize;
+        let rc = unsafe { (self.mem_get_info)(&mut freeb, &mut total) };
+        if rc == 0 { Some((freeb, total)) } else { None }
+    }
+
     pub fn copy_stream_raw(&self) -> *mut c_void {
         if self.copy_stream.is_null() {
             self.stream
