@@ -266,3 +266,32 @@
   TENSORHIVE_HITCHAIN_NOSYNC experiment (added this session).
 - TENSORHIVE_PREFILL_CHUNK default now 1024; 2048 degenerates 6x for unknown
   reasons — capacity interaction uninvestigated
+
+## Сессия 4 — prefetch-ahead pipeline (2024-12-17, commit b1cb0b3)
+- **КЛЮЧЕВАЯ РЕСТРУКТУРА PREFILL**: стена была host-side сериализация, не compute.
+  Каждый слой стримил эксперты только после routing'а ЭТОГО слоя — copy engine и
+  compute stream никогда не overlapped'ись: per-layer wall = routing+streaming+compute+drain.
+- Решение (по образцу Strata lm_run): ring slab NSLOTS=2 слота по ~1GB; pass i пишет слот
+  i%NSLOTS; copy stream ждёт chain-end event последнего пользователя слота (device-side,
+  без host); во время wide-offload pass'а i эксперты pass'а i+1 разрешаются (дёшево —
+  arena/mmap lookups) и копии enqueue'ятся СРАЗУ в следующий слот — copy engine стримит
+  L+1 пока L считается. Consumption пропускает upload — только stream_wait на persistent
+  per-expert copy event.
+- Результат (горячая машина 88°C, throttle ~5x): prefill probe-промпта 1476 tok
+  18.1s → 7.5s; hit-chain секция 1.4-4.3s → **12ms**, wide-offload 3.0-3.4s → **161ms**,
+  pref hit 297/302 streaming-копий.
+- **hit-chain drain убран правильно**: sync защищал только lifetime host idx/wgt массивов
+  для async uploads — теперь engine-level keepalive (gpuw_idx_keepalive), очищается на
+  входе следующего слоя (уже после norm-download drain). Тот же latent use-after-free
+  был и в wide-miss пути — исправлен там же. TENSORHIVE_HITCHAIN_SYNC восстанавливает drain.
+- Оставшиеся bottleneck'и по декомпозиции: (1) warmup слоя-0 ~2.5s — slab alloc +
+  arena registration + первая серийная streaming без prefetch + cudaMalloc storm —
+  лечится prefetch'ем слоя-0 во время загрузки модели; (2) steady-state ~55-70ms/слой-pass
+  — уже kernel-bound, дальше только kernel-оптимизации (MMQ efficiency vs width);
+  (3) norm-download lockstep ~4ms/слой — fundamental dependency, цена мала.
+- examples/pfvalid.rs — бит-валидация numerics (checksum logits fingerprint, prefetch
+  on/off обязан совпадать — execution order неизменен). На degraded машине VRAM-аллокации
+  flaky — валидация после reboot.
+- ЛОВУШКИ: ring требует slab >= 2GB (TENSORHIVE_GPU_OFFLOAD_SLAB_MB=2048+), иначе fallback
+  на старое поведение; slot_bytes должен покрывать худший слой (~872MB при нуле static);
+  prefetch gated xs.len()>=64 (decode не затрагивается); TENSORHIVE_NO_PREFETCH для A/B.
