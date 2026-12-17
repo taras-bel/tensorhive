@@ -251,7 +251,11 @@ impl ContEngine {
                 let a = &self.active[idx];
                 let b = a.cached_blocks;
                 let end = (b + 1) * KV_BLOCK;
-                if end > a.prompt_tokens || end > a.kv.len || b >= a.kv.table.len() {
+                // Blocks past the prompt are generated text — registering them
+                // too is what lets the next chat turn reuse the assistant's
+                // previous responses, not just the original prompt. kv.len
+                // already bounds registration to positions actually forwarded.
+                if end > a.history.len() || end > a.kv.len || b >= a.kv.table.len() {
                     break;
                 }
                 let toks = a.history[b * KV_BLOCK..end].to_vec();
@@ -403,6 +407,13 @@ impl ContEngine {
             } else {
                 a.feed = Some(next);
             }
+        }
+
+        // Generation may have completed 16-token blocks in the decode region;
+        // register them so follow-up requests (chat turns) hit the prefix
+        // cache through the assistant's own text.
+        for &si in &decode_owners {
+            self.cache_completed_prompt_blocks(si);
         }
 
         // Prefill chunk: advance the cursor; on the final chunk sample the
@@ -672,6 +683,88 @@ mod tests {
         }
     }
 
+    fn small_model_path() -> Option<String> {
+        if let Ok(p) = std::env::var("TENSORHIVE_TEST_MODEL") {
+            if std::path::Path::new(&p).exists() {
+                return Some(p);
+            }
+        }
+        for p in [
+            "C:/Users/user/AppData/Local/Temp/llmtest/gemma3-1b-q4km.gguf",
+            "C:/Users/user/AppData/Local/Temp/llmtest/llama32-1b-q4km.gguf",
+        ] {
+            if std::path::Path::new(p).exists() {
+                return Some(p.to_string());
+            }
+        }
+        None
+    }
+
+    /// Multi-turn chat pattern: turn 2's prompt re-tokenizes turn 1's prompt
+    /// plus the generated answer plus a new question. With decode blocks in
+    /// the prefix cache, most of that prompt must NOT re-prefill, and the
+    /// output must match a cache-disabled reference exactly (greedy).
+    #[test]
+    fn chat_followup_reuses_prefix() {
+        let Some(path) = small_model_path() else { return };
+        let Ok(dev) = Device::parse("cpu") else { return };
+        let Ok(model) = Model::open_device_shares(std::path::Path::new(&path), dev, 1.0, 0.82) else { return };
+        let model = Arc::new(model);
+        let params = GenParams { max_tokens: 40, temperature: 0.0, seed: 5, ..Default::default() };
+
+        let build = |cache: bool| {
+            let engine = Engine::new_batched(model.clone(), 1024, 1, false, 0).unwrap();
+            let mut cont = ContEngine::new(engine);
+            cont.engine_mut().set_prefix_cache(cache);
+            cont
+        };
+
+        let p1 = "The quick brown fox jumps over the lazy dog. List three colors: ";
+
+        // Turn 1.
+        let mut cont = build(true);
+        let ids1 = encode(&model, p1);
+        let (sink, out1) = collect();
+        cont.submit(ContRequest::new(ids1, params.clone(), sink));
+        cont.run_until_idle().unwrap();
+        let text1 = out1.lock().unwrap().0.clone();
+        assert!(!text1.is_empty(), "turn 1 generated nothing");
+
+        // Turn 2: re-tokenized concatenation, as a chat client renders it.
+        let p2 = [p1, &text1, " And what about a fourth color? "].concat();
+        let ids2 = encode(&model, &p2);
+        let full2 = ids2.len();
+        let before = cont.stats.prefill_tokens;
+        let (sink, out2) = collect();
+        cont.submit(ContRequest::new(ids2, params.clone(), sink));
+        cont.run_until_idle().unwrap();
+        let delta = cont.stats.prefill_tokens - before;
+        let text2_cached = out2.lock().unwrap().0.clone();
+        let reused = full2 as i64 - delta as i64;
+        eprintln!("[prefix-test] turn2 prompt {full2} tokens, prefilled {delta}, reused ~{reused}");
+        assert!(
+            reused >= 3 * KV_BLOCK as i64,
+            "expected at least 3 blocks of reuse, got ~{reused} tokens (prefill {delta} of {full2})"
+        );
+
+        // Reference: same two turns with the cache disabled — the second
+        // turn's text must be identical under greedy sampling.
+        let mut cont_ref = build(false);
+        let ids1 = encode(&model, p1);
+        let (sink, outr1) = collect();
+        cont_ref.submit(ContRequest::new(ids1, params.clone(), sink));
+        cont_ref.run_until_idle().unwrap();
+        let text1_ref = outr1.lock().unwrap().0.clone();
+        assert_eq!(text1, text1_ref, "turn 1 diverges with cache on");
+        let p2 = [p1, &text1_ref, " And what about a fourth color? "].concat();
+        let ids2 = encode(&model, &p2);
+        let (sink, outr2) = collect();
+        cont_ref.submit(ContRequest::new(ids2, params.clone(), sink));
+        cont_ref.run_until_idle().unwrap();
+        let text2_ref = outr2.lock().unwrap().0.clone();
+        assert_eq!(text2_cached, text2_ref, "turn 2 diverges: cached vs reference");
+    }
+
     /// A prompt longer than the chunk size prefills over several steps while
     /// another request is decoding, and must match sequential generation.
     #[test]
@@ -803,7 +896,12 @@ mod tests {
         // Prefill stores pt tokens and samples one; each further token needs
         // one more position, so the run stops when the context is full.
         assert_eq!(generated, 32 - pt + 1);
-        assert_eq!(cont.engine().free_kv_blocks(), total_blocks);
+        // Blocks retained by the prefix cache are not free, but they are not
+        // leaked either: the pool invariant is free + cached == total.
+        assert_eq!(
+            cont.engine().free_kv_blocks() + cont.engine().cached_prefix_blocks(),
+            total_blocks
+        );
     }
 
     /// A cancelled request ends without generating and returns its blocks.

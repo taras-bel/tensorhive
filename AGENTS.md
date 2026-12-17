@@ -326,3 +326,30 @@
   cache extremes 4G→58s vs 15.5G→28s — резидентность важна, но marginal в рабочей зоне.
 - Noise discipline: машина троттлит ВСЕГДА (охлаждение не справляется, пользовательское
   ограничение) — noise band ±3s на полном prefill; только interleaved A/B median-of-3.
+
+## GUI + universal models (2026-12-17/18, commits 7665b67..) — сессия 11
+- **gemma3 полностью поддержан** (5 одновременных отличий от llama-семейства, факты из
+  llama.cpp source не HF): sandwich norms (post-norm ДО residual), embedding scale sqrt(embd)
+  runtime, exact-erf gelu, per-layer rope theta (local 10k/global 1M, global il%6==5),
+  sliding window 512. Валидация: "Water is made of hydrogen and oxygen atoms." посимвольно
+  == llama-completion CPU+GPU. Методология numpy-bisect в /tmp/gguf_numpy.py + cmp_multi.py.
+- **Tauri+SolidJS GUI** (mobile/) — chat-first LM Studio style. Ключевые решения:
+  шаблоны чата рендерятся клиентом и постятся в /v1/completions (serve уже имел stop-strings
+  и raw-prompt passthrough — tensorhive пересобирать не надо); serve получил permissive CORS
+  (webview origin != 127.0.0.1); scan GGUF читает tokenizer.chat_template из метаданных —
+  ВАЖНО: dolphin-mixtral реально ChatML а не [INST], filename-эвристики ошибаются;
+  multi-part GGUF схлопываются к part-1; engine spawn с free-port scan (осиротевшие serve
+  не блокируют); download resume byte-identical через Range/206 проверку (cargo test).
+- **Prefix cache теперь покрывает generated tokens** — раньше registration обрывалась на
+  границе prompt, в multi-turn чате ответы ассистента re-prefill'ились каждый ход.
+  Фикс: cache_completed_prompt_blocks вызывается и для decode-региона (history уже
+  содержит generated ids, kv.len — естественная граница forwarded). Тест
+  chat_followup_reuses_prefix: turn2 prompt 64tok -> prefill 16 (75% reuse), output
+  бит-в-бит cache-disabled референсу. Инвариант пула: free+cached==total (блоки в кэше
+  не leaked — evict при давлении в grow_seq).
+- ЛОВУШКИ сессии: (1) cargo test НЕ компилировался с gemma3 — unit-test в cuda.rs не получил
+  win-параметр attn_paged_batch, lib при этом собиралась; (2) heredoc в exec съедает один
+  уровень backslash-escaping — патчи с \n в строках писать без backslashes или через write tool;
+  (3) GPU-тесты cont.rs флейкают под cargo test parallelism — VRAM-конкуренция 7B-контекстов
+  + process-wide env mutations (TENSORHIVE_ATTN и др.) — прогонять отдельно или -test-threads=1;
+  (4) python на Windows не понимает /tmp пути git-bash — использовать C:/Users/user/AppData/Local/Temp.

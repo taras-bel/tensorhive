@@ -5823,7 +5823,7 @@ mod tests {
                               hd, scale, 1, 64));
         // Paged: both rows in one launch, each over its own table.
         assert!(cu.attn_paged_batch(&d_q, &d_kp, &d_vp, &d_o_pg, &d_sc, &d_pos,
-                                    &d_tbl, table_stride, n_head, n_kv, hd, scale, 2, 64, shift));
+                                    &d_tbl, table_stride, n_head, n_kv, hd, scale, 2, 64, shift, 0));
         assert!(cu.sync_dev());
         let (mut r, mut p) = (vec![0f32; 2 * nhd], vec![0f32; 2 * nhd]);
         assert!(cu.download(&d_o_ref, &mut r));
