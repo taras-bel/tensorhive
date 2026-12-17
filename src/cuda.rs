@@ -159,6 +159,10 @@ const MMQ5_NAME_J8: &[u8] = b"_Z9mul_mat_qIL9ggml_type13ELi8ELb0EL9ggml_prec30EL
 const MMQ5_NAME_J16: &[u8] = b"_Z9mul_mat_qIL9ggml_type13ELi16ELb0EL9ggml_prec30ELb0ELb1EL14mmq_iter_order0EEvPKcS4_PKiS6_PK25ggml_cuda_mm_id_tile_specPvPfPKf11ggml_glu_opfSD_SD_5uint3iiiiiSF_SF_iiiSF_SF_iiiSF_SF_S0_\0";
 const MMQ5_NAME_J32: &[u8] = b"_Z9mul_mat_qIL9ggml_type13ELi32ELb0EL9ggml_prec30ELb0ELb1EL14mmq_iter_order0EEvPKcS4_PKiS6_PK25ggml_cuda_mm_id_tile_specPvPfPKf11ggml_glu_opfSD_SD_5uint3iiiiiSF_SF_iiiSF_SF_iiiSF_SF_S0_\0";
 const MMQ_NAME_QUANT_DS4: &[u8] = b"quantize_mmq_ds4\0";
+// q8_0 instantiation (ggml_type8) — dense attn_k/attn_v projections.
+const MMQ8_NAME_J8: &[u8] = b"_Z9mul_mat_qIL9ggml_type8ELi8ELb0EL9ggml_prec30ELb0ELb1EL14mmq_iter_order0EEvPKcS4_PKiS6_PK25ggml_cuda_mm_id_tile_specPvPfPKf11ggml_glu_opfSD_SD_5uint3iiiiiSF_SF_iiiSF_SF_iiiSF_SF_S0_\0";
+const MMQ8_NAME_J16: &[u8] = b"_Z9mul_mat_qIL9ggml_type8ELi16ELb0EL9ggml_prec30ELb0ELb1EL14mmq_iter_order0EEvPKcS4_PKiS6_PK25ggml_cuda_mm_id_tile_specPvPfPKf11ggml_glu_opfSD_SD_5uint3iiiiiSF_SF_iiiSF_SF_iiiSF_SF_S0_\0";
+const MMQ8_NAME_J32: &[u8] = b"_Z9mul_mat_qIL9ggml_type8ELi32ELb0EL9ggml_prec30ELb0ELb1EL14mmq_iter_order0EEvPKcS4_PKiS6_PK25ggml_cuda_mm_id_tile_specPvPfPKf11ggml_glu_opfSD_SD_5uint3iiiiiSF_SF_iiiSF_SF_iiiSF_SF_S0_\0";
 
 // init_fastdiv_values from llama.cpp common-fastdiv.cuh — exact replication.
 fn mmq_fastdiv(d: u32) -> [u32; 3] {
@@ -300,6 +304,9 @@ pub struct Cuda {
     mmq5_j16: *mut c_void,
     mmq5_j32: *mut c_void,
     mmq_quant_ds4: *mut c_void,
+    mmq8_j8: *mut c_void,
+    mmq8_j16: *mut c_void,
+    mmq8_j32: *mut c_void,
     total_vram: usize,
     budget: usize,
     used: std::sync::Arc<AtomicUsize>,
@@ -642,6 +649,9 @@ impl Cuda {
             let mut mmq5_j16: *mut c_void = std::ptr::null_mut();
             let mut mmq5_j32: *mut c_void = std::ptr::null_mut();
             let mut mmq_quant_ds4: *mut c_void = std::ptr::null_mut();
+            let mut mmq8_j8: *mut c_void = std::ptr::null_mut();
+            let mut mmq8_j16: *mut c_void = std::ptr::null_mut();
+            let mut mmq8_j32: *mut c_void = std::ptr::null_mut();
             if !MMQ_PTX.trim().is_empty() && ptx_ready {
                 if let Some(drv) = &cuda_lib {
                     if let (Ok(load), Ok(get_fn), Ok(set_attr)) = (
@@ -679,6 +689,9 @@ impl Cuda {
                             mmq5_j16 = grab(MMQ5_NAME_J16);
                             mmq5_j32 = grab(MMQ5_NAME_J32);
                             mmq_quant_ds4 = grab(MMQ_NAME_QUANT_DS4);
+                            mmq8_j8 = grab(MMQ8_NAME_J8);
+                            mmq8_j16 = grab(MMQ8_NAME_J16);
+                            mmq8_j32 = grab(MMQ8_NAME_J32);
                             if dbg_flag("TENSORHIVE_GPU_DEBUG") {
                                 eprintln!(
                                     "[gpu] mmq module: j8={} j16={} j32={} quant={}",
@@ -850,6 +863,9 @@ impl Cuda {
                 mmq5_j16,
                 mmq5_j32,
                 mmq_quant_ds4,
+                mmq8_j8,
+                mmq8_j16,
+                mmq8_j32,
                 total_vram: total,
                 budget,
                 used: std::sync::Arc::new(AtomicUsize::new(0)),
@@ -1353,6 +1369,141 @@ impl Cuda {
             rc == 0
         }
     }
+
+    /// q8_0 x q8_1_mmq(D4) tiled tensor-core GEMM — dense attn_k/attn_v
+    /// projections. Same Q8_1 sram stride as q5_K; activations use the
+    /// existing D4 path since q8_0 carries no min terms. SRAM stride 76 ints (Q8_1 layout, mmq-config.cuh).
+    pub fn mmq_q8a(
+        &self,
+        x: *mut c_void,
+        y: *mut c_void,
+        dst: *mut c_void,
+        rows: usize,
+        cols: usize,
+        width: usize,
+    ) -> bool {
+        if width == 0 || rows == 0 || rows % 128 != 0 || cols % 256 != 0 {
+            return false;
+        }
+        let (j, func) = if width <= 8 {
+            (8usize, self.mmq8_j8)
+        } else if width <= 16 {
+            (16usize, self.mmq8_j16)
+        } else {
+            (32usize, self.mmq8_j32)
+        };
+        if func.is_null() {
+            return false;
+        }
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+
+        let blocks_per_row = cols / 32; // q8_0 blocks are 32 values — stride units are block_q8_0, unlike the 256-value K-quants
+        let ntj = width.div_ceil(j);
+        let nti = rows / 128;
+        if nti > 65535 {
+            return false;
+        }
+
+        let nbs_ids = j * 4;
+        let nbs_x = 128 * 76 * 4;
+        let nbs_y = j * 144;
+        let nbs_y_pad = nbs_y.div_ceil(1024) * 1024;
+        let shared = (nbs_ids + nbs_x + nbs_y_pad) as u32;
+
+        let fd_blocks = mmq_fastdiv(blocks_per_row as u32);
+        let fd_one = mmq_fastdiv(1);
+        let fd_ntj = mmq_fastdiv(ntj as u32);
+        let zero3 = [0u32; 3];
+
+        let mut p_x = x as usize;
+        let mut p_xgate = 0usize;
+        let mut p_y = y as usize;
+        let mut p_ids = 0usize;
+        let mut p_spec = 0usize;
+        let mut p_dst = dst as usize;
+        let mut p_fixup = 0usize;
+        let mut p_yscale = 0usize;
+        let mut v_gluop = 0i32;
+        let mut v_glulim = 0.0f32;
+        let mut p_xscale = 0usize;
+        let mut p_gscale = 0usize;
+        let mut v_bpne = fd_blocks;
+        let mut v_nrows = rows as i32;
+        let mut v_ncolsdst = width as i32;
+        let mut v_srowx = blocks_per_row as i32;
+        let mut v_ncolsy = width as i32;
+        let mut v_scoldst = rows as i32;
+        let mut v_ratio = fd_one;
+        let mut v_nchy = fd_one;
+        let mut v_schx = (blocks_per_row * rows) as i32;
+        let mut v_schy = (width * ((cols + 511) & !511) * 36 / (32 * 4)) as i32;
+        let mut v_schdst = (rows * width) as i32;
+        let mut v_sratio = fd_one;
+        let mut v_nspy = fd_one;
+        let mut v_sspx = v_schx;
+        let mut v_sspy = v_schy;
+        let mut v_sspdst = v_schdst;
+        let mut v_ntj = fd_ntj;
+        let mut v_ntizw = zero3;
+        let mut v_tdst = 0i32; // GGML_TYPE_F32
+
+        let mut params: [*mut c_void; 31] = [
+            &mut p_x as *mut usize as *mut c_void,
+            &mut p_xgate as *mut usize as *mut c_void,
+            &mut p_y as *mut usize as *mut c_void,
+            &mut p_ids as *mut usize as *mut c_void,
+            &mut p_spec as *mut usize as *mut c_void,
+            &mut p_dst as *mut usize as *mut c_void,
+            &mut p_fixup as *mut usize as *mut c_void,
+            &mut p_yscale as *mut usize as *mut c_void,
+            &mut v_gluop as *mut i32 as *mut c_void,
+            &mut v_glulim as *mut f32 as *mut c_void,
+            &mut p_xscale as *mut usize as *mut c_void,
+            &mut p_gscale as *mut usize as *mut c_void,
+            &mut v_bpne as *mut [u32; 3] as *mut c_void,
+            &mut v_nrows as *mut i32 as *mut c_void,
+            &mut v_ncolsdst as *mut i32 as *mut c_void,
+            &mut v_srowx as *mut i32 as *mut c_void,
+            &mut v_ncolsy as *mut i32 as *mut c_void,
+            &mut v_scoldst as *mut i32 as *mut c_void,
+            &mut v_ratio as *mut [u32; 3] as *mut c_void,
+            &mut v_nchy as *mut [u32; 3] as *mut c_void,
+            &mut v_schx as *mut i32 as *mut c_void,
+            &mut v_schy as *mut i32 as *mut c_void,
+            &mut v_schdst as *mut i32 as *mut c_void,
+            &mut v_sratio as *mut [u32; 3] as *mut c_void,
+            &mut v_nspy as *mut [u32; 3] as *mut c_void,
+            &mut v_sspx as *mut i32 as *mut c_void,
+            &mut v_sspy as *mut i32 as *mut c_void,
+            &mut v_sspdst as *mut i32 as *mut c_void,
+            &mut v_ntj as *mut [u32; 3] as *mut c_void,
+            &mut v_ntizw as *mut [u32; 3] as *mut c_void,
+            &mut v_tdst as *mut i32 as *mut c_void,
+        ];
+        unsafe {
+            let rc = cu_launch(
+                func,
+                ntj as u32,
+                nti as u32,
+                1,
+                32,
+                8,
+                1,
+                shared,
+                self.stream,
+                params.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            if dbg_flag("TENSORHIVE_GPU_DEBUG") && rc != 0 {
+                eprintln!("[gpu] mmq_q8a launch failed: CUresult={rc} rows={rows} cols={cols} width={width} j={j}");
+            }
+            rc == 0
+        }
+    }
+
 
     /// q5_K x q8_1_mmq(DS4) tiled tensor-core GEMM — dense attention-output
     /// projections. SRAM stride 76 ints (Q8_1 layout, mmq-config.cuh).
@@ -4382,6 +4533,11 @@ pub fn gemv_batch_dp4a_raw(
     /// Y[batch, rows] = X[batch, cols] * W^T for a quantized weight matrix.
     /// The row's weights are loaded into shared memory once, then reused by
     /// every token in the batch (the same weight-reuse trick as ggml's mmq).
+    /// True when the q8_0 MMQ kernels (dense attn_k/attn_v) are loaded.
+    pub fn mmq8_available(&self) -> bool {
+        !self.mmq8_j8.is_null() && !self.mmq8_j16.is_null() && !self.mmq8_j32.is_null() && !self.mmq_quant_d4.is_null()
+    }
+
     /// Dense tensor-core GEMM through the vendored MMQ path: quantize the
     /// batch activations once into the matching q8_1_mmq layout, then run the
     /// tiled int8-mma kernel. q2_K/q5_K only; the caller keeps its dp4a
@@ -4403,7 +4559,8 @@ pub fn gemv_batch_dp4a_raw(
         }
         let use2 = dtype == quant::GGML_TYPE_Q2_K && self.mmq_available();
         let use5 = dtype == quant::GGML_TYPE_Q5_K && self.mmq5_available();
-        if !use2 && !use5 {
+        let use8 = dtype == quant::GGML_TYPE_Q8_0 && self.mmq8_available();
+        if !use2 && !use5 && !use8 {
             return false;
         }
         let w = match self.weight_ref(name, rows, cols, dtype, bytes, Kind::Quant) {
@@ -4434,16 +4591,20 @@ pub fn gemv_batch_dp4a_raw(
         drop(s);
         let okq = if use2 {
             self.mmq_quantize_d2s6(x.ptr(), std::ptr::null_mut(), yq, cols, batch, cols)
-        } else {
+        } else if use5 {
             self.mmq_quantize_ds4(x.ptr(), std::ptr::null_mut(), yq, cols, batch, cols)
+        } else {
+            self.mmq_quantize_d4(x.ptr(), std::ptr::null_mut(), yq, cols, batch, cols)
         };
         if !okq {
             return false;
         }
         let ok = if use2 {
             self.mmq_q2k(w.ptr, yq, y.ptr(), rows, cols, batch)
-        } else {
+        } else if use5 {
             self.mmq_q5k(w.ptr, yq, y.ptr(), rows, cols, batch)
+        } else {
+            self.mmq_q8a(w.ptr, yq, y.ptr(), rows, cols, batch)
         };
         if crate::cuda::debug_enabled() {
             eprintln!("[mmq-dense] {name} q2={use2} b{batch} ok={ok}");

@@ -58,6 +58,18 @@ INSTANTIATE_MMQ_Q5K(8)
 INSTANTIATE_MMQ_Q5K(16)
 INSTANTIATE_MMQ_Q5K(32)
 
+// q8_0: dense attn_k/attn_v projections. The batchv1 dp4a kernel re-reads
+// weights per token (zero sharing) and measures 8.2ms per 3.2-GMAC gemm at
+// prefill widths -- memory-bound catastrophe. q8_0 has no min terms, so the
+// existing quantize_mmq_d4 activation path (fp32 scale per 32) is exactly
+// what upstream prescribes; sram layout Q8_1 stride 76 like q5_K.
+
+#define INSTANTIATE_MMQ_Q8A(J)     template __global__ void mul_mat_q<GGML_TYPE_Q8_0, J, false, GGML_PREC_Q8, false, true, MMQ_ITER_ORDER_IWZJ>(         const char * __restrict__, const char * __restrict__, const int * __restrict__, const int32_t * __restrict__,         const ggml_cuda_mm_id_tile_spec * __restrict__, void * __restrict__, float * __restrict__,         const float * __restrict__, const ggml_glu_op, const float,         const float * __restrict__, const float * __restrict__,         const uint3, const int, const int, const int, const int, const int,         const uint3, const uint3, const int, const int, const int,         const uint3, const uint3, const int, const int, const int,         const uint3, const uint3, const ggml_type);
+
+INSTANTIATE_MMQ_Q8A(8)
+INSTANTIATE_MMQ_Q8A(16)
+INSTANTIATE_MMQ_Q8A(32)
+
 // ---------------------------------------------------------------------------
 // quantize_mmq_d2s6: f32 activations -> block_q8_1_mmq (D2S6 layout for q2_K)
 //

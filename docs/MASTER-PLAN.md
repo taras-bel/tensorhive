@@ -602,3 +602,40 @@ through each expert in one pass — streaming redundancy eliminated by
 construction, plus maximal expert widths), but overlap quality and the true
 DMA-vs-compute split must be measured first (PF_GPUW_BYTES / gpuw-wall
 counters exist for exactly this).
+
+
+## nsys decomposition — puzzle SOLVED (2024-12-17, post-c616915)
+
+Full-systems profiling of the 4K prefill (Nsight Systems, cuda trace):
+
+| kernel | total | instances | verdict |
+|---|---|---|---|
+| mul_mat_q q2_K J32 | 4.41s | 1878 | expert gate/up + attn_q |
+| mul_mat_q q3_K J32 | 1.96s | 883 | expert down |
+| gemv_q8_0_batch | 1.84s | 224 | **catastrophe — see below** |
+| attention kernels | ~1.0s | — | real but not dominant |
+| HtoD memcpy | 4.65s engine-time | 5585 | overlapped, not critical |
+
+Everything sums to ~9s of kernel time for a ~30s wall — GPU ~90% "busy"
+per dmon yet power draw is only 36W at SM 1785 MHz (vs ~2.9GHz boost) —
+the workload is latency-bound throughout, never power/compute-saturating.
+
+**gemv_q8_0_batch was the hidden bandwidth vampire**: the v1 batch kernel
+re-reads the entire weight row per token with zero sharing — 8.2ms for a
+3.2-GMAC k/v gemm, i.e. ~6.6GB HBM traffic per instance, **~1.5 TB per
+prefill** — that is what saturated the memory system and suppressed every
+other kernel's throughput. q8_0 MMQ instantiation (type8, D4 activations,
+sram stride 76) replaced it: prefill dropped ~30s -> ~21s — a 5x-larger
+win than the kernel's own execution time, confirming the contention
+mechanism. Lesson: in latency-bound regimes, killer traffic is invisible
+in per-kernel time — memory-system-wide effects dominate.
+
+**Production MMQ throughput scaling** (per-instance from nsys):
+5.8 TMAC/s at width<64, 6.7 at 64-127, 7.5 at 128-191, 8.6 at 192-255,
+~9.5 at 256-447, 10.7 at width ~600 — vs 20+ in the hot-cache standalone
+bench. Two mechanisms: (a) memory contention from the q8 vampire (now
+removed — re-measure!), (b) SM clocks 1785 MHz vs boost ~2900 at only
+36W draw — the GPU never ramps because kernels are latency-mixed.
+Width is the strongest throughput lever visible: the layer-major
+restructure (all chunks per expert in one pass, widths 1000+) attacks
+exactly this curve AND the per-chunk fixed costs simultaneously.

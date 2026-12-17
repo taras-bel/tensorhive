@@ -643,8 +643,140 @@ fn main() {
         bad == 0
     };
 
+    // ------------------------------------------------------------------
+    // q8_0 validation (dense attn_k/attn_v): block_q8_0 = fp16 scale + 32
+    // int8 = 34 bytes per 32 values. D4 activation layout.
+    // ------------------------------------------------------------------
+    let q8a_ok = if !cu.mmq8_available() {
+        println!("[!] q8_0 MMQ kernels not loaded — FAIL");
+        false
+    } else {
+        let rows = 512usize;
+        let cols = 1024usize;
+        let width = 12usize;
+        let blocks_per_row = cols / 32;
+        let mut w = vec![0u8; rows * blocks_per_row * 34];
+        for chunk in w.chunks_exact_mut(34) {
+            for b in chunk.iter_mut().skip(2) {
+                *b = rnd();
+            }
+            // small positive fp16 scale so weights are O(0.1)
+            let d = fp32_to_fp16(0.004f32).to_le_bytes();
+            chunk[0] = d[0];
+            chunk[1] = d[1];
+        }
+        let mut wref = vec![0f32; rows * cols];
+        for r in 0..rows {
+            let rowb = &w[r * blocks_per_row * 34..(r + 1) * blocks_per_row * 34];
+            let mut tmp = vec![0f32; cols];
+            tensorhive::quant::dequant(8, rowb, &mut tmp).expect("q8_0 dequant");
+            wref[r * cols..(r + 1) * cols].copy_from_slice(&tmp);
+        }
+
+        let mut act = vec![0f32; width * cols];
+        for v in act.iter_mut() {
+            let r = (rnd() as f32 / 255.0) - 0.5;
+            *v = r * 0.6;
+        }
+        let imp8: i64 = std::env::var("MMQVALID_IMPULSE").ok().and_then(|v| v.parse().ok()).unwrap_or(-1);
+        if imp8 >= 0 {
+            for v in act.iter_mut() { *v = 0.0; }
+            for c in 0..width {
+                act[c * cols + imp8 as usize] = 1.0;
+            }
+        }
+
+        let dx = cu.alloc_buf(w.len()).expect("dx alloc");
+        let dact = cu.alloc_buf(width * cols * 4).expect("dact alloc");
+        let cols_padded = (cols + 511) & !511;
+        let width_padded = 16usize;
+        let yq_bytes = (cols_padded / 128) * width_padded * 144;
+        let dyq = cu.alloc_buf(yq_bytes).expect("dyq alloc");
+        let ddst = cu.alloc_buf(rows * width_padded * 4).expect("ddst alloc");
+        if !cu.upload_bytes(&dx, &w) || !cu.upload_bytes(&dact, unsafe {
+            std::slice::from_raw_parts(act.as_ptr() as *const u8, act.len() * 4)
+        }) {
+            println!("[!] q8a upload failed");
+            std::process::exit(1);
+        }
+        if !cu.mmq_quantize_d4(dact.ptr(), std::ptr::null_mut(), dyq.ptr(), cols, width, cols) {
+            println!("[!] mmq_quantize_d4 launch failed");
+            std::process::exit(1);
+        }
+        if !cu.mmq_q8a(dx.ptr(), dyq.ptr(), ddst.ptr(), rows, cols, width) {
+            println!("[!] mmq_q8a launch failed");
+            std::process::exit(1);
+        }
+        if !cu.sync_stream(cu.raw_stream()) {
+            println!("[!] stream sync failed");
+            std::process::exit(1);
+        }
+        let mut out = vec![0u8; rows * width_padded * 4];
+        if !cu.download_ptr(ddst.ptr(), &mut out) {
+            println!("[!] download failed");
+            std::process::exit(1);
+        }
+        let outf: &[f32] = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const f32, rows * width_padded) };
+
+        let mut bad = 0usize;
+        let mut total = 0usize;
+        let mut maxrel = 0.0f64;
+        for c in 0..width {
+            let mut aq = vec![0f32; cols];
+            for kb in 0..cols / 32 {
+                let v0 = kb * 32;
+                let mut amax = 0.0f32;
+                for v in v0..v0 + 32 {
+                    amax = amax.max(act[c * cols + v].abs());
+                }
+                if amax == 0.0 {
+                    amax = 1.0;
+                }
+                let d_inv = 127.0 / amax;
+                let d = fp16_to_fp32(fp32_to_fp16(1.0 / d_inv));
+                for v in v0..v0 + 32 {
+                    let q = (act[c * cols + v] * d_inv).round() as i32;
+                    aq[v] = q as f32 * d;
+                }
+            }
+            for r in (0..rows).step_by(7) {
+                let mut acc = 0.0f64;
+                let mut rss = 0.0f64;
+                if imp8 >= 0 {
+                    acc = wref[r * cols + imp8 as usize] as f64;
+                    rss = acc.abs();
+                } else {
+                    for k in 0..cols {
+                        let p = wref[r * cols + k] as f64 * aq[k] as f64;
+                        acc += p;
+                        rss += p * p;
+                    }
+                }
+                rss = rss.sqrt();
+                let got = outf[c * rows + r] as f64;
+                let denom = if rss > 1e-9 { rss } else { 1.0 };
+                let rel = (got - acc).abs() / denom;
+                if rel > maxrel {
+                    maxrel = rel;
+                }
+                if rel > 0.01 {
+                    bad += 1;
+                    if bad < 5 {
+                        println!("  q8a c{c} r{r}: got {got:+.4} exp {acc:+.4}");
+                    }
+                }
+                total += 1;
+            }
+        }
+        println!(
+            "[+] q8a validation: {bad}/{total} bad, maxrel {maxrel:.4} {}",
+            if bad == 0 { "PASS" } else { "FAIL" }
+        );
+        bad == 0
+    };
+
     let _ = fp32_to_fp16(0.0); // silence unused in case of conditional compilation
-    std::process::exit(if q2k_ok && q3k_ok && gather_ok && q5k_ok { 0 } else { 1 });
+    std::process::exit(if q2k_ok && q3k_ok && gather_ok && q5k_ok && q8a_ok { 0 } else { 1 });
 }
 
 fn _unused(_: *mut c_void) {}
