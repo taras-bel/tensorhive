@@ -1201,7 +1201,6 @@ impl GpuExpertCache {
     /// measured flat (fiddler: std 0.08) — any balanced subset captures
     /// per_layer/8 of visits.
     fn static_fill(&mut self, model: &Model, cu: &Cuda, per_layer: usize) {
-        use rayon::prelude::*;
         let cfg = &model.cfg;
         let nl = cfg.n_layer;
         let ne = cfg.n_expert;
@@ -1219,25 +1218,138 @@ impl GpuExpertCache {
         let keys: Vec<(usize, usize)> = (0..k)
             .flat_map(|r| (0..nl).map(|l| (l, ranked[l][r])).collect::<Vec<_>>())
             .collect();
-        let loaded: Vec<((usize, usize), Option<crate::tier::ExpertWeights>)> = keys
-            .par_iter()
-            .map(|&key| {
-                let w = crate::tier::load_expert_copy_direct(model, key.0, key.1).ok();
-                (key, w)
-            })
-            .collect();
-        let mut placed = 0usize;
-        let mut skipped = 0usize;
-        for (key, w) in loaded {
-            let Some(w) = w else {
-                skipped += 1;
-                continue;
-            };
-            let bytes = w.bytes;
-            if self.used + bytes > self.budget * 9 / 10 {
-                skipped += 1;
-                continue;
+        // B10: byte-bounded producer -> upload pipeline. The previous shape
+        // par_iter-loaded every selected expert into a Vec before the upload
+        // loop started, so the host transiently held almost the entire future
+        // device cache (~12 GB for per_layer=2 on Mixtral) on top of the
+        // mmap/page cache and working buffers. Now at most `n_inflight`
+        // experts are alive in host memory at any moment: a producer must
+        // acquire a permit before reading, the consumer returns the permit
+        // only after the upload has completed and the host copy is dropped.
+        // Uploads still happen in the canonical rank-interleaved order (a
+        // small reorder buffer absorbs producer skew), so budget truncation
+        // keeps discarding the least popular ranks uniformly.
+        let per_exp_bytes: u64 = {
+            let (l0, e0) = keys.first().copied().unwrap_or((0, 0));
+            [
+                format!("blk.{l0}.ffn_gate_exps.weight"),
+                format!("blk.{l0}.ffn_up_exps.weight"),
+                format!("blk.{l0}.ffn_down_exps.weight"),
+            ]
+            .iter()
+            .filter_map(|n| model.expert_byte_range(n, e0).ok().map(|(_, len)| len as u64))
+            .sum()
+        };
+        let cap_bytes: u64 = std::env::var("TENSORHIVE_FILL_CAP_MB")
+            .ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(768)
+            .saturating_mul(1024 * 1024);
+        let n_inflight = (cap_bytes / per_exp_bytes.max(1)).max(2) as usize;
+        let nprod = n_inflight.min(12);
+        // Counting semaphore over (Mutex, Condvar): one permit per expert
+        // host copy, covering producers' hands, the channel and the reorder
+        // buffer combined.
+        struct FillSem {
+            m: std::sync::Mutex<usize>,
+            cv: std::sync::Condvar,
+        }
+        impl FillSem {
+            fn acquire(&self) {
+                let mut g = self.m.lock().unwrap();
+                while *g == 0 {
+                    g = self.cv.wait(g).unwrap();
+                }
+                *g -= 1;
             }
+            fn release(&self) {
+                let mut g = self.m.lock().unwrap();
+                *g += 1;
+                self.cv.notify_one();
+            }
+        }
+        let sem = std::sync::Arc::new(FillSem {
+            m: std::sync::Mutex::new(n_inflight),
+            cv: std::sync::Condvar::new(),
+        });
+        let total = keys.len();
+        let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (res_tx, res_rx) = std::sync::mpsc::channel::<(
+            usize,
+            (usize, usize),
+            Option<crate::tier::ExpertWeights>,
+        )>();
+        std::thread::scope(|scope| {
+            for _ in 0..nprod {
+                let sem = sem.clone();
+                let next = next.clone();
+                let res_tx = res_tx.clone();
+                let keys = &keys;
+                scope.spawn(move || loop {
+                    sem.acquire();
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= total {
+                        sem.release();
+                        break;
+                    }
+                    let key = keys[i];
+                    let w = crate::tier::load_expert_copy_direct(model, key.0, key.1).ok();
+                    let _ = res_tx.send((i, key, w));
+                });
+            }
+            drop(res_tx);
+            let mut want = 0usize;
+            let mut reorder: std::collections::BTreeMap<
+                usize,
+                ((usize, usize), Option<crate::tier::ExpertWeights>),
+            > = std::collections::BTreeMap::new();
+            let mut placed = 0usize;
+            let mut skipped = 0usize;
+            while want < total {
+                while !reorder.contains_key(&want) {
+                    match res_rx.recv() {
+                        Ok((i, key, w)) => {
+                            reorder.insert(i, (key, w));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let Some((key, w)) = reorder.remove(&want) else {
+                    break;
+                };
+                want += 1;
+                self.process_static_expert(model, cu, key, w, &mut placed, &mut skipped);
+                // The host copy is dead after the upload attempt regardless
+                // of the outcome; returning the permit here is what bounds
+                // the pipeline's host footprint.
+                sem.release();
+            }
+            self.static_mode = placed > 0;
+            eprintln!(
+                "[static-moe] placed {placed} experts ({:.1} GB VRAM) in {:.1}s, {skipped} skipped",
+                self.used as f64 / 1e9,
+                t0.elapsed().as_secs_f32()
+            );
+        });
+    }
+
+    fn process_static_expert(
+        &mut self,
+        model: &Model,
+    cu: &Cuda,
+    key: (usize, usize),
+    w: Option<crate::tier::ExpertWeights>,
+    placed: &mut usize,
+    skipped: &mut usize,
+) {
+    {
+        let Some(w) = w else {
+            *skipped += 1;
+            return;
+        };
+        let bytes = w.bytes;
+        if self.used + bytes > self.budget * 9 / 10 {
+            *skipped += 1;
+            return;
+        }
             let mut mats = Vec::with_capacity(3);
             let mut ok = true;
             for (dt, cols, rows, bytes) in [
@@ -1265,8 +1377,8 @@ impl GpuExpertCache {
                 for m in &mats {
                     cu.free_raw(m.0);
                 }
-                skipped += 1;
-                continue;
+                *skipped += 1;
+                return;
             }
             self.used += bytes;
             self.entries.insert(
@@ -1281,7 +1393,7 @@ impl GpuExpertCache {
                     permanent: true,
                 },
             );
-            placed += 1;
+            *placed += 1;
             // The uploaded bytes are dead weight in the page cache: their
             // expert computes on-device now and is never read from RAM
             // again, while every page they occupy evicts a miss-expert page
@@ -1303,12 +1415,6 @@ impl GpuExpertCache {
                 }
             }
         }
-        self.static_mode = placed > 0;
-        eprintln!(
-            "[static-moe] placed {placed} experts ({:.1} GB VRAM) in {:.1}s, {skipped} skipped",
-            self.used as f64 / 1e9,
-            t0.elapsed().as_secs_f64(),
-        );
     }
 
     /// Spawn the background upload worker. It owns a clone of the model Arc
@@ -2343,7 +2449,7 @@ fn pop_save(model: &Model) {
         }
     }
     let mut buf = Vec::with_capacity(16 + nl * ne * 4);
-    buf.extend_from_slice(b"THPOP1  ");
+    buf.extend_from_slice(b"THPOP1\0\0");
     buf.extend_from_slice(&(nl as u32).to_le_bytes());
     buf.extend_from_slice(&(ne as u32).to_le_bytes());
     for c in t.iter() {
@@ -3093,6 +3199,11 @@ impl Engine {
         let k = cfg.n_expert_used.min(cfg.n_expert);
         let mut order: Vec<usize> = (0..probs.len()).collect();
         order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
+        // Research knob: experts removed from the pool keep their file
+        // numbering and can never be routed to (docs/CORE-SLICING-CONCEPT).
+        if !crate::slice::drop_experts().is_empty() {
+            order.retain(|&e| !crate::slice::drop_experts().contains(&(l, e)));
+        }
         order.truncate(k);
         // Decode-only top-k reduction knob: see moe_ffn.
         if let Ok(v) = std::env::var("TENSORHIVE_TOPK_DECODE") {
@@ -3983,6 +4094,11 @@ impl Engine {
         }
         let mut order: Vec<usize> = (0..probs.len()).collect();
         order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
+        // Research knob: experts removed from the pool keep their file
+        // numbering and can never be routed to (docs/CORE-SLICING-CONCEPT).
+        if !crate::slice::drop_experts().is_empty() {
+            order.retain(|&e| !crate::slice::drop_experts().contains(&(l, e)));
+        }
         order.truncate(k);
         // Decode-only top-k reduction (ktransformers vproxy: measured +10%
         // decode at top-6→4 on DeepSeek; for top-2 models like Mixtral going
@@ -3993,6 +4109,9 @@ impl Engine {
                     order.truncate(kd);
                 }
             }
+        }
+        if let Ok(path) = std::env::var("TENSORHIVE_SLICE_EDUMP") {
+            crate::slice::expert_stats(&self.model, l, x, &probs, &order, &path)?;
         }
         // Start the SSD reads for every routed expert now, so they overlap
         // with the compute of the first one.
@@ -4231,8 +4350,23 @@ impl Engine {
             }
         }
         let scale = 1.0 / (hd as f32).sqrt();
+        let skip = crate::slice::skip_layers();
+        let slice_dump = crate::slice::dump_on();
 
         for l in 0..cfg.n_layer {
+            // Research knob: skip the whole layer (docs/CORE-SLICING-CONCEPT).
+            if skip.contains(&l) {
+                if slice_dump {
+                    eprintln!("[slicedump] pos={pos} l={l} skip 1");
+                }
+                if let Some(s) = crate::slice::layer_scales().get(&l) {
+                    for v in x.iter_mut() {
+                        *v *= *s;
+                    }
+                }
+                continue;
+            }
+            let x_prev = if slice_dump { x.clone() } else { Vec::new() };
             if self.prefetch_layers > 0 {
                 let ahead = l + self.prefetch_layers;
                 if ahead < cfg.n_layer {
@@ -4336,6 +4470,14 @@ impl Engine {
             }
             for i in 0..cfg.n_embd {
                 x[i] += ff[i];
+            }
+            if slice_dump {
+                let dot: f32 = x_prev.iter().zip(&x).map(|(a, b)| a * b).sum();
+                let n0 = x_prev.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let n1 = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let dn = x_prev.iter().zip(&x).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt();
+                let cos = if n0 > 0.0 && n1 > 0.0 { dot / (n0 * n1) } else { 1.0 };
+                eprintln!("[slicedump] pos={pos} l={l} skip 0 cos={cos:.5} n0={n0:.3} n1={n1:.3} dn={dn:.3}");
             }
             if std::env::var("TENSORHIVE_DEBUG_LAYERS").is_ok() {
                 static CALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
