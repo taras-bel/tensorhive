@@ -103,6 +103,17 @@ impl RefFwd {
         }
     }
 
+    /// copy the KV entries for positions < upto from another instance:
+    /// probe passes are bit-identical to the teacher before the perturbed
+    /// position, so the prefix state can be transplanted instead of recomputed
+    pub fn kv_copy_prefix_from(&mut self, other: &RefFwd, upto: usize) {
+        for l in 0..self.kc.len() {
+            let n = upto * self.kv_dim;
+            self.kc[l][..n].copy_from_slice(&other.kc[l][..n]);
+            self.vc[l][..n].copy_from_slice(&other.vc[l][..n]);
+        }
+    }
+
     fn linear(&self, name: &str, bias: &str, x: &[f32]) -> Vec<f32> {
         let mut y = self.model.matvec_cpu(name, x).unwrap();
         if let Some(b) = self.model.small(bias) {
