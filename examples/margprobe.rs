@@ -118,9 +118,9 @@ fn main() {
         }
     }
 
-    // ---- phase 3: isolated single-position probes
-    let probes = [2usize, 8, 14, 20, 26];
-    for &rel in &probes {
+    // ---- phase 3: isolated single-position probes (skippable for statistics runs)
+    let probes: &[usize] = if std::env::var("MARGPROBE_NOPROBES").is_ok() { &[] } else { &[2usize, 8, 14, 20, 26] };
+    for &rel in probes {
         let s = plen - 1 + rel; // forward index of the perturbed position
         if s >= total - 6 {
             continue;

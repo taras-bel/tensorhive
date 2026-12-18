@@ -87,6 +87,13 @@ pub struct RefFwd {
     /// positions where substitution is suspended (oracle/causal abstention);
     /// router output is left untouched there
     pub abstain: std::collections::HashSet<usize>,
+    /// mean-ablation compensation: [layer][expert][embd] mean expert outputs.
+    /// When substitution drops the second expert, its contribution is
+    /// replaced by this mean instead of nothing (full-pair renormalization).
+    pub comp: Option<Vec<Vec<Vec<f32>>>>,
+    /// collect routed-expert output statistics during forward passes
+    pub collect: bool,
+    acc: std::cell::RefCell<Vec<Vec<(Vec<f32>, f32)>>>,
 }
 
 impl RefFwd {
@@ -100,7 +107,34 @@ impl RefFwd {
             model,
             subst: std::collections::HashSet::new(),
             abstain: std::collections::HashSet::new(),
+            comp: None,
+            collect: false,
+            acc: std::cell::RefCell::new(vec![
+                vec![(vec![0f32; cfg.n_embd], 0.0); 16];
+                cfg.n_layer
+            ]),
         }
+    }
+
+    /// mean expert outputs accumulated while `collect` was set;
+    /// experts never routed get a zero vector (never substituted-away anyway)
+    pub fn comp_means(&self) -> Vec<Vec<Vec<f32>>> {
+        self.acc
+            .borrow()
+            .iter()
+            .map(|per_layer| {
+                per_layer
+                    .iter()
+                    .map(|(sum, cnt)| {
+                        if *cnt > 0.0 {
+                            sum.iter().map(|v| v / cnt).collect()
+                        } else {
+                            vec![0f32; sum.len()]
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     /// copy the KV entries for positions < upto from another instance:
@@ -218,8 +252,20 @@ impl RefFwd {
     fn moe(&self, l: usize, z: &[f32], pos: usize) -> Vec<f32> {
         let cfg = self.model.cfg.clone();
         let (probs, order) = self.route(l, z);
-        let order: Vec<usize> = if self.subst.contains(&l) && !self.abstain.contains(&pos) { vec![order[0]] } else { order };
+        let substituting = self.subst.contains(&l) && !self.abstain.contains(&pos);
+        let second = order.get(1).copied();
+        let order: Vec<usize> = if substituting { vec![order[0]] } else { order };
         let outs: Vec<Vec<f32>> = order.iter().map(|&e| self.expert_out(l, e, z)).collect();
+        if self.collect {
+            let mut acc = self.acc.borrow_mut();
+            for (oi, outv) in order.iter().zip(&outs) {
+                let (sum, cnt) = &mut acc[l][*oi];
+                for (s, &v) in sum.iter_mut().zip(outv) {
+                    *s += v;
+                }
+                *cnt += 1.0;
+            }
+        }
         let norm: f32 = if cfg.expert_weights_norm {
             let s: f32 = order.iter().map(|&e| probs[e]).sum();
             if s > 0.0 { s } else { 1.0 }
@@ -231,6 +277,27 @@ impl RefFwd {
             let w = probs[*oi] * cfg.expert_weights_scale / norm;
             for i in 0..cfg.n_embd {
                 moe[i] += w * out[i];
+            }
+        }
+        // mean-ablation compensation: reconstruct the dropped second expert's
+        // contribution from its mean output, with full-pair normalization.
+        // Note norm above was computed over the truncated order; here the
+        // original pair norm is rebuilt explicitly.
+        if substituting {
+            if let (Some(comp), Some(e2)) = (&self.comp, second) {
+                let e1 = order[0];
+                let s = if cfg.expert_weights_norm { probs[e1] + probs[e2] } else { 1.0 };
+                if s > 0.0 {
+                    // undo the truncated-norm weighting of expert 1, then apply
+                    // full-pair weights to both the real e1 output and the mean
+                    let w1_trunc = probs[e1] * cfg.expert_weights_scale / norm;
+                    let w1 = probs[e1] * cfg.expert_weights_scale / s;
+                    let w2 = probs[e2] * cfg.expert_weights_scale / s;
+                    let corr = w1 - w1_trunc;
+                    for i in 0..cfg.n_embd {
+                        moe[i] += corr * outs[0][i] + w2 * comp[l][e2][i];
+                    }
+                }
             }
         }
         if let Some(pn) = self.model.small(&format!("blk.{l}.post_ffw_norm.weight")) {
