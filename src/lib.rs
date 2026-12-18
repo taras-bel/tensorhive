@@ -10,6 +10,7 @@ pub mod model;
 pub mod npu;
 pub mod opencl;
 pub mod quant;
+pub mod reffwd;
 pub mod sample;
 pub mod simd;
 pub mod slice;
