@@ -28,6 +28,23 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Artifact passport (C09): inspect a model kit — local dir/file or a
+    /// Hugging Face repo — without loading or downloading any weights.
+    /// Groups split parts, validates completeness, separates mmproj/draft
+    /// roles, cross-checks GGUF split headers.
+    Passport {
+        /// Local GGUF file or kit directory
+        #[arg(short, long)]
+        model: Option<PathBuf>,
+        /// Scan each immediate subdirectory as a separate kit
+        #[arg(long)]
+        scan: Option<PathBuf>,
+        /// Hugging Face repo id (org/name) — metadata API only, no downloads
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate text from a prompt
     Generate {
         #[arg(short, long)]
@@ -338,6 +355,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Info { model, json } => info(&model, json),
+        Cmd::Passport { model, scan, repo, json } => passport_cmd(model, scan, repo, json),
         Cmd::Generate {
             model,
             prompt,
@@ -677,6 +695,171 @@ fn info(path: &PathBuf, as_json: bool) -> Result<()> {
             .collect::<Vec<_>>()
             .join("  ")
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// passport — C09 artifact inspection without weight loading
+// ---------------------------------------------------------------------------
+
+fn passport_local_depth(root: &std::path::Path, depth: usize) -> Result<tensorhive::passport::Passport> {
+    use tensorhive::passport as tp;
+    let files = tp::scan_dir_files(root, depth)?;
+    let mut p = tp::resolve_kit(&root.display().to_string(), &files, None, None, vec![]);
+    // Cross-validate GGUF split headers for every variant that has gguf parts.
+    let mut checks = Vec::new();
+    let mut arch = None;
+    for v in &p.variants {
+        let is_gguf = v
+            .files
+            .first()
+            .map(|f| f.name.to_ascii_lowercase().ends_with(".gguf"))
+            .unwrap_or(false);
+        if is_gguf {
+            let a = tp::cross_validate_gguf(root, v, &mut checks);
+            if arch.is_none() {
+                arch = a;
+            }
+        }
+    }
+    p.header_checks = checks;
+    p.gguf_arch = arch;
+    Ok(p)
+}
+
+fn print_passport(p: &tensorhive::passport::Passport) {
+    use tensorhive::passport::VariantStatus;
+    println!("source      : {}", p.source);
+    if let Some(r) = &p.revision {
+        println!("revision    : {r}");
+    }
+    if let Some(t) = &p.config_model_type {
+        println!("model_type  : {t}  {:?}", p.config_architectures);
+    }
+    if let Some(a) = &p.gguf_arch {
+        println!("gguf arch   : {a}");
+    }
+    println!("variants    : {}", p.variants.len());
+    for v in &p.variants {
+        let st = match v.status {
+            VariantStatus::Complete => "complete",
+            VariantStatus::Incomplete => "INCOMPLETE",
+            VariantStatus::Rejected => "REJECTED",
+        };
+        let renamed = if v.renamed_layout { "  [renamed .gguf_file layout]" } else { "" };
+        println!(
+            "  {:60} {:10} {:8.2} GB  parts {}{}",
+            v.key,
+            st,
+            v.total_bytes as f64 / 1e9,
+            v.files.len(),
+            renamed
+        );
+        for r in &v.reasons {
+            println!("      ! {r}");
+        }
+    }
+    if !p.mmproj.is_empty() {
+        println!("mmproj      : {}", p.mmproj.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    if !p.drafts.is_empty() {
+        println!("drafts      : {} (never offered as base)", p.drafts.len());
+    }
+    if !p.adapters.is_empty() {
+        println!("adapters    : {}", p.adapters.len());
+    }
+    for c in &p.header_checks {
+        println!("header      : {c}");
+    }
+    if p.blockers.is_empty() {
+        if p.has_runnable_candidate() {
+            println!("status      : runnable candidate present (inspection only — not a correctness verdict)");
+        }
+    } else {
+        for b in &p.blockers {
+            println!("BLOCKED     : {b}");
+        }
+    }
+}
+
+/// Hub inspection never hard-fails into a crash: inaccessible repos
+/// (renamed, gated-without-auth, deleted — 401/404) are exactly the audit
+/// result the caller needs, so they surface as a passport blocker.
+fn passport_hub(repo: &str) -> tensorhive::passport::Passport {
+    let h = match tensorhive::hub::fetch_repo(repo) {
+        Ok(h) => h,
+        Err(e) => {
+            let mut p = tensorhive::passport::resolve_kit(repo, &[], None, None, vec![]);
+            p.blockers.clear();
+            p.blockers.push(format!("hub fetch failed — {e}"));
+            return p;
+        }
+    };
+    let mut p = tensorhive::passport::resolve_kit(
+        repo,
+        &h.files,
+        Some(h.revision.clone()),
+        h.config_model_type.clone(),
+        h.config_architectures.clone(),
+    );
+    if h.gated {
+        p.header_checks.push("repo is gated — license acceptance required before download".into());
+    }
+    if let Some(a) = &h.gguf_arch {
+        p.gguf_arch = Some(a.clone());
+    }
+    p
+}
+
+fn passport_cmd(
+    model: Option<PathBuf>,
+    scan: Option<PathBuf>,
+    repo: Option<String>,
+    as_json: bool,
+) -> Result<()> {
+    let mut passports = Vec::new();
+    if let Some(repo) = &repo {
+        passports.push(passport_hub(repo));
+    }
+    if let Some(m) = &model {
+        let root = if m.is_dir() { m.clone() } else {
+            m.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
+        };
+        passports.push(passport_local_depth(&root, 3)?);
+    }
+    if let Some(s) = &scan {
+        // Loose files at the scan root form their own kit (depth 1 = no
+        // recursion into the kit subdirectories).
+        let root_files = tensorhive::passport::scan_dir_files(s, 1)?;
+        if root_files.iter().any(|f| {
+            matches!(
+                tensorhive::passport::classify_role(&f.name),
+                tensorhive::passport::FileRole::Weight | tensorhive::passport::FileRole::WeightRenamed
+            )
+        }) {
+            passports.push(passport_local_depth(s, 1)?);
+        }
+        for ent in std::fs::read_dir(s)?.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                match passport_local_depth(&p, 3) {
+                    Ok(pp) => passports.push(pp),
+                    Err(e) => eprintln!("{}: scan failed — {e}", p.display()),
+                }
+            }
+        }
+    }
+    if passports.is_empty() {
+        anyhow::bail!("nothing to inspect — pass --model, --scan or --repo");
+    }
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&passports)?);
+    } else {
+        for p in &passports {
+            print_passport(p);
+            println!();
+        }
+    }
     Ok(())
 }
 
