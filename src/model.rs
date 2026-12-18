@@ -442,7 +442,99 @@ impl Model {
                 );
             }
         }
+        self.print_operator_plan();
         Ok(())
+    }
+
+    /// The operator plan implied by the weight inventory (C02 second slice):
+    /// which (operation, dtype, shape) combinations the forward pass will
+    /// actually need. Matvec decode always happens; wide-batch matmul happens
+    /// in chunked prefill on device. Norm/rope/attention/kv are dtype-fixed.
+    pub fn operator_plan(&self) -> Vec<(crate::capreg::Op, crate::capreg::DType, crate::capreg::Shape)> {
+        use crate::capreg::{DType, Op, Shape};
+        let mut dtypes: Vec<DType> = Vec::new();
+        for t in &self.gguf.tensors {
+            let n = &t.name;
+            let is_matmul_weight = (n.contains("attn_q")
+                || n.contains("attn_k")
+                || n.contains("attn_v")
+                || n.contains("attn_output")
+                || n.contains("ffn_gate")
+                || n.contains("ffn_up")
+                || n.contains("ffn_down")
+                || n == "output.weight")
+                && n.ends_with(".weight");
+            if !is_matmul_weight {
+                continue;
+            }
+            let dt = match crate::quant::type_name(t.dtype) {
+                "F32" => DType::F32,
+                "F16" => DType::F16,
+                "Q4_0" => DType::Q4_0,
+                "Q4_1" => DType::Q4_1,
+                "Q5_0" => DType::Q5_0,
+                "Q5_1" => DType::Q5_1,
+                "Q8_0" => DType::Q8_0,
+                "Q2_K" => DType::Q2K,
+                "Q3_K" => DType::Q3K,
+                "Q4_K" => DType::Q4K,
+                "Q5_K" => DType::Q5K,
+                "Q6_K" => DType::Q6K,
+                _ => continue,
+            };
+            if !dtypes.contains(&dt) {
+                dtypes.push(dt);
+            }
+        }
+        let mut plan = Vec::new();
+        for dt in &dtypes {
+            plan.push((Op::Matvec, *dt, Shape::Decode1));
+            plan.push((Op::Matmul, *dt, Shape::WideBatch));
+        }
+        plan.push((Op::Attention, DType::F32, Shape::Decode1));
+        plan.push((Op::Attention, DType::F32, Shape::WideBatch));
+        plan.push((Op::RmsNorm, DType::F32, Shape::Decode1));
+        plan.push((Op::Rope, DType::F32, Shape::Decode1));
+        plan.push((Op::KvStore, DType::F32, Shape::Decode1));
+        plan
+    }
+
+    /// One compact stderr line with the operator plan's registry verdict
+    /// (C07 target: the actual operator plan is printed for every model).
+    /// Informational, never fatal — semantic rejections happened above.
+    fn print_operator_plan(&self) {
+        use crate::capreg::Backend;
+        let plan = self.operator_plan();
+        let cuda_family: &[Backend] = &[
+            Backend::CudaDp4a,
+            Backend::CudaCustom,
+            Backend::CudaMmq,
+            Backend::CudaCublas,
+        ];
+        let cpu_family: &[Backend] = &[Backend::CpuVnni, Backend::CpuSimd, Backend::CpuScalar];
+        let (family, label): (&[Backend], &str) = match self.gpu.as_ref() {
+            Some(crate::gpu::Gpu::Cuda(_)) => (cuda_family, "cuda"),
+            Some(crate::gpu::Gpu::OpenCl(_)) => (&[Backend::OpenCl], "opencl"),
+            _ => (cpu_family, "cpu"),
+        };
+        match crate::capreg::first_missing_any(&plan, family) {
+            None => eprintln!(
+                "[opplan] {} ops planned for {}: all accelerated on {}",
+                plan.len(),
+                self.cfg.arch,
+                label
+            ),
+            Some((op, dt, shape, st)) => eprintln!(
+                "[opplan] {} ops planned for {}: first non-accelerated on {} — {:?}/{:?}/{:?} is {:?}",
+                plan.len(),
+                self.cfg.arch,
+                label,
+                op,
+                dt,
+                shape,
+                st
+            ),
+        }
     }
 
     pub fn tensor(&self, name: &str) -> Result<&TensorInfo> {

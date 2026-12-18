@@ -419,6 +419,22 @@ UVA-чтение весов ядром, принудительный scalar flas
 
 
 
+
+СТАТУС C02-план (2026, второй ломтик — operator plan печатается для каждой
+модели): Model::operator_plan выводит план (операция,dtype,форма) из
+фактического инвентаря весов — dtype всех attn/ffn/output тензоров плюс
+фиксированные attention/norm/rope/kv; print_operator_plan в конце
+check_runnable печатает одну строку вердикта реестра на активной backend-
+семье (cuda-family или cpu-family через status_any/first_missing_any).
+Первый же живой прогон (gemma3-1b-q4km, cpu): "15 ops planned, first
+non-accelerated — Matvec/Q5_0/Decode1 is CpuReference" — дважды честный
+результат: (1) в q4km-файле реально присутствуют Q5_0 тензоры, о чём
+никто не думал; (2) отчёт сначала был Unsupported — реестр не имел
+CpuSimd-строк legacy-квантов, хотя dot_buf их покрывает; пополнено по
+факту. capreg-тесты 5/5. Полный lib-прогон по-прежнему ждёт окончания
+пользовательских GPU-замеров. Остаток C02: диспетчеризация через menu()
+(требует engine.rs — ждёт завершения экспериментов со слайсами), версия
+драйвера как ось записей.
 СТАТУС C02 (2026, первый ломтик — реестр возможностей как данные): новый
 модуль src/capreg.rs — таблица операция x dtype x форма x backend со
 статусами unsupported/cpu-reference/accelerated/device-verified. Ключевые

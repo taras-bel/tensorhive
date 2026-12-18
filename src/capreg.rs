@@ -257,6 +257,13 @@ static ENTRIES: &[CapEntry] = &[
     e(Matvec, Q5K, Decode1, CpuSimd, CpuReference, "dot_buf", false, ""),
     e(Matvec, Q6K, Decode1, CpuSimd, CpuReference, "dot_buf", false, ""),
     e(Matvec, Q8_0, Decode1, CpuSimd, CpuReference, "dot_q8", false, ""),
+    e(Matvec, Q4_0, Decode1, CpuSimd, CpuReference, "dot_buf", false, "generic dequant-dot covers every ggml type"),
+    e(Matvec, Q4_1, Decode1, CpuSimd, CpuReference, "dot_buf", false, ""),
+    e(Matvec, Q5_0, Decode1, CpuSimd, CpuReference, "dot_buf", false, ""),
+    e(Matvec, Q5_1, Decode1, CpuSimd, CpuReference, "dot_buf", false, ""),
+    e(Matvec, Q2K, Decode1, CpuSimd, CpuReference, "dot_buf", false, "vnni path preferred when present"),
+    e(Matvec, Q3K, Decode1, CpuSimd, CpuReference, "dot_buf", false, ""),
+    e(Matvec, Q8K, Decode1, CpuSimd, CpuReference, "dot_buf", false, ""),
     e(Matvec, F32, Decode1, CpuSimd, CpuReference, "dot_buf", false, ""),
     e(Matvec, F16, Decode1, CpuSimd, CpuReference, "dot_buf", false, ""),
     // embedding/sampling are host duties in every configuration today
@@ -305,6 +312,33 @@ pub fn first_missing(
 ) -> Option<(Op, DType, Shape, Status)> {
     for &(op, dtype, shape) in plan {
         let st = status(op, dtype, shape, backend);
+        if st.rank() < Status::Accelerated.rank() {
+            return Some((op, dtype, shape, st));
+        }
+    }
+    None
+}
+
+/// Best status across a family of backends — the engine's real dispatch
+/// surface is a set (dp4a kernels + custom cuda + mmq + cuBLAS coexist).
+pub fn status_any(op: Op, dtype: DType, shape: Shape, backends: &[Backend]) -> Status {
+    let mut best = Status::Unsupported;
+    for &b in backends {
+        let st = status(op, dtype, shape, b);
+        if st.rank() > best.rank() {
+            best = st;
+        }
+    }
+    best
+}
+
+/// first_missing over a backend family.
+pub fn first_missing_any(
+    plan: &[(Op, DType, Shape)],
+    backends: &[Backend],
+) -> Option<(Op, DType, Shape, Status)> {
+    for &(op, dtype, shape) in plan {
+        let st = status_any(op, dtype, shape, backends);
         if st.rank() < Status::Accelerated.rank() {
             return Some((op, dtype, shape, st));
         }
