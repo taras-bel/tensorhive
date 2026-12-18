@@ -869,8 +869,10 @@ https://docs.pytorch.org/tutorials/intermediate/FSDP_tutorial.html
 Дополнительные кандидаты из локальных исследований, не новая независимая
 проверка: ik_llama.cpp для CPU, ExLlamaV2/V3 для малых батчей, LMDeploy
 для серверного режима, AirLLM для послойного чтения, mistral.rs для Rust,
-OpenVINO для Intel. Начинать с docs/REFERENCE-REVIEW.md, docs/MASTER-PLAN.md,
-docs/kt-port/, exl3-port/, mlc-port/, vllm-port/, sglang-port/, trtllm-port/.
+OpenVINO для Intel. Начинать с docs/REFERENCE-REVIEW.md, docs/MASTER-PLAN.md.
+Детальные port-студии (kt-port, exl3-port, mlc-port, vllm-port, sglang-port,
+trtllm-port и др.) удалены из рабочего дерева при очистке документации —
+доступны в git-истории до коммита очистки.
 Проверять, что вывод ещё актуален и техника не внедрена с тех пор.
 
 10. КАК ДОКАЗАТЬ ПОБЕДУ И ПЕРЕДАТЬ РАБОТУ ДРУГИМ МОДЕЛЯМ
