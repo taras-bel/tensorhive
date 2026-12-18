@@ -77,6 +77,18 @@ pub fn entropy(logits: &[f32]) -> f64 {
     -p.iter().filter(|&&x| x > 0.0).map(|&x| (x as f64) * (x as f64).ln()).sum::<f64>()
 }
 
+/// One tapped MoE evaluation: everything needed to verify the combination
+/// math independently (correctness gate for the renorm fix).
+pub struct TapRow {
+    pub l: usize,
+    pub pos: usize,
+    pub z: Vec<f32>,
+    pub probs: Vec<f32>,
+    pub order: Vec<usize>,
+    pub outs: Vec<Vec<f32>>,
+    pub moe: Vec<f32>,
+}
+
 pub struct RefFwd {
     pub model: Arc<Model>,
     kc: Vec<Vec<f32>>,
@@ -97,6 +109,9 @@ pub struct RefFwd {
     /// Force renormalization ON regardless of metadata: the HF/mistral
     /// reference behavior for mixtral. Overrides raw_weights.
     pub force_norm: bool,
+    /// When true, every MoE evaluation is recorded into tap_rows.
+    pub tap: bool,
+    pub tap_rows: std::cell::RefCell<Vec<TapRow>>,
     /// mean-ablation compensation: [layer][expert][embd] mean expert outputs.
     /// When substitution drops the second expert, its contribution is
     /// replaced by this mean instead of nothing (full-pair renormalization).
@@ -120,6 +135,8 @@ impl RefFwd {
             skip: std::collections::HashSet::new(),
             raw_weights: false,
             force_norm: false,
+            tap: false,
+            tap_rows: std::cell::RefCell::new(Vec::new()),
             comp: None,
             collect: false,
             acc: std::cell::RefCell::new(vec![
@@ -312,6 +329,17 @@ impl RefFwd {
                     }
                 }
             }
+        }
+        if self.tap {
+            self.tap_rows.borrow_mut().push(TapRow {
+                l,
+                pos,
+                z: z.to_vec(),
+                probs: probs.clone(),
+                order: order.clone(),
+                outs: outs.clone(),
+                moe: moe.clone(),
+            });
         }
         if let Some(pn) = self.model.small(&format!("blk.{l}.post_ffw_norm.weight")) {
             moe = rmsnorm(&moe, pn, cfg.eps);
