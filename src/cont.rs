@@ -399,7 +399,7 @@ impl ContEngine {
             }
             let stop = Some(next) == a.eos
                 || a.stopf.hit()
-                || self.engine.model.tok.is_control(next)
+                || self.engine.model.tok.is_stop(next)
                 || a.generated >= a.params.max_tokens
                 || a.kv.len >= self.engine.ctx;
             if stop {
@@ -442,7 +442,7 @@ impl ContEngine {
                 }
                 let stop = Some(next) == a.eos
                     || a.stopf.hit()
-                    || self.engine.model.tok.is_control(next)
+                    || self.engine.model.tok.is_stop(next)
                     || a.generated >= a.params.max_tokens
                     || a.kv.len >= self.engine.ctx;
                 if stop {
@@ -530,7 +530,7 @@ mod tests {
 
     fn encode(model: &Model, prompt: &str) -> Vec<u32> {
         let mut ids = model.tok.encode(prompt);
-        if let Some(b) = model.tok.bos {
+        if let Some(b) = model.bos_token() {
             ids.insert(0, b);
         }
         ids
@@ -719,13 +719,13 @@ mod tests {
             cont
         };
 
-        let p1 = "The quick brown fox jumps over the lazy dog. List three colors: ";
+        let p1 = "The quick brown fox jumps over the lazy dog near the river bank. Every morning the fox wakes up early and runs through the forest looking for food. The dog prefers to sleep until noon and then walks slowly around the garden. List three colors.";
 
         // Turn 1.
         let mut cont = build(true);
         let ids1 = encode(&model, p1);
         let (sink, out1) = collect();
-        cont.submit(ContRequest::new(ids1, params.clone(), sink));
+        cont.submit(ContRequest::new(ids1.clone(), params.clone(), sink));
         cont.run_until_idle().unwrap();
         let text1 = out1.lock().unwrap().0.clone();
         assert!(!text1.is_empty(), "turn 1 generated nothing");

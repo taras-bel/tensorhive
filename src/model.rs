@@ -336,6 +336,9 @@ impl Model {
     /// `<|endoftext|>`; prepending that marker changes the prompt, so it is
     /// treated as "no BOS" (llama.cpp does the same via add_bos_token).
     pub fn bos_token(&self) -> Option<u32> {
+        if !self.tok.add_bos {
+            return None;
+        }
         match (self.tok.bos, self.tok.eos) {
             (Some(b), Some(e)) if b == e => None,
             (Some(b), _) => Some(b),

@@ -153,6 +153,9 @@ enum Cmd {
         model: PathBuf,
         #[arg(short, long)]
         text: String,
+        /// Parse control/user-defined tokens as atomic units (chat markup mode)
+        #[arg(long)]
+        specials: bool,
     },
     /// OpenAI-compatible HTTP server (chat/completions + completions)
     Serve {
@@ -274,6 +277,24 @@ fn wrap_prompt(prompt: &str, template: &str) -> String {
     }
 }
 
+/// Segmented form of wrap_prompt: template markup parses control tokens,
+/// the user prompt stays literal (A06). Plain template passes bytes through.
+fn wrap_segments(prompt: &str, template: &str) -> Vec<(String, bool)> {
+    match template.to_lowercase().as_str() {
+        "chatml" | "qwen" => vec![
+            ("<|im_start|>user\n".to_string(), true),
+            (prompt.to_string(), false),
+            ("<|im_end|>\n<|im_start|>assistant\n".to_string(), true),
+        ],
+        "llama2" => vec![
+            ("[INST] ".to_string(), true),
+            (prompt.to_string(), false),
+            (" [/INST]".to_string(), true),
+        ],
+        _ => vec![(prompt.to_string(), false)],
+    }
+}
+
 fn init_threads(threads: usize) {
     let n = if threads == 0 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
@@ -365,7 +386,7 @@ fn main() -> Result<()> {
             init_threads(threads);
             bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative || !no_speculative, draft_n, draft_k, &device, gpu_share, vram_share, util_cap, json, !no_warmup, &chat_template)
         }
-        Cmd::Tokens { model, text } => tokens(&model, &text),
+        Cmd::Tokens { model, text, specials } => tokens(&model, &text, specials),
         Cmd::Tune { model, prompt, tokens, ctx, device, sizes, chat_template, json } => {
             tune(&model, &prompt, tokens, ctx, &device, &sizes, &chat_template, json)
         }
@@ -601,8 +622,8 @@ fn generate(
     let dev = tensorhive::gpu::Device::parse(device)?;
     let model = Model::open_device_shares(path, dev, gpu_share, vram_share)
         .context("loading model")?;
-    let prompt = &wrap_prompt(prompt, chat_template);
-    let mut ids = model.tok.encode(prompt);
+    let segments = wrap_segments(prompt, chat_template);
+    let mut ids = model.tok.encode_segments(&segments);
     if bos {
         if let Some(b) = model.bos_token() {
             ids.insert(0, b);
@@ -714,9 +735,9 @@ fn bench(
 ) -> Result<()> {
     let dev = tensorhive::gpu::Device::parse(device)?;
     let model = Model::open_device_shares(path, dev, gpu_share, vram_share)?;
-    let prompt = &wrap_prompt(prompt, chat_template);
-    let mut ids = model.tok.encode(prompt);
-    if let Some(b) = model.tok.bos {
+    let segments = wrap_segments(prompt, chat_template);
+    let mut ids = model.tok.encode_segments(&segments);
+    if let Some(b) = model.bos_token() {
         ids.insert(0, b);
     }
     let mut eng = Engine::new(model, ctx, kv_int8, expert_cache_mb)?;
@@ -876,11 +897,11 @@ fn tune(
     } else {
         sizes.to_vec()
     };
-    let prompt = wrap_prompt(prompt, chat_template);
+    let segments = wrap_segments(prompt, chat_template);
     let mut rows: Vec<(usize, f64, u64, u64, u64)> = Vec::new();
     for &mb in &sizes {
         let model = Model::open_device_shares(path, dev, 1.0, 0.82)?;
-        let mut ids = model.tok.encode(&prompt);
+        let mut ids = model.tok.encode_segments(&segments);
         if let Some(b) = model.bos_token() {
             ids.insert(0, b);
         }
@@ -944,10 +965,10 @@ fn tune(
     Ok(())
 }
 
-fn tokens(path: &PathBuf, text: &str) -> Result<()> {
+fn tokens(path: &PathBuf, text: &str, specials: bool) -> Result<()> {
     let g = Gguf::open(path)?;
     let tok = Tokenizer::from_gguf(&g)?;
-    let ids = tok.encode(text);
+    let ids = if specials { tok.encode_specials(text) } else { tok.encode(text) };
     println!("{ids:?}");
     println!("{}", tok.decode(&ids));
     Ok(())
@@ -1162,7 +1183,7 @@ async fn chat_completions(
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let prompt = render_prompt(&body, &state.template);
+    let segments = render_segments(&body, &state.template);
     let params = params_from(&body, state.util_cap);
     let model_id = body
         .get("model")
@@ -1170,9 +1191,9 @@ async fn chat_completions(
         .unwrap_or("tensorhive")
         .to_string();
     if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return stream_completion(state, prompt, params, model_id, true);
+        return stream_completion(state, segments, params, model_id, true);
     }
-    match complete(state, prompt, params).await {
+    match complete(state, segments, params).await {
         Ok((text, pt, ct)) => axum::Json(serde_json::json!({
             "id": "chatcmpl-tensorhive",
             "object": "chat.completion",
@@ -1195,7 +1216,7 @@ async fn completions(
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let prompt = render_prompt(&body, &state.template);
+    let segments = render_segments(&body, &state.template);
     let params = params_from(&body, state.util_cap);
     let model_id = body
         .get("model")
@@ -1203,9 +1224,9 @@ async fn completions(
         .unwrap_or("tensorhive")
         .to_string();
     if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return stream_completion(state, prompt, params, model_id, false);
+        return stream_completion(state, segments, params, model_id, false);
     }
-    match complete(state, prompt, params).await {
+    match complete(state, segments, params).await {
         Ok((text, pt, ct)) => axum::Json(serde_json::json!({
             "id": "cmpl-tensorhive",
             "object": "text_completion",
@@ -1264,9 +1285,14 @@ fn params_from(body: &serde_json::Value, util_cap: f32) -> GenParams {
     }
 }
 
-fn render_prompt(body: &serde_json::Value, template: &str) -> String {
+/// Render the request into (text, parse_specials) segments. Template markup
+/// is tagged for control-token parsing; message content is always literal,
+/// so user text containing the literal string `<|im_end|>` cannot forge a
+/// role boundary (A06). Raw completion prompts are a single literal segment:
+/// their bytes must reach the model exactly as sent (A09).
+fn render_segments(body: &serde_json::Value, template: &str) -> Vec<(String, bool)> {
     if let Some(p) = body.get("prompt").and_then(|v| v.as_str()) {
-        return p.to_string();
+        return vec![(p.to_string(), false)];
     }
     let mut system = String::new();
     let mut turns: Vec<(String, String)> = Vec::new();
@@ -1288,33 +1314,50 @@ fn render_prompt(body: &serde_json::Value, template: &str) -> String {
         }
     }
     let t = template.to_lowercase();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut push = |text: String, markup: bool| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.1 == markup {
+                last.0.push_str(&text);
+                return;
+            }
+        }
+        out.push((text, markup));
+    };
     if t == "chatml" || t == "qwen" {
-        let mut s = String::new();
         if !system.is_empty() {
-            s.push_str(&format!("<|im_start|>system\n{system}<|im_end|>\n"));
+            push("<|im_start|>system\n".to_string(), true);
+            push(system.clone(), false);
+            push("<|im_end|>\n".to_string(), true);
         }
         for (r, c) in &turns {
-            s.push_str(&format!("<|im_start|>{r}\n{c}<|im_end|>\n"));
+            push(format!("<|im_start|>{r}\n"), true);
+            push(c.clone(), false);
+            push("<|im_end|>\n".to_string(), true);
         }
-        s.push_str("<|im_start|>assistant\n");
-        return s;
+        push("<|im_start|>assistant\n".to_string(), true);
+        return out;
     }
     if t == "llama2" {
-        let mut s = String::new();
         if !system.is_empty() {
-            s.push_str(&system);
-            s.push(' ');
+            push(system.clone(), false);
+            push(" ".to_string(), true);
         }
         for (r, c) in &turns {
             if r == "assistant" {
-                s.push_str(c);
+                push(c.clone(), false);
             } else {
-                s.push_str(&format!("[INST] {c} [/INST]"));
+                push("[INST] ".to_string(), true);
+                push(c.clone(), false);
+                push(" [/INST]".to_string(), true);
             }
         }
-        return s;
+        return out;
     }
-    // plain: join message contents
+    // plain: join message contents, all literal
     let mut s = system;
     for (_, c) in &turns {
         if !s.is_empty() {
@@ -1322,13 +1365,15 @@ fn render_prompt(body: &serde_json::Value, template: &str) -> String {
         }
         s.push_str(c);
     }
-    s
+    vec![(s, false)]
 }
 
-/// Encode a prompt the same way the CLI does (with BOS when the model uses it).
-fn tokenize(state: &Server, prompt: &str) -> Result<Vec<u32>> {
-    let mut ids = state.model.tok.encode(prompt);
-    if let Some(b) = state.model.tok.bos {
+/// Encode template segments the same way the CLI does (with BOS when the
+/// model uses it). Markup segments parse control tokens, content segments
+/// stay literal — the same injection defense as the CLI path (A06/A09).
+fn tokenize_segments(state: &Server, segments: &[(String, bool)]) -> Result<Vec<u32>> {
+    let mut ids = state.model.tok.encode_segments(segments);
+    if let Some(b) = state.model.bos_token() {
         ids.insert(0, b);
     }
     if ids.is_empty() {
@@ -1340,10 +1385,10 @@ fn tokenize(state: &Server, prompt: &str) -> Result<Vec<u32>> {
 /// Submit a request to the scheduler and wait for the complete answer.
 async fn complete(
     state: ServerState,
-    prompt: String,
+    segments: Vec<(String, bool)>,
     params: GenParams,
 ) -> Result<(String, usize, usize)> {
-    let ids = tokenize(&state, &prompt)?;
+    let ids = tokenize_segments(&state, &segments)?;
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _guard = CancelOnDrop(cancel.clone());
     let mut params = params;
@@ -1410,14 +1455,14 @@ async fn flush_utf8(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<String
 
 fn stream_completion(
     state: ServerState,
-    prompt: String,
+    segments: Vec<(String, bool)>,
     params: GenParams,
     _model_id: String,
     chat: bool,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
-    let ids = match tokenize(&state, &prompt) {
+    let ids = match tokenize_segments(&state, &segments) {
         Ok(v) => v,
         Err(e) => return error_json(&format!("generation failed: {e}")).into_response(),
     };

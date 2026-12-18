@@ -643,6 +643,19 @@ impl KernelTuning {
     }
 }
 
+/// Whether the token-grouped (batchv3) GPU expert chain has kernels for all
+/// three projections of an expert. The gather-capable batchv3 kernels (the
+/// ones with a token-index operand) exist only for Q2_K/Q3_K — the q4k/q5k/q6k
+/// batchv3 kernels are dense-batch without a token-index operand — and the
+/// dp4a down-projection batch kernel covers the same two dtypes. The path
+/// must be chosen before any KV or scratch write: a layer outside this set
+/// takes the per-token branch instead of failing mid-chain (A15).
+fn batchv3_chain_supported(gdt: u32, udt: u32, ddt: u32) -> bool {
+    use crate::quant::{GGML_TYPE_Q2_K, GGML_TYPE_Q3_K};
+    let ok = |t: u32| t == GGML_TYPE_Q2_K || t == GGML_TYPE_Q3_K;
+    ok(gdt) && ok(udt) && ok(ddt)
+}
+
 /// True when every matrix of a dense forward has a batch kernel. Computed
 /// once per model instead of rebuilding tensor names on every decode step.
 fn batch_supported_model(model: &Model) -> bool {
@@ -4862,7 +4875,17 @@ impl Engine {
                     // exactly once for the whole width instead of once per token,
                     // and the launch count is width-independent (~5 vs 4w+).
                     // Falls back to per-token chains with TENSORHIVE_NO_BATCHV3.
-                    if std::env::var("TENSORHIVE_NO_BATCHV3").is_err() {
+                    // The path is chosen up front, before any scratch or KV
+                    // write: a layer whose expert dtypes lack idx-capable
+                    // batchv3 kernels takes the per-token branch instead of
+                    // failing mid-chain with the step half-written (A15).
+                    let chain_ok = hit_ids.iter().all(|e| {
+                        match cache.entries.get(&(l, *e)) {
+                            Some(ent) => batchv3_chain_supported(ent.gate.5, ent.up.5, ent.down.5),
+                            None => false,
+                        }
+                    });
+                    if std::env::var("TENSORHIVE_NO_BATCHV3").is_err() && chain_ok {
                         let nff = cache.entries.get(&(l, hit_ids[0])).map(|e| e.gate.3).unwrap_or(0);
                         let total_uses: usize = hit_ids.iter().map(|e| by_expert.get(e).map(|v| v.len()).unwrap_or(0)).sum();
                         // materialize scratch lazily
@@ -5280,8 +5303,11 @@ impl Engine {
                     // absence made the first offload experiment drown in
                     // chain backpressure. Shares the hit path's layer-quantized
                     // norm activations, materializing them when no VRAM-resident
-                    // expert ran first.
-                    if std::env::var("TENSORHIVE_NO_BATCHV3").is_err() {
+                    // expert ran first. Same up-front dtype gate as the hit
+                    // path (A15): unsupported projections take the per-token
+                    // branch instead of failing mid-chain.
+                    let chain_ok = batchv3_chain_supported(gdt, udt, ddt);
+                    if std::env::var("TENSORHIVE_NO_BATCHV3").is_err() && chain_ok {
                         let w = uses.len();
                         let Some(cache) = self.gpu_experts.as_mut() else { break 'outer };
                         if cache.batch_idx.is_none() {
@@ -7198,7 +7224,7 @@ impl Engine {
             // Benchmarks need fixed-length runs regardless of what greedy
             // decode emits; TENSORHIVE_NO_EOS_STOP disables the early break.
             let no_stop = std::env::var("TENSORHIVE_NO_EOS_STOP").is_ok();
-            if !no_stop && (Some(next) == eos || stopf.hit() || self.model.tok.is_control(next)) {
+            if !no_stop && (Some(next) == eos || stopf.hit() || self.model.tok.is_stop(next)) {
                 break;
             }
             logits = self.forward(next)?;
@@ -7336,7 +7362,7 @@ impl Engine {
                     if !out.is_empty() {
                         on_token(t, &out);
                     }
-                    if Some(t) == eos || stopf.hit() || self.model.tok.is_control(t) {
+                    if Some(t) == eos || stopf.hit() || self.model.tok.is_stop(t) {
                         stop_iter = true;
                     }
                     t
@@ -7641,6 +7667,22 @@ fn softmax(v: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batchv3_chain_dtype_selection() {
+        use crate::quant::*;
+        // q2k/q3k in any combination: idx-capable kernels exist.
+        assert!(batchv3_chain_supported(GGML_TYPE_Q2_K, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K));
+        assert!(batchv3_chain_supported(GGML_TYPE_Q3_K, GGML_TYPE_Q3_K, GGML_TYPE_Q2_K));
+        assert!(batchv3_chain_supported(GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q2_K));
+        // Qwen2MoE Q4_K_M shape: q4k gate/up, q8_0 down — the audit failure.
+        assert!(!batchv3_chain_supported(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0));
+        // Any single unsupported projection vetoes the whole chain.
+        assert!(!batchv3_chain_supported(GGML_TYPE_Q2_K, GGML_TYPE_Q2_K, GGML_TYPE_Q8_0));
+        assert!(!batchv3_chain_supported(GGML_TYPE_Q2_K, GGML_TYPE_Q2_K, GGML_TYPE_Q4_K));
+        assert!(!batchv3_chain_supported(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q6_K));
+        assert!(!batchv3_chain_supported(GGML_TYPE_Q5_K, GGML_TYPE_Q2_K, GGML_TYPE_Q2_K));
+    }
 
     /// Compare batched prefill against the per-token path, token by token in
     /// logit space. Skipped when the local 7B model is not present.
