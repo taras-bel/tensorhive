@@ -284,6 +284,7 @@ pub struct Cuda {
     copy_stream: *mut c_void,
     begin_capture: Option<CuStreamBeginCapture>,
     end_capture: Option<CuStreamEndCapture>,
+    get_capture_info: Option<unsafe extern "C" fn(*mut c_void, *mut i32, *mut u64, *mut *mut c_void, *mut *mut c_void, *mut usize) -> i32>,
     evt_create: Option<CuEventCreate>,
     evt_record: Option<CuEventRecord>,
     evt_elapsed: Option<CuEventElapsed>,
@@ -589,6 +590,7 @@ impl Cuda {
             let mut copy_stream: *mut c_void = std::ptr::null_mut();
             let mut begin_capture = None;
             let mut end_capture = None;
+                        let mut get_capture_info = None;
             let mut evt_create = None;
             let mut evt_record = None;
             let mut evt_elapsed = None;
@@ -633,6 +635,9 @@ impl Cuda {
                             .or_else(|_| drv.get::<CuStreamBeginCapture>(b"cuStreamBeginCapture\0"))
                             .ok().map(|f| *f);
                         end_capture = drv.get::<CuStreamEndCapture>(b"cuStreamEndCapture\0").ok().map(|f| *f);
+                        get_capture_info = drv.get::<unsafe extern "C" fn(*mut c_void, *mut i32, *mut u64, *mut *mut c_void, *mut *mut c_void, *mut usize) -> i32>(b"cuStreamGetCaptureInfo_v2 ")
+                            .or_else(|_| drv.get::<unsafe extern "C" fn(*mut c_void, *mut i32, *mut u64, *mut *mut c_void, *mut *mut c_void, *mut usize) -> i32>(b"cuStreamGetCaptureInfo "))
+                            .ok().map(|f| *f);
                         graph_instantiate = drv.get::<CuGraphInstantiate>(b"cuGraphInstantiateWithFlags\0").ok().map(|f| *f);
                         graph_instantiate_v2 = drv.get::<CuGraphInstantiateV2>(b"cuGraphInstantiate_v2\0").ok().map(|f| *f);
                         graph_launch = drv.get::<CuGraphLaunch>(b"cuGraphLaunch\0").ok().map(|f| *f);
@@ -891,6 +896,7 @@ impl Cuda {
                 copy_stream,
                 begin_capture,
                 end_capture,
+                get_capture_info,
                 evt_create,
                 evt_record,
                 evt_elapsed,
@@ -2436,6 +2442,12 @@ impl Cuda {
     /// only at the next sync point, serializing submission latency behind the
     /// wait instead of overlapping it with host-side work.
     pub fn flush_stream(&self) {
+        // Stream query invalidates capture (B06: rc=901), and the flush is a
+        // pure submission-latency optimization — meaningless mid-capture
+        // since nothing executes until the graph replays.
+        if CUDA_CAPTURING.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(q) = self.stream_query {
             unsafe { q(self.stream) };
         }
@@ -2445,6 +2457,9 @@ impl Cuda {
     /// stream: without it WDDM may sit on the enqueued DMA until the sync
     /// point, defeating the overlap the copy was meant to create).
     pub fn flush_stream_raw(&self, stream: *mut c_void) {
+        if CUDA_CAPTURING.load(Ordering::Relaxed) {
+            return;
+        }
         if let (Some(q), false) = (self.stream_query, stream.is_null()) {
             unsafe { q(stream) };
         }
@@ -3317,6 +3332,24 @@ pub fn gemv_batch_dp4a_raw(
             return e;
         }
         std::ptr::null_mut()
+    }
+
+    /// Capture status of the compute stream: 0 inactive, 1 active, 2 invalidated,
+    /// -1 query unsupported. Polling this inside a capture is legal and pinpoints
+    /// the operation that invalidated it (B06).
+    pub fn capture_status(&self) -> i32 {
+        match self.get_capture_info {
+            Some(f) => {
+                let mut st: i32 = -1;
+                let mut id: u64 = 0;
+                let mut g: *mut c_void = std::ptr::null_mut();
+                let mut deps: *mut c_void = std::ptr::null_mut();
+                let mut ndeps: usize = 0;
+                let rc = unsafe { f(self.stream, &mut st, &mut id, &mut g, &mut deps, &mut ndeps) };
+                if rc != 0 { -1 } else { st }
+            }
+            None => -1,
+        }
     }
 
     /// Finish the capture, instantiate it and return a replayable handle.

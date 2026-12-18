@@ -6657,10 +6657,13 @@ impl Engine {
                 }
             }
             first = false;
+            let captrace = capturing && std::env::var("TENSORHIVE_CAPTRACE").is_ok();
+            let mut capbad = false;
             let t_layerloop = std::time::Instant::now();
             let mut layer_ms: Vec<(usize, f64, f64, f64)> = Vec::with_capacity(cfg.n_layer as usize);
             let mut t_layer = std::time::Instant::now();
             for l in 0..cfg.n_layer {
+                { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", format!("layer {l} entry"), st); capbad = true; } } }
                 let t_attn_seg = std::time::Instant::now();
                 if !cu.rmsnorm_batch(&b.x, &f.attn_norm[l], &b.norm, es, batch, cfg.eps) {
                     bail!("rmsnorm_batch failed at layer {l}");
@@ -6708,6 +6711,7 @@ impl Engine {
                         }
                     }
                 }
+                                { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", format!("layer {l} rope"), st); capbad = true; } } }
                 if !cu.rope_batch_pos(&b.q, &b.k, &f.pos_multi, cfg.n_head, cfg.n_head_kv,
                                       hd, cfg.rope_theta_layer(l), batch, cfg.rope_neox, rope_scaling_args(&cfg)) {
                     bail!("rope_batch_pos failed at layer {l}");
@@ -6726,6 +6730,7 @@ impl Engine {
                 ) {
                     bail!("kv_store_paged failed at layer {l}");
                 }
+                                { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", format!("layer {l} pre-attn"), st); capbad = true; } } }
                 let force = self.tuning.attn_force.as_str();
                 let all_single = groups.iter().all(|&(_, gl)| gl == 1);
                 if all_single {
@@ -6892,6 +6897,7 @@ impl Engine {
                     b.phase_log.push((idx, "oproj"));
                 }
                 let attn_ms = t_layer.elapsed().as_secs_f64() * 1000.0;
+                                { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", format!("layer {l} post-attn"), st); capbad = true; } } }
                 if !cu.rmsnorm_batch(&b.x, &f.ffn_norm[l], &b.norm, es, batch, cfg.eps) {
                     bail!("rmsnorm_batch failed at layer {l}");
                 }
@@ -7074,12 +7080,14 @@ impl Engine {
                     let r = logit_rows[done + k];
                     let xv = FwdBatch::at(&b.x, r, es);
                     let nv = FwdBatch::at(&f.logit_x, k, es);
+                                        { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", "head norm".to_string(), st); capbad = true; } } }
                     if !cu.rmsnorm_dev(&xv, &f.out_norm, &nv, es, cfg.eps) {
                         bail!("final rmsnorm failed");
                     }
                 }
                 let xl = FwdBatch::at_rows(&f.logit_x, 0, n, es);
                 let yl = FwdBatch::at_rows(&f.logit_y, 0, n, vocab);
+                                { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", "head gemv".to_string(), st); capbad = true; } } }
                 if !cu.gemv_dev_batch(head, rows_h, cols, tt.dtype, data, &xl, &yl, n) {
                     bail!("head GEMV failed");
                 }
@@ -7088,7 +7096,8 @@ impl Engine {
                     cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
                     b.phase_log.push((idx, "head"));
                 }
-                if capturing {
+                                    { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", "capture end".to_string(), st); capbad = true; } } }
+    if capturing {
                     // The captured launches have not executed: instantiate
                     // and replay. On any failure the step is re-run eagerly
                     // from the top; re-execution is idempotent because every
