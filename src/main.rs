@@ -267,17 +267,7 @@ enum Cmd {
 }
 
 /// Wrap a single user message in a chat template. `plain` leaves it untouched.
-fn wrap_prompt(prompt: &str, template: &str) -> String {
-    match template.to_lowercase().as_str() {
-        "chatml" | "qwen" => format!(
-            "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
-        ),
-        "llama2" => format!("[INST] {prompt} [/INST]"),
-        _ => prompt.to_string(),
-    }
-}
-
-/// Segmented form of wrap_prompt: template markup parses control tokens,
+/// Segmented chat-template wrapping: template markup parses control tokens,
 /// the user prompt stays literal (A06). Plain template passes bytes through.
 fn wrap_segments(prompt: &str, template: &str) -> Vec<(String, bool)> {
     match template.to_lowercase().as_str() {
@@ -1080,6 +1070,13 @@ struct Server {
     template: String,
     /// Duty-cycle cap for device load (1.0 = full speed).
     util_cap: f32,
+    /// Context length the engine was built with — prompts longer than this
+    /// are a client error (400), not a runtime failure.
+    ctx: usize,
+    /// In-flight requests and their prompt-token total (A11): bounded so
+    /// memory cannot grow without limit no matter how fast clients submit.
+    inflight_reqs: std::sync::atomic::AtomicUsize,
+    inflight_tokens: std::sync::atomic::AtomicUsize,
 }
 
 type ServerState = std::sync::Arc<Server>;
@@ -1157,6 +1154,9 @@ async fn serve(
         tx,
         template: template.to_string(),
         util_cap,
+        ctx,
+        inflight_reqs: std::sync::atomic::AtomicUsize::new(0),
+        inflight_tokens: std::sync::atomic::AtomicUsize::new(0),
     });
     let app = axum::Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -1199,16 +1199,20 @@ async fn chat_completions(
     if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
         return stream_completion(state, segments, params, model_id, true);
     }
-    match complete(state, segments, params).await {
-        Ok((text, pt, ct)) => axum::Json(serde_json::json!({
-            "id": "chatcmpl-tensorhive",
+    let ids = match prepare_ids(&state, &segments) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match complete(state, ids, params).await {
+        Ok((text, pt, ct, finish)) => axum::Json(serde_json::json!({
+            "id": unique_id("chatcmpl"),
             "object": "chat.completion",
             "created": now_secs(),
             "model": model_id,
             "choices": [{
                 "index": 0,
                 "message": {"role": "assistant", "content": text},
-                "finish_reason": "stop"
+                "finish_reason": finish
             }],
             "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
         }))
@@ -1232,13 +1236,17 @@ async fn completions(
     if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
         return stream_completion(state, segments, params, model_id, false);
     }
-    match complete(state, segments, params).await {
-        Ok((text, pt, ct)) => axum::Json(serde_json::json!({
-            "id": "cmpl-tensorhive",
+    let ids = match prepare_ids(&state, &segments) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match complete(state, ids, params).await {
+        Ok((text, pt, ct, finish)) => axum::Json(serde_json::json!({
+            "id": unique_id("cmpl"),
             "object": "text_completion",
             "created": now_secs(),
             "model": model_id,
-            "choices": [{"index": 0, "text": text, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "text": text, "finish_reason": finish}],
             "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
         }))
         .into_response(),
@@ -1248,6 +1256,89 @@ async fn completions(
 
 fn error_json(msg: &str) -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({"error": {"message": msg, "type": "internal_error"}}))
+}
+
+fn random_seed() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CTR: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e3779b97f4a7c15);
+    nanos ^ (std::process::id() as u64).rotate_left(32) ^ CTR.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e3779b97f4a7c15)
+}
+
+/// Unique response id per request — the audit found one shared id across
+/// 16 parallel responses, which breaks client-side correlation (A07).
+fn unique_id(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CTR: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{prefix}-{:x}{:x}", nanos, CTR.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Admission control (A11): reserve budget for one request's prompt tokens,
+/// or return the 429 response when in-flight work already exceeds the
+/// configured budget — a fast client cannot grow memory without bound.
+/// On success the caller owns the reservation and must release exactly the
+/// same token count at termination (wired into the ContRequest sink).
+fn admit_request(state: &Server, prompt_tokens: usize) -> Option<axum::response::Response> {
+    use std::sync::atomic::Ordering;
+    use axum::response::IntoResponse;
+    let max_reqs: usize = std::env::var("TENSORHIVE_MAX_INFLIGHT_REQS")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let max_tokens: usize = std::env::var("TENSORHIVE_MAX_INFLIGHT_TOKENS")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(262144);
+    let reqs = state.inflight_reqs.fetch_add(1, Ordering::Relaxed) + 1;
+    let toks = state.inflight_tokens.fetch_add(prompt_tokens, Ordering::Relaxed) + prompt_tokens;
+    if reqs > max_reqs || toks > max_tokens {
+        state.inflight_reqs.fetch_sub(1, Ordering::Relaxed);
+        state.inflight_tokens.fetch_sub(prompt_tokens, Ordering::Relaxed);
+        let body = serde_json::json!({
+            "error": {
+                "message": format!("server busy: {reqs} requests / {toks} prompt tokens in flight, retry shortly"),
+                "type": "rate_limit_exceeded"
+            }
+        });
+        let mut resp = (axum::http::StatusCode::TOO_MANY_REQUESTS, axum::Json(body)).into_response();
+        resp.headers_mut().insert("retry-after", axum::http::HeaderValue::from_static("1"));
+        return Some(resp);
+    }
+    None
+}
+
+/// Account one terminated request (A11). Wired into the ContRequest sink so
+/// every terminal event — finish, error, cancel — releases the budget.
+fn release_request(state: &Server, prompt_tokens: usize) {
+    use std::sync::atomic::Ordering;
+    state.inflight_reqs.fetch_sub(1, Ordering::Relaxed);
+    state.inflight_tokens.fetch_sub(prompt_tokens, Ordering::Relaxed);
+}
+
+/// Shared handler prelude: tokenize, enforce the context limit as a client
+/// error (400), enforce admission. Returns Err(response) when rejected.
+fn prepare_ids(
+    state: &Server,
+    segments: &[(String, bool)],
+) -> Result<Vec<u32>, axum::response::Response> {
+    use axum::response::IntoResponse;
+    let ids = match tokenize_segments(state, segments) {
+        Ok(v) => v,
+        Err(e) => return Err(error_json(&format!("generation failed: {e}")).into_response()),
+    };
+    if ids.len() > state.ctx {
+        let msg = format!("prompt is {} tokens, context is {}", ids.len(), state.ctx);
+        return Err((axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({
+            "error": {"message": msg, "type": "invalid_request_error"}
+        }))).into_response());
+    }
+    if let Some(resp) = admit_request(state, ids.len()) {
+        return Err(resp);
+    }
+    Ok(ids)
 }
 
 fn now_secs() -> u64 {
@@ -1275,9 +1366,13 @@ fn params_from(body: &serde_json::Value, util_cap: f32) -> GenParams {
         temperature: f("temperature", 0.8),
         top_p: f("top_p", 0.95),
         top_k: body.get("top_k").and_then(|v| v.as_u64()).unwrap_or(40) as usize,
-        repeat_penalty: f("repeat_penalty", 1.1),
+        // OpenAI clients expect no repetition penalty unless asked; the old
+        // 1.1 silently diverged every response from the reference (A07).
+        repeat_penalty: f("repeat_penalty", 1.0),
         repeat_last_n: 64,
-        seed: body.get("seed").and_then(|v| v.as_u64()).unwrap_or(42),
+        // A fixed default seed made every unsampled request byte-identical
+        // across calls; absent seed means random, present seed reproducible.
+        seed: body.get("seed").and_then(|v| v.as_u64()).unwrap_or_else(random_seed),
         speculative: false,
         draft_n: 3,
         draft_k: 4,
@@ -1391,44 +1486,57 @@ fn tokenize_segments(state: &Server, segments: &[(String, bool)]) -> Result<Vec<
 /// Submit a request to the scheduler and wait for the complete answer.
 async fn complete(
     state: ServerState,
-    segments: Vec<(String, bool)>,
+    ids: Vec<u32>,
     params: GenParams,
-) -> Result<(String, usize, usize)> {
-    let ids = tokenize_segments(&state, &segments)?;
+) -> Result<(String, usize, usize, &'static str)> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _guard = CancelOnDrop(cancel.clone());
     let mut params = params;
     params.cancel = Some(cancel);
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<ContEvent>();
+    let n_ids = ids.len();
+    let st2 = state.clone();
     let req = ContRequest::new(ids, params, move |ev| {
+        if let ContEvent::Done { .. } = &ev {
+            release_request(&st2, n_ids);
+        }
         let _ = ev_tx.send(ev);
     });
-    state
-        .tx
-        .send(req)
-        .map_err(|_| anyhow::anyhow!("scheduler is not running"))?;
+    if state.tx.send(req).is_err() {
+        release_request(&state, n_ids);
+        anyhow::bail!("scheduler is not running");
+    }
     let mut out = Vec::new();
     loop {
         match ev_rx.recv().await {
             Some(ContEvent::Token(_, bytes)) => out.extend_from_slice(&bytes),
-            Some(ContEvent::Done { prompt_tokens, generated, error }) => {
+            Some(ContEvent::Done { prompt_tokens, generated, error, finish }) => {
                 if let Some(e) = error {
                     anyhow::bail!("{e}");
                 }
-                return Ok((String::from_utf8_lossy(&out).to_string(), prompt_tokens, generated));
+                return Ok((String::from_utf8_lossy(&out).to_string(), prompt_tokens, generated, finish));
             }
             None => anyhow::bail!("scheduler stopped"),
         }
     }
 }
 
-/// Send complete UTF-8 characters from `pending` to `tx`; returns false when
-/// the receiver is gone (client disconnected).
-async fn flush_utf8(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<String>) -> bool {
+/// One outbound stream message: generated text, the terminal finish frame,
+/// a structured mid-stream error (never disguised as model text, A11), or
+/// the end-of-stream marker.
+enum StreamMsg {
+    Text(String),
+    Finish(&'static str),
+    Err(String),
+    End,
+}
+
+/// StreamMsg variant of flush_utf8 for the reworked SSE path.
+async fn flush_utf8_stream(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<StreamMsg>) -> bool {
     loop {
         match std::str::from_utf8(pending) {
             Ok(s) => {
-                if !s.is_empty() && tx.send(s.to_string()).await.is_err() {
+                if !s.is_empty() && tx.send(StreamMsg::Text(s.to_string())).await.is_err() {
                     return false;
                 }
                 pending.clear();
@@ -1438,7 +1546,7 @@ async fn flush_utf8(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<String
                 let valid = e.valid_up_to();
                 if valid > 0 {
                     if let Ok(s) = std::str::from_utf8(&pending[..valid]) {
-                        if tx.send(s.to_string()).await.is_err() {
+                        if tx.send(StreamMsg::Text(s.to_string())).await.is_err() {
                             return false;
                         }
                     }
@@ -1447,7 +1555,7 @@ async fn flush_utf8(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<String
                 match e.error_len() {
                     Some(n) => {
                         pending.drain(..n);
-                        if tx.send("\u{FFFD}".to_string()).await.is_err() {
+                        if tx.send(StreamMsg::Text("\u{FFFD}".to_string())).await.is_err() {
                             return false;
                         }
                     }
@@ -1468,68 +1576,95 @@ fn stream_completion(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     use tokio_stream::StreamExt;
-    let ids = match tokenize_segments(&state, &segments) {
+    let ids = match prepare_ids(&state, &segments) {
         Ok(v) => v,
-        Err(e) => return error_json(&format!("generation failed: {e}")).into_response(),
+        Err(resp) => return resp,
     };
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel2 = cancel.clone();
     let mut params = params;
     params.cancel = Some(cancel);
     let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<ContEvent>();
+    let n_ids = ids.len();
+    let st2 = state.clone();
     let req = ContRequest::new(ids, params, move |ev| {
+        if let ContEvent::Done { .. } = &ev {
+            release_request(&st2, n_ids);
+        }
         let _ = ev_tx.send(ev);
     });
     if state.tx.send(req).is_err() {
+        release_request(&state, n_ids);
         return error_json("generation failed: scheduler is not running").into_response();
     }
-    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+    let (tx, rx) = tokio::sync::mpsc::channel::<StreamMsg>(64);
     tokio::spawn(async move {
         let mut pending: Vec<u8> = Vec::new();
         loop {
             match ev_rx.recv().await {
                 Some(ContEvent::Token(_, bytes)) => {
                     pending.extend_from_slice(&bytes);
-                    if !flush_utf8(&mut pending, &tx).await {
+                    if !flush_utf8_stream(&mut pending, &tx).await {
                         // Client disconnected: ask the scheduler to stop this
                         // sequence instead of generating into the void.
                         cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                Some(ContEvent::Done { error, .. }) => {
-                    if let Some(e) = error {
-                        let _ = tx.send(format!("\n[error: {e}]")).await;
-                    }
+                Some(ContEvent::Done { error, finish, .. }) => {
                     if !pending.is_empty() {
-                        let _ = tx.send(String::from_utf8_lossy(&pending).to_string()).await;
+                        let _ = tx.send(StreamMsg::Text(String::from_utf8_lossy(&pending).to_string())).await;
                     }
-                    let _ = tx.send(SENTINEL_DONE.to_string()).await;
+                    if let Some(e) = error {
+                        let _ = tx.send(StreamMsg::Err(e)).await;
+                    } else {
+                        let _ = tx.send(StreamMsg::Finish(finish)).await;
+                    }
+                    let _ = tx.send(StreamMsg::End).await;
                     break;
                 }
                 None => {
-                    let _ = tx.send(SENTINEL_DONE.to_string()).await;
+                    let _ = tx.send(StreamMsg::End).await;
                     break;
                 }
             }
         }
     });
-    let sentinel = SENTINEL_DONE.to_string();
-    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |chunk| {
-        let event = if chunk == sentinel {
-            axum::response::sse::Event::default().data("[DONE]")
-        } else {
-            let payload = if chat {
-                serde_json::json!({
-                    "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": null}]
-                })
-            } else {
-                serde_json::json!({"choices": [{"index": 0, "text": chunk}]})
-            };
-            axum::response::sse::Event::default().data(payload.to_string())
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |msg| {
+        let event = match msg {
+            StreamMsg::End => axum::response::sse::Event::default().data("[DONE]"),
+            StreamMsg::Finish(finish) => {
+                // Terminal frame carries the factual reason (A11); content
+                // frames before it always report null.
+                let payload = if chat {
+                    serde_json::json!({
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]
+                    })
+                } else {
+                    serde_json::json!({"choices": [{"index": 0, "text": "", "finish_reason": finish}]})
+                };
+                axum::response::sse::Event::default().data(payload.to_string())
+            }
+            StreamMsg::Err(e) => {
+                let payload = serde_json::json!({
+                    "error": {"message": e, "type": "internal_error"}
+                });
+                axum::response::sse::Event::default()
+                    .event("error")
+                    .data(payload.to_string())
+            }
+            StreamMsg::Text(chunk) => {
+                let payload = if chat {
+                    serde_json::json!({
+                        "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": null}]
+                    })
+                } else {
+                    serde_json::json!({"choices": [{"index": 0, "text": chunk, "finish_reason": null}]})
+                };
+                axum::response::sse::Event::default().data(payload.to_string())
+            }
         };
         Ok::<_, std::convert::Infallible>(event)
     });
     axum::response::sse::Sse::new(stream).into_response()
 }
 
-const SENTINEL_DONE: &str = "\u{0}TENSORHIVE_DONE";

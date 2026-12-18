@@ -20,6 +20,10 @@ pub enum ContEvent {
         prompt_tokens: usize,
         generated: usize,
         error: Option<String>,
+        /// Why generation ended: "stop" (eos/eot/stop-string), "length"
+        /// (max_tokens or context full), "cancel" (client disconnect or
+        /// shutdown). Admit-failure errors report "error".
+        finish: &'static str,
     },
 }
 
@@ -71,6 +75,8 @@ struct Active {
     prefix_hash: u64,
     /// Token to forward for the next decode step.
     feed: Option<u32>,
+    /// Why generation ended, recorded at the stop decision (A07).
+    stop_reason: &'static str,
     sink: Box<dyn FnMut(ContEvent) + Send>,
 }
 
@@ -168,6 +174,7 @@ impl ContEngine {
             prompt_tokens: a.prompt_tokens,
             generated: a.generated,
             error: None,
+            finish: a.stop_reason,
         });
         self.stats.completed += 1;
     }
@@ -178,6 +185,7 @@ impl ContEngine {
             prompt_tokens: a.prompt_tokens,
             generated: a.generated,
             error: Some(msg),
+            finish: "error",
         });
         self.stats.completed += 1;
     }
@@ -188,14 +196,14 @@ impl ContEngine {
         let ContRequest { ids, params, mut sink } = req;
         let pt = ids.len();
         let fail = |sink: &mut Box<dyn FnMut(ContEvent) + Send>, pt: usize, msg: String| {
-            sink(ContEvent::Done { prompt_tokens: pt, generated: 0, error: Some(msg) });
+            sink(ContEvent::Done { prompt_tokens: pt, generated: 0, error: Some(msg), finish: "error" });
         };
         if ids.is_empty() {
             fail(&mut sink, 0, "empty prompt".into());
             return;
         }
         if params.max_tokens == 0 {
-            sink(ContEvent::Done { prompt_tokens: pt, generated: 0, error: None });
+            sink(ContEvent::Done { prompt_tokens: pt, generated: 0, error: None, finish: "length" });
             return;
         }
         if ids.len() > self.engine.ctx {
@@ -239,6 +247,7 @@ impl ContEngine {
             cached_blocks: matched,
             prefix_hash,
             feed: None,
+            stop_reason: "stop",
             sink,
         });
     }
@@ -285,6 +294,7 @@ impl ContEngine {
         for i in 0..n_active {
             let prefilling = self.active[i].prompt_cursor < self.active[i].prompt_tokens;
             if Self::cancelled(&self.active[i].params) {
+                self.active[i].stop_reason = "cancel";
                 done_idx.push(i);
                 continue;
             }
@@ -302,6 +312,7 @@ impl ContEngine {
             } else if self.active[i].feed.is_some() {
                 let a = &mut self.active[i];
                 if a.kv.len >= self.engine.ctx {
+                    a.stop_reason = "length";
                     done_idx.push(i);
                     continue;
                 }
@@ -397,12 +408,14 @@ impl ContEngine {
             if !out.is_empty() {
                 (a.sink)(ContEvent::Token(next, out));
             }
-            let stop = Some(next) == a.eos
+            let eot = Some(next) == a.eos
                 || a.stopf.hit()
-                || self.engine.model.tok.is_stop(next)
+                || self.engine.model.tok.is_stop(next);
+            let stop = eot
                 || a.generated >= a.params.max_tokens
                 || a.kv.len >= self.engine.ctx;
             if stop {
+                a.stop_reason = if eot { "stop" } else { "length" };
                 finished.push(si);
             } else {
                 a.feed = Some(next);
@@ -440,12 +453,14 @@ impl ContEngine {
                 if !out.is_empty() {
                     (a.sink)(ContEvent::Token(next, out));
                 }
-                let stop = Some(next) == a.eos
+                let eot = Some(next) == a.eos
                     || a.stopf.hit()
-                    || self.engine.model.tok.is_stop(next)
+                    || self.engine.model.tok.is_stop(next);
+                let stop = eot
                     || a.generated >= a.params.max_tokens
                     || a.kv.len >= self.engine.ctx;
                 if stop {
+                    a.stop_reason = if eot { "stop" } else { "length" };
                     finished.push(pidx);
                 } else {
                     a.feed = Some(next);
@@ -544,7 +559,7 @@ mod tests {
             let mut g = out2.lock().unwrap();
             match ev {
                 ContEvent::Token(_, b) => g.0.push_str(&String::from_utf8_lossy(&b)),
-                ContEvent::Done { prompt_tokens, generated, error } => {
+                ContEvent::Done { prompt_tokens, generated, error, .. } => {
                     g.1 = Some((prompt_tokens, generated, error));
                 }
             }
