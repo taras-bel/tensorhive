@@ -103,6 +103,13 @@ pub struct MemoryPlan {
     pub kv_pool_bytes: u64,
     pub workspace: WorkspaceEstimate,
     pub expert_hot_bytes: u64,
+    /// Predicted weight-replica plane actually consumed (q8/f16 batch
+    /// replicas), zero when the runtime all-or-nothing gate is predicted
+    /// closed. Included in device_resident_estimate but never in the verdict:
+    /// replicas are an opportunistic speed cache, not mandatory memory.
+    pub replica_bytes: u64,
+    pub replica_q8_bytes: u64,
+    pub replica_f16_bytes: u64,
     pub device_resident_estimate: u64,
     pub host_estimate: u64,
     pub verdict: Verdict,
@@ -252,7 +259,7 @@ pub fn plan(inv: ModelInventory, opts: MemoryOptions) -> MemoryPlan {
     let dense_bytes = inv.raw_total_bytes.saturating_sub(routed);
     let mut notes = Vec::new();
 
-    let (verdict, device_resident_estimate, host_estimate) = match opts.vram_budget_bytes {
+    let (verdict, mut device_resident_estimate, host_estimate) = match opts.vram_budget_bytes {
         None => (
             Verdict::CpuOnly,
             inv.raw_total_bytes + kv_pool_bytes + workspace.total_bytes,
@@ -289,6 +296,47 @@ pub fn plan(inv: ModelInventory, opts: MemoryOptions) -> MemoryPlan {
         }
     };
 
+    // Weight-replica plane: batch GEMMs build per-tensor q8/f16 replicas
+    // only when the runtime all-or-nothing gate admits the full set. Mirror
+    // the gate arithmetic so the estimate includes the plane the fast path
+    // actually consumes. MoE models never build replicas. Observed
+    // wide-chunk prefill is q8-dominated (tails rarely fall below the q8
+    // batch threshold), so the predicted plane is the q8 footprint when that
+    // gate opens; the f16 footprint only when q8 does not fit but f16 does.
+    let replica_q8_bytes = inv.f16_weight_bytes / 2;
+    let replica_f16_bytes = inv.f16_weight_bytes;
+    let mut replica_bytes = 0u64;
+    if routed == 0 {
+        if let Some(budget) = opts.vram_budget_bytes {
+            let fixed = dense_bytes
+                .saturating_add(kv_pool_bytes)
+                .saturating_add(workspace.total_bytes)
+                .saturating_add((opts.expert_cache_mb as u64).saturating_mul(1024 * 1024))
+                .saturating_add(512 * 1024 * 1024);
+            let avail = budget.saturating_sub(fixed);
+            if replica_q8_bytes <= avail {
+                replica_bytes = replica_q8_bytes;
+            } else if replica_f16_bytes <= avail {
+                replica_bytes = replica_f16_bytes;
+            }
+            if replica_bytes > 0 {
+                notes.push(format!(
+                    "Weight-replica plane predicted OPEN: +{:.2} GiB batch replicas on top of packed weights (worst-case mixed q8+f16 usage adds up to {:.2} GiB).",
+                    replica_bytes as f64 / 1073741824.0,
+                    (replica_q8_bytes + replica_f16_bytes) as f64 / 1073741824.0,
+                ));
+            } else {
+                notes.push(format!(
+                    "Weight-replica plane predicted CLOSED: q8 needs {:.2} GiB, f16 {:.2} GiB, headroom after mandatory consumers {:.2} GiB -- batch prefill falls back to quantized dp4a kernels.",
+                    replica_q8_bytes as f64 / 1073741824.0,
+                    replica_f16_bytes as f64 / 1073741824.0,
+                    avail as f64 / 1073741824.0,
+                ));
+            }
+        }
+    }
+    device_resident_estimate = device_resident_estimate.saturating_add(replica_bytes);
+
     if !opts.kv_int8 {
         notes.push(format!(
             "KV mode f32: {:.1} MiB per slot at ctx={}; int8 would be ~4x smaller (lossy).",
@@ -307,7 +355,7 @@ pub fn plan(inv: ModelInventory, opts: MemoryOptions) -> MemoryPlan {
         opts.prefill_chunk, opts.slots, workspace.batch_rows
     ));
     notes.push(
-        "This is a preflight estimate from metadata: actual CUDA high-water can be larger (transient dequant source+destination, f16/Q8 weight replicas when selected)."
+        "This is a preflight estimate from metadata: actual CUDA high-water can be larger (transient dequant source+destination); the weight-replica plane is modeled separately."
             .to_string(),
     );
     if inv.routed_expert_bytes > 0 {
@@ -335,6 +383,9 @@ pub fn plan(inv: ModelInventory, opts: MemoryOptions) -> MemoryPlan {
         kv_pool_bytes,
         workspace,
         expert_hot_bytes,
+        replica_bytes,
+        replica_q8_bytes,
+        replica_f16_bytes,
         device_resident_estimate,
         host_estimate,
         verdict,

@@ -2255,6 +2255,37 @@ fn pop_record(layer: usize, experts: &[usize], n_layer: usize, n_expert: usize) 
     }
 }
 
+/// C08 calibration persistence: the measured device high-water of each
+/// configuration is a fact the next plan may calibrate against. Stored as a
+/// small text sidecar `<model>.gguf.peak`, one line per configuration:
+/// `ctx slots kv_int8 prefill_chunk highwater_bytes planned_bytes`.
+/// Append-and-dedup by rewriting the whole (tiny) file.
+fn peak_persist(model: &Model, ctx: usize, slots: usize, kv_int8: bool, chunk: usize, hw: u64, planned: u64) {
+    use std::io::Write;
+    let Some(shard) = model.gguf.shard_path(0) else { return };
+    let mut p = shard.to_path_buf();
+    let ext = p
+        .extension()
+        .map(|e| format!("{}.peak", e.to_string_lossy()))
+        .unwrap_or_else(|| "peak".to_string());
+    p.set_extension(ext);
+    let key = format!("{} {} {} {}", ctx, slots, kv_int8 as u8, chunk);
+    let mut lines: Vec<String> = Vec::new();
+    if let Ok(existing) = std::fs::read_to_string(&p) {
+        for line in existing.lines() {
+            if !line.starts_with(&key) && !line.is_empty() {
+                lines.push(line.to_string());
+            }
+        }
+    }
+    lines.push(format!("{} {} {}", key, hw, planned));
+    lines.truncate(64);
+    if let Ok(mut f) = std::fs::File::create(&p) {
+        let _ = writeln!(f, "{}", lines.join("
+"));
+    }
+}
+
 fn pop_sidecar_path(model: &Model) -> Option<std::path::PathBuf> {
     let shard = model.gguf.shard_path(0)?;
     let mut p = shard.to_path_buf();
@@ -7401,7 +7432,7 @@ impl Engine {
         // persistent divergence either invalidates the planner's constants
         // (the next calibration input, per the C08 spec) or exposes an
         // unaccounted consumer like the replica caches found in the B-hotfix.
-        if std::env::var("TENSORHIVE_PEAKCHECK").is_ok() {
+        {
             if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
                 if let Ok(inv) = crate::memplan::inventory_from_model(&self.model) {
                     let prefill_chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
@@ -7420,12 +7451,16 @@ impl Engine {
                     let planned = p.device_resident_estimate;
                     let hw = cu.highwater_bytes() as u64;
                     let ratio = hw as f64 / planned.max(1) as f64;
-                    eprintln!(
-                        "[peakcheck] planned-resident {:.2} GB (kv {:.2} ws {:.2}) vs highwater {:.2} GB ratio {:.2}",
-                        planned as f64 / 1e9, p.kv_pool_bytes as f64 / 1e9,
-                        p.workspace.total_bytes as f64 / 1e9,
-                        hw as f64 / 1e9, ratio
-                    );
+                    if std::env::var("TENSORHIVE_PEAKCHECK").is_ok() {
+                        eprintln!(
+                            "[peakcheck] planned-resident {:.2} GB (kv {:.2} ws {:.2} replica {:.2}) vs highwater {:.2} GB ratio {:.2}",
+                            planned as f64 / 1e9, p.kv_pool_bytes as f64 / 1e9,
+                            p.workspace.total_bytes as f64 / 1e9,
+                            p.replica_bytes as f64 / 1e9,
+                            hw as f64 / 1e9, ratio
+                        );
+                    }
+                    peak_persist(&self.model, self.ctx, self.slots, self.int8_kv, prefill_chunk, hw, planned);
                 }
             }
         }

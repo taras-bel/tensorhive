@@ -228,7 +228,7 @@ enum Cmd {
         parallel: usize,
         #[arg(long)]
         kv_int8: bool,
-        #[arg(long = "prefill-chunk", default_value_t = 512)]
+        #[arg(long = "prefill-chunk", default_value_t = 1024)]
         prefill_chunk: usize,
         #[arg(long = "expert-cache-mb", default_value_t = 512)]
         expert_cache_mb: usize,
@@ -555,6 +555,9 @@ fn memory_plan(
             "workspace_attn_f16_bytes": p.workspace.attention_f16_scratch_bytes,
             "workspace_total_bytes": p.workspace.total_bytes,
             "expert_hot_bytes": p.expert_hot_bytes,
+            "replica_bytes": p.replica_bytes,
+            "replica_q8_bytes": p.replica_q8_bytes,
+            "replica_f16_bytes": p.replica_f16_bytes,
             "vram_budget_bytes": p.options.vram_budget_bytes,
             "host_budget_bytes": p.options.host_budget_bytes,
             "device_resident_estimate": p.device_resident_estimate,
@@ -564,6 +567,57 @@ fn memory_plan(
         }));
     } else {
         print!("{}", tensorhive::memplan::render_text(&p));
+    }
+    // C08 calibration: measured high-water marks persisted beside the model
+    // by past generations (`<model>.gguf.peak`, one line per configuration:
+    // `ctx slots kv_int8 chunk highwater_bytes planned_bytes`). Exact-config
+    // matches are compared against this plan; other entries are informational.
+    {
+        let mut side = path.clone();
+        let ext = side
+            .extension()
+            .map(|e| format!("{}.peak", e.to_string_lossy()))
+            .unwrap_or_else(|| "peak".to_string());
+        side.set_extension(ext);
+        if let Ok(txt) = std::fs::read_to_string(&side) {
+            let mut exact = Vec::new();
+            let mut other = 0usize;
+            for line in txt.lines() {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f.len() != 6 {
+                    continue;
+                }
+                let (c, s, k, ch) = (
+                    f[0].parse::<usize>().unwrap_or(0),
+                    f[1].parse::<usize>().unwrap_or(0),
+                    f[2] == "1",
+                    f[3].parse::<usize>().unwrap_or(0),
+                );
+                let (hw, pl) = (
+                    f[4].parse::<u64>().unwrap_or(0),
+                    f[5].parse::<u64>().unwrap_or(1),
+                );
+                if c == ctx && s == parallel.max(1) && k == kv_int8 && ch == prefill_chunk {
+                    exact.push((c, s, ch, hw, pl));
+                } else {
+                    other += 1;
+                }
+            }
+            for (c, s, ch, hw, pl) in &exact {
+                let ratio = *hw as f64 / (*pl).max(1) as f64;
+                println!(
+                    "measured   : ctx {} slots {} chunk {} highwater {:.2} GiB vs then-planned {:.2} GiB (ratio {:.2}); current plan {:.2} GiB",
+                    c, s, ch,
+                    *hw as f64 / 1073741824.0,
+                    *pl as f64 / 1073741824.0,
+                    ratio,
+                    p.device_resident_estimate as f64 / 1073741824.0,
+                );
+            }
+            if other > 0 {
+                println!("measured   : {} entries for other configurations in {}", other, side.display());
+            }
+        }
     }
     Ok(())
 }
