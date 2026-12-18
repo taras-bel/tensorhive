@@ -3820,17 +3820,18 @@ pub fn gemv_batch_dp4a_raw(
     #[allow(clippy::too_many_arguments)]
     pub fn kv_gather_int8(&self, k8: &DevBuf, v8: &DevBuf, ks: &DevBuf,
                           vs: &DevBuf, kscr: &DevBuf, vscr: &DevBuf, table: &DevBuf,
-                          len: usize, n_kv: usize, hd: usize, bs_shift: usize) -> bool {
+                          len: usize, n_kv: usize, hd: usize, bs_shift: usize, base: usize) -> bool {
         let (mut a_k8, mut a_v8, mut a_ks, mut a_vs) =
             (k8.ptr(), v8.ptr(), ks.ptr(), vs.ptr());
         let (mut a_kscr, mut a_vscr) = (kscr.ptr(), vscr.ptr());
         let (mut a_tbl, mut a_len, mut a_nkv, mut a_hd, mut a_sh) =
             (table.ptr(), len as i32, n_kv as i32, hd as i32, bs_shift as i32);
+        let mut a_base = base as i32;
         let mut args = [
             Self::arg_ptr(&mut a_k8), Self::arg_ptr(&mut a_v8), Self::arg_ptr(&mut a_ks),
             Self::arg_ptr(&mut a_vs), Self::arg_ptr(&mut a_kscr), Self::arg_ptr(&mut a_vscr),
             Self::arg_ptr(&mut a_tbl), Self::arg_i32(&mut a_len), Self::arg_i32(&mut a_nkv),
-            Self::arg_i32(&mut a_hd), Self::arg_i32(&mut a_sh),
+            Self::arg_i32(&mut a_hd), Self::arg_i32(&mut a_sh), Self::arg_i32(&mut a_base),
         ];
         let total = len * n_kv * hd;
         self.launch("kv_gather_int8", ((total + 255) / 256) as u32, 256, 0, &mut args)
@@ -3838,15 +3839,17 @@ pub fn gemv_batch_dp4a_raw(
 
     pub fn kv_gather_paged(&self, kc: &DevBuf, vc: &DevBuf, kscr: &DevBuf,
                            vscr: &DevBuf, table: &DevBuf, len: usize, n_kv: usize,
-                           hd: usize, bs_shift: usize) -> bool {
+                           hd: usize, bs_shift: usize, base: usize) -> bool {
         let (mut a_kc, mut a_vc, mut a_ks, mut a_vs) =
             (kc.ptr(), vc.ptr(), kscr.ptr(), vscr.ptr());
         let (mut a_tbl, mut a_len, mut a_nkv, mut a_hd, mut a_sh) =
             (table.ptr(), len as i32, n_kv as i32, hd as i32, bs_shift as i32);
+        let mut a_base = base as i32;
         let mut args = [
             Self::arg_ptr(&mut a_kc), Self::arg_ptr(&mut a_vc), Self::arg_ptr(&mut a_ks),
             Self::arg_ptr(&mut a_vs), Self::arg_ptr(&mut a_tbl), Self::arg_i32(&mut a_len),
             Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd), Self::arg_i32(&mut a_sh),
+            Self::arg_i32(&mut a_base),
         ];
         let total = len * n_kv * hd;
         self.launch("kv_gather_paged", ((total + 255) / 256) as u32, 256, 0, &mut args)
@@ -3915,18 +3918,20 @@ pub fn gemv_batch_dp4a_raw(
     #[allow(clippy::too_many_arguments)]
     pub fn attn_batch(&self, q: &DevBuf, kc: &DevBuf, vc: &DevBuf, out: &DevBuf,
                       scores: &DevBuf, pos0: usize, n_head: usize, n_kv: usize,
-                      hd: usize, scale: f32, batch: usize, scores_stride: usize, win: usize) -> bool {
+                      hd: usize, scale: f32, batch: usize, scores_stride: usize, win: usize, base: usize) -> bool {
         let (mut a_q, mut a_kc, mut a_vc, mut a_o, mut a_s) =
             (q.ptr(), kc.ptr(), vc.ptr(), out.ptr(), scores.ptr());
         let (mut a_pos, mut a_nh, mut a_nkv, mut a_hd, mut a_ss) =
             (pos0 as i32, n_head as i32, n_kv as i32, hd as i32, scores_stride as i32);
         let mut a_scale = scale;
         let mut a_win = win as i32;
+        let mut a_base = base as i32;
         let mut args = [
             Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_kc), Self::arg_ptr(&mut a_vc),
             Self::arg_ptr(&mut a_o), Self::arg_ptr(&mut a_s), Self::arg_i32(&mut a_pos),
             Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd),
             Self::arg_f32(&mut a_scale), Self::arg_i32(&mut a_ss), Self::arg_i32(&mut a_win),
+            Self::arg_i32(&mut a_base),
         ];
         let t = std::time::Instant::now();
         let r = self.launch_2d("attn_batch", n_head as u32, batch as u32, 128, &mut args);
@@ -3939,7 +3944,7 @@ pub fn gemv_batch_dp4a_raw(
     #[allow(clippy::too_many_arguments)]
     pub fn attn_flash(&self, q: &DevBuf, kc: &DevBuf, vc: &DevBuf, out: &DevBuf,
                       pos0: usize, n_head: usize, n_kv: usize, hd: usize,
-                      scale: f32, batch: usize, win: usize) -> bool {
+                      scale: f32, batch: usize, win: usize, base: usize) -> bool {
         if hd != 128 {
             return false;
         }
@@ -3948,11 +3953,12 @@ pub fn gemv_batch_dp4a_raw(
             (pos0 as i32, n_head as i32, n_kv as i32, hd as i32, batch as i32);
         let mut a_scale = scale;
         let mut a_win = win as i32;
+        let mut a_base = base as i32;
         let mut args = [
             Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_kc), Self::arg_ptr(&mut a_vc),
             Self::arg_ptr(&mut a_o), Self::arg_i32(&mut a_pos), Self::arg_i32(&mut a_nh),
             Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd), Self::arg_f32(&mut a_scale),
-            Self::arg_i32(&mut a_b), Self::arg_i32(&mut a_win),
+            Self::arg_i32(&mut a_b), Self::arg_i32(&mut a_win), Self::arg_i32(&mut a_base),
         ];
         let grid_y = ((batch + 7) / 8) as u32;
         self.launch_2d("attn_flash", n_head as u32, grid_y, 128, &mut args)
@@ -5593,13 +5599,13 @@ mod tests {
         let reps = 20;
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
-            assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0));
+            assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0, 0));
         }
         assert!(cu.sync_dev());
         let t_batch = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
         let t1 = std::time::Instant::now();
         for _ in 0..reps {
-            assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch, 0));
+            assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch, 0, 0));
         }
         assert!(cu.sync_dev());
         let t_flash = t1.elapsed().as_secs_f64() * 1000.0 / reps as f64;
@@ -5712,16 +5718,16 @@ mod tests {
         assert!(cu.upload(&d_k, &kc));
         assert!(cu.upload(&d_v, &vc));
         assert!(cu.upload(&d_q, &q));
-        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0));
+        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0, 0));
         // Warm up every kernel (cuBLAS picks an algorithm on first call).
-        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0));
+        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0, 0));
         assert!(cu.attn_cublas(&d_q, &d_k, &d_v, &d_o2, &d_s, &d_pr, pos0, nh, nkv, hd, scale, batch, 0));
-        assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch, 0));
+        assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch, 0, 0));
         assert!(cu.sync_dev());
         let reps = 10;
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
-            assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0));
+            assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0, 0));
         }
         assert!(cu.sync_dev());
         let t_ref = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
@@ -5737,7 +5743,7 @@ mod tests {
         let t_new = t1.elapsed().as_secs_f64() * 1000.0 / reps as f64;
         let t2 = std::time::Instant::now();
         for _ in 0..reps {
-            assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch, 0));
+            assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch, 0, 0));
         }
         assert!(cu.sync_dev());
         let t_flash = t2.elapsed().as_secs_f64() * 1000.0 / reps as f64;
@@ -5864,11 +5870,11 @@ mod tests {
         let q0 = DevBuf::view(d_q.ptr(), nhd * 4);
         let o0 = DevBuf::view(d_o_ref.ptr(), nhd * 4);
         assert!(cu.attn_batch(&q0, &d_k0, &d_v0, &o0, &d_sc, lens[0] - 1, n_head, n_kv,
-                              hd, scale, 1, 64, 0));
+                              hd, scale, 1, 64, 0, 0));
         let q1 = DevBuf::view((d_q.ptr() as usize + nhd * 4) as *mut std::ffi::c_void, nhd * 4);
         let o1 = DevBuf::view((d_o_ref.ptr() as usize + nhd * 4) as *mut std::ffi::c_void, nhd * 4);
         assert!(cu.attn_batch(&q1, &d_k1, &d_v1, &o1, &d_sc, lens[1] - 1, n_head, n_kv,
-                              hd, scale, 1, 64, 0));
+                              hd, scale, 1, 64, 0, 0));
         // Paged: both rows in one launch, each over its own table.
         assert!(cu.attn_paged_batch(&d_q, &d_kp, &d_vp, &d_o_pg, &d_sc, &d_pos,
                                     &d_tbl, table_stride, n_head, n_kv, hd, scale, 2, 64, shift, 0));
@@ -5887,7 +5893,7 @@ mod tests {
         let d_vscr = cu.alloc_buf(v1.len() * 4).unwrap();
         let tbl1 = DevBuf::view((d_tbl.ptr() as usize + table_stride * 4) as *mut std::ffi::c_void,
                                 table_stride * 4);
-        assert!(cu.kv_gather_paged(&d_kp, &d_vp, &d_kscr, &d_vscr, &tbl1, lens[1], n_kv, hd, shift));
+        assert!(cu.kv_gather_paged(&d_kp, &d_vp, &d_kscr, &d_vscr, &tbl1, lens[1], n_kv, hd, shift, 0));
         assert!(cu.sync_dev());
         let (mut gk, mut gv) = (vec![0f32; k1.len()], vec![0f32; v1.len()]);
         assert!(cu.download(&d_kscr, &mut gk));
@@ -6048,7 +6054,7 @@ mod tests {
         assert!(cu.upload(&d_v, &vc));
         assert!(cu.upload(&d_q, &q));
         assert!(cu.attn_dev(&d_q, &d_k, &d_v, &d_o1, &d_s1, &pos_buf(&cu, pos), nh, nkv, hd, scale, ctx));
-        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o2, &d_s2, pos, nh, nkv, hd, scale, 1, ctx, 0));
+        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o2, &d_s2, pos, nh, nkv, hd, scale, 1, ctx, 0, 0));
         assert!(cu.sync_dev());
         let mut o1 = vec![0f32; q.len()];
         let mut o2 = vec![0f32; q.len()];
@@ -6149,7 +6155,7 @@ mod tests {
                     assert!(cu.upload(&d_k, &kc));
                     assert!(cu.upload(&d_v, &vc));
                     assert!(cu.upload(&d_q, &q));
-                    assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, win),
+                    assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, win, 0),
                         "attn_batch launch win={win} pos0={pos0} batch={batch}");
                     // Same KV scattered through per-row reversed block tables.
                     let bpr = ctx.div_ceil(block);
@@ -6201,6 +6207,53 @@ mod tests {
         eprintln!("DBG window hd=32: worst batch={worst_batch} paged={worst_paged} over {checked} values");
         assert!(worst_batch < 2e-3, "attn_batch window mismatch {worst_batch}");
         assert!(worst_paged < 2e-3, "attn_paged_batch window mismatch {worst_paged}");
+        // B07: the compacted-scratch oracle. When the gather skips positions
+        // below the window, consumers index kc/vc with (p - base). Compact the
+        // same test data by dropping the first base positions, run with the
+        // base argument, and compare against the same absolute-position CPU
+        // reference — the outputs must match the non-rebased run exactly.
+        let mut worst_rebased = 0f32;
+        let mut checked_rb = 0usize;
+        for &pos0 in &[513usize, 1024] {
+            for &batch in &[1usize, 3usize] {
+                let win = 512usize;
+                let ctx = pos0 + batch;
+                let base = pos0 + 1 - win;
+                let kc: Vec<f32> = (0..ctx * nkd).map(|i| (i as f32 * 0.013 + 0.7).sin()).collect();
+                let vc: Vec<f32> = (0..ctx * nkd).map(|i| (i as f32 * 0.017 + 0.3).cos()).collect();
+                let q: Vec<f32> = (0..batch * nhd).map(|i| (i as f32 * 0.019 + 0.1).sin()).collect();
+                // Compact: scratch row x holds absolute position x + base.
+                let kcomp = kc[base * nkd..].to_vec();
+                let vcomp = vc[base * nkd..].to_vec();
+                let d_k = cu.alloc_buf(kcomp.len() * 4).unwrap();
+                let d_v = cu.alloc_buf(vcomp.len() * 4).unwrap();
+                let d_q = cu.alloc_buf(q.len() * 4).unwrap();
+                let d_o = cu.alloc_buf(q.len() * 4).unwrap();
+                let d_s = cu.alloc_buf(nh * batch * ctx * 4).unwrap();
+                assert!(cu.upload(&d_k, &kcomp));
+                assert!(cu.upload(&d_v, &vcomp));
+                assert!(cu.upload(&d_q, &q));
+                assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, win, base),
+                    "rebased launch pos0={pos0} batch={batch}");
+                assert!(cu.sync_dev());
+                let mut gb = vec![0f32; q.len()];
+                assert!(cu.download(&d_o, &mut gb));
+                for t in 0..batch {
+                    let pos = pos0 + t;
+                    for h in 0..nh {
+                        let r = attn_ref_row(&q[t * nhd..(t + 1) * nhd], &kc, &vc, nh, nkv, hd, scale, pos, win, h);
+                        for i in 0..hd {
+                            let x = (t * nh + h) * hd + i;
+                            worst_rebased = worst_rebased.max((gb[x] - r[i]).abs());
+                            checked_rb += 1;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("DBG window rebased: worst={worst_rebased} over {checked_rb} values");
+        assert!(worst_rebased < 2e-3, "attn_batch rebased window mismatch {worst_rebased}");
+
         // attn_flash requires hd=128; batch 9 crosses the FA_QT=8 query tile.
         let hd = 128usize;
         let scale = 1.0 / (hd as f32).sqrt();
@@ -6221,7 +6274,7 @@ mod tests {
                     assert!(cu.upload(&d_k, &kc));
                     assert!(cu.upload(&d_v, &vc));
                     assert!(cu.upload(&d_q, &q));
-                    assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o, pos0, nh, nkv, hd, scale, batch, win),
+                    assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o, pos0, nh, nkv, hd, scale, batch, win, 0),
                         "flash launch win={win} pos0={pos0} batch={batch}");
                     assert!(cu.sync_dev());
                     let mut gf = vec![0f32; q.len()];

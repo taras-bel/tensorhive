@@ -6806,15 +6806,23 @@ impl Engine {
                         // attention paths; the int8 cache is dequantized into
                         // the same fp32 scratch layout during the gather, so
                         // everything downstream is shared with the fp32 path.
+                        // B07: sliding-window layers gather only the visible
+                        // range [base, total) instead of everything — the copy
+                        // was quadratic in depth for a constant-size window.
+                        // Scratch row p holds absolute position p + base, and
+                        // every attention consumer rebases its indexing.
+                        let win = if cfg.is_swa(l) { cfg.sliding_window } else { 0 };
+                        let base = if win > 0 && pos0 + 1 > win { pos0 + 1 - win } else { 0 };
+                        let glen = total - base;
                         let gathered = if int8_kv {
                             cu.kv_gather_int8(
                                 &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
-                                &f.kscr, &f.vscr, &tdv, total, cfg.n_head_kv, hd, KV_SHIFT,
+                                &f.kscr, &f.vscr, &tdv, glen, cfg.n_head_kv, hd, KV_SHIFT, base,
                             )
                         } else {
                             cu.kv_gather_paged(
-                                &f.kv[l].0, &f.kv[l].1, &f.kscr, &f.vscr, &tdv, total,
-                                cfg.n_head_kv, hd, KV_SHIFT,
+                                &f.kv[l].0, &f.kv[l].1, &f.kscr, &f.vscr, &tdv, glen,
+                                cfg.n_head_kv, hd, KV_SHIFT, base,
                             )
                         };
                         if !gathered {
@@ -6845,8 +6853,10 @@ impl Engine {
                                 "flash" | "batch" => false,
                                 _ => est_work >= 55_000,
                             };
-                            let win = if cfg.is_swa(l) { cfg.sliding_window } else { 0 };
-                            let cublas = want_cublas
+                            // cublas reads the scratch with absolute
+                            // indexing and is not rebased yet — fall through
+                            // to flash/batch when the gather skipped a prefix.
+                            let cublas = base == 0 && want_cublas
                                 && cu.attn_cublas(
                                     &qv, &f.kscr, &f.vscr, &ov, &sv, &pv,
                                     pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl, win,
@@ -6856,7 +6866,7 @@ impl Engine {
                                     || (force != "batch" && gl >= self.tuning.flash_min_batch))
                                     && cu.attn_flash(
                                         &qv, &f.kscr, &f.vscr, &ov,
-                                        pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl, win,
+                                        pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl, win, base,
                                     );
                                 if !flash {
                                     if !fits_scratch {
@@ -6864,7 +6874,7 @@ impl Engine {
                                     }
                                     if !cu.attn_batch(
                                         &qv, &f.kscr, &f.vscr, &ov, &sv,
-                                        pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl, ctx, win,
+                                        pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl, ctx, win, base,
                                     ) {
                                         bail!("batched attention failed at layer {l}");
                                     }

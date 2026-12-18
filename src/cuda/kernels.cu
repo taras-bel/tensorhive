@@ -926,7 +926,7 @@ extern "C" __global__ void attn_flash(const float *__restrict__ q,
                                       const float *__restrict__ vc,
                                       float *__restrict__ out, int pos0,
                                       int n_head, int n_kv, int hd,
-                                      float scale, int batch, int win) {
+                                      float scale, int batch, int win, int base) {
     __shared__ float qall[FA_QT][128];
     __shared__ float kt[128][FA_KT + 1];
     __shared__ float vt[FA_KT][128];
@@ -951,27 +951,36 @@ extern "C" __global__ void attn_flash(const float *__restrict__ q,
         #pragma unroll
         for (int d = 0; d < 4; ++d) o[j][d] = 0.f;
     }
-    for (int p0 = 0; p0 <= pos_max; p0 += FA_KT) {
+    // B07: tiles fully below the window (or below the gather base) are never
+    // read — the loop starts at the first tile that can hold a visible key.
+    const int pos_min = pos0 + t0;
+    const int lo_blk = win > 0 && pos_min + 1 > win ? pos_min + 1 - win : 0;
+    const int lo_use = lo_blk > base ? lo_blk : base;
+    const int pstart = (lo_use / FA_KT) * FA_KT;
+    for (int p0 = pstart; p0 <= pos_max; p0 += FA_KT) {
         __syncthreads();
         // hd == blockDim.x: thread d owns dimension d for every position. This
         // keeps the global reads coalesced (128 consecutive floats per row)
         // and avoids the integer div/mod that the flat-index form needed.
         {
             const int d = threadIdx.x;
-            if (p0 + FA_KT - 1 <= pos_max) {
+            if (p0 + FA_KT - 1 <= pos_max && p0 >= base) {
                 #pragma unroll
                 for (int pp = 0; pp < FA_KT; ++pp) {
-                    const long off = ((long)(p0 + pp) * n_kv + kvh) * hd + d;
+                    const long off = ((long)(p0 + pp - base) * n_kv + kvh) * hd + d;
                     kt[d][pp] = kc[off];
                     vt[pp][d] = vc[off];
                 }
             } else {
                 for (int pp = 0; pp < FA_KT; ++pp) {
-                    if (p0 + pp <= pos_max) {
-                        const long off = ((long)(p0 + pp) * n_kv + kvh) * hd + d;
+                    if (p0 + pp <= pos_max && p0 + pp >= base) {
+                        const long off = ((long)(p0 + pp - base) * n_kv + kvh) * hd + d;
                         kt[d][pp] = kc[off];
                         vt[pp][d] = vc[off];
                     } else {
+                        // Out of range or below the gather base: the softmax
+                        // mask discards these positions, zeros keep the V-side
+                        // accumulation finite.
                         kt[d][pp] = 0.f;
                         vt[pp][d] = 0.f;
                     }
@@ -1900,7 +1909,7 @@ extern "C" __global__ void attn_batch(const float *__restrict__ q,
                                       float *__restrict__ out,
                                       float *__restrict__ scores, int pos0,
                                       int n_head, int n_kv, int hd,
-                                      float scale, int scores_stride, int win) {
+                                      float scale, int scores_stride, int win, int base) {
     __shared__ float red[32];
     const int h = blockIdx.x;
     const int t = blockIdx.y;
@@ -1914,7 +1923,7 @@ extern "C" __global__ void attn_batch(const float *__restrict__ q,
     // across heads lets concurrent blocks overwrite each other's softmax.
     float *sp = scores + ((long)t * n_head + h) * scores_stride;
     for (int p = lo + tid; p <= pos; p += blockDim.x) {
-        const float *kp = kc + ((long)p * n_kv + kvh) * hd;
+        const float *kp = kc + ((long)(p - base) * n_kv + kvh) * hd;
         float s = 0.0f;
         for (int i = 0; i < hd; ++i) s += qh[i] * kp[i];
         sp[p] = s * scale;
@@ -1958,7 +1967,7 @@ extern "C" __global__ void attn_batch(const float *__restrict__ q,
         float acc = 0.0f;
         // Scores below the window were never written: accumulate only [lo, pos].
         for (int p = lo; p <= pos; ++p)
-            acc += sp[p] * vc[((long)p * n_kv + kvh) * hd + d];
+            acc += sp[p] * vc[((long)(p - base) * n_kv + kvh) * hd + d];
         oh[d] = acc;
     }
 }
@@ -2662,14 +2671,16 @@ extern "C" __global__ void kv_gather_paged(const float *__restrict__ kc,
                                            float *__restrict__ vscr,
                                            const int *__restrict__ table,
                                            int len, int n_kv, int hd,
-                                           int bs_shift) {
+                                           int bs_shift, int base) {
     const long n = (long)n_kv * hd;
     const long total = (long)len * n;
     const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     const int p = (int)(idx / n);
     const long i = idx - (long)p * n;
-    const long phys = kv_phys_pos(table, 0, 0, p, bs_shift);
+    // B07: the scratch row p holds absolute position p + base — gathers for
+    // sliding-window layers skip everything below the first visible key.
+    const long phys = kv_phys_pos(table, 0, 0, p + base, bs_shift);
     const long off = phys * n + i;
     kscr[idx] = kc[off];
     vscr[idx] = vc[off];
@@ -2686,7 +2697,7 @@ extern "C" __global__ void kv_gather_int8(const signed char *__restrict__ k8,
                                           float *__restrict__ vscr,
                                           const int *__restrict__ table,
                                           int len, int n_kv, int hd,
-                                          int bs_shift) {
+                                          int bs_shift, int base) {
     // Dequantizing gather: int8 paged cache -> contiguous fp32 scratch, same
     // layout as kv_gather_paged so every downstream attention path is shared.
     const long n = (long)n_kv * hd;
@@ -2696,7 +2707,7 @@ extern "C" __global__ void kv_gather_int8(const signed char *__restrict__ k8,
     const int p = (int)(idx / n);
     const long i = idx - (long)p * n;
     const int kvh = (int)(i / hd);
-    const long phys = kv_phys_pos(table, 0, 0, p, bs_shift);
+    const long phys = kv_phys_pos(table, 0, 0, p + base, bs_shift);
     const long off = phys * n + i;
     const long soff = phys * n_kv + kvh;
     kscr[idx] = (float)k8[off] * ks[soff];
