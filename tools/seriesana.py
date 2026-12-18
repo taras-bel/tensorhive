@@ -68,6 +68,8 @@ if os.path.exists(path):
     pos = [r for r in rows if r.get('type') == 'pos']
     summ = [r for r in rows if r.get('type') == 'summary']
     if pos:
+        pos = [r for r in pos if r.get('nll_s') is not None and r.get('kl_onpol') is not None]
+    if pos:
         # split before/after divergence
         divr = summ[0]['first_divergence_row'] if summ else -1
         kl = [r['kl_onpol'] for r in pos]

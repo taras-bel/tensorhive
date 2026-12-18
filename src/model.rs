@@ -148,7 +148,14 @@ impl Config {
         }
         let expert_weights_norm = match g.get(&format!("{arch}.expert_weights_norm")) {
             Some(crate::gguf::MetaValue::Bool(b)) => *b,
-            _ => arch == "mixtral" || arch == "qwen3moe" || arch == "grok",
+            // Mixtral-family ggufs converted by llama.cpp carry arch "llama"
+            // with llama.expert_count keys -- there is no separate "mixtral"
+            // gguf arch. llama.cpp hardcodes norm_w=true for them, and both
+            // reference implementations (HF modeling_mixtral, mistral-inference)
+            // renormalize; without this fallback the MoE contribution silently
+            // shrinks to the raw softmax mass (~25% at near-uniform routing).
+            _ => arch == "mixtral" || arch == "qwen3moe" || arch == "grok"
+                || (arch == "llama" && n_expert > 0),
         };
         let expert_weights_scale = g
             .get_f32(&format!("{arch}.expert_weights_scale"))

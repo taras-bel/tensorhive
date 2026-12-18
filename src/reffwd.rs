@@ -90,6 +90,13 @@ pub struct RefFwd {
     /// layers whose entire MoE FFN contribution is dropped (residual passes
     /// unchanged) -- the ladder rung below top-1 substitution
     pub skip: std::collections::HashSet<usize>,
+    /// Pre-renorm-fix reproduction mode: ignore expert_weights_norm and use
+    /// raw gate probabilities (the behavior before commit 1cc3b3e). Research
+    /// probe only -- explains the historical KL 2.65 measurement.
+    pub raw_weights: bool,
+    /// Force renormalization ON regardless of metadata: the HF/mistral
+    /// reference behavior for mixtral. Overrides raw_weights.
+    pub force_norm: bool,
     /// mean-ablation compensation: [layer][expert][embd] mean expert outputs.
     /// When substitution drops the second expert, its contribution is
     /// replaced by this mean instead of nothing (full-pair renormalization).
@@ -111,6 +118,8 @@ impl RefFwd {
             subst: std::collections::HashSet::new(),
             abstain: std::collections::HashSet::new(),
             skip: std::collections::HashSet::new(),
+            raw_weights: false,
+            force_norm: false,
             comp: None,
             collect: false,
             acc: std::cell::RefCell::new(vec![
@@ -270,7 +279,7 @@ impl RefFwd {
                 *cnt += 1.0;
             }
         }
-        let norm: f32 = if cfg.expert_weights_norm {
+        let norm: f32 = if (cfg.expert_weights_norm && !self.raw_weights) || self.force_norm {
             let s: f32 = order.iter().map(|&e| probs[e]).sum();
             if s > 0.0 { s } else { 1.0 }
         } else {
@@ -290,7 +299,7 @@ impl RefFwd {
         if substituting {
             if let (Some(comp), Some(e2)) = (&self.comp, second) {
                 let e1 = order[0];
-                let s = if cfg.expert_weights_norm { probs[e1] + probs[e2] } else { 1.0 };
+                let s = if cfg.expert_weights_norm && !self.raw_weights { probs[e1] + probs[e2] } else { 1.0 };
                 if s > 0.0 {
                     // undo the truncated-norm weighting of expert 1, then apply
                     // full-pair weights to both the real e1 output and the mean
