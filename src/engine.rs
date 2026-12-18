@@ -7395,6 +7395,40 @@ impl Engine {
         stats.kv_bytes = self.kv_bytes();
         stats.prefetch_useful = self.tier.stats.prefetch_useful;
         stats.prefetch_wasted = self.tier.stats.prefetch_wasted;
+        // C08 measured-peak reconciliation (first slice): after the warm
+        // generation the device high-water mark is a fact, not an estimate.
+        // Compare it against the memplan prediction for this configuration —
+        // persistent divergence either invalidates the planner's constants
+        // (the next calibration input, per the C08 spec) or exposes an
+        // unaccounted consumer like the replica caches found in the B-hotfix.
+        if std::env::var("TENSORHIVE_PEAKCHECK").is_ok() {
+            if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
+                if let Ok(inv) = crate::memplan::inventory_from_model(&self.model) {
+                    let prefill_chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
+                        .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
+                    let opts = crate::memplan::MemoryOptions {
+                        ctx: self.ctx,
+                        slots: self.slots,
+                        prefill_chunk,
+                        attn_scap: None,
+                        kv_int8: self.int8_kv,
+                        expert_cache_mb: 0,
+                        vram_budget_bytes: Some(cu.budget_mb() as u64 * 1048576),
+                        host_budget_bytes: None,
+                    };
+                    let p = crate::memplan::plan(inv, opts);
+                    let planned = p.device_resident_estimate;
+                    let hw = cu.highwater_bytes() as u64;
+                    let ratio = hw as f64 / planned.max(1) as f64;
+                    eprintln!(
+                        "[peakcheck] planned-resident {:.2} GB (kv {:.2} ws {:.2}) vs highwater {:.2} GB ratio {:.2}",
+                        planned as f64 / 1e9, p.kv_pool_bytes as f64 / 1e9,
+                        p.workspace.total_bytes as f64 / 1e9,
+                        hw as f64 / 1e9, ratio
+                    );
+                }
+            }
+        }
         if let Some(c) = self.gpu_experts.as_ref() {
             stats.gpu_hits = c.hits;
             stats.gpu_misses = c.misses;
