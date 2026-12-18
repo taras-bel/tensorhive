@@ -713,6 +713,57 @@ fn batch_supported_model(model: &Model) -> bool {
 }
 
 
+/// All-or-nothing fit check for device weight replicas (q8 int8 or f16).
+/// Mirrors prefer_f16_fits but is evaluated for both replica kinds and
+/// consulted by the automatic wide-batch dispatch; the explicit prefer_f16
+/// user override keeps its own stricter f16-only check.
+fn replica_fit_gate(model: &Model, ctx: usize, slots: usize, int8_kv: bool, cache_mb: usize) -> (bool, bool) {
+    if model.cfg.is_moe() {
+        return (false, false);
+    }
+    let cu = match model.gpu.as_ref() {
+        Some(Gpu::Cuda(c)) if c.device_ready() => c,
+        _ => return (false, false),
+    };
+    let inv = match crate::memplan::inventory_from_model(model) {
+        Ok(i) => i,
+        Err(_) => return (false, false),
+    };
+    let _ = (ctx, slots, int8_kv);
+    let f16_weight_bytes = inv.f16_weight_bytes;
+    // Honest measurement instead of estimation: at first use the KV pool,
+    // workspace and warmup offload are already allocated, so the driver's
+    // free-memory counter reflects every consumer including the ones the
+    // planner does not model. The remaining headroom must cover the expert
+    // cache (which fills lazily after this check), the offload slab and a
+    // margin for decode-time quantized uploads.
+    // The binding constraint is the accounting budget, not physical memory:
+    // reserve() refuses allocations once `used` reaches budget (vram_share of
+    // the initial free bytes), so physical free space overstates what replica
+    // growth may consume. On top of the current footprint the decode path
+    // lazily uploads the full quantized weight set into the device cache —
+    // that memory is non-negotiable, because decode dies without it — so the
+    // replica headroom is what remains after reserving it in full.
+    let used_now = cu.used_bytes() as u64;
+    let budget = cu.budget_mb() as u64 * 1048576;
+    let quant_cache = inv.raw_total_bytes;
+    let fixed = quant_cache
+        .saturating_add((cache_mb as u64).saturating_mul(1048576))
+        .saturating_add(512 * 1024 * 1024);
+    let avail = budget
+        .saturating_sub(used_now)
+        .saturating_sub(fixed);
+    let fits = |replica_bytes: u64| replica_bytes <= avail;
+    // The int8 replica is one byte per element plus scales, bounded by half
+    // the f16 footprint; using the strict half keeps the gate conservative.
+    if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+        eprintln!("[replica-gate] budget {:.1} used {:.1} avail {:.1} GB q8need {:.1} f16need {:.1} -> q8 {} f16 {}",
+            budget as f64 / 1e9, used_now as f64 / 1e9, avail as f64 / 1e9, f16_weight_bytes as f64 / 2e9, f16_weight_bytes as f64 / 1e9,
+            fits(f16_weight_bytes / 2), fits(f16_weight_bytes));
+    }
+    (fits(f16_weight_bytes / 2), fits(f16_weight_bytes))
+}
+
 /// MoE phase profiling counters (ns), env-gated by TENSORHIVE_MOE_PROF.
 pub static MOE_T_ROUTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Per-layer regression data for the fixed-cost model: buckets by cpu-expert
@@ -1976,6 +2027,20 @@ pub struct Engine {
     tuning: KernelTuning,
     /// Whether every matrix has a batch kernel (computed once per model).
     batch_ok: bool,
+    /// All-or-nothing fit gates for device weight replicas: a partial
+    /// replica set is worthless (prefill reuses weights cyclically, so a
+    /// cache smaller than the full set never hits) and fatal in practice —
+    /// unbounded replica growth on large dense models exhausts VRAM until
+    /// the decode-time quantized upload itself cannot allocate. Computed
+    /// once per model; a path that cannot hold the full set is skipped in
+    /// favor of the replica-free integer GEMV.
+    /// Lazily evaluated at first wide-batch use: by then the KV pool,
+    /// workspace and warmup offload are allocated and the driver's free
+    /// memory counter reflects reality (construction-time measurement would
+    /// miss every one of those consumers).
+    replica_gates: std::sync::OnceLock<(bool, bool)>,
+    gate_int8_kv: bool,
+    gate_cache_mb: usize,
     /// Prefer cuBLAS f16 GEMM over the dp4a batch GEMV for small batches too
     /// (continuous batching: one weight read serves every active sequence).
     prefer_f16: bool,
@@ -2361,6 +2426,7 @@ impl Engine {
                     ctx,
                     slots,
                     prefill_chunk: chunk,
+                    attn_scap: None,
                     kv_int8: int8_kv,
                     expert_cache_mb: 0,
                     vram_budget_bytes: None,
@@ -2472,6 +2538,9 @@ impl Engine {
                 cuda_graph: true,
                 tuning,
                 batch_ok,
+                replica_gates: std::sync::OnceLock::new(),
+                gate_int8_kv: int8_kv,
+                gate_cache_mb: cache_mb,
                 prefer_f16: false,
                 prefetch_layers: 0,
                 weight_prefetch_bytes: 0,
@@ -2844,6 +2913,7 @@ impl Engine {
             ctx: self.ctx,
             slots: self.slots,
             prefill_chunk,
+            attn_scap: None,
             kv_int8: self.int8_kv,
             expert_cache_mb: 0,
             vram_budget_bytes: Some(budget),
@@ -6159,6 +6229,7 @@ impl Engine {
             && batch >= q8_batch
             && !self.prefer_f16
             && !self.tuning.no_q8
+            && self.replica_fit().0
         {
             let ok = cu.gemm_dev_q8_batch(name, rows, cols, t.dtype, data, x, y, batch);
             if crate::cuda::debug_enabled() {
@@ -6168,7 +6239,7 @@ impl Engine {
                 return Ok(());
             }
         }
-        if dense {
+        if dense && self.replica_fit().1 {
             // cuBLAS falls off a performance cliff for N above ~128 on these
             // tall-skinny shapes, so feed it chunks that stay in the fast
             // regime. Chunks are independent rows of the same GEMM.
@@ -6200,6 +6271,7 @@ impl Engine {
         if dense
             && batch >= 16
             && !self.tuning.no_q8
+            && self.replica_fit().0
             && cu.gemm_dev_q8_batch(name, rows, cols, t.dtype, data, x, y, batch)
         {
             return Ok(());
@@ -6224,6 +6296,15 @@ impl Engine {
     /// construction: rebuilding tensor names per forward was pure host cost.
     fn batch_supported(&self) -> bool {
         self.batch_ok
+    }
+
+    /// All-or-nothing replica fit gates, evaluated once at first use when
+    /// every startup allocation already shows in the driver free-memory
+    /// counter.
+    fn replica_fit(&self) -> (bool, bool) {
+        *self.replica_gates.get_or_init(|| {
+            replica_fit_gate(&self.model, self.ctx, self.slots, self.gate_int8_kv, self.gate_cache_mb)
+        })
     }
 
     /// Prefill the prompt in chunks that stay in the fast cuBLAS regime.

@@ -512,6 +512,7 @@ fn memory_plan(
         ctx,
         slots: parallel.max(1),
         prefill_chunk,
+        attn_scap: None,
         kv_int8,
         expert_cache_mb,
         vram_budget_bytes,

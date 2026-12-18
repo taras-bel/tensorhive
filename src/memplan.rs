@@ -51,6 +51,10 @@ pub struct MemoryOptions {
     pub ctx: usize,
     pub slots: usize,
     pub prefill_chunk: usize,
+    /// Attention score-plane row cap. `None` reads TENSORHIVE_ATTN_SCAP at
+    /// call time (production behavior); tests pass an explicit value because
+    /// the env var is process-global and races across parallel test threads.
+    pub attn_scap: Option<u64>,
     pub kv_int8: bool,
     pub expert_cache_mb: usize,
     /// Device budget available to TensorHive; None when running without CUDA.
@@ -210,8 +214,9 @@ pub fn estimate_workspace(inv: &ModelInventory, opts: &MemoryOptions) -> Workspa
     // x, norm, o, ff, cpuacc (5*es) + q, attn (2*nhd) + k, v (2*nkd) + gate, up, act (3*nff)
     let act_elems = 5 * es + 2 * nhd + 2 * nkd + 3 * nff;
     let activation_bytes = rows * act_elems * 4;
-    let scap_cfg: u64 = std::env::var("TENSORHIVE_ATTN_SCAP")
-        .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let scap_cfg: u64 = opts.attn_scap.or_else(|| {
+        std::env::var("TENSORHIVE_ATTN_SCAP").ok().and_then(|v| v.parse().ok())
+    }).unwrap_or(64);
     let scap = rows.min(scap_cfg.max(1));
     let scores_bytes = scap * inv.n_head as u64 * opts.ctx as u64 * 4;
     let probs_bytes = scap * inv.n_head as u64 * (opts.ctx as u64 + 8) * 2;
@@ -435,6 +440,7 @@ mod tests {
             ctx: 4096,
             slots: 1,
             prefill_chunk: 512,
+            attn_scap: Some(64),
             kv_int8: false,
             expert_cache_mb: 512,
             vram_budget_bytes: Some(24 * 1024 * 1024 * 1024),
@@ -464,6 +470,7 @@ mod tests {
             ctx: 4096,
             slots: 1,
             prefill_chunk: 512,
+            attn_scap: Some(64),
             kv_int8: false,
             expert_cache_mb: 512,
             vram_budget_bytes: None,
@@ -485,18 +492,21 @@ mod tests {
             ctx: 4096,
             slots: 1,
             prefill_chunk: 512,
+            attn_scap: Some(64),
             kv_int8: false,
             expert_cache_mb: 512,
             vram_budget_bytes: None,
             host_budget_bytes: None,
         };
         // Mixed-step worst case: one chunk plus the remaining decode slots.
-        let o = MemoryOptions { slots: 8, prefill_chunk: 64, ..base };
+        let o = MemoryOptions { slots: 8, prefill_chunk: 64,
+            attn_scap: Some(64), ..base };
         let w = estimate_workspace(&inv, &o);
         assert_eq!(w.batch_rows, 64 + 8 - 1);
         // scap boundary: rows 63/64/65 — scores stop growing at 64.
         for (chunk, want_rows) in [(63usize, 63u64), (64, 64), (65, 65)] {
-            let o = MemoryOptions { slots: 1, prefill_chunk: chunk, ..base };
+            let o = MemoryOptions { slots: 1, prefill_chunk: chunk,
+            attn_scap: Some(64), ..base };
             let w = estimate_workspace(&inv, &o);
             assert_eq!(w.batch_rows, want_rows as usize);
             let want_scap = want_rows.min(64) as u64;
@@ -504,7 +514,8 @@ mod tests {
                 "chunk {chunk} scores must follow min(rows, 64)");
         }
         // The cpuacc plane is counted: five embd planes, not four.
-        let o = MemoryOptions { slots: 1, prefill_chunk: 64, ..base };
+        let o = MemoryOptions { slots: 1, prefill_chunk: 64,
+            attn_scap: Some(64), ..base };
         let w = estimate_workspace(&inv, &o);
         let es = inv.n_embd as u64;
         let nhd = (inv.n_head * inv.head_dim) as u64;

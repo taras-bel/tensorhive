@@ -268,7 +268,6 @@ pub struct Cuda {
     host_alloc: Option<CudaHostAlloc>,
     free_host: Option<CudaFreeHost>,
     stream_sync: Option<CudaStreamSynchronize>,
-    #[allow(dead_code)]
     mem_get_info: CudaMemGetInfo,
     sync: CudaDeviceSynchronize,
     gemm: CublasGemmEx,
@@ -1725,6 +1724,17 @@ impl Cuda {
     /// Accounted device bytes right now.
     pub fn used_bytes(&self) -> usize {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// Physical free VRAM right now according to the driver, as opposed to
+    /// the accounting-based `budget - used`: catches every consumer that the
+    /// accounting does not know about (driver overhead, other allocators).
+    pub fn free_vram_bytes(&self) -> usize {
+        let mut free_b = 0usize;
+        let mut total = 0usize;
+        unsafe {
+            if (self.mem_get_info)(&mut free_b, &mut total) == 0 { free_b } else { 0 }
+        }
     }
 
     pub fn highwater_bytes(&self) -> usize {
