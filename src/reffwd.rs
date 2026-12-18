@@ -87,6 +87,9 @@ pub struct RefFwd {
     /// positions where substitution is suspended (oracle/causal abstention);
     /// router output is left untouched there
     pub abstain: std::collections::HashSet<usize>,
+    /// layers whose entire MoE FFN contribution is dropped (residual passes
+    /// unchanged) -- the ladder rung below top-1 substitution
+    pub skip: std::collections::HashSet<usize>,
     /// mean-ablation compensation: [layer][expert][embd] mean expert outputs.
     /// When substitution drops the second expert, its contribution is
     /// replaced by this mean instead of nothing (full-pair renormalization).
@@ -107,6 +110,7 @@ impl RefFwd {
             model,
             subst: std::collections::HashSet::new(),
             abstain: std::collections::HashSet::new(),
+            skip: std::collections::HashSet::new(),
             comp: None,
             collect: false,
             acc: std::cell::RefCell::new(vec![
@@ -331,10 +335,12 @@ impl RefFwd {
             for i in 0..cfg.n_embd {
                 x[i] += o[i];
             }
-            let z = rmsnorm(&x, self.model.small(&format!("blk.{l}.ffn_norm.weight")).unwrap(), cfg.eps);
-            let moe = self.moe(l, &z, pos);
-            for i in 0..cfg.n_embd {
-                x[i] += moe[i];
+            if !self.skip.contains(&l) {
+                let z = rmsnorm(&x, self.model.small(&format!("blk.{l}.ffn_norm.weight")).unwrap(), cfg.eps);
+                let moe = self.moe(l, &z, pos);
+                for i in 0..cfg.n_embd {
+                    x[i] += moe[i];
+                }
             }
         }
         let logits = self.head(&x);
