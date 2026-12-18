@@ -1632,7 +1632,14 @@ fn pf_enabled() -> bool {
 
 /// Prefetch variant of dot_q2k_q8k for bench iteration.
 pub unsafe fn dot_q2k_q8k_pf(bytes: &[u8], act: &Q8ActK) -> f32 {
-    dot_q2k_q8k_pf_avx2(bytes, act)
+    #[cfg(target_arch = "x86_64")]
+    {
+        return dot_q2k_q8k_pf_avx2(bytes, act);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        dot_q2k_q8k(bytes, act)
+    }
 }
 
 /// Four-ROW fused Q2_K x Q8_K dot, single activation. The per-superblock

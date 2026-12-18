@@ -1893,30 +1893,10 @@ fn self_commit_bytes() -> Option<u64> {
 }
 
 fn free_ram_bytes() -> Option<u64> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        let mut st = MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-            ..unsafe { std::mem::zeroed() }
-        };
-        if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 {
-            return Some(st.ullAvailPhys as u64);
-        }
-        None
-    }
-    #[cfg(unix)]
-    {
-        let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
-        if unsafe { libc::sysinfo(&mut info) } == 0 {
-            return Some(info.freeram as u64 * info.mem_unit as u64);
-        }
-        None
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        None
-    }
+    // Single implementation lives in hwprobe (A05): platform-split there
+    // covers Linux cgroup budgets and Darwin; duplicating it here would
+    // reintroduce the sysinfo compile break on Apple targets.
+    crate::hwprobe::free_ram_bytes()
 }
 
 enum PrefKA {

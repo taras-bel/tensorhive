@@ -421,6 +421,52 @@ unsafe fn prescale_q2k_tile_avx2(q: &mut [u8], scales: &[i32]) {
     }
 }
 
+/// Scalar microtile matching the avx2 kernel math exactly, used as the
+/// compile-time fallback on non-x86_64 targets (A05). Never prescaled: the
+/// vnni prescale only happens when vnni_available() is true, which is
+/// x86-only by construction.
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe fn microtile_q2k_scalar_flat(
+    ws: &WsTiled,
+    q1base: *const i8,
+    q1stride: usize,
+    bsbase: *const i32,
+    d1base: *const f32,
+    i0: usize,
+    j0: usize,
+    buf: *mut f32,
+    buf_stride: usize,
+    ntoks: usize,
+) {
+    const NB: usize = 16;
+    for i in 0..MICRO {
+        let ar = i0 + i;
+        let d0 = ws.d0[ar];
+        let dmin0 = ws.dmin0[ar];
+        for c in 0..MICRO {
+            let col = j0 + c;
+            if col >= ntoks {
+                break;
+            }
+            let q1c = q1base.add(col * q1stride);
+            let mut s1: i32 = 0;
+            let mut s2: i32 = 0;
+            for sb in 0..NB {
+                let mut raw: i32 = 0;
+                for e in 0..16 {
+                    let w = ws.q0[ar * TILE_K + sb * 16 + e] as i32;
+                    let a = *q1c.add(sb * 16 + e) as i32;
+                    raw = raw.wrapping_add(w.wrapping_mul(a));
+                }
+                s1 = s1.wrapping_add(ws.wscales[ar * NB + sb].wrapping_mul(raw));
+                s2 = s2.wrapping_add(ws.wmins[ar * NB + sb].wrapping_mul(*bsbase.add(sb * MAXT + col)));
+            }
+            let res = d0 * s1 as f32 - dmin0 * s2 as f32;
+            *buf.add(ar * buf_stride + col) += res * *d1base.add(col);
+        }
+    }
+}
+
 /// Scalar reference of the microkernel for validation.
 pub fn microtile_q2k_scalar(
     ws: &WsTiled,
@@ -526,7 +572,14 @@ pub unsafe fn gemm_q2k_tiled(
             let ncols_pad = (ntoks + MICRO - 1) & !(MICRO - 1);
             for j0 in (0..ncols_pad).step_by(MICRO) {
                 for i0 in (0..nrows).step_by(MICRO) {
-                    microtile_q2k_avx2(ws, ws.q1.as_ptr(), TILE_K, ws.bsums.as_ptr(), ws.d1.as_ptr(), i0, j0, accp, MAXT, ntoks);
+#[cfg(target_arch = "x86_64")]
+                    {
+                                            microtile_q2k_avx2(ws, ws.q1.as_ptr(), TILE_K, ws.bsums.as_ptr(), ws.d1.as_ptr(), i0, j0, accp, MAXT, ntoks);
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                                            microtile_q2k_scalar_flat(ws, ws.q1.as_ptr(), TILE_K, ws.bsums.as_ptr(), ws.d1.as_ptr(), i0, j0, accp, MAXT, ntoks);
+                    }
                 }
             }
         }
@@ -713,16 +766,23 @@ pub unsafe fn gemm_tiled_sh(
             let d1base = at.d.as_ptr().add(kblk * MAXT);
             for j0 in (0..npad).step_by(MICRO) {
                 for i0 in (0..nrows).step_by(MICRO) {
-                    if q3k {
-                        if vnni {
-                            microtile_q3k_vnni(ws, q1base, k, bsbase, d1base, i0, j0, accp, MAXT, ntoks);
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if q3k {
+                            if vnni {
+                                microtile_q3k_vnni(ws, q1base, k, bsbase, d1base, i0, j0, accp, MAXT, ntoks);
+                            } else {
+                                microtile_q2k_avx2(ws, q1base, k, bsbase, d1base, i0, j0, accp, MAXT, ntoks);
+                            }
+                        } else if vnni {
+                            microtile_q2k_vnni(ws, q1base, k, bsbase, d1base, i0, j0, accp, MAXT, ntoks);
                         } else {
                             microtile_q2k_avx2(ws, q1base, k, bsbase, d1base, i0, j0, accp, MAXT, ntoks);
                         }
-                    } else if vnni {
-                        microtile_q2k_vnni(ws, q1base, k, bsbase, d1base, i0, j0, accp, MAXT, ntoks);
-                    } else {
-                        microtile_q2k_avx2(ws, q1base, k, bsbase, d1base, i0, j0, accp, MAXT, ntoks);
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        microtile_q2k_scalar_flat(ws, q1base, k, bsbase, d1base, i0, j0, accp, MAXT, ntoks);
                     }
                 }
             }

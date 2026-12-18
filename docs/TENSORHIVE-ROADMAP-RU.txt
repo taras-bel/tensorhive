@@ -134,7 +134,25 @@ A04. В cont.rs:run_step сначала выбрать участников, з�
 Ц: нет голодания, повторного освобождения и роста памяти после 1000 отмен;
 считать уникальные физические блоки, а не сумму счётчиков ссылок.
 
-A05. Переносимость до новых ускорителей. hwprobe.rs использует libc::sysinfo
+A05. СТАТУС 2026-12-18: КОМПИЛЯЦИЯ ВЫПОЛНЕНА, проверена. Все 9 установленных
+целей проходят cargo check --release с нулём ошибок (до исправления: 6-12 на
+не-linux целях): x86_64/aarch64-apple-darwin, aarch64-apple-ios, aarch64/armv7/
+i686/x86_64-linux-android, x86_64-unknown-linux-gnu/musl. Сделано:
+(1) hwprobe разведён по платформам: sysinfo только linux/android, Darwin —
+sysctlbyname(hw.memsize), free на Darwin честно None вместо неверного числа.
+(2) Linux free = min(MemAvailable из /proc/meminfo, cgroup v2/v1 budget minus
+current) — контейнерное правило выполнено.
+(3) Вызовы x86-only SIMD ограничены cfg в tiled.rs (оба драйвера gemm_tiled_sh,
+скалярный microtile_q2k_scalar_flat с той же математикой на не-x86) и в
+quant.rs dot_q2k_q8k_pf; vnni_prescale на не-x86 недостижим по построению.
+(4) Дубликат free_ram_bytes в engine.rs делегирован hwprobe — единая точка.
+Проверено cargo check всех целей + тесты хоста quant 10/10. На x86-хосте
+поведение не изменилось (runtime-диспетчеризация прежняя).
+ОТКРЫТО: NEON-ядра (по roadmap сначала scalar — выполнено, NEON отдельная
+задача производительности); unified-memory запрет сложения RAM+VRAM в
+sizing-движке; проверка .github/workflows и build.ps1 на чистой машине;
+линковка и запуск на реальных устройствах check не доказывает.
+Исходная постановка. Переносимость до новых ускорителей. hwprobe.rs использует libc::sysinfo
 под общим unix, это не общий API Darwin. Развести Linux/Android, Darwin,
 Windows и неизвестную платформу. Linux: MemAvailable и лимит контейнера
 за вычетом текущего расхода, не только freeram. Обновлять доступную память
