@@ -6730,20 +6730,37 @@ impl Engine {
                 let all_single = groups.iter().all(|&(_, gl)| gl == 1);
                 if all_single {
                     // Decode batch: every row has its own position and
-                    // table, one launch covers all of them.
-                    let ok = if int8_kv {
+                    // table. scores/probs only have scores_cap rows, so the
+                    // batch is sliced into cap-sized chunks — the paged
+                    // kernels index scores by row, and rows beyond the cap
+                    // would overwrite the neighboring planes (A03).
+                    let scap_rows = b.scores_cap.max(1);
+                    let mut c0 = 0usize;
+                    let mut ok = true;
+                    while c0 < batch && ok {
+                        let n = (batch - c0).min(scap_rows);
+                        let qv = FwdBatch::at_rows(&b.q, c0, n, nhd);
+                        let ov = FwdBatch::at_rows(&b.attn, c0, n, nhd);
+                        let posv = DevBuf::view(
+                            (f.pos_multi.ptr() as usize + c0 * 4) as *mut std::ffi::c_void,
+                            n * 4,
+                        );
+                        let tdv = table_of(c0);
+                        ok = if int8_kv {
                         cu.attn_paged_int8_batch(
-                            &b.q, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
-                            &b.attn, &b.scores, &f.pos_multi, &f.tbl_multi, table_stride,
-                            cfg.n_head, cfg.n_head_kv, hd, scale, batch, ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
+                            &qv, &f.kv8[l].0, &f.kv8[l].1, &f.kv_scale[l].0, &f.kv_scale[l].1,
+                            &ov, &b.scores, &posv, &tdv, table_stride,
+                            cfg.n_head, cfg.n_head_kv, hd, scale, n, ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
                         )
                     } else {
                         cu.attn_paged_batch(
-                            &b.q, &f.kv[l].0, &f.kv[l].1, &b.attn, &b.scores,
-                            &f.pos_multi, &f.tbl_multi, table_stride, cfg.n_head,
-                            cfg.n_head_kv, hd, scale, batch, ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
+                            &qv, &f.kv[l].0, &f.kv[l].1, &ov, &b.scores,
+                            &posv, &tdv, table_stride, cfg.n_head,
+                            cfg.n_head_kv, hd, scale, n, ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
                         )
                     };
+                        c0 += n;
+                    }
                     if !ok {
                         bail!("paged attention failed at layer {l}");
                     }
@@ -6756,7 +6773,10 @@ impl Engine {
                     if gl == 1 {
                         let qv = FwdBatch::at_rows(&b.q, gs, 1, nhd);
                         let ov = FwdBatch::at_rows(&b.attn, gs, 1, nhd);
-                        let sv = FwdBatch::at_rows(&b.scores, gs, 1, cfg.n_head * ctx);
+                        // Scratch row zero, not row gs: scores only has
+                        // scores_cap rows and groups execute in stream order,
+                        // so sharing row zero is safe (A03).
+                        let sv = FwdBatch::at_rows(&b.scores, 0, 1, cfg.n_head * ctx);
                         let posv = DevBuf::view(
                             (f.pos_multi.ptr() as usize + gs * 4) as *mut std::ffi::c_void, 4);
                         let ok = if int8_kv {

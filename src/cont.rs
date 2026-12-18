@@ -655,6 +655,62 @@ mod tests {
         }
     }
 
+    /// A03 regression: decode batches wider than the attention scores cap
+    /// (default 64) must not corrupt memory — before the fix the paged kernel
+    /// indexed scores by batch row and rows past the cap overwrote the
+    /// neighboring planes. 65 concurrent sessions force a 65-wide decode
+    /// batch, and every output must match its sequential greedy reference.
+    #[test]
+    fn decode_batch_wider_than_scap() {
+        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1") };
+        unsafe { std::env::set_var("TENSORHIVE_ATTN", "batch") };
+        // The overflow condition is batch width > scores cap; shrinking the
+        // cap exercises the slicing without needing 65 overlapping decodes.
+        // TENSORHIVE_ATTN_SCAP is read in FwdBatch::new, before the engine.
+        unsafe { std::env::set_var("TENSORHIVE_ATTN_SCAP", "4") };
+        let Some(path) = model_path() else { return; };
+        let Ok(dev) = Device::parse("cuda") else { return; };
+        let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
+        let model = Arc::new(model);
+        const SESSIONS: usize = 16;
+        let params = GenParams { max_tokens: 3, temperature: 0.0, seed: 5, ..Default::default() };
+        // Sequential references.
+        let mut eng = Engine::new_shared(model.clone(), 64, false, 0).unwrap();
+        eng.set_cuda_graph(false);
+        let mut reference = Vec::new();
+        for i in 0..SESSIONS {
+            let ids = encode(&model, &format!("Question number {i}: the capital of France is"));
+            eng.reset();
+            let mut bytes = Vec::new();
+            eng.generate(&ids, &params, |_, b| bytes.extend_from_slice(b)).unwrap();
+            reference.push(String::from_utf8_lossy(&bytes).to_string());
+        }
+        // Batched: 65 slots, all requests admitted before the first step.
+        let engine = Engine::new_batched(model.clone(), 64, SESSIONS, false, 0).unwrap();
+        let mut cont = ContEngine::new(engine);
+        let mut outs = Vec::new();
+        for i in 0..SESSIONS {
+            let ids = encode(&model, &format!("Question number {i}: the capital of France is"));
+            let (sink, out) = collect();
+            cont.submit(ContRequest::new(ids, params.clone(), sink));
+            outs.push(out);
+        }
+        cont.run_until_idle().unwrap();
+        assert!(
+            cont.stats.max_batch > 4,
+            "decode batch never exceeded the shrunk scores cap: {:?}",
+            cont.stats
+        );
+        for (i, out) in outs.iter().enumerate() {
+            let g = out.lock().unwrap();
+            let (_, gen_, err) = g.1.clone().expect("request never finished");
+            assert!(err.is_none(), "request {i} failed: {err:?}");
+            assert_eq!(gen_, 3, "request {i} token count");
+            assert_eq!(g.0, reference[i], "request {i} text differs from sequential");
+        }
+    }
+
     /// The CPU path shares the paged KV code and must also batch correctly.
     #[test]
     fn continuous_batch_cpu_matches_sequential() {
