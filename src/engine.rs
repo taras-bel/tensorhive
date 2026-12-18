@@ -2349,13 +2349,25 @@ impl Engine {
                 .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
             let chunk: usize = std::env::var("TENSORHIVE_PREFILL_CHUNK")
                 .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
-            // batch activation planes: gate/up/act n_ff x width f32 plus the
-            // ff/x/norm family — empirically padded; scores scale with ctx.
-            let scap = chunk.min(64);
-            let planes = 3 * cfg.n_ff * chunk * 4
-                + 7 * cfg.n_embd * chunk * 4
-                + scap * cfg.n_head * (ctx * 4 + (ctx + 8) * 2)
-                + cfg.vocab * chunk.min(256) * 4;
+            // A03: the workspace reserve comes from the same inventory the
+            // planner uses — mixed-step worst-case rows, five embd planes,
+            // scap-capped scores — instead of a diverging ad-hoc formula.
+            let planes = {
+                let inv = match crate::memplan::inventory_from_model(&model) {
+                    Ok(i) => i,
+                    Err(_) => return 16384usize,
+                };
+                let wopts = crate::memplan::MemoryOptions {
+                    ctx,
+                    slots,
+                    prefill_chunk: chunk,
+                    kv_int8: int8_kv,
+                    expert_cache_mb: 0,
+                    vram_budget_bytes: None,
+                    host_budget_bytes: None,
+                };
+                crate::memplan::estimate_workspace(&inv, &wopts).total_bytes as usize
+            };
             let headroom = 1400usize << 20; // driver ctx, scratch, fragmentation
             let reserved = dense_bytes + kv_bytes + (slab_mb << 20) + planes + headroom;
             let avail = freeb.saturating_sub(reserved);

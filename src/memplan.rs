@@ -194,28 +194,39 @@ pub fn kv_bytes_per_slot(inv: &ModelInventory, ctx: usize, int8: bool) -> u64 {
     }
 }
 
-/// Estimate the persistent FwdBatch workspace for the current implementation
-/// (capacity = max(prefill_chunk, slots), scores sized for the whole context).
+/// Estimate the persistent FwdBatch workspace for the current implementation.
+/// A03: the formulas mirror FwdBatch::new exactly — a mixed step holds one
+/// prefill chunk plus every other decoding slot (chunk + slots - 1 rows
+/// worst case), the activation family is FIVE embd planes (x, norm, o, ff
+/// and the cpuacc plane the old estimate missed), and scores/probs are
+/// capped at scap rows instead of scaling with the full batch width.
 pub fn estimate_workspace(inv: &ModelInventory, opts: &MemoryOptions) -> WorkspaceEstimate {
-    let rows = opts.prefill_chunk.max(opts.slots).max(1) as u64;
+    let chunk = opts.prefill_chunk.max(1) as u64;
+    let rows = (chunk + opts.slots.max(1) as u64 - 1).max(1);
     let es = inv.n_embd as u64;
     let nhd = (inv.n_head * inv.head_dim) as u64;
     let nkd = (inv.n_head_kv * inv.head_dim) as u64;
     let nff = inv.n_ff as u64;
-    // x, norm, o, ff (4*es) + q, attn (2*nhd) + k, v (2*nkd) + gate, up, act (3*nff)
-    let act_elems = 4 * es + 2 * nhd + 2 * nkd + 3 * nff;
+    // x, norm, o, ff, cpuacc (5*es) + q, attn (2*nhd) + k, v (2*nkd) + gate, up, act (3*nff)
+    let act_elems = 5 * es + 2 * nhd + 2 * nkd + 3 * nff;
     let activation_bytes = rows * act_elems * 4;
-    let scores_bytes = rows * inv.n_head as u64 * opts.ctx as u64 * 4;
-    let probs_bytes = rows * inv.n_head as u64 * (opts.ctx as u64 + 8) * 2;
+    let scap_cfg: u64 = std::env::var("TENSORHIVE_ATTN_SCAP")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let scap = rows.min(scap_cfg.max(1));
+    let scores_bytes = scap * inv.n_head as u64 * opts.ctx as u64 * 4;
+    let probs_bytes = scap * inv.n_head as u64 * (opts.ctx as u64 + 8) * 2;
     let cap_l = opts.slots.max(16) as u64;
     let logits_stage_bytes = cap_l * (es + inv.vocab as u64) * 4;
     // attn_cublas staging: three f16 buffers of max(batch*nhd, p_len*nkd) elems.
     let attn_f16_scratch_bytes = 3 * 2 * (rows * nhd).max(opts.ctx as u64 * nkd);
+    // FwdBatch rounds each of its 14 planes up to 256 bytes inside one arena.
+    let arena_align_bytes = 14 * 256;
     let total_bytes = activation_bytes
         + scores_bytes
         + probs_bytes
         + logits_stage_bytes
-        + attn_f16_scratch_bytes;
+        + attn_f16_scratch_bytes
+        + arena_align_bytes;
     WorkspaceEstimate {
         batch_rows: rows as usize,
         activation_bytes,
@@ -459,10 +470,46 @@ mod tests {
             host_budget_bytes: None,
         };
         let a = estimate_workspace(&inv, &opts);
-        assert_eq!(a.scores_bytes, 28 * 512 * 4096 * 4);
+        // A03: scores are capped at scap (default 64) rows, not full width.
+        assert_eq!(a.scores_bytes, 64 * 28 * 4096 * 4);
         opts.prefill_chunk = 128;
         let b = estimate_workspace(&inv, &opts);
         assert!(b.total_bytes < a.total_bytes);
         assert_eq!(b.batch_rows, 128);
+    }
+
+    #[test]
+    fn workspace_rows_cover_mixed_step_and_scap_boundary() {
+        let inv = fake_inv();
+        let base = MemoryOptions {
+            ctx: 4096,
+            slots: 1,
+            prefill_chunk: 512,
+            kv_int8: false,
+            expert_cache_mb: 512,
+            vram_budget_bytes: None,
+            host_budget_bytes: None,
+        };
+        // Mixed-step worst case: one chunk plus the remaining decode slots.
+        let o = MemoryOptions { slots: 8, prefill_chunk: 64, ..base };
+        let w = estimate_workspace(&inv, &o);
+        assert_eq!(w.batch_rows, 64 + 8 - 1);
+        // scap boundary: rows 63/64/65 — scores stop growing at 64.
+        for (chunk, want_rows) in [(63usize, 63u64), (64, 64), (65, 65)] {
+            let o = MemoryOptions { slots: 1, prefill_chunk: chunk, ..base };
+            let w = estimate_workspace(&inv, &o);
+            assert_eq!(w.batch_rows, want_rows as usize);
+            let want_scap = want_rows.min(64) as u64;
+            assert_eq!(w.scores_bytes, want_scap * inv.n_head as u64 * 4096 * 4,
+                "chunk {chunk} scores must follow min(rows, 64)");
+        }
+        // The cpuacc plane is counted: five embd planes, not four.
+        let o = MemoryOptions { slots: 1, prefill_chunk: 64, ..base };
+        let w = estimate_workspace(&inv, &o);
+        let es = inv.n_embd as u64;
+        let nhd = (inv.n_head * inv.head_dim) as u64;
+        let nkd = (inv.n_head_kv * inv.head_dim) as u64;
+        let nff = inv.n_ff as u64;
+        assert_eq!(w.activation_bytes, 64 * (5 * es + 2 * nhd + 2 * nkd + 3 * nff) * 4);
     }
 }
