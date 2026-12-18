@@ -1695,15 +1695,31 @@ fn stream_completion(
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel2 = cancel.clone();
     let mut params = params;
-    params.cancel = Some(cancel);
-    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<ContEvent>();
+    params.cancel = Some(cancel.clone());
+    // A04: bounded event backlog. Token events are a few bytes each, so the
+    // 256-deep channel caps the queue at tens of KB; try_send never blocks
+    // the scheduler, and a full queue cancels the sequence (A04).
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<ContEvent>(256);
+    let cancel_sink = cancel.clone();
     let n_ids = ids.len();
     let st2 = state.clone();
     let req = ContRequest::new(ids, params, move |ev| {
         if let ContEvent::Done { .. } = &ev {
             release_request(&st2, n_ids);
         }
-        let _ = ev_tx.send(ev);
+        let est = match &ev {
+            ContEvent::Token(_, b) => b.len() + 64,
+            _ => 64,
+        };
+        if cancel_sink.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if ev_tx.try_send(ev).is_err() {
+            // 256-deep backlog means the client is not reading; cancelling
+            // beats both unbounded memory and silently dropped tokens.
+            let _ = est;
+            cancel_sink.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     });
     if state.tx.send(req).is_err() {
         release_request(&state, n_ids);

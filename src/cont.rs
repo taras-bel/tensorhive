@@ -299,15 +299,13 @@ impl ContEngine {
                 continue;
             }
             if prefilling {
-                let a = &mut self.active[i];
-                let remaining = a.prompt_tokens - a.prompt_cursor;
-                let take = remaining.min(self.prefill_chunk);
-                let need = a.prompt_cursor + take;
-                if let Err(e) = self.engine.grow_seq(&mut a.kv, need) {
-                    fail_idx.push((i, format!("{e}")));
-                } else if prefill_idx.is_none() {
+                // Reservation deferred until after participant selection
+                // (A04): growing every waiting prefill here evicted useful
+                // cached prefixes for rows that do not run this step.
+                if prefill_idx.is_none() {
                     prefill_idx = Some(i);
-                    chunk_len = take;
+                    let a = &self.active[i];
+                    chunk_len = (a.prompt_tokens - a.prompt_cursor).min(self.prefill_chunk);
                 }
             } else if self.active[i].feed.is_some() {
                 let a = &mut self.active[i];
@@ -341,6 +339,30 @@ impl ContEngine {
             }) {
                 prefill_idx = Some(i);
                 chunk_len = (a.prompt_tokens - a.prompt_cursor).min(self.prefill_chunk);
+            }
+        }
+        // Atomic prefill reservation for the selected participant only.
+        // grow_seq failure fails just this request; its partially grown table
+        // is returned to the pool with the sequence's other blocks in fail().
+        if let Some(pi) = prefill_idx {
+            let need = {
+                let a = &self.active[pi];
+                a.prompt_cursor + chunk_len
+            };
+            let mut grow_err = None;
+            if pi < self.active.len() {
+                let a = &mut self.active[pi];
+                if a.prompt_cursor < a.prompt_tokens {
+                    if let Err(e) = self.engine.grow_seq(&mut a.kv, need) {
+                        grow_err = Some(format!("{e}"));
+                    }
+                }
+            }
+            if let Some(msg) = grow_err {
+                let mut a = self.active.remove(pi);
+                self.fail(&mut a, msg);
+                prefill_idx = None;
+                chunk_len = 0;
             }
         }
         if self.active.is_empty() {
