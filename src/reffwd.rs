@@ -84,6 +84,9 @@ pub struct RefFwd {
     kv_dim: usize,
     /// layers where the routed pair is replaced by greedy top-1 single
     pub subst: std::collections::HashSet<usize>,
+    /// positions where substitution is suspended (oracle/causal abstention);
+    /// router output is left untouched there
+    pub abstain: std::collections::HashSet<usize>,
 }
 
 impl RefFwd {
@@ -96,6 +99,7 @@ impl RefFwd {
             kv_dim,
             model,
             subst: std::collections::HashSet::new(),
+            abstain: std::collections::HashSet::new(),
         }
     }
 
@@ -200,10 +204,10 @@ impl RefFwd {
         (probs, order)
     }
 
-    fn moe(&self, l: usize, z: &[f32]) -> Vec<f32> {
+    fn moe(&self, l: usize, z: &[f32], pos: usize) -> Vec<f32> {
         let cfg = self.model.cfg.clone();
         let (probs, order) = self.route(l, z);
-        let order: Vec<usize> = if self.subst.contains(&l) { vec![order[0]] } else { order };
+        let order: Vec<usize> = if self.subst.contains(&l) && !self.abstain.contains(&pos) { vec![order[0]] } else { order };
         let outs: Vec<Vec<f32>> = order.iter().map(|&e| self.expert_out(l, e, z)).collect();
         let norm: f32 = if cfg.expert_weights_norm {
             let s: f32 = order.iter().map(|&e| probs[e]).sum();
@@ -250,7 +254,7 @@ impl RefFwd {
                 x[i] += o[i];
             }
             let z = rmsnorm(&x, self.model.small(&format!("blk.{l}.ffn_norm.weight")).unwrap(), cfg.eps);
-            let moe = self.moe(l, &z);
+            let moe = self.moe(l, &z, pos);
             for i in 0..cfg.n_embd {
                 x[i] += moe[i];
             }
