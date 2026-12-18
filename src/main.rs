@@ -157,6 +157,26 @@ enum Cmd {
         #[arg(long)]
         specials: bool,
     },
+    /// Teacher-forcing logits dump (A02): feed fixed ids, record raw logits per position
+    Logits {
+        #[arg(short, long)]
+        model: PathBuf,
+        #[arg(short, long)]
+        text: Option<String>,
+        /// Comma-separated token ids (overrides --text, no bos added)
+        #[arg(long)]
+        ids: Option<String>,
+        #[arg(long, default_value = "cpu")]
+        device: String,
+        /// seq = one forward per token, batch = forward_batch_logits
+        #[arg(long, default_value = "seq")]
+        mode: String,
+        #[arg(long, default_value_t = 5)]
+        topk: usize,
+        /// Write full f32 logits matrix here (positions x vocab, LE)
+        #[arg(long)]
+        full: Option<PathBuf>,
+    },
     /// OpenAI-compatible HTTP server (chat/completions + completions)
     Serve {
         #[arg(short, long)]
@@ -377,6 +397,9 @@ fn main() -> Result<()> {
             bench(&model, &prompt, tokens, ctx, kv_int8, expert_cache_mb, prefetch, speculative || !no_speculative, draft_n, draft_k, &device, gpu_share, vram_share, util_cap, json, !no_warmup, &chat_template)
         }
         Cmd::Tokens { model, text, specials } => tokens(&model, &text, specials),
+        Cmd::Logits { model, text, ids, device, mode, topk, full } => {
+            logits_dump(&model, text, ids, &device, &mode, topk, full)
+        }
         Cmd::Tune { model, prompt, tokens, ctx, device, sizes, chat_template, json } => {
             tune(&model, &prompt, tokens, ctx, &device, &sizes, &chat_template, json)
         }
@@ -967,6 +990,95 @@ fn tokens(path: &PathBuf, text: &str, specials: bool) -> Result<()> {
     let ids = if specials { tok.encode_specials(text) } else { tok.encode(text) };
     println!("{ids:?}");
     println!("{}", tok.decode(&ids));
+    Ok(())
+}
+
+/// Teacher-forcing logits dump (A02/16.2.1): the same fixed ids go through
+/// the engine one token per step (seq) or as one batch (batch); raw logits
+/// are recorded BEFORE any sampler touches them. JSON on stdout carries
+/// per-position top-k and the top1-top2 margin; --full writes the complete
+/// f32 matrix for offline max|d|/relL2 comparison across configurations.
+fn logits_dump(
+    path: &PathBuf,
+    text: Option<String>,
+    ids: Option<String>,
+    device: &str,
+    mode: &str,
+    topk: usize,
+    full: Option<PathBuf>,
+) -> Result<()> {
+    let dev = tensorhive::gpu::Device::parse(device)?;
+    let model = Model::open_device_shares(path, dev, 1.0, 0.82).context("loading model")?;
+    let ids: Vec<u32> = if let Some(csv) = ids {
+        csv.split(',')
+            .map(|t| t.trim().parse::<u32>())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("bad --ids: {e}"))?
+    } else if let Some(t) = text {
+        let mut v = model.tok.encode(&t);
+        if let Some(b) = model.bos_token() {
+            v.insert(0, b);
+        }
+        v
+    } else {
+        anyhow::bail!("either --text or --ids required");
+    };
+    if ids.len() < 2 {
+        anyhow::bail!("need at least 2 tokens for a forcing sweep");
+    }
+    let mut eng = Engine::new(model, ids.len() + 8, false, 0)?;
+    let per_pos: Vec<Vec<f32>> = if mode == "batch" {
+        eng.forward_batch_logits(&ids)?
+    } else {
+        let mut rows = Vec::with_capacity(ids.len());
+        for &t in &ids {
+            rows.push(eng.forward(t)?);
+        }
+        rows
+    };
+    // Position i row predicts the token AFTER ids[i]; the last row predicts
+    // past the end. Report positions 0..n-1 with their input token.
+    let mut positions = Vec::new();
+    for (i, row) in per_pos.iter().enumerate().take(ids.len()) {
+        let mut order: Vec<usize> = (0..row.len()).collect();
+        order.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap_or(std::cmp::Ordering::Equal));
+        let top: Vec<serde_json::Value> = order
+            .iter()
+            .take(topk)
+            .map(|&j| serde_json::json!([j, row[j]]))
+            .collect();
+        let margin = if row.len() > 1 {
+            row[order[0]] - row[order[1]]
+        } else {
+            0.0
+        };
+        positions.push(serde_json::json!({
+            "pos": i,
+            "in": ids[i],
+            "top": top,
+            "margin": margin,
+        }));
+    }
+    if let Some(fp) = &full {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(fp)?);
+        for row in &per_pos {
+            for v in row {
+                f.write_all(&v.to_le_bytes())?;
+            }
+        }
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "model": path.display().to_string(),
+            "device": device,
+            "mode": mode,
+            "n_positions": positions.len(),
+            "vocab": per_pos.first().map(|r| r.len()).unwrap_or(0),
+            "positions": positions,
+        })
+    );
     Ok(())
 }
 
