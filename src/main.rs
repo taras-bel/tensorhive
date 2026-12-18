@@ -34,6 +34,10 @@ enum Cmd {
         model: PathBuf,
         #[arg(short, long, default_value = "Once upon a time")]
         prompt: String,
+        /// Read the prompt from a file instead of --prompt (long prompts
+        /// exceed the Windows command-line length limit).
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
         #[arg(short = 'n', long, default_value_t = 128)]
         max_tokens: usize,
         #[arg(long, default_value_t = 0.8)]
@@ -337,6 +341,7 @@ fn main() -> Result<()> {
         Cmd::Generate {
             model,
             prompt,
+            prompt_file,
             max_tokens,
             temp,
             top_k,
@@ -362,6 +367,10 @@ fn main() -> Result<()> {
             chat_template,
         } => {
             init_threads(threads);
+            let prompt = match prompt_file {
+                Some(f) => std::fs::read_to_string(f).expect("read prompt file"),
+                None => prompt,
+            };
             generate(
                 &model,
                 &prompt,
