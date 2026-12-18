@@ -6853,13 +6853,10 @@ impl Engine {
                                 "flash" | "batch" => false,
                                 _ => est_work >= 55_000,
                             };
-                            // cublas reads the scratch with absolute
-                            // indexing and is not rebased yet — fall through
-                            // to flash/batch when the gather skipped a prefix.
-                            let cublas = base == 0 && want_cublas
+                            let cublas = want_cublas
                                 && cu.attn_cublas(
                                     &qv, &f.kscr, &f.vscr, &ov, &sv, &pv,
-                                    pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl, win,
+                                    pos0s, cfg.n_head, cfg.n_head_kv, hd, scale, wl, win, base,
                                 );
                             if !cublas {
                                 let flash = (force == "flash"

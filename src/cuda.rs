@@ -4181,6 +4181,7 @@ pub fn gemv_batch_dp4a_raw(
         scale: f32,
         batch: usize,
         win: usize,
+        base: usize,
     ) -> bool {
         let sm = match self.kernels.get("attn_softmax_f16") {
             Some(f) => *f,
@@ -4195,7 +4196,10 @@ pub fn gemv_batch_dp4a_raw(
         }
         let nhd = n_head * hd;
         let nkd = n_kv * hd;
-        let p_len = pos0 + batch;
+        // B07: the scratch holds only positions [base, pos0 + batch) — every
+        // position-sized quantity uses the compact length; masking math in
+        // the softmax kernel stays in absolute positions.
+        let p_len = pos0 + batch - base;
         // cuBLAS f16 GEMM needs the leading dimension to be a multiple of 8.
         let p_pad = (p_len + 7) & !7;
         let need = (batch * nhd).max(p_len * nkd) * 2;
@@ -4258,6 +4262,7 @@ pub fn gemv_batch_dp4a_raw(
             (batch as i32, p_len as i32, pos0 as i32, batch as i32, p_pad as i32);
         let mut a_scale = scale;
         let mut a_win = win as i32;
+        let mut a_base = base as i32;
         let mut sargs = [
             Self::arg_ptr(&mut a_sc),
             Self::arg_ptr(&mut a_p),
@@ -4268,6 +4273,7 @@ pub fn gemv_batch_dp4a_raw(
             Self::arg_i32(&mut a_ps),
             Self::arg_f32(&mut a_scale),
             Self::arg_i32(&mut a_win),
+            Self::arg_i32(&mut a_base),
         ];
         unsafe {
             if launch(sm, n_head as u32, batch as u32, 1, 128, 1, 1, 0,
@@ -5721,7 +5727,7 @@ mod tests {
         assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0, 0));
         // Warm up every kernel (cuBLAS picks an algorithm on first call).
         assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, 0, 0));
-        assert!(cu.attn_cublas(&d_q, &d_k, &d_v, &d_o2, &d_s, &d_pr, pos0, nh, nkv, hd, scale, batch, 0));
+        assert!(cu.attn_cublas(&d_q, &d_k, &d_v, &d_o2, &d_s, &d_pr, pos0, nh, nkv, hd, scale, batch, 0, 0));
         assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o2, pos0, nh, nkv, hd, scale, batch, 0, 0));
         assert!(cu.sync_dev());
         let reps = 10;
@@ -5733,7 +5739,7 @@ mod tests {
         let t_ref = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
         let t1 = std::time::Instant::now();
         for it in 0..reps {
-            let ok = cu.attn_cublas(&d_q, &d_k, &d_v, &d_o2, &d_s, &d_pr, pos0, nh, nkv, hd, scale, batch, 0);
+            let ok = cu.attn_cublas(&d_q, &d_k, &d_v, &d_o2, &d_s, &d_pr, pos0, nh, nkv, hd, scale, batch, 0, 0);
             if !ok {
                 eprintln!("[ac] iteration {it} failed");
                 panic!("attn_cublas failed");
@@ -5757,6 +5763,36 @@ mod tests {
         }
         eprintln!("DBG attn_cublas worst={worst} batch={t_ref:.3} ms flash={t_flash:.3} ms cublas={t_new:.3} ms");
         assert!(worst < 5e-3, "cublas attention mismatch {worst}");
+
+        // B07 oracle: windowed attention on compacted scratch. batch() on the
+        // full data with base=0 is the reference (itself CPU-oracle-checked);
+        // cublas on the same data compacted below the window with base>0 must
+        // reproduce it within the f16 tolerance.
+        let win = 128usize;
+        let base = if pos0 + 1 > win { pos0 + 1 - win } else { 0 };
+        if base > 0 {
+            let nkd = nkv * hd;
+            let kcomp = kc[base * nkd..].to_vec();
+            let vcomp = vc[base * nkd..].to_vec();
+            let d_kc2 = cu.alloc_buf(kcomp.len() * 4).unwrap();
+            let d_vc2 = cu.alloc_buf(vcomp.len() * 4).unwrap();
+            assert!(cu.upload(&d_kc2, &kcomp));
+            assert!(cu.upload(&d_vc2, &vcomp));
+            // reference: batch kernel on the SAME compacted inputs with base
+            assert!(cu.attn_batch(&d_q, &d_kc2, &d_vc2, &d_o1, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, win, base));
+            assert!(cu.attn_cublas(&d_q, &d_kc2, &d_vc2, &d_o2, &d_s, &d_pr, pos0, nh, nkv, hd, scale, batch, win, base));
+            assert!(cu.sync_dev());
+            let mut r1 = vec![0f32; q.len()];
+            let mut r2 = vec![0f32; q.len()];
+            assert!(cu.download(&d_o1, &mut r1));
+            assert!(cu.download(&d_o2, &mut r2));
+            let mut worst_rb = 0f32;
+            for i in 0..r1.len() {
+                worst_rb = worst_rb.max((r1[i] - r2[i]).abs());
+            }
+            eprintln!("DBG cublas rebased worst={worst_rb}");
+            assert!(worst_rb < 5e-3, "cublas rebased attention mismatch {worst_rb}");
+        }
     }
 
     /// Timing probe for one prefill-sized GEMM: f16 cuBLAS vs int8 MMA.

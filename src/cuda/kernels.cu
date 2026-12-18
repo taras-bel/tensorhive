@@ -867,7 +867,7 @@ extern "C" __global__ void attn_softmax_f16(const float *__restrict__ scores,
                                             __half *__restrict__ probs,
                                             int B, int P, int pos0,
                                             int rows_stride, int p_stride,
-                                            float scale, int win) {
+                                            float scale, int win, int base) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int pos = pos0 + t;
@@ -879,7 +879,7 @@ extern "C" __global__ void attn_softmax_f16(const float *__restrict__ scores,
     __shared__ float red[32];
     const int tid = threadIdx.x;
     float mx = -INFINITY;
-    for (int p = lo + tid; p <= pos; p += blockDim.x) mx = fmaxf(mx, sp[p] * scale);
+    for (int p = lo + tid; p <= pos; p += blockDim.x) mx = fmaxf(mx, sp[p - base] * scale);
     mx = warp_max(mx);
     if ((tid & 31) == 0) red[tid >> 5] = mx;
     __syncthreads();
@@ -891,7 +891,7 @@ extern "C" __global__ void attn_softmax_f16(const float *__restrict__ scores,
     __syncthreads();
     const float m = red[0];
     float sum = 0.f;
-    for (int p = lo + tid; p <= pos; p += blockDim.x) sum += expf(sp[p] * scale - m);
+    for (int p = lo + tid; p <= pos; p += blockDim.x) sum += expf(sp[p - base] * scale - m);
     sum = warp_reduce(sum);
     __syncthreads();
     if ((tid & 31) == 0) red[tid >> 5] = sum;
@@ -903,12 +903,14 @@ extern "C" __global__ void attn_softmax_f16(const float *__restrict__ scores,
     }
     __syncthreads();
     const float inv = red[0];
-    for (int p = tid; p <= pos; p += blockDim.x) {
+    // B07: the scores/probs matrices are compacted when the gather skips
+    // positions below the window — column c holds absolute position c + base.
+    for (int p = base + tid; p <= pos; p += blockDim.x) {
         // Positions below the sliding window read stale scores: write zero
         // probability explicitly so the PV gemm never picks them up.
-        pp[p] = p < lo ? __float2half(0.f) : __float2half(expf(sp[p] * scale - m) * inv);
+        pp[p - base] = p < lo ? __float2half(0.f) : __float2half(expf(sp[p - base] * scale - m) * inv);
     }
-    for (int p = pos + 1 + tid; p < P; p += blockDim.x) pp[p] = __float2half(0.f);
+    for (int c = pos + 1 - base + tid; c < P; c += blockDim.x) pp[c] = __float2half(0.f);
 }
 
 // Flash-attention style prefill kernel. One CTA per (head, tile of FA_QT
