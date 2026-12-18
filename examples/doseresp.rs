@@ -16,6 +16,15 @@ use std::sync::Arc;
 use tensorhive::model::Model;
 use tensorhive::reffwd::{kl_vocab, RefFwd};
 
+
+// comma-separated config filter (DOSERESP_ONLY=deconly,n4); empty = all
+fn wanted(name: &str) -> bool {
+    match std::env::var("DOSERESP_ONLY") {
+        Ok(f) if !f.is_empty() => f.split(',').any(|c| c.trim() == name),
+        _ => true,
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 2 {
@@ -71,8 +80,7 @@ fn main() {
     // deployment-realistic config: substitute only during decode, never in
     // the prompt -- prefill is a one-time batch cost, and early positions
     // are the most fragile ones
-    eprintln!("[doseresp] decode-only substitution");
-    {
+    if wanted("deconly") {
         let mut stu = RefFwd::new(model.clone(), ctx);
         stu.subst = (0..cfg.n_layer).collect();
         stu.abstain = (0..plen).collect();
@@ -103,8 +111,8 @@ fn main() {
     }
 
     // blanket-everywhere n=1 for the prompt-pollution comparison
+    if wanted("ball") {
     eprintln!("[doseresp] blanket incl. prompt");
-    {
         let mut stu = RefFwd::new(model.clone(), ctx);
         stu.subst = (0..cfg.n_layer).collect();
         let mut tok = ids[0];
@@ -127,6 +135,7 @@ fn main() {
     }
 
     for n in [4usize, 2] {
+        if !wanted(&format!("n{n}")) { continue; }
         eprintln!("[doseresp] density 1/{n}");
         let mut stu = RefFwd::new(model.clone(), ctx);
         stu.subst = (0..cfg.n_layer).collect();
