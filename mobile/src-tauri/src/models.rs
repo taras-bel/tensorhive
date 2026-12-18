@@ -27,7 +27,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry { name: "Qwen3 14B", repo: "Qwen/Qwen3-14B-GGUF", arch: "qwen3", params_b: 14.0, note: "large dense", moe: false },
     CatalogEntry { name: "Qwen3 32B", repo: "Qwen/Qwen3-32B-GGUF", arch: "qwen3", params_b: 32.0, note: "flagship dense", moe: false },
     CatalogEntry { name: "Qwen3 30B-A3B (MoE)", repo: "Qwen/Qwen3-30B-A3B-GGUF", arch: "qwen3moe", params_b: 30.0, note: "MoE flagship — tensorhive target use-case: 3B active params, fast decode even disk-tiered", moe: true },
-    CatalogEntry { name: "Qwen1.5-MoE A2.7B Chat", repo: "Qwen/Qwen1.5-MoE-A2.7B-Chat-GGUF", arch: "qwen2moe", params_b: 14.3, note: "validated MoE — 2.7B active params", moe: true },
+    CatalogEntry { name: "Qwen1.5-MoE A2.7B Chat", repo: "qwp4w3hyb/Qwen1.5-MoE-A2.7B-Chat-iMat-GGUF", arch: "qwen2moe", params_b: 14.3, note: "MoE — 2.7B active params; community imatrix conversion (no official GGUF exists)", moe: true },
     CatalogEntry { name: "Qwen2.5 1.5B Instruct", repo: "Qwen/Qwen2.5-1.5B-Instruct-GGUF", arch: "qwen2", params_b: 1.5, note: "small dense", moe: false },
     CatalogEntry { name: "Qwen2.5 7B Instruct", repo: "Qwen/Qwen2.5-7B-Instruct-GGUF", arch: "qwen2", params_b: 7.0, note: "solid dense", moe: false },
     CatalogEntry { name: "Qwen2.5 32B Instruct", repo: "Qwen/Qwen2.5-32B-Instruct-GGUF", arch: "qwen2", params_b: 32.0, note: "large dense", moe: false },
@@ -35,11 +35,11 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry { name: "Gemma 3 4B it", repo: "bartowski/google_gemma-3-4b-it-GGUF", arch: "gemma3", params_b: 4.0, note: "strong small", moe: false },
     CatalogEntry { name: "Gemma 3 12B it", repo: "bartowski/google_gemma-3-12b-it-GGUF", arch: "gemma3", params_b: 12.0, note: "solid mid", moe: false },
     CatalogEntry { name: "Gemma 3 27B it", repo: "bartowski/google_gemma-3-27b-it-GGUF", arch: "gemma3", params_b: 27.0, note: "large", moe: false },
-    CatalogEntry { name: "Llama 3.2 1B Instruct", repo: "bartowski/Meta-Llama-3.2-1B-Instruct-GGUF", arch: "llama", params_b: 1.0, note: "tiny llama", moe: false },
-    CatalogEntry { name: "Llama 3.2 3B Instruct", repo: "bartowski/Meta-Llama-3.2-3B-Instruct-GGUF", arch: "llama", params_b: 3.0, note: "small llama", moe: false },
+    CatalogEntry { name: "Llama 3.2 1B Instruct", repo: "bartowski/Llama-3.2-1B-Instruct-GGUF", arch: "llama", params_b: 1.0, note: "tiny llama", moe: false },
+    CatalogEntry { name: "Llama 3.2 3B Instruct", repo: "bartowski/Llama-3.2-3B-Instruct-GGUF", arch: "llama", params_b: 3.0, note: "small llama", moe: false },
     CatalogEntry { name: "Llama 3.1 8B Instruct", repo: "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF", arch: "llama", params_b: 8.0, note: "solid llama", moe: false },
     CatalogEntry { name: "Mistral 7B Instruct v0.3", repo: "bartowski/Mistral-7B-Instruct-v0.3-GGUF", arch: "mistral", params_b: 7.0, note: "classic dense", moe: false },
-    CatalogEntry { name: "Mixtral 8x7B Instruct", repo: "bartowski/Mixtral-8x7B-Instruct-v0.1-GGUF", arch: "mixtral", params_b: 46.7, note: "MoE — tensorhive-tiered", moe: true },
+    CatalogEntry { name: "Mixtral 8x7B Instruct", repo: "TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF", arch: "mixtral", params_b: 46.7, note: "MoE — tensorhive-tiered", moe: true },
     CatalogEntry { name: "Dolphin Mixtral 8x22B", repo: "bartowski/dolphin-2.9.2-mixtral-8x22b-GGUF", arch: "mixtral", params_b: 141.0, note: "huge MoE — the tensorhive dev target, disk-tiered by design", moe: true },
 ];
 
