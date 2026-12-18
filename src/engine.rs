@@ -592,6 +592,13 @@ pub struct GenStats {
     pub gpu_hits: u64,
     pub gpu_misses: u64,
     pub gpu_resident_bytes: usize,
+    /// Compute iterations (forward passes), distinct from generated tokens:
+    /// speculative verification emits several tokens per iteration, so the
+    /// iteration rate is never the token rate (B11).
+    pub iterations: u64,
+    /// Wall time of the decode phase excluding prefill — the denominator
+    /// any honest tokens-per-second figure must use.
+    pub decode_wall_ms: f32,
 }
 
 /// One cached complete KV block (16 tokens) addressed by the hash of the
@@ -7193,6 +7200,7 @@ impl Engine {
             }
         };
         stats.prefill_ms = start.elapsed().as_secs_f32() * 1000.0;
+        let decode_start = Instant::now();
         if logits.is_empty() {
             bail!("empty prompt");
         }
@@ -7205,6 +7213,7 @@ impl Engine {
             if Self::cancelled(&params) {
                 break;
             }
+            stats.iterations += 1;
             let token_start = Instant::now();
             let next = sampler.sample(&logits, params, &history);
             history.push(next);
@@ -7259,7 +7268,16 @@ impl Engine {
         if !tail.is_empty() {
             on_token(last_id, &tail);
         }
+        self.finalize_stats(&mut stats, start, decode_start);
+        Ok(stats)
+    }
+
+    /// Shared end-of-generation bookkeeping (B11): both generate paths must
+    /// report the same tier/GPU/KV fields — speculative generation silently
+    /// zeroed them before. Also persists the popularity table.
+    fn finalize_stats(&mut self, stats: &mut GenStats, start: Instant, decode_start: Instant) {
         stats.elapsed_ms = start.elapsed().as_millis();
+        stats.decode_wall_ms = decode_start.elapsed().as_secs_f32() * 1000.0;
         stats.tier_hits = self.tier.stats.hits;
         stats.tier_misses = self.tier.stats.misses;
         stats.tier_evictions = self.tier.stats.evictions;
@@ -7274,7 +7292,6 @@ impl Engine {
             stats.gpu_resident_bytes = c.used;
         }
         pop_save(&self.model);
-        Ok(stats)
     }
 
     /// Greedy decoding with prompt-lookup speculative drafts.
@@ -7309,6 +7326,7 @@ impl Engine {
             }
         };
         stats.prefill_ms = start.elapsed().as_secs_f32() * 1000.0;
+        let decode_start = Instant::now();
         if logits.is_empty() {
             bail!("empty prompt");
         }
@@ -7347,6 +7365,7 @@ impl Engine {
             if Self::cancelled(&params) {
                 break;
             }
+            stats.iterations += 1;
             let token_start = Instant::now();
             let gen_before = stats.generated;
             let mut iter_verify = false;
@@ -7368,6 +7387,24 @@ impl Engine {
                     t
                 }};
             }
+            // Per-token latency entries, one per emitted token. A verify
+            // iteration's cost is amortized across the tokens it emitted —
+            // charging the whole verify pass to a single token (or to each
+            // one) would corrupt the p50/p95 latency numbers (B11).
+            macro_rules! record_iter {
+                () => {{
+                    let busy_ms = token_start.elapsed().as_secs_f32() * 1000.0;
+                    let k = stats.generated - gen_before;
+                    if k > 0 {
+                        let per = busy_ms / k as f32;
+                        for _ in 0..k {
+                            stats.token_ms.push(per);
+                        }
+                    } else {
+                        stats.token_ms.push(busy_ms);
+                    }
+                }};
+            }
             if batched {
                 // First iteration emits the seed sampled right after prefill;
                 // later iterations re-emit the seed chosen at the end of the
@@ -7375,7 +7412,7 @@ impl Engine {
                 emit!(seed);
                 if stop_iter || stats.generated >= params.max_tokens {
                     // Even the seed alone may terminate generation.
-                    stats.token_ms.push(token_start.elapsed().as_secs_f32() * 1000.0);
+                    record_iter!();
                     break;
                 }
                 let drafts = if stats.generated < suppress_until {
@@ -7393,7 +7430,7 @@ impl Engine {
                     logits = self.forward(seed)?;
                     seed = greedy(&logits, params, &history);
                     let busy = token_start.elapsed();
-                    stats.token_ms.push(busy.as_secs_f32() * 1000.0);
+                    record_iter!();
                     crate::sample::apply_util_cap(params.util_cap, busy);
                     // Plain iterations must feed the adaptive comparison too:
                     // this path `continue`s past the bookkeeping at the loop
@@ -7475,7 +7512,7 @@ impl Engine {
                         }
                         None => {
                             // Stopped mid-chain: nothing further to forward.
-                            stats.token_ms.push(token_start.elapsed().as_secs_f32() * 1000.0);
+                            record_iter!();
                             break;
                         }
                     }
@@ -7489,14 +7526,14 @@ impl Engine {
                 // Non-batched fallback: plain greedy, one token at a time.
                 emit!(seed);
                 if stop_iter || stats.generated >= params.max_tokens {
-                    stats.token_ms.push(token_start.elapsed().as_secs_f32() * 1000.0);
+                    record_iter!();
                     break;
                 }
                 logits = self.forward(seed)?;
                 seed = greedy(&logits, params, &history);
             }
             let busy = token_start.elapsed();
-            stats.token_ms.push(busy.as_secs_f32() * 1000.0);
+            record_iter!();
             crate::sample::apply_util_cap(params.util_cap, busy);
             {
                 let gen_delta = stats.generated - gen_before;
@@ -7534,7 +7571,7 @@ impl Engine {
                 break;
             }
         }
-        stats.elapsed_ms = start.elapsed().as_millis();
+        self.finalize_stats(&mut stats, start, decode_start);
         Ok(stats)
     }
 

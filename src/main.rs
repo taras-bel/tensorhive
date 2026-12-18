@@ -770,9 +770,20 @@ fn bench(
     };
     let wall = t0.elapsed().as_secs_f64();
     let (p50, p95) = latency_percentiles(&stats.token_ms);
-    let decode_ms: f32 = stats.token_ms.iter().sum();
-    let decode_tps = if decode_ms > 0.0 {
-        stats.token_ms.len() as f64 * 1000.0 / decode_ms as f64
+    // B11: tokens/s is generated tokens over decode wall — never the
+    // compute-iteration rate, which speculative decoding inflates.
+    let decode_wall_ms = if stats.decode_wall_ms > 0.0 {
+        stats.decode_wall_ms as f64
+    } else {
+        stats.token_ms.iter().sum::<f32>() as f64
+    };
+    let decode_tps = if decode_wall_ms > 0.0 {
+        stats.generated as f64 * 1000.0 / decode_wall_ms
+    } else {
+        0.0
+    };
+    let iter_per_s = if decode_wall_ms > 0.0 {
+        stats.iterations as f64 * 1000.0 / decode_wall_ms
     } else {
         0.0
     };
@@ -781,17 +792,6 @@ fn bench(
     } else {
         0.0
     };
-    // Honest speculative-aware rate: real generated tokens over decode wall.
-    let decode_wall = wall - stats.prefill_ms as f64 / 1000.0;
-    let real_decode_tps = if decode_wall > 0.0 {
-        stats.generated as f64 / decode_wall
-    } else {
-        0.0
-    };
-    println!(
-        "honest: {} generated in decode-wall {:.2}s = {:.1} tok/s ({} iterations)",
-        stats.generated, decode_wall, real_decode_tps, stats.token_ms.len()
-    );
     // Prefill and decode are reported separately: mixing them (the old
     // "gen tok/s" over wall time) understates decode on long prompts.
     {
@@ -806,12 +806,14 @@ fn bench(
         println!("[prof] moe gateup {gu:.0}ms down {dn:.0}ms qact {qa:.0}ms | tiled {tt}/{t2} rowdot {rt}/{r2}");
     }
     println!(
-        "prefill: {} tok in {:.0}ms = {:.1} tok/s | decode: {} tok = {:.2} tok/s | wall {:.2}s | kv {:.1}MB | device {}",
+        "prefill: {} tok in {:.0}ms = {:.1} tok/s | decode: {} tok = {:.2} tok/s ({} iters, {:.1} it/s) | wall {:.2}s | kv {:.1}MB | device {}",
         stats.prompt_tokens,
         stats.prefill_ms,
         prefill_tps,
-        stats.token_ms.len(),
+        stats.generated,
         decode_tps,
+        stats.iterations,
+        iter_per_s,
         wall,
         stats.kv_bytes as f64 / 1048576.0,
         eng.model.device_description()
@@ -844,6 +846,10 @@ fn bench(
                 "prefill_ms": stats.prefill_ms,
                 "prefill_tps": prefill_tps,
                 "decode_tps": decode_tps,
+                "decode_wall_ms": stats.decode_wall_ms,
+                "iterations": stats.iterations,
+                "iter_per_s": iter_per_s,
+                "elapsed_ms": stats.elapsed_ms,
                 "wall_s": wall,
                 "p50_ms": p50,
                 "p95_ms": p95,

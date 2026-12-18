@@ -1300,7 +1300,21 @@ GUI и serve оставлены запущенными. Отдельный targe
     дало тот же текст. Требовать счётчик успешных replay>0 для графового
     теста, фиксировать первую ошибку до end_capture. Успех fallback не
     подтверждает работу графа.
-  • B11. generate_speculative заканчивает сбор статистики на elapsed_ms,
+  • B11. СТАТУС 2026-12-18: ВЫПОЛНЕНО, проверено. Финализация статистики
+    объединена в finalize_stats — оба пути generate теперь заполняют
+    kv_bytes/tier/gpu/prefetch одинаково; bench speculative: kv_bytes
+    117440512 вместо 0. В GenStats добавлены iterations и decode_wall_ms;
+    decode_tps в bench/JSON — generated/decode_wall (не итерации/с), JSON
+    получил iterations, iter_per_s, decode_wall_ms, elapsed_ms. token_ms
+    спекулятивного пути — по одной amortized-записи на каждый выданный
+    токен (стоимость verify-итерации делится между её токенами), p50/p95
+    снова per-token. Проверено: вывод speculative побайтово совпал с
+    greedy на qwen3 (24 токена); verify-путь выполняется (на llama32
+    зарегистрирован draft_proposed=1). Честно зафиксировано: на
+    instruct-моделях greedy-вывод редко содержит точные n-gram повторы,
+    поэтому draft acceptance 0 на большинстве промптов — существующее
+    свойство prompt-lookup, не регрессия; единичный тест find_drafts зелёный.
+    Исходная постановка. generate_speculative заканчивает сбор статистики на elapsed_ms,
     пропуская заполнение kv_bytes и счётчиков tier/GPU обычного generate.
     Qwen2.5 0.5B ctx=256: bench JSON 0 против 6291456 байт даже при draft 0/0.
     Qwen3 ctx=128, bench 48 токенов, draft-n=2, draft-k=4: 44 итерации,
