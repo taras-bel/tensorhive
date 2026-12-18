@@ -203,7 +203,8 @@ impl Ref {
 
     /// downstream of layer L: x enters layer lstart, runs to the head.
     /// never writes the shared cache -> branch isolation by construction.
-    fn downstream(&mut self, mut x: Vec<f32>, pos: usize, lstart: usize) -> Vec<f32> {
+    fn downstream(&mut self, mut x: Vec<f32>, pos: usize, lstart: usize,
+                  subst: &std::collections::HashSet<usize>) -> Vec<f32> {
         let cfg = self.model.cfg.clone();
         for l in lstart..cfg.n_layer {
             let o = self.attention(l, &x, pos, false);
@@ -212,6 +213,7 @@ impl Ref {
             }
             let h = rmsnorm(&x, self.model.small(&format!("blk.{l}.ffn_norm.weight")).unwrap(), cfg.eps);
             let (probs, order) = self.route(l, &h);
+            let order: Vec<usize> = if subst.contains(&l) { vec![order[0]] } else { order };
             let outs: Vec<Vec<f32>> = order.iter().map(|&e| self.expert_out(l, e, &h)).collect();
             let mut moe = vec![0f32; cfg.n_embd];
             let norm: f32 = if cfg.expert_weights_norm {
@@ -279,6 +281,7 @@ fn main() {
     });
     let validate = a.iter().any(|s| s == "--validate");
     let selftest = a.iter().any(|s| s == "--selftest");
+    let multi = a.iter().any(|s| s == "--multi");
     let model = Arc::new(Model::open(&std::path::PathBuf::from(&a[1])).unwrap());
     let cfg = model.cfg.clone();
     eprintln!("[r0] arch={} layers={} embd={} experts={} topk={} head={}/{} hd={} rope_neox={}",
@@ -311,7 +314,8 @@ fn main() {
         model: model.clone(),
     });
 
-    let mut out = std::io::BufWriter::new(std::fs::File::create("r0out.jsonl").unwrap());
+    let outname = if multi { "r0multi.jsonl" } else { "r0out.jsonl" };
+    let mut out = std::io::BufWriter::new(std::fs::File::create(outname).unwrap());
     use std::io::Write;
     let total_positions = ids.len() + npos;
     let mut pos = 0usize;
@@ -333,6 +337,7 @@ fn main() {
             let mut capture = None;
             let mut hidden_trace = Vec::new();
             for l in 0..cfg.n_layer {
+                let x_in = if l == layer { x.clone() } else { Vec::new() };
                 let o = r.attention(l, &x, pos, true);
                 for i in 0..cfg.n_embd {
                     x[i] += o[i];
@@ -340,7 +345,7 @@ fn main() {
                 let z = rmsnorm(&x, model.small(&format!("blk.{l}.ffn_norm.weight")).unwrap(), cfg.eps);
                 let (probs, order) = r.route(l, &z);
                 if l == layer {
-                    capture = Some((x.clone(), z.clone(), probs.clone(), order.clone()));
+                    capture = Some((x_in, x.clone(), z.clone(), probs.clone(), order.clone()));
                 }
                 let outs: Vec<Vec<f32>> = order.iter().map(|&e| r.expert_out(l, e, &z)).collect();
                 let mut moe = vec![0f32; cfg.n_embd];
@@ -393,9 +398,46 @@ fn main() {
                 if next == etop { "MATCH" } else { "MISMATCH" });
         }
 
+        // ---- compounding-law mode: joint greedy substitution at layer sets
+        if pos >= ids.len() && multi {
+            let mut r = refr.borrow_mut();
+            let (x_in, _u, _z, _p, _o) = cap.clone().unwrap();
+            let l2 = (layer + 8).min(cfg.n_layer - 2);
+            let mut configs: Vec<(String, std::collections::HashSet<usize>)> = Vec::new();
+            configs.push(("ctrl".into(), std::collections::HashSet::new()));
+            let s1: std::collections::HashSet<usize> = [layer].into_iter().collect();
+            configs.push((format!("s{layer}"), s1.clone()));
+            let s2set: std::collections::HashSet<usize> = [l2].into_iter().collect();
+            configs.push((format!("s{l2}"), s2set.clone()));
+            let mut pair = s1.clone();
+            pair.insert(l2);
+            configs.push((format!("p{layer}_{l2}"), pair));
+            for span in [2usize, 4, 8] {
+                let s: std::collections::HashSet<usize> = (0..span)
+                    .map(|d| layer + d)
+                    .filter(|&ll| ll + 1 < cfg.n_layer)
+                    .collect();
+                configs.push((format!("c{span}"), s));
+            }
+            let mut fields = Vec::new();
+            for (name, set) in &configs {
+                let bl = r.downstream(x_in.clone(), pos, layer, set);
+                let kl = kl_vocab(&logits, &bl);
+                fields.push(format!("\"{}\":{:.5}", name, kl));
+            }
+            let rec = format!("{{\"pos\":{pos},{}}}", fields.join(","));
+            writeln!(out, "{rec}").unwrap();
+            out.flush().unwrap();
+            eprintln!("[multi] pos {pos} {}", fields.join(" "));
+            experimented += 1;
+            token = next;
+            pos += 1;
+            continue;
+        }
+
         // ---- R0 experiment at decode positions only
         if pos >= ids.len() {
-            let (u, z, probs, order) = cap.unwrap();
+            let (_xin, u, z, probs, order) = cap.unwrap();
             let mut r = refr.borrow_mut();
             // all 8 expert outputs once
             let outs: Vec<Vec<f32>> = (0..cfg.n_expert).map(|e| r.expert_out(layer, e, &z)).collect();
@@ -413,7 +455,7 @@ fn main() {
                 for i in 0..cfg.n_embd {
                     y[i] += moe[i];
                 }
-                let bl = r.downstream(y, pos, layer + 1);
+                let bl = r.downstream(y, pos, layer + 1, &std::collections::HashSet::new());
                 kls.push(kl_vocab(&logits, &bl));
             }
             // control: original pair must reproduce the teacher (~0 KL)
