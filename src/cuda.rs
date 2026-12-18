@@ -5831,11 +5831,11 @@ mod tests {
         let q0 = DevBuf::view(d_q.ptr(), nhd * 4);
         let o0 = DevBuf::view(d_o_ref.ptr(), nhd * 4);
         assert!(cu.attn_batch(&q0, &d_k0, &d_v0, &o0, &d_sc, lens[0] - 1, n_head, n_kv,
-                              hd, scale, 1, 64));
+                              hd, scale, 1, 64, 0));
         let q1 = DevBuf::view((d_q.ptr() as usize + nhd * 4) as *mut std::ffi::c_void, nhd * 4);
         let o1 = DevBuf::view((d_o_ref.ptr() as usize + nhd * 4) as *mut std::ffi::c_void, nhd * 4);
         assert!(cu.attn_batch(&q1, &d_k1, &d_v1, &o1, &d_sc, lens[1] - 1, n_head, n_kv,
-                              hd, scale, 1, 64));
+                              hd, scale, 1, 64, 0));
         // Paged: both rows in one launch, each over its own table.
         assert!(cu.attn_paged_batch(&d_q, &d_kp, &d_vp, &d_o_pg, &d_sc, &d_pos,
                                     &d_tbl, table_stride, n_head, n_kv, hd, scale, 2, 64, shift, 0));
@@ -6015,7 +6015,7 @@ mod tests {
         assert!(cu.upload(&d_v, &vc));
         assert!(cu.upload(&d_q, &q));
         assert!(cu.attn_dev(&d_q, &d_k, &d_v, &d_o1, &d_s1, &pos_buf(&cu, pos), nh, nkv, hd, scale, ctx));
-        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o2, &d_s2, pos, nh, nkv, hd, scale, 1, ctx));
+        assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o2, &d_s2, pos, nh, nkv, hd, scale, 1, ctx, 0));
         assert!(cu.sync_dev());
         let mut o1 = vec![0f32; q.len()];
         let mut o2 = vec![0f32; q.len()];
@@ -6052,6 +6052,162 @@ mod tests {
         for i in 0..o1.len() { worst = worst.max((o2[i] - cpu[i]).abs()); }
         eprintln!("DBG attn_batch vs cpu worst={worst}");
         assert!(worst < 1e-3, "attn_batch mismatch {worst}");
+    }
+
+
+    /// Independent reference for one (token, head): causal softmax over exactly
+    /// the keys the sliding window leaves visible, [pos+1-win, pos]; win 0 = all.
+    fn attn_ref_row(qr: &[f32], kc: &[f32], vc: &[f32], n_head: usize, n_kv: usize,
+                    hd: usize, scale: f32, pos: usize, win: usize, h: usize) -> Vec<f32> {
+        let lo = if win > 0 && pos + 1 > win { pos + 1 - win } else { 0 };
+        let kvh = h / (n_head / n_kv);
+        let keys: Vec<usize> = (lo..=pos).collect();
+        let mut sc = vec![0f32; keys.len()];
+        for (si, &pp) in keys.iter().enumerate() {
+            let mut s = 0f32;
+            for i in 0..hd { s += qr[h * hd + i] * kc[(pp * n_kv + kvh) * hd + i]; }
+            sc[si] = s * scale;
+        }
+        let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        for v in sc.iter_mut() { *v = (*v - mx).exp(); }
+        let sum: f32 = sc.iter().sum();
+        let mut out = vec![0f32; hd];
+        for i in 0..hd {
+            let mut a = 0f32;
+            for (si, &pp) in keys.iter().enumerate() { a += sc[si] * vc[(pp * n_kv + kvh) * hd + i]; }
+            out[i] = a / sum;
+        }
+        out
+    }
+
+    /// Sliding-window masking in attn_batch / attn_paged_batch / attn_flash must
+    /// match the independent CPU reference over exactly the visible keys.
+    /// Window off/1/17/512, positions at window edges and flash 32-key tile
+    /// boundaries, non-zero chunk starts, a partial flash query tile (batch 9
+    /// over FA_QT 8) and separate reversed tables per paged row.
+    #[test]
+    fn attn_window_matches_cpu() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        let (nh, nkv) = (4usize, 2usize);
+        let pos_list = [0usize, 15, 16, 510, 511, 512, 513, 1024];
+        let win_list = [0usize, 1, 17, 512];
+        let shift = 4usize;
+        let block = 1usize << shift;
+        let mut worst_batch = 0f32;
+        let mut worst_paged = 0f32;
+        let mut checked = 0usize;
+        // attn_batch and attn_paged_batch at hd=32.
+        let hd = 32usize;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let (nkd, nhd) = (nkv * hd, nh * hd);
+        for &win in &win_list {
+            for &pos0 in &pos_list {
+                for &batch in &[1usize, 3usize] {
+                    let ctx = pos0 + batch;
+                    let kc: Vec<f32> = (0..ctx * nkd).map(|i| (i as f32 * 0.013 + 0.7).sin()).collect();
+                    let vc: Vec<f32> = (0..ctx * nkd).map(|i| (i as f32 * 0.017 + 0.3).cos()).collect();
+                    let q: Vec<f32> = (0..batch * nhd).map(|i| (i as f32 * 0.019 + 0.1).sin()).collect();
+                    let d_k = cu.alloc_buf(kc.len() * 4).unwrap();
+                    let d_v = cu.alloc_buf(vc.len() * 4).unwrap();
+                    let d_q = cu.alloc_buf(q.len() * 4).unwrap();
+                    let d_o = cu.alloc_buf(q.len() * 4).unwrap();
+                    let d_s = cu.alloc_buf(nh * batch * ctx * 4).unwrap();
+                    assert!(cu.upload(&d_k, &kc));
+                    assert!(cu.upload(&d_v, &vc));
+                    assert!(cu.upload(&d_q, &q));
+                    assert!(cu.attn_batch(&d_q, &d_k, &d_v, &d_o, &d_s, pos0, nh, nkv, hd, scale, batch, ctx, win),
+                        "attn_batch launch win={win} pos0={pos0} batch={batch}");
+                    // Same KV scattered through per-row reversed block tables.
+                    let bpr = ctx.div_ceil(block);
+                    let mut kp = vec![0f32; batch * bpr * block * nkd];
+                    let mut vp = vec![0f32; batch * bpr * block * nkd];
+                    let mut tables = vec![0i32; batch * bpr];
+                    for r in 0..batch {
+                        for lb in 0..bpr {
+                            tables[r * bpr + lb] = (r * bpr + (bpr - 1 - lb)) as i32;
+                        }
+                        for p in 0..ctx {
+                            let phys = ((tables[r * bpr + (p >> shift)] as usize) << shift) | (p & (block - 1));
+                            kp[phys * nkd..(phys + 1) * nkd].copy_from_slice(&kc[p * nkd..(p + 1) * nkd]);
+                            vp[phys * nkd..(phys + 1) * nkd].copy_from_slice(&vc[p * nkd..(p + 1) * nkd]);
+                        }
+                    }
+                    let positions: Vec<i32> = (0..batch).map(|r| (pos0 + r) as i32).collect();
+                    let d_kp = cu.alloc_buf(kp.len() * 4).unwrap();
+                    let d_vp = cu.alloc_buf(vp.len() * 4).unwrap();
+                    let d_op = cu.alloc_buf(q.len() * 4).unwrap();
+                    let d_pos = cu.alloc_buf(positions.len() * 4).unwrap();
+                    let d_tbl = cu.alloc_buf(tables.len() * 4).unwrap();
+                    assert!(cu.upload(&d_kp, &kp));
+                    assert!(cu.upload(&d_vp, &vp));
+                    assert!(cu.upload_bytes(&d_pos, &positions.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
+                    assert!(cu.upload_bytes(&d_tbl, &tables.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()));
+                    assert!(cu.attn_paged_batch(&d_q, &d_kp, &d_vp, &d_op, &d_s, &d_pos,
+                                                &d_tbl, bpr, nh, nkv, hd, scale, batch, ctx, shift, win),
+                        "paged launch win={win} pos0={pos0} batch={batch}");
+                    assert!(cu.sync_dev());
+                    let (mut gb, mut gp) = (vec![0f32; q.len()], vec![0f32; q.len()]);
+                    assert!(cu.download(&d_o, &mut gb));
+                    assert!(cu.download(&d_op, &mut gp));
+                    for t in 0..batch {
+                        let pos = pos0 + t;
+                        for h in 0..nh {
+                            let r = attn_ref_row(&q[t * nhd..(t + 1) * nhd], &kc, &vc, nh, nkv, hd, scale, pos, win, h);
+                            for i in 0..hd {
+                                let x = (t * nh + h) * hd + i;
+                                worst_batch = worst_batch.max((gb[x] - r[i]).abs());
+                                worst_paged = worst_paged.max((gp[x] - r[i]).abs());
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("DBG window hd=32: worst batch={worst_batch} paged={worst_paged} over {checked} values");
+        assert!(worst_batch < 2e-3, "attn_batch window mismatch {worst_batch}");
+        assert!(worst_paged < 2e-3, "attn_paged_batch window mismatch {worst_paged}");
+        // attn_flash requires hd=128; batch 9 crosses the FA_QT=8 query tile.
+        let hd = 128usize;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let (nkd, nhd) = (nkv * hd, nh * hd);
+        let mut worst_flash = 0f32;
+        let mut fchecked = 0usize;
+        for &win in &win_list {
+            for &pos0 in &pos_list {
+                for &batch in &[1usize, 3usize, 9usize] {
+                    let ctx = pos0 + batch;
+                    let kc: Vec<f32> = (0..ctx * nkd).map(|i| (i as f32 * 0.011 + 0.7).sin()).collect();
+                    let vc: Vec<f32> = (0..ctx * nkd).map(|i| (i as f32 * 0.013 + 0.3).cos()).collect();
+                    let q: Vec<f32> = (0..batch * nhd).map(|i| (i as f32 * 0.017 + 0.1).sin()).collect();
+                    let d_k = cu.alloc_buf(kc.len() * 4).unwrap();
+                    let d_v = cu.alloc_buf(vc.len() * 4).unwrap();
+                    let d_q = cu.alloc_buf(q.len() * 4).unwrap();
+                    let d_o = cu.alloc_buf(q.len() * 4).unwrap();
+                    assert!(cu.upload(&d_k, &kc));
+                    assert!(cu.upload(&d_v, &vc));
+                    assert!(cu.upload(&d_q, &q));
+                    assert!(cu.attn_flash(&d_q, &d_k, &d_v, &d_o, pos0, nh, nkv, hd, scale, batch, win),
+                        "flash launch win={win} pos0={pos0} batch={batch}");
+                    assert!(cu.sync_dev());
+                    let mut gf = vec![0f32; q.len()];
+                    assert!(cu.download(&d_o, &mut gf));
+                    for t in 0..batch {
+                        let pos = pos0 + t;
+                        for h in 0..nh {
+                            let r = attn_ref_row(&q[t * nhd..(t + 1) * nhd], &kc, &vc, nh, nkv, hd, scale, pos, win, h);
+                            for i in 0..hd {
+                                worst_flash = worst_flash.max((gf[(t * nh + h) * hd + i] - r[i]).abs());
+                                fchecked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("DBG window hd=128 flash: worst={worst_flash} over {fchecked} values");
+        assert!(worst_flash < 2e-3, "attn_flash window mismatch {worst_flash}");
     }
 
     /// Every registered GEMV kernel must reproduce the CPU dequant+dot path.

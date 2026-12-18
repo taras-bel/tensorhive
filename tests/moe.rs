@@ -176,6 +176,8 @@ fn build_model_typed(embd: usize, ffn: usize, expert_type: u32) -> Vec<u8> {
         offs.push(off);
         let n: u64 = t.dims.iter().product();
         off += tensor_bytes(ttype0(t.name), n) as u64;
+        // GGUF aligns every tensor start to general.alignment (32).
+        off = (off + 31) & !31;
     }
     // Patch the offsets in the table (they are the last u64 of each record).
     // Reconstruct instead: find each "offset" by scanning is fragile, so we
@@ -229,7 +231,10 @@ fn build_model_typed(embd: usize, ffn: usize, expert_type: u32) -> Vec<u8> {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         ((seed >> 8) as f32 / 65536.0) - 0.5
     };
-    for t in &tensors {
+    for (i, t) in tensors.iter().enumerate() {
+        while (w2.buf.len() as u64) < data_start as u64 + offs[i] {
+            w2.buf.push(0);
+        }
         let n: u64 = t.dims.iter().product();
         let is_norm = t.name.ends_with("norm.weight");
         let qt = ttype0(t.name);

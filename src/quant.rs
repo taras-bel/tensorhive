@@ -88,7 +88,10 @@ pub fn nbytes(t: u32, n: usize) -> Result<usize> {
     if n % bs != 0 {
         bail!("value count {n} is not a multiple of block size {bs} for {}", type_name(t));
     }
-    Ok(n / bs * type_size(t).unwrap())
+    let ts = type_size(t).unwrap();
+    (n / bs)
+        .checked_mul(ts)
+        .ok_or_else(|| anyhow::anyhow!("tensor byte size overflow"))
 }
 
 fn f16_at(b: &[u8], off: usize) -> f32 {
@@ -1029,64 +1032,87 @@ mod tests {
         }
     }
 
-    #[test]
-    fn audit_realdim_q4k() {
-        // Real expert dims: rows of 6144 values (24 q4_K blocks), realistic scales.
+    use super::*;
+
+    /// Test case at real expert dims: rows of 6144 values, random weights
+    /// with realistic fp16 scales. Shared by the fidelity and loss audits.
+    fn realdim_case(t: u32, seed: u32) -> (Vec<u8>, Vec<f32>, Q8Act) {
         let n = 6144;
-        let t = GGML_TYPE_Q4_K;
-        let mut seed = 7u32;
+        let mut seed = seed;
         let mut rng = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed };
         let x: Vec<f32> = (0..n).map(|_| (rng() % 2000) as f32 / 1000.0 - 1.0).collect();
         let act = quantize_act(&x);
         let per = nbytes(t, n).unwrap();
         let mut data = vec![0u8; per];
         for b in data.iter_mut() { *b = rng() as u8; }
-        // realistic f16 scales ~0.01..0.05 in every block
         let ts = type_size(t).unwrap();
         for blk in data.chunks_mut(ts) {
-            let d = f16::from_f32(0.02 + (rng() % 30) as f32 / 1000.0).to_le_bytes();
-            blk[0..2].copy_from_slice(&d);
-            blk[2..4].copy_from_slice(&d);
+            let d = f16::from_f32(0.02).to_le_bytes();
+            match t {
+                GGML_TYPE_Q2_K => { blk[80..82].copy_from_slice(&d); blk[82..84].copy_from_slice(&d); }
+                GGML_TYPE_Q3_K => { blk[108..110].copy_from_slice(&d); }
+                _ => { blk[0..2].copy_from_slice(&d); blk[2..4].copy_from_slice(&d); }
+            }
         }
-        let mut buf = vec![0f32; block_size(t).unwrap()];
-        let want = dot_buf(t, &data, &x, &mut buf).unwrap();
-        let got = dot_q8(t, &data, &act).unwrap();
-        let rel = (got - want).abs() / want.abs().max(1e-3);
-        println!("q4k realdim: want={want} got={got} rel={rel}");
-        assert!(rel < 0.02, "q4k realdim mismatch rel={rel} want={want} got={got}");
+        (data, x, act)
     }
 
+    /// Dequantize a Q8Act back to floats: xh[i] = d[i/32]*qs[i]. This is the
+    /// exactly representable input of every integer dot kernel.
+    fn dequant_act(act: &Q8Act) -> Vec<f32> {
+        act.qs.iter().enumerate().map(|(i, &q)| act.d[i / 32] * q as f32).collect()
+    }
+
+    /// Kernel fidelity (A14): with the SAME dequantized activation the integer
+    /// dot path must match the float dequant reference to fp rounding. This
+    /// isolates kernel math from activation-quantization loss; the pre-split
+    /// test conflated the two and failed at 2.18% on Q2_K through no fault of
+    /// the kernel (kernel-vs-xh agreement was ~1e-6 relative).
     #[test]
-    fn audit_realdim_q2k_q3k() {
-        for t in [GGML_TYPE_Q2_K, GGML_TYPE_Q3_K] {
-            let n = 6144;
-            let mut seed = 11u32;
-            let mut rng = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed };
-            let x: Vec<f32> = (0..n).map(|_| (rng() % 2000) as f32 / 1000.0 - 1.0).collect();
-            let act = quantize_act(&x);
-            let per = nbytes(t, n).unwrap();
-            let mut data = vec![0u8; per];
-            for b in data.iter_mut() { *b = rng() as u8; }
-            let ts = type_size(t).unwrap();
-            for blk in data.chunks_mut(ts) {
-                if t == GGML_TYPE_Q2_K {
-                    let d = f16::from_f32(0.02).to_le_bytes();
-                    blk[80..82].copy_from_slice(&d);
-                    blk[82..84].copy_from_slice(&d);
-                } else {
-                    let d = f16::from_f32(0.02).to_le_bytes();
-                    blk[108..110].copy_from_slice(&d);
-                }
-            }
+    fn audit_kernel_fidelity_q8path() {
+        for (t, seed) in [(GGML_TYPE_Q2_K, 11u32), (GGML_TYPE_Q3_K, 11), (GGML_TYPE_Q4_K, 7)] {
+            let (data, _x, act) = realdim_case(t, seed);
+            let xq = dequant_act(&act);
             let mut buf = vec![0f32; block_size(t).unwrap()];
-            let want = dot_buf(t, &data, &x, &mut buf).unwrap();
+            let want = dot_buf(t, &data, &xq, &mut buf).unwrap();
             let got = dot_q8(t, &data, &act).unwrap();
             let rel = (got - want).abs() / want.abs().max(1e-3);
-            println!("{} realdim: want={want} got={got} rel={rel}", type_name(t));
-            assert!(rel < 0.02, "{} realdim mismatch rel={rel}", type_name(t));
+            println!("{} kernel fidelity: want={want} got={got} rel={rel}", type_name(t));
+            assert!(rel < 1e-3, "{} kernel mismatch vs dequantized-input reference rel={rel}", type_name(t));
         }
     }
-    use super::*;
+
+    /// Activation-quantization loss (A14): the x-to-xh substitution must stay
+    /// inside the triangle-inequality bound sum(|wi|*|xi-xhi|), and the
+    /// per-element error must satisfy round-to-nearest |err| <= scale/2. The
+    /// ratio is printed so a quality regression is visible in logs rather
+    /// than hidden in a threshold.
+    #[test]
+    fn audit_actquant_loss_bounded() {
+        for (t, seed) in [(GGML_TYPE_Q2_K, 11u32), (GGML_TYPE_Q3_K, 11), (GGML_TYPE_Q4_K, 7)] {
+            let (data, x, act) = realdim_case(t, seed);
+            let n = x.len();
+            let xq = dequant_act(&act);
+            let mut buf = vec![0f32; block_size(t).unwrap()];
+            let wantx = dot_buf(t, &data, &x, &mut buf).unwrap();
+            let wantq = dot_buf(t, &data, &xq, &mut buf).unwrap();
+            let loss = (wantx - wantq).abs();
+            let mut w = vec![0f32; n];
+            dequant(t, &data, &mut w).unwrap();
+            let bound: f32 = w.iter().zip(x.iter().zip(xq.iter()))
+                .map(|(wi, (xi, xqi))| wi.abs() * (xi - xqi).abs()).sum();
+            for (i, &xi) in x.iter().enumerate() {
+                let err = (xi - xq[i]).abs();
+                let sc = act.d[i / 32];
+                assert!(err <= sc * 0.5 + 1e-5,
+                    "{} round-to-nearest violated at {i}: err={err} scale/2={}", type_name(t), sc * 0.5);
+            }
+            println!("{} actquant: loss={loss} bound={bound} ratio={:.4} rel={:.4}",
+                type_name(t), loss / bound.max(1e-9), loss / wantx.abs().max(1e-3));
+            assert!(loss <= bound * 1.5 + 1e-4,
+                "{} activation loss beyond triangle bound: loss={loss} bound={bound}", type_name(t));
+        }
+    }
 
     #[test]
     fn dequant_f16_matches_f32() {

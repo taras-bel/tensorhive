@@ -211,7 +211,7 @@ impl ContEngine {
         // Match complete cached prompt blocks in chain order.
         let mut table: Vec<u32> = Vec::new();
         let mut prefix_hash = HASH_SEED;
-        while (table.len() + 1) * KV_BLOCK <= pt {
+        while (table.len() + 1) * KV_BLOCK < pt {
             let b = table.len();
             let toks = &ids[b * KV_BLOCK..(b + 1) * KV_BLOCK];
             let h = block_hash(prefix_hash, toks);

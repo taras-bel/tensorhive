@@ -82,11 +82,12 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.pos + n > self.data.len() {
-            bail!("unexpected end of file at offset {}", self.pos);
-        }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let end = match self.pos.checked_add(n) {
+            Some(e) if e <= self.data.len() => e,
+            _ => bail!("unexpected end of file at offset {}", self.pos),
+        };
+        let s = &self.data[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
     fn u8(&mut self) -> Result<u8> {
@@ -111,7 +112,7 @@ impl<'a> Reader<'a> {
         Ok(f64::from_bits(self.u64()?))
     }
     fn string(&mut self) -> Result<String> {
-        let n = self.u64()? as usize;
+        let n = usize::try_from(self.u64()?).context("string length overflow")?;
         let b = self.take(n)?;
         Ok(String::from_utf8_lossy(b).to_string())
     }
@@ -128,7 +129,16 @@ impl<'a> Reader<'a> {
             8 => MetaValue::String(self.string()?),
             9 => {
                 let inner = self.u32()?;
-                let n = self.u64()? as usize;
+                if inner == 9 {
+                    bail!("nested GGUF arrays are invalid");
+                }
+                let n = usize::try_from(self.u64()?).context("array length overflow")?;
+                // Every element occupies at least one byte on the wire, so a
+                // count beyond the remaining input is corrupt  refuse the
+                // allocation instead of aborting on a huge Vec::with_capacity.
+                if n > self.data.len().saturating_sub(self.pos) {
+                    bail!("array of {n} elements exceeds remaining input");
+                }
                 let mut items = Vec::with_capacity(n);
                 for _ in 0..n {
                     items.push(self.value(inner)?);
@@ -155,6 +165,74 @@ pub struct Gguf {
     /// Source file per shard, for direct positioned reads that bypass the
     /// demand-paged mmap path (measurably faster for cold streaming).
     shard_files: Vec<std::path::PathBuf>,
+}
+
+/// Byte length of a tensor payload with overflow-checked arithmetic.
+fn tensor_data_len(t: &TensorInfo) -> Result<u64> {
+    let mut n: u64 = 1;
+    for d in &t.dims {
+        n = n
+            .checked_mul(*d)
+            .with_context(|| format!("tensor {} dimensions overflow", t.name))?;
+    }
+    let n = usize::try_from(n).with_context(|| format!("tensor {} element count overflow", t.name))?;
+    let len = quant::nbytes(t.dtype, n)?;
+    u64::try_from(len).context("tensor byte length overflow")
+}
+
+/// Up-front structural validation of every tensor against its shard file:
+/// computable size, aligned offset, extent inside the mapping and no
+/// overlap with other tensors. Truncated or corrupt files fail here at
+/// load time instead of halfway through inference. Tensors of unsupported
+/// dtypes keep the lazy error path: their sizes cannot be computed, but
+/// they may belong to a model this engine can still partially inspect.
+fn validate_layout(tensors: &[TensorInfo], maps: &[Mmap], data_starts: &[usize], alignment: usize) -> Result<()> {
+    let mut ranges: Vec<(usize, u64, u64, &str)> = Vec::with_capacity(tensors.len());
+    for t in tensors {
+        let map = maps
+            .get(t.shard)
+            .with_context(|| format!("tensor {} refers to missing shard {}", t.name, t.shard))?;
+        if t.offset % alignment as u64 != 0 {
+            bail!("tensor {} offset {} not aligned to {}", t.name, t.offset, alignment);
+        }
+        let mut elems: u64 = 1;
+        for d in &t.dims {
+            elems = elems
+                .checked_mul(*d)
+                .with_context(|| format!("tensor {} dimensions overflow", t.name))?;
+        }
+        let n = usize::try_from(elems)
+            .with_context(|| format!("tensor {} element count overflow", t.name))?;
+        // Unsupported dtypes keep the lazy error path: their size cannot be
+        // computed, and the file may still be partially inspectable.
+        let len = match quant::nbytes(t.dtype, n) {
+            Ok(v) => v as u64,
+            Err(_) => continue,
+        };
+        let start = (data_starts[t.shard] as u64)
+            .checked_add(t.offset)
+            .with_context(|| format!("tensor {} offset overflow", t.name))?;
+        let end = start
+            .checked_add(len)
+            .with_context(|| format!("tensor {} extent overflow", t.name))?;
+        if end > map.len() as u64 {
+            bail!(
+                "tensor {} extends past end of shard {} ({} bytes needed, file has {}): the file is truncated or corrupt",
+                t.name,
+                t.shard,
+                end,
+                map.len()
+            );
+        }
+        ranges.push((t.shard, start, end, t.name.as_str()));
+    }
+    ranges.sort_unstable();
+    for w in ranges.windows(2) {
+        if w[0].0 == w[1].0 && w[1].1 < w[0].2 {
+            bail!("tensors {} and {} overlap in shard {}", w[0].3, w[1].3, w[0].0);
+        }
+    }
+    Ok(())
 }
 
 /// Split `model-00002-of-00003.gguf` into ("model", 2, 3).
@@ -186,8 +264,21 @@ fn parse_shard(map: &Mmap, shard: usize) -> Result<(u32, HashMap<String, MetaVal
     if version < 2 || version > 3 {
         bail!("unsupported GGUF version {version}");
     }
-    let tensor_count = r.u64()? as usize;
-    let meta_count = r.u64()? as usize;
+    let tensor_count = r.u64()?;
+    let meta_count = r.u64()?;
+    // Wire minimums: a metadata entry is key-length(8)+type(4)+value(>=1),
+    // a tensor entry name-length(8)+n_dims(4)+dtype(4)+offset(8). Counts
+    // beyond what the remaining bytes can hold are corrupt; checking before
+    // with_capacity keeps hostile files from aborting the process.
+    let remaining = r.data.len().saturating_sub(r.pos) as u64;
+    if meta_count > remaining / 13 {
+        bail!("metadata count {meta_count} impossible for {} byte file", r.data.len());
+    }
+    if tensor_count > remaining / 24 {
+        bail!("tensor count {tensor_count} impossible for {} byte file", r.data.len());
+    }
+    let tensor_count = tensor_count as usize;
+    let meta_count = meta_count as usize;
     let mut metadata = HashMap::with_capacity(meta_count);
     for _ in 0..meta_count {
         let key = r.string()?;
@@ -213,7 +304,11 @@ fn parse_shard(map: &Mmap, shard: usize) -> Result<(u32, HashMap<String, MetaVal
     let alignment = metadata
         .get("general.alignment")
         .and_then(|v| v.as_u64())
-        .unwrap_or(32) as usize;
+        .unwrap_or(32);
+    if alignment == 0 || alignment > (1 << 20) {
+        bail!("implausible GGUF alignment {alignment}");
+    }
+    let alignment = alignment as usize;
     let data_start = align_up(r.pos, alignment);
     if data_start > map.len() {
         bail!("tensor data offset beyond end of file");
@@ -274,6 +369,11 @@ impl Gguf {
             data_starts.push(ds);
             maps.push(map);
         }
+        let alignment = metadata
+            .get("general.alignment")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(32) as usize;
+        validate_layout(&tensors, &maps, &data_starts, alignment)?;
         let data_start = data_starts[0];
         Ok(Self { version, metadata, tensors, data_start, maps, data_starts, shard_files: shard_paths })
     }
@@ -320,8 +420,7 @@ impl Gguf {
 
     /// Byte length of a tensor's payload.
     pub fn tensor_nbytes(&self, t: &TensorInfo) -> Result<usize> {
-        let n: u64 = t.dims.iter().product();
-        quant::nbytes(t.dtype, n as usize)
+        tensor_data_len(t).map(|v| v as usize)
     }
 
     /// Raw tensor bytes (memory-mapped, no copy).
@@ -331,11 +430,15 @@ impl Gguf {
             .maps
             .get(t.shard)
             .with_context(|| format!("tensor {} refers to missing shard {}", t.name, t.shard))?;
-        let start = self.data_starts[t.shard] + t.offset as usize;
-        if start + len > map.len() {
+        let off = usize::try_from(t.offset).context("tensor offset overflow")?;
+        let end = self.data_starts[t.shard]
+            .checked_add(off)
+            .and_then(|s| s.checked_add(len))
+            .with_context(|| format!("tensor {} extent overflow", t.name))?;
+        if end > map.len() {
             bail!("tensor {} extends past EOF", t.name);
         }
-        Ok(&map[start..start + len])
+        Ok(&map[end - len..end])
     }
 
     /// Dequantize a whole tensor into f32.
@@ -551,5 +654,172 @@ mod tests {
         let path = dir.path().join("bad.bin");
         std::fs::write(&path, b"not a model").unwrap();
         assert!(Gguf::open(&path).is_err());
+    }
+
+    /// Build a file with the given tensor table `(name, dims, dtype, offset)`
+    /// and raw payload bytes; caller controls padding.
+    fn build_file(specs: &[(&str, &[u64], u32, u64)], payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&(specs.len() as u64).to_le_bytes());
+        v.extend_from_slice(&1u64.to_le_bytes());
+        put_str(&mut v, "general.architecture");
+        v.extend_from_slice(&8u32.to_le_bytes());
+        put_str(&mut v, "llama");
+        for (name, dims, dtype, off) in specs {
+            put_str(&mut v, name);
+            v.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims.iter() {
+                v.extend_from_slice(&d.to_le_bytes());
+            }
+            v.extend_from_slice(&dtype.to_le_bytes());
+            v.extend_from_slice(&off.to_le_bytes());
+        }
+        while v.len() % 32 != 0 {
+            v.push(0);
+        }
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn open_err(data: &[u8]) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.gguf");
+        std::fs::write(&path, data).unwrap();
+        match Gguf::open(&path) {
+            Ok(_) => panic!("corrupt file opened successfully"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    #[test]
+    fn truncated_tensor_data_fails_at_open() {
+        // Table parses fine but the payload is short: must fail at open,
+        // not halfway through inference (A08).
+        let data = sample_file();
+        let err = open_err(&data[..data.len() - 1]);
+        assert!(err.contains("truncated"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn every_truncation_prefix_errors_cleanly() {
+        // Sweep every strict prefix: none may open, panic or abort.
+        let data = sample_file();
+        for n in 0..data.len() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sweep.gguf");
+            std::fs::write(&path, &data[..n]).unwrap();
+            assert!(Gguf::open(&path).is_err(), "prefix of {n} bytes must not open");
+        }
+    }
+
+    #[test]
+    fn overlapping_tensors_fail() {
+        // t0 covers [0,64) of the data section, t1 starts at 32.
+        let f = build_file(
+            &[("a", &[4, 4], 0, 0), ("b", &[4, 4], 0, 32)],
+            &[0u8; 128],
+        );
+        let err = open_err(&f);
+        assert!(err.contains("overlap"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn misaligned_offset_fails() {
+        let f = build_file(&[("a", &[4], 0, 4)], &[0u8; 64]);
+        let err = open_err(&f);
+        assert!(err.contains("aligned"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn dims_product_overflow_fails() {
+        let f = build_file(&[("a", &[u64::MAX, u64::MAX], 0, 0)], &[0u8; 64]);
+        let err = open_err(&f);
+        assert!(err.contains("overflow"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn huge_offset_fails() {
+        let f = build_file(&[("a", &[4], 0, 1 << 40)], &[0u8; 64]);
+        let err = open_err(&f);
+        assert!(err.contains("truncated"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn unsupported_dtype_stays_lazy() {
+        // dtype 99 has no computable size: the file still opens (it may be
+        // partially inspectable) but accessing the payload errors.
+        let f = build_file(&[("a", &[32], 99, 0)], &[0u8; 64]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u.gguf");
+        std::fs::write(&path, &f).unwrap();
+        let g = Gguf::open(&path).unwrap();
+        let t = g.tensor("a").unwrap();
+        assert!(g.tensor_bytes(t).is_err());
+    }
+
+    #[test]
+    fn huge_counts_do_not_abort() {
+        // tensor_count / meta_count of u64::MAX must error, not abort on a
+        // huge with_capacity allocation.
+        let mut v = Vec::new();
+        v.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&u64::MAX.to_le_bytes());
+        v.extend_from_slice(&u64::MAX.to_le_bytes());
+        v.extend_from_slice(&[0u8; 256]);
+        assert!(open_err(&v).len() > 1);
+    }
+
+    #[test]
+    fn huge_array_len_does_not_abort() {
+        let mut v = Vec::new();
+        v.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes()); // tensors
+        v.extend_from_slice(&1u64.to_le_bytes()); // metadata
+        put_str(&mut v, "x");
+        v.extend_from_slice(&9u32.to_le_bytes()); // array
+        v.extend_from_slice(&0u32.to_le_bytes()); // of u8
+        v.extend_from_slice(&u64::MAX.to_le_bytes());
+        v.extend_from_slice(&[0u8; 64]);
+        assert!(open_err(&v).len() > 1);
+    }
+
+    #[test]
+    fn nested_arrays_rejected() {
+        let mut v = Vec::new();
+        v.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        v.extend_from_slice(&3u32.to_le_bytes());
+        v.extend_from_slice(&0u64.to_le_bytes());
+        v.extend_from_slice(&1u64.to_le_bytes());
+        put_str(&mut v, "x");
+        v.extend_from_slice(&9u32.to_le_bytes()); // array
+        v.extend_from_slice(&9u32.to_le_bytes()); // of array  invalid
+        v.extend_from_slice(&1u64.to_le_bytes());
+        v.extend_from_slice(&[0u8; 64]);
+        assert!(open_err(&v).len() > 1);
+    }
+
+    #[test]
+    fn random_corruption_never_panics() {
+        // Deterministic byte flips across the header/table region: any
+        // outcome is acceptable except a panic or abort.
+        let data = sample_file();
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        for _ in 0..200 {
+            let mut m = data.clone();
+            let pos = next() % 96;
+            m[pos] ^= (next() as u8) | 1;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fuzz.gguf");
+            std::fs::write(&path, &m).unwrap();
+            let _ = Gguf::open(&path);
+        }
     }
 }
