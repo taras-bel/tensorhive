@@ -48,6 +48,11 @@ pub struct HfConfig {
     pub shared_expert_intermediate: u64,
     pub first_k_dense: u64,
     pub sliding_window: u64,
+    /// HF qwen-family configs treat sliding_window as inert unless this
+    /// flag is true — qwen2moe carries a vestigial value with the flag
+    /// false. Mistral-family configs predate the flag entirely: for them
+    /// the value alone is authoritative. None = key absent.
+    pub use_sliding_window: Option<bool>,
     pub tie_embeddings: bool,
     pub eos_token_id: Option<u64>,
     pub bos_token_id: Option<u64>,
@@ -95,6 +100,7 @@ impl HfConfig {
             shared_expert_intermediate: g("shared_expert_intermediate_size").unwrap_or(0),
             first_k_dense: g("first_k_dense_replace").unwrap_or(0),
             sliding_window: g("sliding_window").unwrap_or(0),
+            use_sliding_window: c.get("use_sliding_window").and_then(|v| v.as_bool()),
             tie_embeddings: c["tie_word_embeddings"].as_bool().unwrap_or(false),
             eos_token_id: g("eos_token_id"),
             bos_token_id: g("bos_token_id"),
@@ -325,8 +331,13 @@ pub fn permute_rope_rows(data: &[u8], rows: usize, cols: usize, n_heads: usize, 
         bail!("rows {rows} not divisible by n_heads {n_heads}");
     }
     let hd = rows / n_heads;
+    if hd == 1 {
+        // Degenerate tiny-test models: a single element per head cannot be
+        // interleaved, and the permutation is mathematically the identity.
+        return Ok(data.to_vec());
+    }
     if hd % 2 != 0 {
-        bail!("head dim {hd} is odd — cannot interleave halves");
+        bail!("head dim {hd} is odd — rope pairing impossible, refusing to guess");
     }
     let row_bytes = cols * elem;
     if data.len() != rows * row_bytes {
@@ -642,7 +653,11 @@ fn convert_impl(
             meta.push((format!("{arch}.expert_shared_feed_forward_length"), OutMeta::U32(cfg.shared_expert_intermediate as u32)));
         }
     }
-    if cfg.sliding_window > 0 {
+    // Write sliding_window only when it is semantically live: either the
+    // family predates the use_sliding_window flag (mistral — value alone is
+    // authoritative) or the flag explicitly enables it (qwen).
+    let swa_live = cfg.sliding_window > 0 && cfg.use_sliding_window.unwrap_or(true);
+    if swa_live {
         meta.push((format!("{arch}.attention.sliding_window"), OutMeta::U32(cfg.sliding_window as u32)));
     }
 

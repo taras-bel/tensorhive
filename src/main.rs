@@ -109,6 +109,11 @@ enum Cmd {
         /// Do not prepend the tokenizer BOS token
         #[arg(long = "no-bos")]
         no_bos: bool,
+        /// Comma-separated token ids — exact input, overrides --prompt,
+        /// no template wrapping and no BOS insertion (parity harnesses feed
+        /// the identical id sequence to every engine)
+        #[arg(long)]
+        ids: Option<String>,
         /// Chat template: plain, chatml/qwen, llama2
         #[arg(long = "chat-template", default_value = "plain")]
         chat_template: String,
@@ -406,6 +411,7 @@ fn main() -> Result<()> {
             expert_cache_mb,
             prefetch,
             no_bos,
+            ids,
             quiet,
             stop,
             device,
@@ -419,6 +425,11 @@ fn main() -> Result<()> {
                 Some(f) => std::fs::read_to_string(f).expect("read prompt file"),
                 None => prompt,
             };
+            let ids_override = ids.map(|s| {
+                s.split(',')
+                    .map(|t| t.trim().parse::<u32>().expect("bad token id in --ids"))
+                    .collect::<Vec<u32>>()
+            });
             generate(
                 &model,
                 &prompt,
@@ -447,6 +458,7 @@ fn main() -> Result<()> {
                 gpu_share,
                 vram_share,
                 &chat_template,
+                ids_override,
             )
         }
         Cmd::Bench { model, prompt, tokens, ctx, threads, expert_cache_mb, prefetch, kv_int8, speculative, no_speculative, draft_n, draft_k, device, gpu_share, vram_share, util_cap, json, no_warmup, chat_template } => {
@@ -947,17 +959,24 @@ fn generate(
     gpu_share: f32,
     vram_share: f32,
     chat_template: &str,
+    ids_override: Option<Vec<u32>>,
 ) -> Result<()> {
     let dev = tensorhive::gpu::Device::parse(device)?;
     let model = Model::open_device_shares(path, dev, gpu_share, vram_share)
         .context("loading model")?;
-    let segments = wrap_segments(prompt, chat_template);
-    let mut ids = model.tok.encode_segments(&segments);
-    if bos {
-        if let Some(b) = model.bos_token() {
-            ids.insert(0, b);
+    let mut ids = match ids_override {
+        Some(v) => v,
+        None => {
+            let segments = wrap_segments(prompt, chat_template);
+            let mut ids = model.tok.encode_segments(&segments);
+            if bos {
+                if let Some(b) = model.bos_token() {
+                    ids.insert(0, b);
+                }
+            }
+            ids
         }
-    }
+    };
     if ids.is_empty() {
         anyhow::bail!("prompt produced no tokens");
     }

@@ -256,6 +256,51 @@ fn moe_experts_fuse_in_order() {
 }
 
 #[test]
+fn sharded_kit_converts_like_single_file() {
+    // The 8-shard HF layout is the norm for real models — the conversion
+    // must assemble the same artifact as if the tensors were in one file.
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), "llama", "");
+    write_tokenizer(dir.path());
+    let kit = dense_kit();
+    let half = kit.len() / 2;
+    let mut wm = String::new();
+    for (i, (name, _, _, _)) in kit.iter().enumerate() {
+        let shard = if i < half { "model-00001-of-00002.safetensors" } else { "model-00002-of-00002.safetensors" };
+        wm.push_str(&format!("\"{name}\":\"{shard}\","));
+    }
+    let index = format!("{{\"metadata\":{{\"total_size\":0}},\"weight_map\":{{{}}}}}", wm.trim_end_matches(','));
+    std::fs::write(dir.path().join("model.safetensors.index.json"), index).unwrap();
+    write_safetensors(&dir.path().join("model-00001-of-00002.safetensors"), &kit[..half]);
+    write_safetensors(&dir.path().join("model-00002-of-00002.safetensors"), &kit[half..]);
+
+    let out = dir.path().join("sharded.gguf");
+    let rep = convert::convert_dir(dir.path(), &out).unwrap();
+    assert!(rep.skipped.is_empty(), "skipped: {:?}", rep.skipped);
+    let g = tensorhive::gguf::Gguf::open(&out).unwrap();
+    assert!(g.tensor("blk.0.attn_q.weight").is_some());
+    assert!(g.tensor("output.weight").is_some());
+    let recipe = tensorhive::recipe::compile(&g);
+    assert!(tensorhive::recipe::validate(&recipe).runnable());
+}
+
+#[test]
+fn sharded_index_missing_tensor_is_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    let kit = dense_kit();
+    write_safetensors(&dir.path().join("model-00001-of-00002.safetensors"), &kit);
+    // index references a tensor the shard does not physically hold
+    let index = r#"{"metadata":{"total_size":0},"weight_map":{"phantom.weight":"model-00001-of-00002.safetensors"}}"#;
+    std::fs::write(dir.path().join("model.safetensors.index.json"), index).unwrap();
+    std::fs::write(
+        dir.path().join("model-00002-of-00002.safetensors"),
+        std::fs::read(dir.path().join("model-00001-of-00002.safetensors")).unwrap(),
+    )
+    .unwrap();
+    assert!(StModel::open_dir(dir.path()).is_err(), "phantom assignment must fail");
+}
+
+#[test]
 fn incomplete_expert_set_refused() {
     let dir = tempfile::tempdir().unwrap();
     write_config(
