@@ -1109,6 +1109,86 @@ impl Q4Exp {
         Some(())
     }
 
+    /// FFN-side prologue behind one sync: the hc mixing chain plus the router
+    /// projection reading the device-resident mixed vector. The router matvec
+    /// is memory-bound on the host (~80MB/token streamed across layers) while
+    /// the GPU executes it in microseconds inside the chain.
+    /// Returns (router_logits, mixed, inject).
+    fn ffn_router_chain(&self, res_flat: &[f32], l: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let cfg = &self.cfg;
+        let hc = cfg.hc;
+        let n_embd = cfg.n_embd;
+        let hclr = cfg.hc_lr;
+        let inv = 1.0 / hc as f32;
+
+        self.hc_chain_launch(
+            res_flat,
+            l,
+            true,
+            &format!("blk.{l}.hc_ffn_down_inject.weight"),
+            &format!("blk.{l}.hc_ffn_up.weight"),
+        )?;
+
+        let rn = format!("blk.{l}.ffn_gate_inp.weight");
+        let rt = self.w.t(&rn).ok()?;
+        let rb = self.w.g.tensor_bytes(rt).ok()?;
+        let r_cols = rt.dims[0] as usize;
+        let r_rows: usize = rt.dims[1..].iter().product::<u64>() as usize;
+        if r_rows > 1024 {
+            return None;
+        }
+        let rwptr = cu.quant_weight_ptr(&rn, r_rows, r_cols, rt.dtype, rb)?;
+        if !cu.gemv_dev_raw_float(rwptr, r_rows, r_cols, rt.dtype, &ws.mixed, &ws.proj2) {
+            return None;
+        }
+
+        if !cu.sync_dev() {
+            return None;
+        }
+        let mut logits = vec![0f32; r_rows];
+        let mut mixed = vec![0f32; n_embd];
+        let mut lo_inj = vec![0f32; hclr + hc];
+        let total = r_rows + n_embd + hclr + hc;
+        if !ws.pin.is_null() && total <= ws.pin_floats {
+            let p = ws.pin as *mut f32;
+            let mut off = 0usize;
+            let mut ok = true;
+            for (src, n) in [
+                (ws.proj2.ptr(), r_rows),
+                (ws.mixed.ptr(), n_embd),
+                (ws.lo_inj.ptr(), hclr + hc),
+            ] {
+                if ok && cu.download_pin(src, unsafe { p.add(off) }, n) {
+                    off += n;
+                } else {
+                    ok = false;
+                }
+            }
+            if !ok {
+                return None;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(p, logits.as_mut_ptr(), r_rows);
+                std::ptr::copy_nonoverlapping(p.add(r_rows), mixed.as_mut_ptr(), n_embd);
+                std::ptr::copy_nonoverlapping(p.add(r_rows + n_embd), lo_inj.as_mut_ptr(), hclr + hc);
+            }
+        } else {
+            if !cu.download(&ws.proj2, &mut logits) {
+                return None;
+            }
+            if !cu.download(&ws.mixed, &mut mixed) {
+                return None;
+            }
+            if !cu.download(&ws.lo_inj, &mut lo_inj) {
+                return None;
+            }
+        }
+        let inject: Vec<f32> = lo_inj[hclr..hclr + hc].iter().map(|v| v * inv).collect();
+        Some((logits, mixed, inject))
+    }
+
     /// Full attention-side prologue for a GDN layer behind one sync: the hc
     /// mixing chain plus the qkvz and beta/alpha projections reading the
     /// device-resident mixed vector. Returns (qkvz, ba, inject).
@@ -2333,13 +2413,22 @@ impl Q4Exp {
         let rw = &self.router_w[l];
         let cols = x.len();
         let rows = rw.len() / cols;
-        let mut router: Vec<f32> = (0..rows)
+        let router: Vec<f32> = (0..rows)
             .into_par_iter()
             .map(|r| {
                 let row = &rw[r * cols..(r + 1) * cols];
-                row.iter().zip(x.iter()).map(|(a, b)| a * b).sum()
+                crate::simd::dot(row, x)
             })
             .collect();
+
+        MOE_ROUTER_NS.fetch_add(t_router.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.moe_dispatch(x, l, router)
+    }
+
+    /// Expert selection and execution with precomputed router logits —
+    /// shared by the host-matvec path and the device-chain path.
+    fn moe_dispatch(&self, x: &[f32], l: usize, mut router: Vec<f32>) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
         softmax(&mut router);
         let k = cfg.n_expert_used.min(cfg.n_expert);
         let mut order: Vec<usize> = (0..router.len()).collect();
@@ -2347,8 +2436,6 @@ impl Q4Exp {
         order.truncate(k);
         let wsum: f32 = order.iter().map(|&e| router[e]).sum();
         let renorm = if wsum > 0.0 { wsum } else { 1.0 };
-
-        MOE_ROUTER_NS.fetch_add(t_router.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if self.expv.is_some() && self.expws.is_some() && self.moe_gpu_dtypes_ok(l) {
             if let Some(out) = self.moe_gpu(x, l, &order, &router, renorm)? {
                 return Ok(out);
@@ -2589,25 +2676,36 @@ impl Q4Exp {
             self.hc_combine(&mut res, &attn_out, &inject);
 
             let ts = std::time::Instant::now();
-            let (mixed_f, inject_f) = match self.hc_mix_dev(
-                &res,
-                l,
-                true,
-                &format!("blk.{l}.hc_ffn_down_inject.weight"),
-                &format!("blk.{l}.hc_ffn_up.weight"),
-            ) {
-                Some(v) => v,
-                None => self.hc_mix(
+            // FFN side: fold the router projection into the hc chain — the
+            // router matvec is memory-bound on the host but free on-device.
+            let mut pre: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = self.ffn_router_chain(&res, l);
+            if pre.is_none() {
+                let (m, inj) = match self.hc_mix_dev(
                     &res,
-                    &self.hc_ffn_norm[l],
+                    l,
+                    true,
                     &format!("blk.{l}.hc_ffn_down_inject.weight"),
                     &format!("blk.{l}.hc_ffn_up.weight"),
-                )?,
-            };
+                ) {
+                    Some(v) => v,
+                    None => self.hc_mix(
+                        &res,
+                        &self.hc_ffn_norm[l],
+                        &format!("blk.{l}.hc_ffn_down_inject.weight"),
+                        &format!("blk.{l}.hc_ffn_up.weight"),
+                    )?,
+                };
+                pre = Some((Vec::new(), m, inj));
+            }
+            let (logits, mixed_f, inject_f) = pre.unwrap();
             lap(ts, &mut t_hc);
 
             let ts = std::time::Instant::now();
-            let ffn_out = self.moe_step(&mixed_f, l)?;
+            let ffn_out = if logits.is_empty() {
+                self.moe_step(&mixed_f, l)?
+            } else {
+                self.moe_dispatch(&mixed_f, l, logits)?
+            };
             lap(ts, &mut t_moe);
             self.hc_combine(&mut res, &ffn_out, &inject_f);
         }
