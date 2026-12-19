@@ -167,7 +167,8 @@ impl Weights {
         // tensor name); per-call cost is activation upload + gemv + download.
         // Small matrices stay on the CPU — the launch/sync overhead dominates
         // below a megabyte or two of weight traffic.
-        if std::env::var_os("TENSORHIVE_Q4_NOGPU").is_none() && rows * rb >= (1 << 20) {
+        let gpu_min: usize = std::env::var("TENSORHIVE_Q4_GPUMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20);
+        if std::env::var_os("TENSORHIVE_Q4_NOGPU").is_none() && rows * rb >= gpu_min {
             if let Some(cu) = &self.cuda {
                 if let Some(y) = cu.matvec(name, rows, cols, t.dtype, data, x) {
                     return Ok(y);
@@ -700,6 +701,10 @@ pub static MOE_ENSURE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 pub static MOE_SPIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_ROUTER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_CPUFB_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ATTN_PROJ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ATTN_REC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ATTN_OUT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ATTN_MISC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct Q4Exp {
     pub cfg: Q4Config,
@@ -1009,12 +1014,15 @@ impl Q4Exp {
         let gi = self.gdn_idx(l);
 
         // fused projection: rows [qkv (conv_ch) | z (val_dim)]
+        let tp = std::time::Instant::now();
         let qkvz = self.w.matvec(&format!("blk.{l}.attn_qkv_gate.weight"), x)?;
         let qkv = qkvz[..conv_ch].to_vec();
         let z = &qkvz[conv_ch..];
 
         // beta/alpha projections (fused: beta rows then alpha rows)
         let ba = self.w.matvec(&format!("blk.{l}.ssm_beta_alpha.weight"), x)?;
+        ATTN_PROJ_NS.fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let tm = std::time::Instant::now();
         let beta_in = &ba[..nvh];
         let alpha_in = &ba[nvh..];
 
@@ -1067,6 +1075,8 @@ impl Q4Exp {
         let scale = 1.0 / (hd as f32).sqrt();
         let ssm_dt = &self.ssm_dt[gi];
         let ssm_a = &self.ssm_a[gi];
+        ATTN_MISC_NS.fetch_add(tm.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let tr = std::time::Instant::now();
         let head_out: Vec<f32> = state
             .par_chunks_mut(hd * hd)
             .enumerate()
@@ -1122,7 +1132,11 @@ impl Q4Exp {
             }
         }
 
-        self.w.matvec(&format!("blk.{l}.ssm_out.weight"), &out)
+        ATTN_REC_NS.fetch_add(tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let to = std::time::Instant::now();
+        let r = self.w.matvec(&format!("blk.{l}.ssm_out.weight"), &out);
+        ATTN_OUT_NS.fetch_add(to.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
     }
 
     // ---- QSA attention ------------------------------------------------------
@@ -1134,10 +1148,52 @@ impl Q4Exp {
         let nkv = cfg.n_head_kv;        // 2
         let ai = self.attn_idx(l);
 
-        // q is packed [q|gate] per head: head h occupies 2*hd rows
-        let q_full = self.w.matvec(&format!("blk.{l}.attn_q.weight"), x)?;
-        let mut k_cur = self.w.matvec(&format!("blk.{l}.attn_k.weight"), x)?;
-        let v_cur = self.w.matvec(&format!("blk.{l}.attn_v.weight"), x)?;
+        // q is packed [q|gate] per head: head h occupies 2*hd rows.
+        // q/k/v share the input and are independent: batched behind one sync.
+        let mut q_full: Vec<f32> = Vec::new();
+        let mut k_cur: Vec<f32> = Vec::new();
+        let mut v_cur: Vec<f32> = Vec::new();
+        let mut batched = false;
+        if std::env::var_os("TENSORHIVE_Q4_NOBATCH").is_none() {
+            if let Some(cu) = &self.w.cuda {
+                let names = [
+                    format!("blk.{l}.attn_q.weight"),
+                    format!("blk.{l}.attn_k.weight"),
+                    format!("blk.{l}.attn_v.weight"),
+                ];
+                let mut reqs: Vec<(&str, usize, usize, u32, &[u8])> = Vec::with_capacity(3);
+                let mut ok = true;
+                let mut metas = Vec::new();
+                for n in &names {
+                    match self.w.t(n) {
+                        Ok(t) => {
+                            let cols = t.dims[0] as usize;
+                            let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+                            match self.w.g.tensor_bytes(t) {
+                                Ok(b) => metas.push((n.as_str(), rows, cols, t.dtype, b)),
+                                Err(_) => { ok = false; break; }
+                            }
+                        }
+                        Err(_) => { ok = false; break; }
+                    }
+                }
+                if ok {
+                    reqs.append(&mut metas);
+                    if let Some(outs) = cu.matvec_batch(&reqs, x) {
+                        q_full = outs[0].clone();
+                        k_cur = outs[1].clone();
+                        v_cur = outs[2].clone();
+                        batched = true;
+                    }
+                }
+            }
+        }
+        if !batched {
+            q_full = self.w.matvec(&format!("blk.{l}.attn_q.weight"), x)?;
+            k_cur = self.w.matvec(&format!("blk.{l}.attn_k.weight"), x)?;
+            v_cur = self.w.matvec(&format!("blk.{l}.attn_v.weight"), x)?;
+        }
+        let mut k_cur = k_cur;
 
         // per-head rms norm on q and k; split q and gate
         let mut q_heads = vec![0f32; nh * hd];
@@ -2209,8 +2265,16 @@ impl Q4Exp {
             let wst = WRK_STAGE_NS.swap(0, Relaxed) as f64 / 1e6;
             let wht = WRK_HTOD_NS.swap(0, Relaxed) as f64 / 1e6;
             let wj = WRK_JOBS.swap(0, Relaxed);
+            let apr = ATTN_PROJ_NS.swap(0, Relaxed) as f64 / 1e6;
+            let are = ATTN_REC_NS.swap(0, Relaxed) as f64 / 1e6;
+            let aou = ATTN_OUT_NS.swap(0, Relaxed) as f64 / 1e6;
+            let amsc = ATTN_MISC_NS.swap(0, Relaxed) as f64 / 1e6;
+            let mvu = crate::cuda::MV_UPL_NS.swap(0, Relaxed) as f64 / 1e6;
+            let mvs = crate::cuda::MV_SYNC_NS.swap(0, Relaxed) as f64 / 1e6;
+            let mvd = crate::cuda::MV_DNL_NS.swap(0, Relaxed) as f64 / 1e6;
+            let mvn = crate::cuda::MV_N.swap(0, Relaxed);
             eprintln!(
-                "[q4time] hc {t_hc:.1} attn {t_attn:.1} moe {t_moe:.1} (issue {issue:.1} rslv {resolv:.1} ens {ens:.1} spin {spin:.1} rtr {routert:.1} cpufb {cpufb:.1} upl {upl:.1}x{upln} tail {tail:.1} wrk cv{wcv:.1} st{wst:.1} ht{wht:.1} j{wj}) ple {t_ple:.1} outproj {t_out:.1} ms"
+                "[q4time] hc {t_hc:.1} attn {t_attn:.1} (proj {apr:.1} rec {are:.1} aout {aou:.1} amsc {amsc:.1}) moe {t_moe:.1} (issue {issue:.1} rslv {resolv:.1} ens {ens:.1} spin {spin:.1} rtr {routert:.1} cpufb {cpufb:.1} upl {upl:.1}x{upln} tail {tail:.1} wrk cv{wcv:.1} st{wst:.1} ht{wht:.1} j{wj}) ple {t_ple:.1} outproj {t_out:.1} | mv u{mvu:.1} s{mvs:.1} d{mvd:.1} n{mvn} ms"
             );
         }
         Ok(logits)

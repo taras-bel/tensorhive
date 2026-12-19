@@ -248,6 +248,10 @@ struct Scratch {
     cap_bq: usize,
     cap_x: usize,
     cap_y: usize,
+    hx: *mut c_void,
+    hy: *mut c_void,
+    cap_hx: usize,
+    cap_hy: usize,
     mmq_yq: *mut c_void,
     cap_mmq_yq: usize,
 }
@@ -427,6 +431,12 @@ fn load_driver() -> Option<Library> {
 }
 
 /// Kernels that use the split-K block mapping (one block per row).
+pub static MV_UPL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MV_LCH_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MV_SYNC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MV_DNL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MV_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn is_splitk(kname: &str) -> bool {
     matches!(
         kname,
@@ -955,6 +965,10 @@ impl Cuda {
                     cap_bq_d: 0,
                     cap_bq: 0,
                     cap_x: 0,
+            hx: std::ptr::null_mut(),
+            hy: std::ptr::null_mut(),
+            cap_hx: 0,
+            cap_hy: 0,
                     cap_y: 0,
                     mmq_yq: std::ptr::null_mut(),
                     cap_mmq_yq: 0,
@@ -2115,14 +2129,41 @@ impl Cuda {
         if !self.ensure_scratch(&mut s, cols, rows) {
             return None;
         }
-        let rc = unsafe {
-            (self.memcpy)(
-                s.x,
-                x.as_ptr() as *const c_void,
-                cols * 4,
-                CUDA_MEMCPY_HOST_TO_DEVICE,
-            )
+        MV_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
+        // Pinned staging both ways: a pageable sync memcpy on WDDM costs a
+        // kernel-mode round trip with pipeline-flush semantics (~20us up,
+        // ~70us down per call), while async copies from/to pinned memory are
+        // fire-and-forget DMA folded into the single sync point below.
+        // Measured WDDM behavior: small async DMA copies on the compute stream
+        // cost MORE than the pageable sync memcpys they replace (the driver
+        // fast-paths small synchronous copies), so the pinned path is opt-in
+        // only. A/B: u5+s11+d19 ms/tok sync vs u4.6+s28+d31 pinned-async.
+        let use_pinned = std::env::var_os("TENSORHIVE_PINNED_MV").is_some()
+            && self.memcpy_async.is_some()
+            && self.ensure_host_scratch(&mut s, cols, count);
+        let rc = if use_pinned {
+            unsafe {
+                std::ptr::copy_nonoverlapping(x.as_ptr(), s.hx as *mut f32, cols);
+                (self.memcpy_async.unwrap())(
+                    s.x,
+                    s.hx,
+                    cols * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                    self.stream,
+                )
+            }
+        } else {
+            unsafe {
+                (self.memcpy)(
+                    s.x,
+                    x.as_ptr() as *const c_void,
+                    cols * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE,
+                )
+            }
         };
+        MV_UPL_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if rc != 0 {
             return None;
         }
@@ -2173,29 +2214,215 @@ impl Cuda {
             }
             return None;
         }
+        // Enqueue the result download right behind the kernel: the copies are
+        // stream-ordered, so a single sync covers launch + DMA. With pageable
+        // downloads this needed two round trips through the driver.
+        let mut out = vec![0f32; count];
+        let td = std::time::Instant::now();
+        if use_pinned {
+            let rc2 = unsafe {
+                (self.memcpy_async.unwrap())(
+                    s.hy,
+                    s.y,
+                    count * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                    self.stream,
+                )
+            };
+            if rc2 != 0 {
+                return None;
+            }
+        }
         let t_sync = std::time::Instant::now();
         if unsafe { (self.sync)() } != 0 {
             return None;
         }
+        MV_SYNC_NS.fetch_add(t_sync.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if dbg_flag("TENSORHIVE_GPU_TIME") {
             let ms = t_sync.elapsed().as_secs_f64() * 1000.0;
-            if ms > 1.0 {
+            if ms > 0.15 {
                 eprintln!("[gpu-time] {name} {kname} {rows}x{cols} {ms:.2} ms");
             }
         }
-        let mut out = vec![0f32; count];
+        let ok = if use_pinned {
+            unsafe { std::ptr::copy_nonoverlapping(s.hy as *const f32, out.as_mut_ptr(), count) };
+            true
+        } else {
+            let rc = unsafe {
+                (self.memcpy)(
+                    out.as_mut_ptr() as *mut c_void,
+                    s.y,
+                    count * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                )
+            };
+            rc == 0
+        };
+        MV_DNL_NS.fetch_add(td.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if !ok {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Grow the pinned host staging buffers to fit one activation upload and
+    /// one result download. Pinned memory bypasses the driver's bounce
+    /// buffering, which is where most of the per-matvec latency lives.
+    fn ensure_host_scratch(&self, s: &mut Scratch, cols: usize, rows: usize) -> bool {
+        if s.cap_hx < cols * 4 {
+            if !s.hx.is_null() {
+                self.pinned_free(s.hx);
+                s.hx = std::ptr::null_mut();
+                s.cap_hx = 0;
+            }
+            let nb = (cols * 4).max(1 << 16);
+            let p = self.pinned_alloc(nb);
+            if p.is_null() {
+                return false;
+            }
+            s.hx = p;
+            s.cap_hx = nb;
+        }
+        if s.cap_hy < rows * 4 {
+            if !s.hy.is_null() {
+                self.pinned_free(s.hy);
+                s.hy = std::ptr::null_mut();
+                s.cap_hy = 0;
+            }
+            let nb = (rows * 4).max(1 << 16);
+            let p = self.pinned_alloc(nb);
+            if p.is_null() {
+                return false;
+            }
+            s.hy = p;
+            s.cap_hy = nb;
+        }
+        true
+    }
+
+    /// Launch several independent quant gemvs that share one activation
+    /// vector behind a single device sync. Per-matvec WDDM round trips cost
+    /// ~130us each; batching removes all but one. Outputs are laid out
+    /// contiguously in the scratch y buffer in request order and downloaded
+    /// in a single copy.
+    ///
+    /// Each request: (name, rows, cols, dtype, bytes). Returns None when any
+    /// weight cannot be resident or lacks a quant kernel — callers fall back
+    /// to the per-matvec path.
+    pub fn matvec_batch(
+        &self,
+        reqs: &[(&str, usize, usize, u32, &[u8])],
+        x: &[f32],
+    ) -> Option<Vec<Vec<f32>>> {
+        if reqs.is_empty() {
+            return Some(Vec::new());
+        }
+        let cu_launch = self.cu_launch?;
+        // resolve kernels and weights first; any failure aborts the batch
+        let mut resolved: Vec<(DevTensor, *mut c_void, usize, usize, bool)> = Vec::with_capacity(reqs.len());
+        let mut total_rows = 0usize;
+        let mut max_cols = 0usize;
+        for &(name, rows, cols, dtype, bytes) in reqs {
+            if x.len() != cols {
+                return None;
+            }
+            let (kname, block_bytes) = kernel_name(dtype)?;
+            let func = *self.kernels.get(kname)?;
+            let w = self.weight_ref(name, rows, cols, dtype, bytes, Kind::Quant)?;
+            if w.rows != rows || w.cols != cols {
+                return None;
+            }
+            let nb = quant::nbytes(dtype, cols).ok()? / block_bytes;
+            let _ = nb;
+            resolved.push((w, func, rows, cols, is_splitk(kname)));
+            total_rows += rows;
+            max_cols = max_cols.max(cols);
+        }
+        let mut s = self.scratch.lock().ok()?;
+        if !self.ensure_scratch(&mut s, max_cols, total_rows) {
+            return None;
+        }
+        // single activation upload
         let rc = unsafe {
             (self.memcpy)(
-                out.as_mut_ptr() as *mut c_void,
+                s.x,
+                x.as_ptr() as *const c_void,
+                max_cols * 4,
+                CUDA_MEMCPY_HOST_TO_DEVICE,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let mut y_off = 0usize;
+        for (w, func, rows, cols, splitk) in resolved.iter().map(|(w, f, r, c, sk)| (w, *f, r, c, *sk)) {
+            let mut a_w = w.ptr;
+            let mut a_x = s.x;
+            let mut a_y = unsafe { (s.y as *mut u8).add(y_off * 4) } as *mut c_void;
+            let mut a_rows = *rows as i32;
+            let mut a_cols = *cols as i32;
+            let mut a_rb = w.row_bytes as i32;
+            let mut a_nb = w.nblocks as i32;
+            let mut args: [*mut c_void; 7] = [
+                &mut a_w as *mut *mut c_void as *mut c_void,
+                &mut a_x as *mut *mut c_void as *mut c_void,
+                &mut a_y as *mut *mut c_void as *mut c_void,
+                &mut a_rows as *mut i32 as *mut c_void,
+                &mut a_cols as *mut i32 as *mut c_void,
+                &mut a_rb as *mut i32 as *mut c_void,
+                &mut a_nb as *mut i32 as *mut c_void,
+            ];
+            // Split-K kernels take one block per row; the others pack 4 rows
+            // per block (one warp each) — same rule as matvec_quant.
+            let grid = if splitk {
+                *rows as u32
+            } else {
+                ((*rows as u32) + warps - 1) / warps
+            };
+            let rc = unsafe {
+                cu_launch(
+                    func,
+                    grid,
+                    1,
+                    1,
+                    warps * 32,
+                    1,
+                    1,
+                    0,
+                    self.stream,
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return None;
+            }
+            y_off += rows;
+        }
+        if unsafe { (self.sync)() } != 0 {
+            return None;
+        }
+        // single contiguous download, then split per request
+        let mut flat = vec![0f32; total_rows];
+        let rc = unsafe {
+            (self.memcpy)(
+                flat.as_mut_ptr() as *mut c_void,
                 s.y,
-                count * 4,
+                total_rows * 4,
                 CUDA_MEMCPY_DEVICE_TO_HOST,
             )
         };
         if rc != 0 {
             return None;
         }
-        Some(out)
+        let mut outs = Vec::with_capacity(reqs.len());
+        let mut off = 0usize;
+        for (_, _, rows, _, _) in &resolved {
+            outs.push(flat[off..off + rows].to_vec());
+            off += rows;
+        }
+        Some(outs)
     }
 
     /// cuBLAS f16 fallback for tensor types without a custom kernel.
@@ -2466,7 +2693,16 @@ impl Cuda {
         }
     }
 
+    pub fn sync_dev_public(&self) -> bool { self.sync_dev() }
     pub fn sync_dev(&self) -> bool {
+        // A/B measurable: stream sync is semantically sufficient (all decode
+        // work is on one stream) and on some WDDM stacks measurably cheaper
+        // than a full device sync.
+        if std::env::var_os("TENSORHIVE_STREAMSYNC").is_some() {
+            if let Some(f) = self.stream_sync {
+                return unsafe { f(self.stream) == 0 };
+            }
+        }
         unsafe { (self.sync)() == 0 }
     }
 

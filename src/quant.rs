@@ -1012,6 +1012,15 @@ pub fn dot_buf(t: u32, bytes: &[u8], x: &[f32], block: &mut [f32]) -> Result<f32
     if block.len() < bs {
         bail!("dequantization buffer too small ({} < {bs})", block.len());
     }
+    // Dense f32 fast path: the generic block loop dequantizes one element at
+    // a time (block size 1) with two call boundaries per element, which is
+    // an order of magnitude slower than a straight simd dot over the row.
+    if t == GGML_TYPE_F32 && x.len() * 4 <= bytes.len() {
+        let w = unsafe {
+            std::slice::from_raw_parts(bytes.as_ptr() as *const f32, x.len())
+        };
+        return Ok(crate::simd::dot(w, x));
+    }
     let mut sum = 0f64;
     for (bi, xchunk) in x.chunks(bs).enumerate() {
         let src = &bytes[bi * ts..(bi + 1) * ts];
