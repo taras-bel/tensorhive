@@ -5854,6 +5854,21 @@ impl Q4Exp {
             if l == 0 {
                 self.prewarm_tick();
             }
+            // zero-copy resolution prologue: poison the pinned logits slab so
+            // the poll below can tell "gemv has not written yet" apart from
+            // any real value. logits are bounded (~±40); -1e30 never collides.
+            // Ordering: the host reads the valid logits of this layer before
+            // the next iteration rewrites the magic, so no cross-layer race.
+            let poll_logits = !ws.pin.is_null() && nexp_logits <= ws.pin_floats
+                && std::env::var_os("TENSORHIVE_Q4_NOPOLL").is_none();
+            if poll_logits {
+                unsafe {
+                    let p = ws.pin as *mut f32;
+                    for i in 0..nexp_logits {
+                        std::ptr::write_volatile(p.add(i), -1e30f32);
+                    }
+                }
+            }
             if speculate {
                 self.speculate_layer(l + spec_k);
             }
@@ -6001,10 +6016,45 @@ impl Q4Exp {
                 }
             }
             if !devres_ok {
-            // one sync per layer: router logits + shared gate logit
+            // one sync per layer: router logits + shared gate logit — replaced
+            // by zero-copy polling: the router gemv writes the pinned slab
+            // early in the layer chain, so polling lets the resolution overlap
+            // the chain's remaining dense work instead of draining the stream.
+            // Measured gap analysis: per-layer sync resolution was the dominant
+            // decode bubble (~6ms/token GPU idle).
             if devdbg && l == 0 { eprintln!("[devdbg] l0 pre-sync"); }
             let ts2 = std::time::Instant::now();
-            if !cu.sync_dev() {
+            if poll_logits {
+                let p = ws.pin as *const f32;
+                let mut spins = 0u32;
+                let ok = loop {
+                    let mut ready = true;
+                    for i in 0..nexp_logits {
+                        if unsafe { std::ptr::read_volatile(p.add(i)) } == -1e30f32 {
+                            ready = false;
+                            break;
+                        }
+                    }
+                    if ready {
+                        break true;
+                    }
+                    spins += 1;
+                    if spins > 200_000_000 {
+                        break false;
+                    }
+                    if spins % 4096 == 0 {
+                        std::thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                };
+                if !ok {
+                    // fall back to the hard sync — correctness first
+                    if !cu.sync_dev() {
+                        anyhow::bail!("router sync l{l}");
+                    }
+                }
+            } else if !cu.sync_dev() {
                 anyhow::bail!("router sync l{l}");
             }
             if timing {
