@@ -333,6 +333,7 @@ unsafe impl Send for EvtSync {}
 unsafe impl Sync for EvtSync {}
 static LAYER_EVTS: std::sync::OnceLock<std::sync::Mutex<Vec<EvtSync>>> = std::sync::OnceLock::new();
 
+
 pub struct Q4State {
     pub pos: usize,
     pub tokens: Vec<u32>,
@@ -1512,6 +1513,10 @@ impl Q4Exp {
         down_inject_name: &str,
         up_name: &str,
     ) -> Option<()> {
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SKIP.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPHC").is_some()) {
+            return Some(());
+        }
         let ws = self.hcws.as_ref()?;
         let cu = self.w.cuda.as_ref()?;
         let cfg = &self.cfg;
@@ -1852,7 +1857,11 @@ impl Q4Exp {
             eprintln!("[dtdbg] qkvz dtype {} rows {q_rows} cols {q_cols} bytes {} | ba dtype {} | ssm_out later", qt.dtype, qb.len(), bt.dtype);
         }
         let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
-        let done_q = if q8ok {
+        static SKIPQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skipq = *SKIPQ.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPQKVZ").is_some());
+        let done_q = if skipq {
+            true
+        } else if q8ok {
             Self::gemv_chain_q8(cu, ws, qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
         } else {
             cu.gemv_dev_raw_float_ptr(qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
@@ -1860,7 +1869,9 @@ impl Q4Exp {
         if !done_q {
             return None;
         }
-        let done_b = if q8ok {
+        static SKIPQKVZ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skipqkvz = *SKIPQKVZ.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPQKVZ").is_some());
+        let done_b = if skipqkvz { true } else if q8ok {
             Self::gemv_chain_q8(cu, ws, bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
         } else {
             cu.gemv_dev_raw_float_ptr(bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
@@ -1888,6 +1899,9 @@ impl Q4Exp {
             }
         }
         // recurrence: one block per value head
+        static SKIPREC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skiprec = *SKIPREC.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPREC").is_some());
+        if !skiprec {
         {
             let zptr = unsafe { (ws.proj.ptr() as *mut u8).add(conv_ch * 4) as *mut std::ffi::c_void };
             let mut a_c = ws.convout.ptr();
@@ -1915,6 +1929,7 @@ impl Q4Exp {
             if !cu.launch("gdn_rec2", nvh as u32, hd as u32, 0, &mut args) {
                 return None;
             }
+        }
         }
         // output projection on device
         let sn = format!("blk.{l}.ssm_out.weight");
@@ -4375,6 +4390,7 @@ impl Q4Exp {
     /// still runs on the host). Expert execution chains behind the combine
     /// with no tail sync at all, so consecutive layers overlap on the GPU.
     fn forward_dev(&self, st: &mut Q4State, token: u32) -> Result<Vec<f32>> {
+        let t_total = std::time::Instant::now();
         let cfg = &self.cfg;
         let pos = st.pos;
         let n_embd = cfg.n_embd;
@@ -4399,6 +4415,7 @@ impl Q4Exp {
             anyhow::bail!("res upload failed");
         }
 
+        let t_prolog = t_total.elapsed().as_secs_f32() * 1000.0;
         let devdbg = std::env::var_os("TENSORHIVE_Q4_DEVDBG").is_some();
         st.tokens.push(token);
         if devdbg { eprintln!("[devdbg] embed done"); }
@@ -4713,8 +4730,22 @@ impl Q4Exp {
                     acc_exp += cu.evt_ms(layer_evts[l * 3 + 1], layer_evts[l * 3 + 2]);
                 }
             }
+            if timing && pos == 30 && !layer_evts.is_empty() {
+                let mut gdn_c = 0f32; let mut gdn_n = 0usize; let mut qsa_c = 0f32; let mut qsa_n = 0usize;
+                let mut line = String::new();
+                for l in 0..cfg.n_layer {
+                    let c = cu.evt_ms(layer_evts[l * 3], layer_evts[l * 3 + 1]);
+                    let e = cu.evt_ms(layer_evts[l * 3 + 1], layer_evts[l * 3 + 2]);
+                    line.push_str(&format!("l{}{} {:.0}+{:.0} ", l, if cfg.recurrent[l] { "g" } else { "q" }, c * 1000.0, e * 1000.0));
+                    if cfg.recurrent[l] { gdn_c += c; gdn_n += 1; } else { qsa_c += c; qsa_n += 1; }
+                }
+                eprintln!("[lspan] gdn chain avg {:.0}us (n{}) qsa chain avg {:.0}us (n{})", gdn_c * 1000.0 / gdn_n.max(1) as f32, gdn_n, qsa_c * 1000.0 / qsa_n.max(1) as f32, qsa_n);
+                eprintln!("[lspan] {}", line);
+            }
             eprintln!(
-                "[q4dev] fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1}) spec {:.0}%x{:.2} ms",
+                "[q4dev] tot {:.1} prol {:.1} fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1}) spec {:.0}%x{:.2} ms",
+                t_total.elapsed().as_secs_f32() * 1000.0,
+                t_prolog,
                 t_fwd.elapsed().as_secs_f32() * 1000.0,
                 t_sync,
                 gpu_ms,
