@@ -1973,6 +1973,27 @@ A02 теперь формулируется так:
   D:/models: run:YES у рабочих комплектов, честные блокеры у остальных.
   17 тестов recipe + 19 passport + compat_gate зелёные.
 
+СТАТУС ВАЛИДАЦИИ (2026-12-19 вечер, коммиты c628071..ee77f8c) — инфраструктура
+  parity-валидации больших моделей построена и сразу поймала реальный дефект:
+  * tools/refcompare.py v2 — протокол identical-token-ids: tensorhive tokens →
+    generate --ids (новый флаг) vs llama-server /completion {prompt:[ids]}.
+    llama-completion b13032 НЕУСТРАНИМО template-оборачивает instruct-промпты
+    (--no-jinja не помогает) — текстовые сравнения через cli бессмысленны.
+  * Qwen3-30B-A3B паритет ДОСТИГНУТ: th-cpu top-6 == lc-cpu top-6 ordering;
+    th-cuda top-4 == lc-gpu top-4. Оба движка flips одну и ту же near-tie
+    пару между своими cpu/gpu путями — это потолок паритета квантованного
+    инференса. Мера корректности: teacher-forcing ranking на clear-margin
+    позициях, НЕ greedy-текст (хаос усиливает микрошум).
+  * tools/invariant.py — sweep детерминизма performance-фич (cache sizing,
+    prefetch): 11/12 byte-identical на dolphin-mixtral Q2_K; единственный
+    flip объяснён device-placement шумом (teacher-forcing Δ0.003 на pos-0).
+  * НАЙДЕН И ИСПРАВЛЕН дефект gemma3: rope linear scaling применялся ко всем
+    слоям, а llama.cpp масштабирует ТОЛЬКО global (freq_scale_swa=1.0) —
+    local rotations были сжаты 8x в 5/6 слоёв. Post-fix ranking совпадает.
+  * Strata как второй референс: интеграция отложена — нулевое пересечение
+    arch-матриц (strata: qwen4exp/hy4/inkling/flash-next; мы: llama/qwen/gemma
+    классика). Пересечение материализуется в волнах W2/W3; бинарь и исходники
+    разведаны, вход --tokens ids идеален для протокола.
 СТАТУС W0 (2026-12-19, минимальный safetensors, максимальный срез) — почти:
   Решение архитектуры: ОФФЛАЙН-конвертер safetensors→GGUF (tensorhive convert),
   не runtime-адаптер — engine.rs жёстко связан с model.gguf (tiering в 8+
