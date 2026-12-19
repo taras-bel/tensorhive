@@ -383,6 +383,16 @@ struct ExpEnt {
 /// complete; the chain spins on it before first use. Because the copies are
 /// synchronous cudaMemcpy calls, a flipped flag means the bytes are fully
 /// landed — stream ordering against later launches is then trivially safe.
+fn multi_dbg(reason: &str) {
+    if std::env::var_os("TENSORHIVE_Q4_MULTIDBG").is_some() {
+        eprintln!("[multi-none] {reason}");
+    }
+}
+
+fn gate_t_dbg(l: usize) -> String {
+    format!("l{l}")
+}
+
 pub struct ExpVram {
     cu: Arc<crate::cuda::Cuda>,
     map: std::collections::HashMap<(usize, usize), ExpEnt>,
@@ -402,11 +412,74 @@ struct UploadJob {
     up_len: usize,
     down: *const u8,
     down_len: usize,
+    // per-piece (dtype, cols): pieces whose dtype lacks a device kernel are
+    // requantized to Q8_0 inside the worker before the upload
+    spec: [(u32, usize); 3],
     dst_g: *mut std::ffi::c_void,
     dst_u: *mut std::ffi::c_void,
     dst_d: *mut std::ffi::c_void,
     cu: Arc<crate::cuda::Cuda>,
     flag: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+/// Length a piece occupies in VRAM after the upload-time conversion.
+fn conv_len(dtype: u32, src_len: usize, cols: usize) -> usize {
+    if dtype == quant::GGML_TYPE_IQ4_XS {
+        let rows = src_len / (cols / 256 * 136);
+        rows * (cols / 32 * 34)
+    } else {
+        src_len
+    }
+}
+
+pub static WRK_CONV_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WRK_STAGE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WRK_HTOD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WRK_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Upload one piece, converting to Q8_0 first when the dtype needs it.
+/// Staged through the worker's pinned slot when the piece fits.
+unsafe fn upload_piece(
+    cu: &crate::cuda::Cuda,
+    src: *const u8,
+    src_len: usize,
+    dtype: u32,
+    cols: usize,
+    dst: *mut std::ffi::c_void,
+    slot: *mut u8,
+    slot_len: usize,
+) -> bool {
+    let bytes = std::slice::from_raw_parts(src, src_len);
+    let owned;
+    let (eff, eff_len) = if dtype == quant::GGML_TYPE_IQ4_XS {
+        let tc = std::time::Instant::now();
+        match quant::requant_to_q8_0(dtype, bytes, cols) {
+            Ok(v) => {
+                owned = v;
+                WRK_CONV_NS.fetch_add(tc.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                (owned.as_ptr(), owned.len())
+            }
+            Err(_) => return false,
+        }
+    } else {
+        (src, src_len)
+    };
+    if !slot.is_null() && eff_len <= slot_len {
+        let ts = std::time::Instant::now();
+        std::ptr::copy_nonoverlapping(eff, slot, eff_len);
+        WRK_STAGE_NS.fetch_add(ts.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let staged = std::slice::from_raw_parts(slot, eff_len);
+        let th = std::time::Instant::now();
+        let ok = cu.upload_bytes_raw(dst, staged);
+        WRK_HTOD_NS.fetch_add(th.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        ok
+    } else {
+        let th = std::time::Instant::now();
+        let direct = std::slice::from_raw_parts(eff, eff_len);
+        let ok = cu.upload_bytes_raw(dst, direct);
+        WRK_HTOD_NS.fetch_add(th.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        ok
+    }
 }
 unsafe impl Send for UploadJob {}
 
@@ -437,14 +510,24 @@ impl ExpVram {
         for _ in 0..4 {
             let rx = rx.clone();
             std::thread::spawn(move || {
+                // Per-worker pinned staging slot: pageable uploads run through
+                // the driver bounce buffer at ~1.8 GB/s, while a host memcpy
+                // into pinned memory plus a DMA copy lands the same bytes in
+                // a fraction of the time. The slot is sized for a whole expert
+                // so all three pieces stage before the device copies start.
+                let mut slot: *mut std::ffi::c_void = std::ptr::null_mut();
+                let mut slot_len = 0usize;
                 while let Ok(j) = rx.lock().unwrap().recv() {
                 unsafe {
-                    let gb = std::slice::from_raw_parts(j.gate, j.gate_len);
-                    let ub = std::slice::from_raw_parts(j.up, j.up_len);
-                    let db = std::slice::from_raw_parts(j.down, j.down_len);
-                    let ok = j.cu.upload_bytes_raw(j.dst_g, gb)
-                        && j.cu.upload_bytes_raw(j.dst_u, ub)
-                        && j.cu.upload_bytes_raw(j.dst_d, db);
+                    if slot.is_null() {
+                        slot = j.cu.pinned_alloc(2 << 20);
+                        slot_len = if slot.is_null() { 0 } else { 2 << 20 };
+                    }
+                    let base = slot as *mut u8;
+                    WRK_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let ok = upload_piece(&j.cu, j.gate, j.gate_len, j.spec[0].0, j.spec[0].1, j.dst_g, base, slot_len)
+                        && upload_piece(&j.cu, j.up, j.up_len, j.spec[1].0, j.spec[1].1, j.dst_u, base, slot_len)
+                        && upload_piece(&j.cu, j.down, j.down_len, j.spec[2].0, j.spec[2].1, j.dst_d, base, slot_len);
                     j.flag.store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
                 }
             }
@@ -489,12 +572,14 @@ impl ExpVram {
     /// first use. Misses are serviced by the background upload worker: device
     /// memory is reserved here (the budget authority) and the blocking copies
     /// overlap the remaining hit launches.
+    #[allow(clippy::too_many_arguments)]
     fn ensure(
         &mut self,
         key: (usize, usize),
         gate: &[u8],
         up: &[u8],
         down: &[u8],
+        spec: [(u32, usize); 3],
     ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, Option<std::sync::Arc<std::sync::atomic::AtomicU8>>)> {
         if let Some(ent) = self.map.get(&key) {
             self.hits += 1;
@@ -510,7 +595,10 @@ impl ExpVram {
             return Some((ent.gate, ent.up, ent.down, flag));
         }
         self.misses += 1;
-        let bytes = gate.len() + up.len() + down.len();
+        let glen = conv_len(spec[0].0, gate.len(), spec[0].1);
+        let ulen = conv_len(spec[1].0, up.len(), spec[1].1);
+        let dlen = conv_len(spec[2].0, down.len(), spec[2].1);
+        let bytes = glen + ulen + dlen;
         if bytes > self.budget {
             return None;
         }
@@ -521,15 +609,15 @@ impl ExpVram {
                 break; // everything in flight is still uploading — wait it out
             }
         }
-        let g = self.cu.alloc_raw(gate.len())?;
-        let u = match self.cu.alloc_raw(up.len()) {
+        let g = self.cu.alloc_raw(glen)?;
+        let u = match self.cu.alloc_raw(ulen) {
             Some(p) => p,
             None => {
                 self.cu.free_raw(g);
                 return None;
             }
         };
-        let d = match self.cu.alloc_raw(down.len()) {
+        let d = match self.cu.alloc_raw(dlen) {
             Some(p) => p,
             None => {
                 self.cu.free_raw(g);
@@ -545,6 +633,7 @@ impl ExpVram {
             up_len: up.len(),
             down: down.as_ptr(),
             down_len: down.len(),
+            spec,
             dst_g: g,
             dst_u: u,
             dst_d: d,
@@ -592,6 +681,12 @@ pub struct ExpWorkspace {
     act: crate::cuda::DevBuf,   // ff f32 — silu(gate)*up
     sd: crate::cuda::DevBuf,    // embd f32 — down projection output
     ff: crate::cuda::DevBuf,    // embd f32 — weighted accumulation
+    // multi-expert kernel path buffers (one launch per phase per layer):
+    gu: crate::cuda::DevBuf,    // max(2*nexp*ff, nexp*embd) f32 — phase outputs
+    act9: crate::cuda::DevBuf,  // nexp*ff f32 — per-expert silu output slab
+    q8x: crate::cuda::DevBuf,   // embd q8 values + embd/32 f32 scales + pad
+    q8act: crate::cuda::DevBuf, // nexp*ff q8 values + nexp*ff/32 f32 scales
+    table: crate::cuda::DevBuf, // [2nexp ptrs][nexp ptrs][nexp f32] device table
 }
 
 // coarse decomposition of the GPU moe path under TENSORHIVE_Q4_TIME:
@@ -600,6 +695,11 @@ pub static MOE_ISSUE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 pub static MOE_TAIL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_UPLOAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_UPLOAD_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_RESOLV_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_ENSURE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_SPIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_ROUTER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_CPUFB_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct Q4Exp {
     pub cfg: Q4Config,
@@ -621,6 +721,7 @@ pub struct Q4Exp {
     idx_q_norm: Vec<Vec<f32>>,
     idx_k_norm: Vec<Vec<f32>>,
     shexp_gate: Vec<Vec<f32>>,    // per layer
+    router_w: Vec<Vec<f32>>,      // per layer, decoded rows-major [n_expert x embd]
     ple_norm_key: Vec<f32>,
     ple_norm_query: Vec<f32>,
     ple_norm_conv: Vec<f32>,
@@ -666,6 +767,7 @@ impl Q4Exp {
             idx_q_norm: Vec::new(),
             idx_k_norm: Vec::new(),
             shexp_gate: Vec::new(),
+            router_w: Vec::new(),
             ple_norm_key: Vec::new(),
             ple_norm_query: Vec::new(),
             ple_norm_conv: Vec::new(),
@@ -689,6 +791,19 @@ impl Q4Exp {
                 e.idx_k_norm.push(e.w.vec_f32(&format!("blk.{l}.indexer.k_norm.weight"))?);
             }
             e.shexp_gate.push(e.w.vec_f32(&format!("blk.{l}.ffn_gate_inp_shexp.weight"))?);
+            // Router weights decoded once into anonymous memory: the mmap
+            // pages of small dense tensors are evicted under expert streaming
+            // pressure, and re-faulting 2MB per layer per token cost ~15ms.
+            {
+                let t = e.w.t(&format!("blk.{l}.ffn_gate_inp.weight"))?;
+                let cols = t.dims[0] as usize;
+                let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+                let data = e.w.g.tensor_bytes(t)?;
+                let mut m = vec![0f32; rows * cols];
+                quant::dequant(t.dtype, data, &mut m)
+                    .map_err(|err| anyhow::anyhow!("router decode l{l}: {err}"))?;
+                e.router_w.push(m);
+            }
         }
         if let Some(pl) = e.cfg.ple_layer {
             e.ple_norm_key = e.w.vec_f32(&format!("blk.{pl}.ple_norm_key.weight"))?;
@@ -698,6 +813,42 @@ impl Q4Exp {
         }
         e.hc_head_norm = e.w.vec_f32("output_hc_norm.weight")?;
 
+        // Background file-cache warming of the expert weight regions: cache
+        // misses in the decode critical path otherwise pay demand-paging disk
+        // latency on first touch. Sequential readahead is an order of
+        // magnitude faster than scattered 2MB demand faults.
+        if std::env::var_os("TENSORHIVE_Q4_NOWARM").is_none() {
+            let mut ranges: Vec<(usize, usize)> = Vec::new(); // (ptr, len)
+            for l in 0..e.cfg.n_layer {
+                for k in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                    if let Some(t) = e.w.g.tensor(&format!("blk.{l}.{k}")) {
+                        if let Ok(b) = e.w.g.tensor_bytes(t) {
+                            ranges.push((b.as_ptr() as usize, b.len()));
+                        }
+                    }
+                }
+            }
+            if !ranges.is_empty() {
+                let ranges = std::sync::Arc::new(ranges);
+                let nthreads = 4usize;
+                for tid in 0..nthreads {
+                    let ranges = ranges.clone();
+                    std::thread::spawn(move || {
+                        for (base, len) in ranges.iter().copied() {
+                            // stripe pages across the warming threads
+                            let mut off = tid * 4096;
+                            let mut acc = 0u8;
+                            while off < len {
+                                unsafe { acc = acc.wrapping_add(((base + off) as *const u8).read_volatile()); }
+                                off += nthreads * 4096;
+                            }
+                            std::hint::black_box(acc);
+                        }
+                    });
+                }
+            }
+        }
+
         // GPU expert pipeline: weight cache + workspace, when CUDA is live
         // and the user did not opt out.
         if std::env::var_os("TENSORHIVE_Q4_NOEXPGPU").is_none() {
@@ -705,6 +856,18 @@ impl Q4Exp {
                 let embd = e.cfg.n_embd * 4;
                 let ff = e.cfg.ff_exp * 4;
                 let ws = (|| {
+                    // q8 slabs: values first, then f32 scales; keep the value
+                    // bases 16-byte aligned for the vectorized kernel loads.
+                    // embd/ff are byte counts here (elements*4) — q8 sizing
+                    // is per-element, hence the /4 back-conversion.
+                    let nexp = 9usize;
+                    let e_elems = embd / 4;
+                    let f_elems = ff / 4;
+                    let q8x_vals = (e_elems + 15) & !15;
+                    let q8x_sc = (e_elems / 32 + 1) * 4;
+                    let q8a_vals = (nexp * f_elems + 15) & !15;
+                    let q8a_sc = (nexp * f_elems / 32 + 1) * 4;
+                    let gu_bytes = (2 * nexp * f_elems).max(nexp * e_elems) * 4;
                     Some(ExpWorkspace {
                         norm: cu.alloc_buf(embd)?,
                         gate: cu.alloc_buf(ff)?,
@@ -712,6 +875,11 @@ impl Q4Exp {
                         act: cu.alloc_buf(ff)?,
                         sd: cu.alloc_buf(embd)?,
                         ff: cu.alloc_buf(embd)?,
+                        gu: cu.alloc_buf(gu_bytes)?,
+                        act9: cu.alloc_buf(nexp * ff)?,
+                        q8x: cu.alloc_buf(q8x_vals + q8x_sc)?,
+                        q8act: cu.alloc_buf(q8a_vals + q8a_sc)?,
+                        table: cu.alloc_buf(512)?,
                     })
                 })();
                 if let Some(ws) = ws {
@@ -1250,6 +1418,7 @@ impl Q4Exp {
                     | quant::GGML_TYPE_Q4_K
                     | quant::GGML_TYPE_Q5_K
                     | quant::GGML_TYPE_Q6_K
+                    | quant::GGML_TYPE_IQ4_XS
             )
         };
         for name in [
@@ -1282,6 +1451,332 @@ impl Q4Exp {
         router: &[f32],
         renorm: f32,
     ) -> Result<Option<Vec<f32>>> {
+        if std::env::var_os("TENSORHIVE_Q4_VERIFY").is_some() {
+            let rm = self.moe_gpu_multi(x, l, order, router, renorm)?;
+            let rc = self.moe_cpu_fused(x, l, order, router, renorm).ok();
+            if let (Some(a), Some(b)) = (&rm, &rc) {
+                let (mut mx, mut mi) = (0f32, 0usize);
+                for (i, (p, q)) in a.iter().zip(b.iter()).enumerate() {
+                    let d = (p - q).abs();
+                    if d > mx { mx = d; mi = i; }
+                }
+                let gt = gate_t_dbg(l);
+                eprintln!("[verify] layer {l} dtypes {gt} maxdiff {mx:.6} @ {mi} multi[mi]={} chain[mi]={}", a[mi], b[mi]);
+            } else {
+                eprintln!("[verify] layer {l}: multi={} chain={}", rm.is_some(), rc.is_some());
+            }
+            return Ok(rc.or(rm));
+        }
+        if let r @ Some(_) = self.moe_gpu_multi(x, l, order, router, renorm)? {
+            return Ok(r);
+        }
+        self.moe_gpu_chain(x, l, order, router, renorm)
+    }
+
+    /// Multi-expert kernel path: one gemv launch per phase per layer instead
+    /// of a per-expert launch chain. The weight-pointer table for the layer's
+    /// selected experts is uploaded as one small memcpy; the shared expert
+    /// (Q8_0) runs as a second launch span since its dtype differs from the
+    /// routed experts. Returns None on any shape/dtype mismatch so the caller
+    /// falls back to the chain path.
+    fn moe_gpu_multi(
+        &self,
+        x: &[f32],
+        l: usize,
+        order: &[usize],
+        router: &[f32],
+        renorm: f32,
+    ) -> Result<Option<Vec<f32>>> {
+        let cfg = &self.cfg;
+        let embd = cfg.n_embd;
+        let ff = cfg.ff_exp;
+        let nexp = order.len() + 1; // routed + shared pseudo-expert
+        let cu = match &self.w.cuda {
+            Some(c) => c.clone(),
+            None => return Ok(None),
+        };
+        let ws = match &self.expws {
+            Some(w) => w,
+            None => return Ok(None),
+        };
+        if order.len() != 8 || ff % 256 != 0 || embd % 256 != 0 {
+            return Ok(None);
+        }
+
+        struct Mat {
+            dtype: u32,
+            rb: usize,
+            nb: usize,
+        }
+        let load_mat = |t: &TensorInfo| -> Result<Mat> {
+            let cols = t.dims[0] as usize;
+            let rb = quant::nbytes(t.dtype, cols)?;
+            let bb = match t.dtype {
+                quant::GGML_TYPE_Q8_0 => 34,
+                quant::GGML_TYPE_Q2_K => 84,
+                quant::GGML_TYPE_Q3_K => 110,
+                quant::GGML_TYPE_Q4_K => 144,
+                quant::GGML_TYPE_Q5_K => 176,
+                quant::GGML_TYPE_Q6_K => 210,
+                quant::GGML_TYPE_IQ4_XS => 136,
+                _ => anyhow::bail!("no multi kernel for dtype {}", t.dtype),
+            };
+            Ok(Mat { dtype: t.dtype, rb, nb: rb / bb })
+        };
+        // multi kernels need uniform dtype across the span of one launch
+        let dtype_ok = |dt: u32, rb: usize, cols: usize| {
+            match dt {
+                quant::GGML_TYPE_Q4_K | quant::GGML_TYPE_Q5_K => rb % 16 == 0 && cols % 256 == 0,
+                quant::GGML_TYPE_Q6_K => cols % 256 == 0,
+                quant::GGML_TYPE_Q8_0 => cols % 32 == 0,
+                _ => false,
+            }
+        };
+
+        // dtypes lacking a device kernel are requantized to Q8_0 inside the
+        // upload workers; the launch geometry then follows the converted rows
+        let eff = |dt: u32, cols: usize| -> (u32, usize) {
+            if dt == quant::GGML_TYPE_IQ4_XS {
+                (quant::GGML_TYPE_Q8_0, cols / 32 * 34)
+            } else {
+                (dt, 0)
+            }
+        };
+        let gate_t = self.w.t(&format!("blk.{l}.ffn_gate_exps.weight"))?;
+        let up_t = self.w.t(&format!("blk.{l}.ffn_up_exps.weight"))?;
+        let down_t = self.w.t(&format!("blk.{l}.ffn_down_exps.weight"))?;
+        let mut gm = load_mat(gate_t)?;
+        let mut um = load_mat(up_t)?;
+        let mut dm = load_mat(down_t)?;
+        gm.dtype = { let (d, r) = eff(gm.dtype, embd); if r != 0 { gm.rb = r; gm.nb = r / 34; } d };
+        um.dtype = { let (d, r) = eff(um.dtype, embd); if r != 0 { um.rb = r; um.nb = r / 34; } d };
+        dm.dtype = { let (d, r) = eff(dm.dtype, ff); if r != 0 { dm.rb = r; dm.nb = r / 34; } d };
+        if !dtype_ok(gm.dtype, gm.rb, embd) || !dtype_ok(um.dtype, um.rb, embd) || !dtype_ok(dm.dtype, dm.rb, ff) {
+            multi_dbg("dtype_ok exps");
+            if std::env::var_os("TENSORHIVE_Q4_MULTIDBG").is_some() {
+                eprintln!("[multi-none-detail] l{l} gm dt{} rb{} um dt{} rb{} dm dt{} rb{} embd{embd} ff{ff}", gm.dtype, gm.rb, um.dtype, um.rb, dm.dtype, dm.rb);
+            }
+            return Ok(None);
+        }
+        let gfull = self.w.g.tensor_bytes(gate_t)?;
+        let ufull = self.w.g.tensor_bytes(up_t)?;
+        let dfull = self.w.g.tensor_bytes(down_t)?;
+
+        let sg_t = self.w.t(&format!("blk.{l}.ffn_gate_shexp.weight"))?;
+        let su_t = self.w.t(&format!("blk.{l}.ffn_up_shexp.weight"))?;
+        let sd_t = self.w.t(&format!("blk.{l}.ffn_down_shexp.weight"))?;
+        let sgm = load_mat(sg_t)?;
+        let sum = load_mat(su_t)?;
+        let sdm = load_mat(sd_t)?;
+        if !dtype_ok(sgm.dtype, sgm.rb, embd) || !dtype_ok(sum.dtype, sum.rb, embd) || !dtype_ok(sdm.dtype, sdm.rb, ff) {
+            multi_dbg("dtype_ok shexp");
+            return Ok(None);
+        }
+        let sgfull = self.w.g.tensor_bytes(sg_t)?;
+        let sufull = self.w.g.tensor_bytes(su_t)?;
+        let sdfull = self.w.g.tensor_bytes(sd_t)?;
+
+        let gate_logit: f32 = self.shexp_gate[l].iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+        let shared_w = sigmoid(gate_logit);
+
+        let t_resolv = std::time::Instant::now();
+        let mut ev = self.expv.as_ref().unwrap().lock().unwrap();
+
+        // resolve every expert in the cache first: the table can only be
+        // built once all upload flags have flipped
+        let g_rows = gate_t.dims[1] as usize;
+        let d_rows = down_t.dims[1] as usize;
+        let mut ptrs: Vec<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void)> =
+            Vec::with_capacity(nexp);
+        let mut wgts: Vec<f32> = Vec::with_capacity(nexp);
+        let grb_src = quant::nbytes(gate_t.dtype, embd)?;
+        let urb_src = quant::nbytes(up_t.dtype, embd)?;
+        let drb_src = quant::nbytes(down_t.dtype, ff)?;
+        // Pass 1 enqueues every missing upload back to back so the workers
+        // overlap them; pass 2 then spins once. Serial discovery cost the
+        // sum of per-miss latencies instead of the slowest single upload.
+        let mut pending_flags: Vec<std::sync::Arc<std::sync::atomic::AtomicU8>> = Vec::new();
+        let mut t_ens = std::time::Duration::ZERO;
+        for &e in order.iter() {
+            let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
+            let ub = &ufull[e * g_rows * urb_src..(e + 1) * g_rows * urb_src];
+            let db = &dfull[e * d_rows * drb_src..(e + 1) * d_rows * drb_src];
+            let spec = [
+                (gate_t.dtype, embd),
+                (up_t.dtype, embd),
+                (down_t.dtype, ff),
+            ];
+            let te = std::time::Instant::now();
+            let r = ev.ensure((l, e), gb, ub, db, spec);
+            t_ens += te.elapsed();
+            match r {
+                Some((g, u, d, flag)) => {
+                    if let Some(f) = flag {
+                        pending_flags.push(f);
+                    }
+                    ptrs.push((g, u, d));
+                    wgts.push(router[e] / renorm);
+                }
+                None => return Ok(None),
+            }
+        }
+        let sspec = [
+            (sg_t.dtype, embd),
+            (su_t.dtype, embd),
+            (sd_t.dtype, ff),
+        ];
+        {
+            let te = std::time::Instant::now();
+            let r = ev.ensure((l, usize::MAX), sgfull, sufull, sdfull, sspec);
+            t_ens += te.elapsed();
+            match r {
+                Some((g, u, d, flag)) => {
+                    if let Some(f) = flag {
+                        pending_flags.push(f);
+                    }
+                    ptrs.push((g, u, d));
+                    wgts.push(shared_w);
+                }
+                None => return Ok(None),
+            }
+        }
+        drop(ev);
+        MOE_ENSURE_NS.fetch_add(t_ens.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t_spin = std::time::Instant::now();
+        for f in &pending_flags {
+            loop {
+                match f.load(std::sync::atomic::Ordering::Acquire) {
+                    0 => std::hint::spin_loop(),
+                    1 => break,
+                    _ => return Ok(None),
+                }
+            }
+        }
+        MOE_SPIN_NS.fetch_add(t_spin.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        MOE_RESOLV_NS.fetch_add(t_resolv.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+
+        if std::env::var_os("TENSORHIVE_Q4_VRAMDBG").is_some() && gate_t.dtype == quant::GGML_TYPE_IQ4_XS && l == 5 {
+            static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let mut buf = [0u8; 96];
+                if cu.download_ptr(ptrs[0].0, &mut buf) {
+                    eprintln!("[vramdbg] first 96 bytes of cached converted gate: {:02x?}", &buf[..48]);
+                    // expected: requant of the source expert
+                    let e0 = &gfull[..g_rows * grb_src];
+                    if let Ok(exp) = quant::requant_to_q8_0(gate_t.dtype, e0, embd) {
+                        eprintln!("[vramdbg] expected first 48: {:02x?}", &exp[..48]);
+                        let matchn = exp[..96].iter().zip(buf.iter()).filter(|(a, b)| a == b).count();
+                        eprintln!("[vramdbg] byte matches: {matchn}/96");
+                        let rawmatch = e0[..96].iter().zip(buf.iter()).filter(|(a, b)| a == b).count();
+                        eprintln!("[vramdbg] raw-iq4 byte matches: {rawmatch}/96; raw first 48: {:02x?}", &e0[..48]);
+                    }
+                }
+            }
+        }
+
+        // build + upload the device table:
+        //   [0..144)   18 phase-A ptrs, interleaved gate/up per expert
+        //   [144..216)  9 phase-B down ptrs
+        //   [216..252)  9 f32 expert weights
+        let t_chain = std::time::Instant::now();
+        // grouped layout: gates [0..72), ups [72..144), downs [144..216),
+        // weights f32 [216..252) — one span per tensor dtype, so a mixed
+        // gate/up dtype layer needs no special casing
+        let mut tb = [0u8; 256];
+        for e in 0..nexp {
+            let (g, u, d) = ptrs[e];
+            tb[e * 8..e * 8 + 8].copy_from_slice(&(g as u64).to_le_bytes());
+            tb[72 + e * 8..72 + e * 8 + 8].copy_from_slice(&(u as u64).to_le_bytes());
+            tb[144 + e * 8..144 + e * 8 + 8].copy_from_slice(&(d as u64).to_le_bytes());
+            tb[216 + e * 4..216 + e * 4 + 4].copy_from_slice(&wgts[e].to_le_bytes());
+        }
+        if !cu.upload(&ws.norm, x) || !cu.upload_bytes_raw(ws.table.ptr(), &tb[..252]) {
+            return Ok(None);
+        }
+
+        // q8 slab layout: values at base (16-aligned), scales after
+        let q8x_vals = ws.q8x.ptr();
+        let q8x_sc = unsafe { ws.q8x.ptr().add((embd + 15) & !15) };
+        let q8a_vals = ws.q8act.ptr();
+        let q8a_sc = unsafe { ws.q8act.ptr().add((nexp * ff + 15) & !15) };
+        let tp = ws.table.ptr();
+        let gu = ws.gu.ptr();
+        let routed = nexp - 1;
+
+        // quantize the shared input once; phase A reads it with stride 0
+        if !cu.quantize_q8_batch_to(&ws.norm, 1, embd, q8x_vals, q8x_sc) {
+            return Ok(None);
+        }
+        // phase A routed gates: out rows land at expert-interleaved positions
+        // mat e -> rows [2e*ff, 2e*ff+ff) via the out_mat_stride kernel param
+        if !cu.gemv_multi_raw(gm.dtype, tp, ff, embd, gm.rb, gm.nb, routed, q8x_vals, q8x_sc, gu, 0, 0, 2 * ff) {
+            return Ok(None);
+        }
+        let sh_g_tab = unsafe { tp.add(routed * 8) };
+        let sh_g_y = unsafe { (gu as *mut f32).add(2 * routed * ff) } as *mut std::ffi::c_void;
+        if !cu.gemv_multi_raw(sgm.dtype, sh_g_tab, ff, embd, sgm.rb, sgm.nb, 1, q8x_vals, q8x_sc, sh_g_y, 0, 0, ff) {
+            return Ok(None);
+        }
+        // phase A routed ups: same positions shifted by ff
+        let up_tab = unsafe { tp.add(72) };
+        let up_y = unsafe { (gu as *mut f32).add(ff) } as *mut std::ffi::c_void;
+        if !cu.gemv_multi_raw(um.dtype, up_tab, ff, embd, um.rb, um.nb, routed, q8x_vals, q8x_sc, up_y, 0, 0, 2 * ff) {
+            return Ok(None);
+        }
+        let sh_u_tab = unsafe { tp.add(72 + routed * 8) };
+        let sh_u_y = unsafe { (gu as *mut f32).add((2 * routed + 1) * ff) } as *mut std::ffi::c_void;
+        if !cu.gemv_multi_raw(sum.dtype, sh_u_tab, ff, embd, sum.rb, sum.nb, 1, q8x_vals, q8x_sc, sh_u_y, 0, 0, ff) {
+            return Ok(None);
+        }
+        // silu(g)*u over the interleaved layout -> per-expert contiguous acts
+        if !cu.silu_mul_multi_dev(&ws.gu, &ws.act9, ff, nexp) {
+            return Ok(None);
+        }
+        // quantize per-expert activations in one launch (rows = experts)
+        if !cu.quantize_q8_batch_to(&ws.act9, nexp, ff, q8a_vals, q8a_sc) {
+            return Ok(None);
+        }
+        // phase B routed: rows_per = embd, activation strided per expert.
+        // output reuses gu (phase-A rows are dead past the silu launch).
+        let tb_down = unsafe { tp.add(144) };
+        if !cu.gemv_multi_raw(dm.dtype, tb_down, embd, ff, dm.rb, dm.nb, routed, q8a_vals, q8a_sc, gu, ff, ff / 32, embd) {
+            return Ok(None);
+        }
+        // phase B shared: single mat, activation pre-offset to the shared slot
+        let sh_b_tab = unsafe { tp.add(144 + routed * 8) };
+        let sh_q8 = unsafe { q8a_vals.add(routed * ff) };
+        let sh_q8d = unsafe { q8a_sc.add(routed * (ff / 32) * 4) };
+        let sh_b_y = unsafe { (gu as *mut f32).add(routed * embd) } as *mut std::ffi::c_void;
+        if !cu.gemv_multi_raw(sdm.dtype, sh_b_tab, embd, ff, sdm.rb, sdm.nb, 1, sh_q8, sh_q8d, sh_b_y, 0, 0, embd) {
+            return Ok(None);
+        }
+        // weighted reduction straight into the output buffer
+        let tw = unsafe { tp.add(216) };
+        if !cu.waxpy_reduce_dev(&ws.gu, tw, &ws.ff, embd, nexp) {
+            return Ok(None);
+        }
+        MOE_ISSUE_NS.fetch_add(t_chain.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+
+        let t_tail = std::time::Instant::now();
+        if !cu.sync_dev() {
+            return Ok(None);
+        }
+        let mut out = vec![0f32; embd];
+        if !cu.download(&ws.ff, &mut out) {
+            return Ok(None);
+        }
+        MOE_TAIL_NS.fetch_add(t_tail.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(Some(out))
+    }
+
+    fn moe_gpu_chain(
+        &self,
+        x: &[f32],
+        l: usize,
+        order: &[usize],
+        router: &[f32],
+        renorm: f32,
+    ) -> Result<Option<Vec<f32>>> {
         let cfg = &self.cfg;
         let embd = cfg.n_embd;
         let ff = cfg.ff_exp;
@@ -1296,7 +1791,9 @@ impl Q4Exp {
 
         struct Mat {
             dtype: u32,
+            dtype_raw: u32,
             rb: usize,
+            rb_src: usize,
             nb: usize,
             rows: usize,
             cols: usize,
@@ -1304,8 +1801,15 @@ impl Q4Exp {
         let load_mat = |t: &TensorInfo| -> Result<Mat> {
             let cols = t.dims[0] as usize;
             let rows = t.dims[1] as usize;
-            let rb = quant::nbytes(t.dtype, cols)?;
-            let bb = match t.dtype {
+            let mut rb = quant::nbytes(t.dtype, cols)?;
+            let mut dtype = t.dtype;
+            // upload workers requantize kernel-less dtypes to Q8_0, so the
+            // resident bytes follow the converted row geometry
+            if dtype == quant::GGML_TYPE_IQ4_XS {
+                dtype = quant::GGML_TYPE_Q8_0;
+                rb = cols / 32 * 34;
+            }
+            let bb = match dtype {
                 quant::GGML_TYPE_Q8_0 => 34,
                 quant::GGML_TYPE_Q4_0 => 18,
                 quant::GGML_TYPE_Q2_K => 84,
@@ -1315,7 +1819,7 @@ impl Q4Exp {
                 quant::GGML_TYPE_Q6_K => 210,
                 _ => anyhow::bail!("no gpu kernel for dtype {}", t.dtype),
             };
-            Ok(Mat { dtype: t.dtype, rb, nb: rb / bb, rows, cols })
+            Ok(Mat { dtype, dtype_raw: t.dtype, rb, rb_src: quant::nbytes(t.dtype, cols)?, nb: rb / bb, rows, cols })
         };
 
         let gate_t = self.w.t(&format!("blk.{l}.ffn_gate_exps.weight"))?;
@@ -1392,12 +1896,17 @@ impl Q4Exp {
             } else {
                 let e = j.key.1;
                 (
-                    &gfull[e * gm.rows * gm.rb..(e + 1) * gm.rows * gm.rb],
-                    &ufull[e * um.rows * um.rb..(e + 1) * um.rows * um.rb],
-                    &dfull[e * dm.rows * dm.rb..(e + 1) * dm.rows * dm.rb],
+                    &gfull[e * gm.rows * gm.rb_src..(e + 1) * gm.rows * gm.rb_src],
+                    &ufull[e * um.rows * um.rb_src..(e + 1) * um.rows * um.rb_src],
+                    &dfull[e * dm.rows * dm.rb_src..(e + 1) * dm.rows * dm.rb_src],
                 )
             };
-            match ev.ensure(j.key, gb, ub, db) {
+            let cspec = [
+                (j.gm.dtype_raw, j.gm.cols),
+                (j.um.dtype_raw, j.um.cols),
+                (j.dm.dtype_raw, j.dm.cols),
+            ];
+            match ev.ensure(j.key, gb, ub, db, cspec) {
                 Some(r) => resolved.push((j, r)),
                 None => return Ok(None),
             }
@@ -1434,7 +1943,17 @@ impl Q4Exp {
 
     fn moe_step(&self, x: &[f32], l: usize) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
-        let mut router = self.w.matvec(&format!("blk.{l}.ffn_gate_inp.weight"), x)?;
+        let t_router = std::time::Instant::now();
+        let rw = &self.router_w[l];
+        let cols = x.len();
+        let rows = rw.len() / cols;
+        let mut router: Vec<f32> = (0..rows)
+            .into_par_iter()
+            .map(|r| {
+                let row = &rw[r * cols..(r + 1) * cols];
+                row.iter().zip(x.iter()).map(|(a, b)| a * b).sum()
+            })
+            .collect();
         softmax(&mut router);
         let k = cfg.n_expert_used.min(cfg.n_expert);
         let mut order: Vec<usize> = (0..router.len()).collect();
@@ -1443,12 +1962,22 @@ impl Q4Exp {
         let wsum: f32 = order.iter().map(|&e| router[e]).sum();
         let renorm = if wsum > 0.0 { wsum } else { 1.0 };
 
+        MOE_ROUTER_NS.fetch_add(t_router.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if self.expv.is_some() && self.expws.is_some() && self.moe_gpu_dtypes_ok(l) {
             if let Some(out) = self.moe_gpu(x, l, &order, &router, renorm)? {
                 return Ok(out);
             }
             eprintln!("[qwen4exp] gpu moe layer {l} incomplete — cpu fallback");
         }
+        let t_cpu = std::time::Instant::now();
+        let r = self.moe_cpu_fused(x, l, &order, &router, renorm);
+        MOE_CPUFB_NS.fetch_add(t_cpu.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        return r;
+    }
+
+    fn moe_cpu_fused(&self, x: &[f32], l: usize, order: &[usize], router: &[f32], renorm: f32) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let _ = (x, l, order, router, renorm);
 
         // Fused-parallel MoE: one fork-join per phase per layer instead of one
         // per expert matrix (24 small matvecs per layer measured as pure
@@ -1671,8 +2200,17 @@ impl Q4Exp {
             let tail = MOE_TAIL_NS.swap(0, Relaxed) as f64 / 1e6;
             let upl = MOE_UPLOAD_NS.swap(0, Relaxed) as f64 / 1e6;
             let upln = MOE_UPLOAD_N.swap(0, Relaxed);
+            let resolv = MOE_RESOLV_NS.swap(0, Relaxed) as f64 / 1e6;
+            let routert = MOE_ROUTER_NS.swap(0, Relaxed) as f64 / 1e6;
+            let cpufb = MOE_CPUFB_NS.swap(0, Relaxed) as f64 / 1e6;
+            let ens = MOE_ENSURE_NS.swap(0, Relaxed) as f64 / 1e6;
+            let spin = MOE_SPIN_NS.swap(0, Relaxed) as f64 / 1e6;
+            let wcv = WRK_CONV_NS.swap(0, Relaxed) as f64 / 1e6;
+            let wst = WRK_STAGE_NS.swap(0, Relaxed) as f64 / 1e6;
+            let wht = WRK_HTOD_NS.swap(0, Relaxed) as f64 / 1e6;
+            let wj = WRK_JOBS.swap(0, Relaxed);
             eprintln!(
-                "[q4time] hc {t_hc:.1} attn {t_attn:.1} moe {t_moe:.1} (issue {issue:.1} upl {upl:.1}x{upln} tail {tail:.1}) ple {t_ple:.1} outproj {t_out:.1} ms"
+                "[q4time] hc {t_hc:.1} attn {t_attn:.1} moe {t_moe:.1} (issue {issue:.1} rslv {resolv:.1} ens {ens:.1} spin {spin:.1} rtr {routert:.1} cpufb {cpufb:.1} upl {upl:.1}x{upln} tail {tail:.1} wrk cv{wcv:.1} st{wst:.1} ht{wht:.1} j{wj}) ple {t_ple:.1} outproj {t_out:.1} ms"
             );
         }
         Ok(logits)

@@ -399,6 +399,51 @@ pub fn dequant(t: u32, bytes: &[u8], out: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
+/// Requantize a matrix row-major from any dequantizable type into Q8_0 rows.
+/// Used to lift IQ4_XS expert matrices into a format the device gemv kernels
+/// cover; conversion happens once per expert inside the upload workers.
+/// `cols` is the row length in values; input is rows*cols values in `src`.
+pub fn requant_to_q8_0(src_dtype: u32, src: &[u8], cols: usize) -> Result<Vec<u8>> {
+    let bs = block_size(src_dtype).ok_or_else(|| anyhow::anyhow!("bad type"))?;
+    let ts = type_size(src_dtype).unwrap();
+    if cols % bs != 0 || cols % 32 != 0 {
+        bail!("cols {cols} not a multiple of block size");
+    }
+    let row_src_bytes = cols / bs * ts;
+    if src.len() % row_src_bytes != 0 {
+        bail!("src len {} not a multiple of row bytes {row_src_bytes}", src.len());
+    }
+    let rows = src.len() / row_src_bytes;
+    let row_out_bytes = cols / 32 * 34;
+    let mut out = vec![0u8; rows * row_out_bytes];
+    // Rows are independent: parallel conversion. Upload workers otherwise
+    // spend tens of milliseconds per expert piece on a single core.
+    use rayon::prelude::*;
+    out.par_chunks_mut(row_out_bytes)
+        .enumerate()
+        .try_for_each(|(r, dst)| -> Result<()> {
+            let mut f32buf = vec![0f32; cols];
+            dequant(src_dtype, &src[r * row_src_bytes..(r + 1) * row_src_bytes], &mut f32buf)?;
+            for (bi, chunk) in f32buf.chunks(32).enumerate() {
+                let mut amax = 0f32;
+                for &v in chunk {
+                    amax = amax.max(v.abs());
+                }
+                let d = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+                let inv = 1.0 / d;
+                let hb = half::f16::from_f32(d).to_bits().to_le_bytes();
+                dst[bi * 34] = hb[0];
+                dst[bi * 34 + 1] = hb[1];
+                for (j, &v) in chunk.iter().enumerate() {
+                    let q = (v * inv).round().clamp(-127.0, 127.0) as i32;
+                    dst[bi * 34 + 2 + j] = q as i8 as u8;
+                }
+            }
+            Ok(())
+        })?;
+    Ok(out)
+}
+
 /// Quantized activation vector for the integer dot path.
 ///
 /// The activation is quantized once per matvec and reused for every row, which

@@ -398,6 +398,239 @@ __device__ __forceinline__ int load_q8_i32(const signed char *p) {
 
 // x[0..n) -> qs (signed codes), d (one scale per 32), sum (one int sum per 32).
 // One warp per 32-value block.
+
+// ---------------------------------------------------------------------------
+// Multi-expert gemv kernels: one launch covers many weight matrices sharing
+// the same quantized activation (or per-matrix activations when strided).
+// Motivation: MoE decode launches one gemv per expert matrix and the host-side
+// launch cost dwarfs the device work; the table indirection costs one extra
+// device load per row and removes dozens of launches per layer.
+
+extern "C" __global__ void gemv_multi_q4k(const unsigned char *const *__restrict__ wtable,
+                                          const signed char *__restrict__ q8,
+                                          const float *__restrict__ q8d,
+                                          float *__restrict__ y, int rows_per, int cols,
+                                          int row_bytes, int nblocks,
+                                          int act_stride_q8, int act_stride_d, int out_mat_stride) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int mat = (int)(row / rows_per);
+    const long lrow = row % rows_per;
+    const unsigned char *w = wtable[mat];
+    const signed char *q8m = q8 + (long)mat * act_stride_q8;
+    const float *q8dm = q8d + (long)mat * act_stride_d;
+    const unsigned char *rp = w + lrow * (long)row_bytes;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    const int u = lr >> 1;
+    const int h = lr & 1;
+    float acc = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + sub;
+        if (b < nblocks) {
+            const unsigned char *blk = rp + (long)b * 144;
+            const float d = h2f(blk);
+            const float mn = h2f(blk + 2);
+            const unsigned char *scales = blk + 4;
+            const int4 wv4 = __ldcs(reinterpret_cast<const int4 *>(blk + 16 + u * 32 + h * 16));
+            const long abase = (long)b * 256;
+            const int4 qa = *reinterpret_cast<const int4 *>(q8m + abase + 2 * u * 32 + h * 16);
+            const int4 qb = *reinterpret_cast<const int4 *>(q8m + abase + (2 * u + 1) * 32 + h * 16);
+            int sca, mna, scb, mnb;
+            scale_min_k4(2 * u, scales, sca, mna);
+            scale_min_k4(2 * u + 1, scales, scb, mnb);
+            const float da_a = q8dm[b * 8 + 2 * u];
+            const float da_b = q8dm[b * 8 + 2 * u + 1];
+            const int *ww = reinterpret_cast<const int *>(&wv4);
+            const int *aw = reinterpret_cast<const int *>(&qa);
+            const int *bw = reinterpret_cast<const int *>(&qb);
+            int ipa = 0, ipb = 0, qsa = 0, qsb = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int wlo = ww[i] & 0x0F0F0F0F;
+                const int whi = (ww[i] >> 4) & 0x0F0F0F0F;
+                ipa = __dp4a(wlo, aw[i], ipa);
+                ipb = __dp4a(whi, bw[i], ipb);
+                qsa = __dp4a(0x01010101, aw[i], qsa);
+                qsb = __dp4a(0x01010101, bw[i], qsb);
+            }
+            acc += (d * (float)sca * da_a) * (float)ipa - (mn * (float)mna * da_a) * (float)qsa
+                 + (d * (float)scb * da_b) * (float)ipb - (mn * (float)mnb * da_b) * (float)qsb;
+        }
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) y[(long)mat * out_mat_stride + lrow] = acc;
+}
+
+extern "C" __global__ void gemv_multi_q5k(const unsigned char *const *__restrict__ wtable,
+                                          const signed char *__restrict__ q8,
+                                          const float *__restrict__ q8d,
+                                          float *__restrict__ y, int rows_per, int cols,
+                                          int row_bytes, int nblocks,
+                                          int act_stride_q8, int act_stride_d, int out_mat_stride) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int mat = (int)(row / rows_per);
+    const long lrow = row % rows_per;
+    const unsigned char *w = wtable[mat];
+    const signed char *q8m = q8 + (long)mat * act_stride_q8;
+    const float *q8dm = q8d + (long)mat * act_stride_d;
+    const unsigned char *rp = w + lrow * (long)row_bytes;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    const int u = lr >> 1;
+    const int h = lr & 1;
+    float acc = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + sub;
+        if (b < nblocks) {
+            const unsigned char *blk = rp + (long)b * 176;
+            const float d = h2f(blk);
+            const float mn = h2f(blk + 2);
+            const unsigned char *scales = blk + 4;
+            const int4 wv4 = __ldcs(reinterpret_cast<const int4 *>(blk + 48 + u * 32 + h * 16));
+            const int4 qhv4 = *reinterpret_cast<const int4 *>(blk + 16 + h * 16);
+            const long abase = (long)b * 256;
+            int sca, mna, scb, mnb;
+            scale_min_k4(2 * u, scales, sca, mna);
+            scale_min_k4(2 * u + 1, scales, scb, mnb);
+            const int *ww = reinterpret_cast<const int *>(&wv4);
+            const int *hh = reinterpret_cast<const int *>(&qhv4);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int t = h * 16 + i * 4;
+                const int pa = 2 * u * 32 + t;
+                const int pb = (2 * u + 1) * 32 + t;
+                const int hia = ((hh[i] >> (2 * u)) & 0x01010101) << 4;
+                const int hib = ((hh[i] >> (2 * u + 1)) & 0x01010101) << 4;
+                const int wlo = (ww[i] & 0x0F0F0F0F) + hia;
+                const int whi = ((ww[i] >> 4) & 0x0F0F0F0F) + hib;
+                const int xa = load_q8_i32(q8m + abase + pa);
+                const int xb2 = load_q8_i32(q8m + abase + pb);
+                const int ipa = __dp4a(wlo, xa, 0);
+                const int ipb = __dp4a(whi, xb2, 0);
+                const int qsa = __dp4a(0x01010101, xa, 0);
+                const int qsb = __dp4a(0x01010101, xb2, 0);
+                const float da_a = q8dm[b * 8 + (pa >> 5)];
+                const float da_b = q8dm[b * 8 + (pb >> 5)];
+                acc += (d * (float)sca * da_a) * (float)ipa - (mn * (float)mna * da_a) * (float)qsa
+                     + (d * (float)scb * da_b) * (float)ipb - (mn * (float)mnb * da_b) * (float)qsb;
+            }
+        }
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) y[(long)mat * out_mat_stride + lrow] = acc;
+}
+
+extern "C" __global__ void gemv_multi_q6k(const unsigned char *const *__restrict__ wtable,
+                                          const signed char *__restrict__ q8,
+                                          const float *__restrict__ q8d,
+                                          float *__restrict__ y, int rows_per, int cols,
+                                          int row_bytes, int nblocks,
+                                          int act_stride_q8, int act_stride_d, int out_mat_stride) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int mat = (int)(row / rows_per);
+    const long lrow = row % rows_per;
+    const unsigned char *w = wtable[mat];
+    const signed char *q8m = q8 + (long)mat * act_stride_q8;
+    const float *q8dm = q8d + (long)mat * act_stride_d;
+    const unsigned char *rp = w + lrow * (long)row_bytes;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_s = lane >> 3;
+    float acc = 0.0f;
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 210;
+        const float d = h2f(blk + 208);
+        const unsigned char *ql = blk;
+        const signed char *sc = reinterpret_cast<const signed char *>(blk + 192);
+#pragma unroll
+        for (int n = 0; n < 256; n += 128) {
+            const unsigned char *ql0 = ql + n / 2 + lane_b;
+            const unsigned char *ql1 = ql0 + 32;
+            const unsigned char *qh0 = blk + 128 + n / 4 + lane_b;
+            const int ql0v = load_i32_2(reinterpret_cast<const signed char *>(ql0));
+            const int ql1v = load_i32_2(reinterpret_cast<const signed char *>(ql1));
+            const int qhv = load_i32_2(reinterpret_cast<const signed char *>(qh0));
+            const int w0 = (ql0v & 0x0F0F0F0F) | ((qhv & 0x03030303) << 4);
+            const int w1 = (ql1v & 0x0F0F0F0F) | (((qhv >> 2) & 0x03030303) << 4);
+            const int w2 = ((ql0v >> 4) & 0x0F0F0F0F) | (((qhv >> 4) & 0x03030303) << 4);
+            const int w3 = ((ql1v >> 4) & 0x0F0F0F0F) | (((qhv >> 6) & 0x03030303) << 4);
+            const int g = lane_s;
+            const int wg = (g == 0) ? w0 : (g == 1) ? w1 : (g == 2) ? w2 : w3;
+            const signed char *q4 = q8m + (long)b * 256 + n + g * 32 + lane_b;
+            const int qv = load_q8_i32(q4);
+            const int ip = __dp4a(wg, qv, 0);
+            const int qsum = __dp4a(0x01010101, qv, 0);
+            const int sc_idx = n / 16 + 2 * g + (lane_b >= 16 ? 1 : 0);
+            acc += d * q8dm[b * 8 + (n + g * 32) / 32] * (float)sc[sc_idx] *
+                   (float)(ip - 32 * qsum);
+        }
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) y[(long)mat * out_mat_stride + lrow] = acc;
+}
+
+// Q8_0 multi-expert variant for the shared expert matrices: warp-per-row,
+// lanes stride blocks by 32, 8 dp4a groups per block serially.
+extern "C" __global__ void gemv_multi_q8_0(const unsigned char *const *__restrict__ wtable,
+                                           const signed char *__restrict__ q8,
+                                           const float *__restrict__ q8d,
+                                           float *__restrict__ y, int rows_per, int cols,
+                                           int row_bytes, int nblocks,
+                                           int act_stride_q8, int act_stride_d, int out_mat_stride) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int mat = (int)(row / rows_per);
+    const long lrow = row % rows_per;
+    const unsigned char *w = wtable[mat];
+    const signed char *q8m = q8 + (long)mat * act_stride_q8;
+    const float *q8dm = q8d + (long)mat * act_stride_d;
+    const unsigned char *rp = w + lrow * (long)row_bytes;
+    float acc = 0.0f;
+    for (int b = lane; b < nblocks; b += 32) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2);
+        const signed char *q4 = q8m + (long)b * 32;
+        int ip = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            ip = __dp4a(load_i32_2(w4 + i * 4), load_q8_i32(q4 + i * 4), ip);
+        }
+        acc += d * q8dm[b] * (float)ip;
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) y[(long)mat * out_mat_stride + lrow] = acc;
+}
+
+
+// silu(g)*u over interleaved [gate|up] blocks: expert e occupies rows
+// [e*2*ff, e*2*ff+2*ff) of gu, gate first; output one contiguous ff block
+// per expert so the down-projection sees strided per-expert activations.
+extern "C" __global__ void silu_mul_multi(const float *__restrict__ gu,
+                                          float *__restrict__ out, int ff) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int e = idx / ff;
+    const int i = idx % ff;
+    const float g = gu[e * 2 * ff + i];
+    const float u = gu[e * 2 * ff + ff + i];
+    out[idx] = g / (1.0f + expf(-g)) * u;
+}
+
+// weighted reduction over per-expert outputs: out[i] = sum_e w[e]*y[e*embd+i]
+extern "C" __global__ void waxpy_reduce(const float *__restrict__ y,
+                                        const float *__restrict__ w,
+                                        float *__restrict__ out, int embd, int nmat) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= embd) return;
+    float acc = 0.0f;
+    for (int e = 0; e < nmat; ++e) {
+        acc += w[e] * y[e * embd + i];
+    }
+    out[i] = acc;
+}
+
 extern "C" __global__ void quantize_q8(const float *__restrict__ x,
                                       signed char *__restrict__ qs,
                                       float *__restrict__ d,

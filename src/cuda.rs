@@ -810,6 +810,12 @@ impl Cuda {
                             "gemv_q2_k_q8v2",
                             "gemv_q3_k_q8v2",
                             "gemv_q5_k_q8v2",
+                            "gemv_multi_q4k",
+                            "gemv_multi_q8_0",
+                            "gemv_multi_q5k",
+                            "gemv_multi_q6k",
+                            "silu_mul_multi",
+                            "waxpy_reduce",
                             "f32_to_f16",
                             "dequant_q4_k_f16",
                             "dequant_q6_k_f16",
@@ -2678,6 +2684,90 @@ impl Cuda {
                 self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
             ) == 0
         }
+    }
+
+    /// Multi-expert integer GEMV: one launch covers `nmat` weight matrices
+    /// whose device pointers sit in a device-side table. All matrices share
+    /// the dtype/geometry; the activation is either shared (strides 0) or
+    /// strided per matrix. `y` is the launch-relative output base — callers
+    /// position it so output rows land correctly in the per-expert layout.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_multi_raw(
+        &self,
+        dtype: u32,
+        table: *mut c_void,
+        rows_per: usize,
+        cols: usize,
+        row_bytes: usize,
+        nblocks: usize,
+        nmat: usize,
+        q8: *mut c_void,
+        q8d: *mut c_void,
+        y: *mut c_void,
+        act_stride_q8: usize,
+        act_stride_d: usize,
+        out_mat_stride: usize,
+    ) -> bool {
+        let kname = match dtype {
+            t if t == quant::GGML_TYPE_Q4_K && row_bytes % 16 == 0 && cols % 256 == 0 => "gemv_multi_q4k",
+            t if t == quant::GGML_TYPE_Q5_K && row_bytes % 16 == 0 && cols % 256 == 0 => "gemv_multi_q5k",
+            t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => "gemv_multi_q6k",
+            t if t == quant::GGML_TYPE_Q8_0 && cols % 32 == 0 => "gemv_multi_q8_0",
+            _ => return false,
+        };
+        let rows_total = nmat * rows_per;
+        let mut a_t = table;
+        let mut a_q8 = q8;
+        let mut a_q8d = q8d;
+        let mut a_y = y;
+        let mut a_rp = rows_per as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let mut a_sq8 = act_stride_q8 as i32;
+        let mut a_sd = act_stride_d as i32;
+        let mut a_oms = out_mat_stride as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_t),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rp),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+            Self::arg_i32(&mut a_sq8),
+            Self::arg_i32(&mut a_sd),
+            Self::arg_i32(&mut a_oms),
+        ];
+        let grid = ((rows_total + 3) / 4).max(1) as u32;
+        self.launch(kname, grid, 128, 0, &mut args)
+    }
+
+    /// silu(g)*u over interleaved per-expert [gate|up] row blocks.
+    pub fn silu_mul_multi_dev(&self, gu: &DevBuf, out: &DevBuf, ff: usize, nexp: usize) -> bool {
+        let (mut a_g, mut a_o, mut a_ff) = (gu.ptr(), out.ptr(), ff as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_g),
+            Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_ff),
+        ];
+        let n = nexp * ff;
+        self.launch("silu_mul_multi", ((n + 255) / 256) as u32, 256, 0, &mut args)
+    }
+
+    /// out[i] = sum_e w[e] * y[e*embd + i] — weighted expert reduction.
+    pub fn waxpy_reduce_dev(&self, y: &DevBuf, w: *mut c_void, out: &DevBuf, embd: usize, nexp: usize) -> bool {
+        let (mut a_y, mut a_w, mut a_o) = (y.ptr(), w, out.ptr());
+        let (mut a_e, mut a_n) = (embd as i32, nexp as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_y),
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_e),
+            Self::arg_i32(&mut a_n),
+        ];
+        self.launch("waxpy_reduce", ((embd + 255) / 256) as u32, 256, 0, &mut args)
     }
 
     /// y += a*x on device.
