@@ -4,7 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 
 // ---------- types ----------
 
-type LocalModel = { path: string; name: string; size_bytes: number; arch: string; template: string };
+type LocalModel = { path: string; name: string; size_bytes: number; arch: string; template: string; incomplete?: string };
 type CatalogModel = {
   name: string; repo: string; arch: string; params_b: number; note: string;
   moe: boolean; files: string[]; est_q4_gb: number; fit: string;
@@ -199,6 +199,12 @@ export default function App() {
 
   async function loadModel(m: LocalModel) {
     if (engine().state === "loading") return;
+    if (m.incomplete) {
+      // A fragment of a split set is not a model — the engine cannot tell
+      // the difference and would silently run on missing tensors.
+      console.error(`refusing to load incomplete split set: ${m.name} (${m.incomplete})`);
+      return;
+    }
     try {
       await invoke("load_engine_model", { path: m.path, arch: m.template + "|" + m.arch });
     } catch (e) {
@@ -321,6 +327,9 @@ export default function App() {
                     <div class="model-meta">
                       {fmtGb(m.size_bytes)} · {m.arch}
                       <Show when={isActive()}> · loaded</Show>
+                      <Show when={m.incomplete}>
+                        <span style="color: #e07070"> · incomplete ({m.incomplete}) — finish the download first</span>
+                      </Show>
                     </div>
                   </div>
                 );

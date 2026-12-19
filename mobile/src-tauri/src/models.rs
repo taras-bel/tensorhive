@@ -52,6 +52,11 @@ pub struct LocalModel {
     /// Chat template family detected from the embedded jinja (falling back
     /// to arch/filename heuristics): chatml | llama3 | gemma | mistral | plain
     pub template: String,
+    /// Set when this is the first part of a split GGUF whose sibling parts
+    /// are missing from the directory ("2/6 parts") — loading it would make
+    /// the engine silently treat a fragment as a whole model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<String>,
 }
 
 /// Detect the chat-template family. The GGUF `tokenizer.chat_template` jinja
@@ -289,12 +294,33 @@ fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<LocalModel>) {
         }
         let size = ent.metadata().map(|m| m.len()).unwrap_or(0);
         let meta = gguf_meta(&p);
+        // Split-set completeness: if this is part 00001 of a set, count its
+        // same-prefix siblings in the directory. A fragment must surface as
+        // incomplete — the engine cannot tell it apart from a whole model.
+        let incomplete = split_key(&name).and_then(|(prefix, idx, total)| {
+            if idx != 1 {
+                return None;
+            }
+            let found = std::fs::read_dir(p.parent()?)
+                .ok()?
+                .flatten()
+                .filter(|s| {
+                    s.file_name()
+                        .to_str()
+                        .and_then(|n| split_key(&n.to_lowercase()))
+                        .map(|(sp, _, st)| sp == prefix && st == total)
+                        .unwrap_or(false)
+                })
+                .count();
+            (found < total as usize).then(|| format!("{found}/{total} parts"))
+        });
         out.push(LocalModel {
             path: p.display().to_string(),
             name: p.file_name().unwrap_or_default().to_string_lossy().to_string(),
             size_bytes: size,
             arch: meta.arch.clone().unwrap_or_else(|| "?".to_string()),
             template: template_hint(meta.chat_template.as_deref(), meta.arch.as_deref().unwrap_or(""), &name),
+            incomplete,
         });
     }
 }
@@ -309,8 +335,57 @@ fn hf_files(agent: &ureq::Agent, repo: &str) -> Vec<String> {
         .unwrap_or_default()
         .iter()
         .filter_map(|s| s["rfilename"].as_str().map(|s| s.to_string()))
-        .filter(|n| n.ends_with(".gguf"))
+        .filter(|n| n.ends_with(".gguf") && !n.contains("mmproj"))
         .collect()
+}
+
+/// Split `model-00002-of-00003.gguf` into (prefix, idx, total).
+/// Mirror of tensorhive::passport::parse_split_name — the canonical logic
+/// lives in the engine crate; keep these rules in sync. (The GUI cannot
+/// link the engine lib without pulling the CUDA build into mobile builds,
+/// so the small pure parser is mirrored here.)
+fn split_key(name: &str) -> Option<(String, u32, u32)> {
+    let base = name.rsplit('/').next().unwrap_or(name);
+    let stem = base.strip_suffix(".gguf")?;
+    let (head, tail) = stem.rsplit_once('-')?;
+    let total: u32 = tail.parse().ok()?;
+    let head = head.strip_suffix("-of")?;
+    let (prefix, idx) = head.rsplit_once('-')?;
+    let idx: u32 = idx.parse().ok()?;
+    if idx == 0 || total == 0 || idx > total || total > 9999 {
+        return None;
+    }
+    Some((prefix.to_string(), idx, total))
+}
+
+/// Group a flat file list into logical variants: numbered split sets stay
+/// contiguous and complete, single-file quants are singleton groups. Groups
+/// are ordered by the best quant rank inside; truncation happens per-GROUP
+/// so a split set is never cut in half (a partial split is not a model).
+fn group_variants(files: &[String], rank: &impl Fn(&str) -> i32) -> Vec<Vec<String>> {
+    use std::collections::BTreeMap;
+    let mut splits: BTreeMap<(String, u32), Vec<(u32, String)>> = BTreeMap::new();
+    let mut singles: Vec<String> = Vec::new();
+    for f in files {
+        if let Some((prefix, idx, total)) = split_key(f) {
+            splits.entry((prefix, total)).or_default().push((idx, f.clone()));
+        } else {
+            singles.push(f.clone());
+        }
+    }
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    for ((_, total), mut parts) in splits {
+        parts.sort_by_key(|(idx, _)| *idx);
+        // Offer only complete sets — a partial download is dead weight.
+        if parts.len() == total as usize {
+            groups.push(parts.into_iter().map(|(_, f)| f).collect());
+        }
+    }
+    for f in singles {
+        groups.push(vec![f]);
+    }
+    groups.sort_by_key(|g| g.iter().map(|f| rank(f)).min().unwrap_or(9));
+    groups
 }
 
 pub fn catalog(ram_total_gb: f64) -> Vec<CatalogModel> {
@@ -329,9 +404,11 @@ pub fn catalog(ram_total_gb: f64) -> Vec<CatalogModel> {
     CATALOG
         .iter()
         .map(|e| {
-            let mut files = hf_files(&agent, e.repo);
-            files.sort_by_key(|n| rank(n));
-            files.truncate(8);
+            let all = hf_files(&agent, e.repo);
+            // Cap by VARIANT, not by file: a 19-part split set is one logical
+            // model, and cutting inside it used to offer broken downloads.
+            let groups = group_variants(&all, &rank);
+            let files: Vec<String> = groups.into_iter().take(8).flatten().collect();
             let est_q4_gb = e.params_b as f64 * 0.62;
             let fit = if est_q4_gb < ram_total_gb * 0.5 {
                 "comfortable"
@@ -444,4 +521,137 @@ pub fn download(
     std::fs::rename(&part, &dest).map_err(|e| format!("finalize: {e}"))?;
     emit(downloaded, total, "done", None);
     Ok(dest)
+}
+
+/// Download a logical model variant: when `file` is a numbered part of a
+/// split set, EVERY part of the set is fetched sequentially (resuming
+/// individually). A split set is not a model until it is complete — picking
+/// part 1 of 13 must never leave the user with a single useless file.
+/// Returns the primary part path (the one the engine opens).
+pub fn download_set(
+    repo: &str,
+    file: &str,
+    dest_dir: &Path,
+    mut progress: impl FnMut(DownloadProgress),
+) -> Result<PathBuf, String> {
+    let mut members = vec![file.to_string()];
+    if let Some((prefix, _idx, total)) = split_key(file) {
+        // Resolve the sibling list from the repo listing: filenames are
+        // authoritative there (zero-padded, possibly in subdirectories).
+        let agent = ureq::AgentBuilder::new()
+            .user_agent("tensorhive-shell/0.1")
+            .timeout(std::time::Duration::from_secs(20))
+            .build();
+        let all = hf_files(&agent, repo);
+        let mut sibs: Vec<(u32, String)> = all
+            .iter()
+            .filter_map(|n| split_key(n).map(|(p, i, t)| (p, i, t, n.clone())))
+            .filter(|(p, _i, t, _)| *p == prefix && *t == total)
+            .map(|(_p, i, _t, n)| (i, n))
+            .collect();
+        sibs.sort_by_key(|(i, _)| *i);
+        if !sibs.is_empty() {
+            if sibs.len() != total as usize {
+                return Err(format!(
+                    "split set incomplete upstream: {}/{total} parts of {prefix} in listing — refusing partial download"
+                    , sibs.len()
+                ));
+            }
+            members = sibs.into_iter().map(|(_, n)| n).collect();
+        }
+    }
+    if members.len() > 1 {
+        progress(DownloadProgress {
+            id: format!("{repo}::{file}"),
+            file: file.to_string(),
+            downloaded: 0,
+            total: members.len() as u64,
+            status: format!("split set: {} parts", members.len()),
+            dest: String::new(),
+            error: None,
+        });
+    }
+    let mut primary = dest_dir.join(file);
+    for member in &members {
+        let done = download(repo, member, dest_dir, &mut progress)?;
+        if member == file {
+            primary = done;
+        }
+    }
+    Ok(primary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rank(n: &str) -> i32 {
+        if n.contains("Q4_K_M") { 0 } else if n.contains("Q8_0") { 1 } else { 5 }
+    }
+
+    #[test]
+    fn split_key_parses_numbered_parts() {
+        assert_eq!(
+            split_key("Model-Q4_K_M-00002-of-00013.gguf"),
+            Some(("Model-Q4_K_M".to_string(), 2, 13))
+        );
+        assert_eq!(split_key("plain.gguf"), None);
+        // idx 0 / idx > total are not valid split names.
+        assert_eq!(split_key("m-00000-of-00002.gguf"), None);
+        assert_eq!(split_key("m-00003-of-00002.gguf"), None);
+    }
+
+    #[test]
+    fn variants_group_contiguous_and_complete_only() {
+        let files: Vec<String> = [
+            "m-Q4_K_M-00002-of-00002.gguf",
+            "m-Q4_K_M-00001-of-00002.gguf",
+            "m-Q8_0.gguf",
+            // Incomplete set — must be dropped entirely.
+            "broken-Q2_K-00001-of-00003.gguf",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let groups = group_variants(&files, &rank);
+        assert_eq!(groups.len(), 2);
+        // Q4_K_M ranks first, parts contiguous and in order.
+        assert_eq!(
+            groups[0],
+            vec![
+                "m-Q4_K_M-00001-of-00002.gguf".to_string(),
+                "m-Q4_K_M-00002-of-00002.gguf".to_string()
+            ]
+        );
+        assert_eq!(groups[1], vec!["m-Q8_0.gguf".to_string()]);
+    }
+
+    #[test]
+    fn nineteen_part_kit_is_one_variant() {
+        // The Kimi K3 shape: 19 parts must count as ONE variant against the
+        // catalog cap, not nineteen files.
+        let files: Vec<String> = (1..=19)
+            .map(|i| format!("k-UD-Q2_K_XL-{i:05}-of-00019.gguf"))
+            .collect();
+        let groups = group_variants(&files, &rank);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 19);
+        assert!(groups[0][0].contains("00001"));
+    }
+
+    #[test]
+    fn catalog_cap_counts_variants_not_files() {
+        // 8 single-file quants + one 2-part set: the cap of 8 groups must
+        // never cut the split set in half.
+        let mut files: Vec<String> = (0..8).map(|i| format!("m-Q{i}_K.gguf")).collect();
+        files.push("z-Q4_K_M-00001-of-00002.gguf".into());
+        files.push("z-Q4_K_M-00002-of-00002.gguf".into());
+        let groups = group_variants(&files, &rank);
+        let kept: Vec<&Vec<String>> = groups.iter().take(8).collect();
+        for g in &kept {
+            if g[0].starts_with("z-") {
+                assert_eq!(g.len(), 2, "split set must survive truncation whole");
+            }
+        }
+    }
 }

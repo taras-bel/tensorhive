@@ -178,6 +178,12 @@ pub struct WeightVariant {
     pub renamed_layout: bool,
     pub status: VariantStatus,
     pub reasons: Vec<String>,
+    /// Filled by local GGUF header cross-validation: architecture of the
+    /// first part and sorted unique dtype names across inspected tensors.
+    #[serde(default)]
+    pub gguf_arch: Option<String>,
+    #[serde(default)]
+    pub dtypes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -296,6 +302,8 @@ pub fn group_variants(weights: &[FileEntry]) -> Vec<WeightVariant> {
             renamed_layout,
             status,
             reasons,
+            gguf_arch: None,
+            dtypes: vec![],
         });
     }
 
@@ -311,6 +319,8 @@ pub fn group_variants(weights: &[FileEntry]) -> Vec<WeightVariant> {
             renamed_layout,
             status: VariantStatus::Complete,
             reasons: vec![],
+            gguf_arch: None,
+            dtypes: vec![],
         });
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
@@ -575,6 +585,96 @@ pub fn inspect_gguf_head(path: &Path) -> Result<GgufHead> {
 }
 
 // ---------------------------------------------------------------------------
+// Safetensors metadata validation (pure — network inputs gathered by callers)
+// ---------------------------------------------------------------------------
+
+/// Summary of a parsed safetensors header.
+#[derive(Debug, Clone, Serialize)]
+pub struct StHead {
+    pub tensor_count: usize,
+    pub dtypes: Vec<String>,
+    pub total_bytes: u64,
+    /// True when the tensor names look like a sharded weight map fragment.
+    pub tensor_names_sample: Vec<String>,
+}
+
+/// Parse a safetensors header JSON document (the bytes after the u64 length
+/// prefix). Pure — usable on range-probed bytes without the weight data.
+pub fn parse_safetensors_header(json_bytes: &[u8]) -> Result<StHead> {
+    let j: serde_json::Value = serde_json::from_slice(json_bytes).context("parsing safetensors header json")?;
+    let obj = j.as_object().context("safetensors header is not an object")?;
+    let mut count = 0;
+    let mut dtypes = std::collections::BTreeSet::new();
+    let mut total = 0u64;
+    let mut sample = Vec::new();
+    for (name, v) in obj {
+        if name == "__metadata__" {
+            continue;
+        }
+        count += 1;
+        if let Some(dt) = v["dtype"].as_str() {
+            dtypes.insert(dt.to_string());
+        }
+        if let Some(offs) = v["data_offsets"].as_array() {
+            if offs.len() == 2 {
+                total = total.max(offs[1].as_u64().unwrap_or(0));
+            }
+        }
+        if sample.len() < 4 {
+            sample.push(name.clone());
+        }
+    }
+    Ok(StHead {
+        tensor_count: count,
+        dtypes: dtypes.into_iter().collect(),
+        total_bytes: total,
+        tensor_names_sample: sample,
+    })
+}
+
+/// Validate a parsed `*.index.json` weight map against the kit file listing.
+/// Returns human-readable check lines; empty means fully consistent.
+/// Pure function — testable without network.
+pub fn validate_weight_map(
+    weight_map: &std::collections::BTreeMap<String, String>,
+    listing: &[FileEntry],
+) -> Vec<String> {
+    let mut checks = Vec::new();
+    let mut referenced: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for (tensor, shard) in weight_map {
+        *referenced.entry(shard.clone()).or_default() += 1;
+        let _ = tensor;
+    }
+    let listed: std::collections::BTreeMap<&str, u64> = listing
+        .iter()
+        .filter(|f| f.name.ends_with(".safetensors"))
+        .map(|f| (f.name.as_str(), f.size))
+        .collect();
+    // Every shard referenced by the index must exist in the listing.
+    for (shard, n_tensors) in &referenced {
+        if !listed.contains_key(shard.as_str()) {
+            checks.push(format!(
+                "index references {shard} ({n_tensors} tensors) but the file is absent from the kit"
+            ));
+        }
+    }
+    // Shards present but unreferenced: orphaned weight files (wasted download
+    // or stale conversion artifact).
+    for (name, size) in &listed {
+        if !referenced.contains_key(*name) {
+            checks.push(format!(
+                "{name} ({:.2} GB) is not referenced by the index — orphan weight file",
+                *size as f64 / 1e9
+            ));
+        }
+    }
+    if weight_map.is_empty() {
+        checks.push("index weight_map is empty — corrupt or stale index".to_string());
+    }
+    checks
+}
+
+// ---------------------------------------------------------------------------
 // Local kit scanning
 // ---------------------------------------------------------------------------
 
@@ -614,17 +714,42 @@ fn scan_dir_into(root: &Path, dir: &Path, depth: usize, out: &mut Vec<FileEntry>
     Ok(())
 }
 
+/// Display label for a ggml dtype id. The engine's execution table names
+/// only the types it implements; for everything else the passport reports
+/// the exact numeric id instead of masking it as "unsupported" — a model
+/// full of type#39 is the difference between "needs MXFP4 kernels" and
+/// a mystery. Well-established llama.cpp enum ids outside our execution
+/// set are shown by name; anything unverified stays numeric.
+pub fn dtype_label(t: u32) -> String {
+    match crate::quant::type_name(t) {
+        "unsupported" => match t {
+            // Stable llama.cpp ggml type enum values (additive since 2023).
+            16 => "IQ2_XXS".to_string(),
+            17 => "IQ2_XS".to_string(),
+            18 => "IQ3_XXS".to_string(),
+            19 => "IQ1_S".to_string(),
+            21 => "IQ3_S".to_string(),
+            22 => "IQ2_S".to_string(),
+            23 => "IQ4_XS".to_string(),
+            29 => "IQ1_M".to_string(),
+            other => format!("type#{other}"),
+        },
+        known => known.to_string(),
+    }
+}
+
 /// Cross-validate a complete-or-incomplete GGUF split set using streamed
-/// headers of the parts that exist. Appends human-readable check results to
-/// `checks`; returns the architecture of the first inspected part.
+/// headers of the parts that exist. Fills the variant's `gguf_arch`/`dtypes`
+/// from what the headers actually declare and appends human-readable check
+/// results to `checks`.
 pub fn cross_validate_gguf(
     root: &Path,
-    variant: &WeightVariant,
+    variant: &mut WeightVariant,
     checks: &mut Vec<String>,
-) -> Option<String> {
-    let mut arch: Option<String> = None;
+) {
     let mut tensor_sum: u64 = 0;
     let mut expect_total: Option<u64> = None;
+    let mut dtypes = std::collections::BTreeSet::new();
     for f in &variant.files {
         let path: PathBuf = root.join(f.name.replace('/', std::path::MAIN_SEPARATOR_STR));
         let head = match inspect_gguf_head(&path) {
@@ -634,8 +759,11 @@ pub fn cross_validate_gguf(
                 continue;
             }
         };
-        if arch.is_none() {
-            arch = head.get_str("general.architecture").map(|s| s.to_string());
+        if variant.gguf_arch.is_none() {
+            variant.gguf_arch = head.get_str("general.architecture").map(|s| s.to_string());
+        }
+        for (_, dt, _) in &head.tensors {
+            dtypes.insert(dtype_label(*dt));
         }
         tensor_sum += head.tensors.len() as u64;
         if let Some(total) = head.split_tensors() {
@@ -680,5 +808,5 @@ pub fn cross_validate_gguf(
             ));
         }
     }
-    arch
+    variant.dtypes = dtypes.into_iter().collect();
 }

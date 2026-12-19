@@ -285,7 +285,7 @@ fn download_model(app: AppHandle, repo: String, file: String) -> Result<(), Stri
         let emit = move |p: models::DownloadProgress| {
             let _ = app2.emit("download-progress", p);
         };
-        let _ = models::download(&repo, &file, &dir, emit);
+        let _ = models::download_set(&repo, &file, &dir, emit);
     });
     Ok(())
 }

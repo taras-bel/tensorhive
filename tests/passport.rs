@@ -247,8 +247,9 @@ fn local_split_cross_validation_passes_for_consistent_kit() {
     let mut p = tp::resolve_kit("local", &files, None, None, vec![]);
     assert_eq!(p.variants[0].status, VariantStatus::Complete);
     let mut checks = Vec::new();
-    let arch = tp::cross_validate_gguf(dir.path(), &p.variants[0], &mut checks);
-    assert_eq!(arch.as_deref(), Some("llama"));
+    tp::cross_validate_gguf(dir.path(), &mut p.variants[0], &mut checks);
+    assert_eq!(p.variants[0].gguf_arch.as_deref(), Some("llama"));
+    assert!(!p.variants[0].dtypes.is_empty(), "dtypes must be collected");
     assert!(checks.is_empty(), "consistent kit must produce no warnings: {checks:?}");
     p.header_checks = checks;
 }
@@ -260,9 +261,9 @@ fn header_split_no_mismatch_is_reported() {
     write_gguf(&dir.path().join("x-00001-of-00002.gguf"), "llama", Some((1, 2, 5)), 3, false);
     write_gguf(&dir.path().join("x-00002-of-00002.gguf"), "llama", Some((1, 2, 5)), 2, false);
     let files = tp::scan_dir_files(dir.path(), 2).unwrap();
-    let p = tp::resolve_kit("local", &files, None, None, vec![]);
+    let mut p = tp::resolve_kit("local", &files, None, None, vec![]);
     let mut checks = Vec::new();
-    tp::cross_validate_gguf(dir.path(), &p.variants[0], &mut checks);
+    tp::cross_validate_gguf(dir.path(), &mut p.variants[0], &mut checks);
     assert!(
         checks.iter().any(|c| c.contains("split.no")),
         "mismatched split.no must surface: {checks:?}"
@@ -276,9 +277,9 @@ fn tensor_sum_mismatch_is_reported() {
     write_gguf(&dir.path().join("x-00001-of-00002.gguf"), "llama", Some((0, 2, 5)), 3, false);
     write_gguf(&dir.path().join("x-00002-of-00002.gguf"), "llama", Some((1, 2, 5)), 1, false);
     let files = tp::scan_dir_files(dir.path(), 2).unwrap();
-    let p = tp::resolve_kit("local", &files, None, None, vec![]);
+    let mut p = tp::resolve_kit("local", &files, None, None, vec![]);
     let mut checks = Vec::new();
-    tp::cross_validate_gguf(dir.path(), &p.variants[0], &mut checks);
+    tp::cross_validate_gguf(dir.path(), &mut p.variants[0], &mut checks);
     assert!(
         checks.iter().any(|c| c.contains("split.tensors.count")),
         "tensor sum mismatch must surface: {checks:?}"
@@ -293,4 +294,64 @@ fn scan_ignores_non_kit_files() {
     std::fs::write(dir.path().join("README.md"), b"hi").unwrap();
     let files = tp::scan_dir_files(dir.path(), 2).unwrap();
     assert_eq!(files.len(), 1, "only model.gguf is kit-relevant: {files:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Safetensors metadata validation (pure functions)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn safetensors_header_parses() {
+    let json = br#"{
+        "__metadata__": {"format": "pt"},
+        "model.layers.0.mlp.gate.weight": {"dtype": "BF16", "shape": [128, 64], "data_offsets": [0, 16384]},
+        "model.layers.0.attn.q.weight": {"dtype": "BF16", "shape": [64, 64], "data_offsets": [16384, 24576]},
+        "model.embed.weight": {"dtype": "F32", "shape": [100, 64], "data_offsets": [24576, 50176]}
+    }"#;
+    let head = tp::parse_safetensors_header(json).unwrap();
+    assert_eq!(head.tensor_count, 3);
+    assert_eq!(head.dtypes, vec!["BF16", "F32"]);
+    assert_eq!(head.total_bytes, 50176);
+    assert!(!head.tensor_names_sample.is_empty());
+}
+
+#[test]
+fn weight_map_missing_shard_detected() {
+    let mut wm = std::collections::BTreeMap::new();
+    wm.insert("a.weight".to_string(), "model-00001-of-00002.safetensors".to_string());
+    wm.insert("b.weight".to_string(), "model-00002-of-00002.safetensors".to_string());
+    // Listing only has shard 1 — shard 2 absent.
+    let listing = vec![FileEntry::new("model-00001-of-00002.safetensors", 1000)];
+    let checks = tp::validate_weight_map(&wm, &listing);
+    assert!(
+        checks.iter().any(|c| c.contains("model-00002-of-00002.safetensors") && c.contains("absent")),
+        "missing referenced shard must surface: {checks:?}"
+    );
+}
+
+#[test]
+fn weight_map_orphan_shard_detected() {
+    let mut wm = std::collections::BTreeMap::new();
+    wm.insert("a.weight".to_string(), "model-00001-of-00002.safetensors".to_string());
+    let listing = vec![
+        FileEntry::new("model-00001-of-00002.safetensors", 1000),
+        FileEntry::new("model-00002-of-00002.safetensors", 1000),
+    ];
+    let checks = tp::validate_weight_map(&wm, &listing);
+    assert!(
+        checks.iter().any(|c| c.contains("orphan")),
+        "unreferenced shard must surface as orphan: {checks:?}"
+    );
+}
+
+#[test]
+fn weight_map_consistent_is_quiet() {
+    let mut wm = std::collections::BTreeMap::new();
+    wm.insert("a.weight".to_string(), "model-00001-of-00002.safetensors".to_string());
+    wm.insert("b.weight".to_string(), "model-00002-of-00002.safetensors".to_string());
+    let listing = vec![
+        FileEntry::new("model-00001-of-00002.safetensors", 1000),
+        FileEntry::new("model-00002-of-00002.safetensors", 1000),
+    ];
+    assert!(tp::validate_weight_map(&wm, &listing).is_empty());
 }

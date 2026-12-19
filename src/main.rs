@@ -708,22 +708,18 @@ fn passport_local_depth(root: &std::path::Path, depth: usize) -> Result<tensorhi
     let mut p = tp::resolve_kit(&root.display().to_string(), &files, None, None, vec![]);
     // Cross-validate GGUF split headers for every variant that has gguf parts.
     let mut checks = Vec::new();
-    let mut arch = None;
-    for v in &p.variants {
+    for v in &mut p.variants {
         let is_gguf = v
             .files
             .first()
             .map(|f| f.name.to_ascii_lowercase().ends_with(".gguf"))
             .unwrap_or(false);
         if is_gguf {
-            let a = tp::cross_validate_gguf(root, v, &mut checks);
-            if arch.is_none() {
-                arch = a;
-            }
+            tp::cross_validate_gguf(root, v, &mut checks);
         }
     }
     p.header_checks = checks;
-    p.gguf_arch = arch;
+    p.gguf_arch = p.variants.iter().find_map(|v| v.gguf_arch.clone());
     Ok(p)
 }
 
@@ -747,12 +743,16 @@ fn print_passport(p: &tensorhive::passport::Passport) {
             VariantStatus::Rejected => "REJECTED",
         };
         let renamed = if v.renamed_layout { "  [renamed .gguf_file layout]" } else { "" };
+        let arch = v.gguf_arch.as_deref().unwrap_or("-");
+        let dtypes = if v.dtypes.is_empty() { String::new() } else { format!("  [{}]", v.dtypes.join(",")) };
         println!(
-            "  {:60} {:10} {:8.2} GB  parts {}{}",
+            "  {:52} {:10} {:8.2} GB  parts {}  {:10}{}{}",
             v.key,
             st,
             v.total_bytes as f64 / 1e9,
             v.files.len(),
+            arch,
+            dtypes,
             renamed
         );
         for r in &v.reasons {
@@ -807,6 +807,12 @@ fn passport_hub(repo: &str) -> tensorhive::passport::Passport {
     }
     if let Some(a) = &h.gguf_arch {
         p.gguf_arch = Some(a.clone());
+    }
+    // Safetensors kits: validate index coverage and spot-probe one shard
+    // header. Two small range reads at most — never weight bytes.
+    if h.files.iter().any(|f| f.name.ends_with(".safetensors")) {
+        let checks = tensorhive::hub::validate_safetensors_kit(repo, &h.revision, &h.files);
+        p.header_checks.extend(checks);
     }
     p
 }
