@@ -831,6 +831,7 @@ impl Cuda {
                             "gemv_q3_k_q8v2",
                             "gemv_q5_k_q8v2",
                             "gemv_multi_q4k",
+                            "gemv_multi_q4k_w",
                             "gemv_multi_q8_0",
                             "gemv_multi_q5k",
                             "gemv_multi_q6k",
@@ -844,6 +845,11 @@ impl Cuda {
                             "gdn_rec2",
                             "gdn_rec3",
                             "tab_copy",
+                            "route_resolve",
+                            "miss_doorbell",
+                            "tab_patch",
+                            "xinp_copy",
+                            "merge_cpu",
                             "dev_zero",
                             "hc_combine_dev",
                             "qsa_prep",
@@ -3937,6 +3943,14 @@ pub fn gemv_batch_dp4a_raw(
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
+            if dbg_flag("TENSORHIVE_GPU_SYNC_DEBUG") {
+                let src = match self.stream_sync {
+                    Some(f) => f(self.stream),
+                    None => -999,
+                };
+                eprintln!("[gpu-launch] {kname} grid={grid} block={block} rc={rc} sync={src}");
+                return rc == 0 && src == 0;
+            }
             if dbg_flag("TENSORHIVE_GPU_DEBUG") {
                 eprintln!("[gpu-launch] {kname} grid={grid} block={block} rc={rc}");
             }

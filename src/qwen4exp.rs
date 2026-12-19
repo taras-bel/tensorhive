@@ -1928,6 +1928,48 @@ impl Q4Exp {
                 }
             }
         }
+        if std::env::var_os("TENSORHIVE_Q4_CENSUS").is_some() {
+            let cfgc = &e.cfg;
+            eprintln!("[census] layers{} embd{} heads{}/{} hd{} idxh{} idxd{} idxtop{} rec{} nexp{} used{} ffexp{} shexp{} vocab{} hc{} hclr{}",
+                cfgc.n_layer, cfgc.n_embd, cfgc.n_head, cfgc.n_head_kv, cfgc.head_dim,
+                cfgc.idx_heads, cfgc.idx_dim, cfgc.idx_top_k,
+                cfgc.recurrent[..8].iter().map(|r| if *r { 'R' } else { 'A' }).collect::<String>(),
+                cfgc.n_expert, cfgc.n_expert_used, cfgc.ff_exp, cfgc.ff_shexp, cfgc.vocab, cfgc.hc, cfgc.hc_lr);
+            // census: walk candidate tensor names per layer 0 plus global
+            let mut names: Vec<String> = vec!["token_embd.weight".into(), "output.weight".into(), "output_norm.weight".into()];
+            // scan full tensor list for layer-0 (recurrent) and layer-3 (attention) shapes
+            {
+                let mut blk0: Vec<String> = Vec::new();
+                let mut blk3: Vec<String> = Vec::new();
+                // tensor list is not directly iterable; probe by known suffixes plus generic scan via tensor()
+                // fallback: enumerate by probing index suffixed names we know from gguf dumps of qwen3-next arch
+                for suf in ["ssm_in.weight","ssm_out.weight","ssm_conv1d.weight","ssm_dt.weight","ssm_a","ssm_norm.weight","ssm_beta.weight","attn_norm.weight","ffn_norm.weight","post_attention_norm.weight"] {
+                    blk0.push(format!("blk.0.{suf}"));
+                }
+                for suf in ["attn_q.weight","attn_k.weight","attn_v.weight","attn_output.weight","attn_qkv.weight","attn_norm.weight","ffn_norm.weight","attn_gate.weight","attn_q_norm.weight","attn_k_norm.weight","attn_indexer_q.weight","attn_indexer_k.weight","attn_indexer_wk.weight","attn_indexer_weights_norm.weight","attn_indexer_rotary.weight","attn_indexer_b.weight"] {
+                    blk3.push(format!("blk.3.{suf}"));
+                }
+                names.extend(blk0); names.extend(blk3);
+            }
+            for suf in ["attn_q.weight","attn_k.weight","attn_v.weight","attn_output.weight","attn_norm.weight",
+                        "ffn_norm.weight","ffn_gate_inp.weight","ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight",
+                        "ffn_gate_shexp.weight","ffn_up_shexp.weight","ffn_down_shexp.weight",
+                        "attn_qkv.weight","attn_gate.weight","ssm_in.weight","ssm_out.weight","ssm_conv1d.weight",
+                        "attn_indexer_q.weight","attn_indexer_k.weight","attn_indexer_wk.weight"] {
+                names.push(format!("blk.0.{suf}"));
+            }
+            let mut dense_l0: usize = 0;
+            let mut exp_l0: usize = 0;
+            for nm in &names {
+                if let Some(ti) = e.w.g.tensor(nm) {
+                    let nb = e.w.g.tensor_nbytes(ti).unwrap_or(0);
+                    let isexp = nm.contains("exps");
+                    if isexp { exp_l0 += nb; } else { dense_l0 += nb; }
+                    eprintln!("[census] {nm} dt{} dims{:?} {:.1} MB", ti.dtype, ti.dims, nb as f64/1e6);
+                }
+            }
+            eprintln!("[census] layer0 dense {:.1} MB | layer0 experts {:.1} MB", dense_l0 as f64/1e6, exp_l0 as f64/1e6);
+        }
         Ok(e)
     }
 

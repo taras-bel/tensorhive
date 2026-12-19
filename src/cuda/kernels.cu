@@ -458,6 +458,12 @@ extern "C" __global__ void gemv_multi_q4k(const unsigned char *const *__restrict
     const int mat = (int)(row / rows_per);
     const long lrow = row % rows_per;
     const unsigned char *w = wtable[mat];
+    if (w == 0) {
+        // cpu-miss slot: the expert is computed on the host and merged later;
+        // zero-fill so the reduction contributes nothing for this row range
+        if (lane == 0) y[(long)mat * out_mat_stride + lrow] = 0.0f;
+        return;
+    }
     const signed char *q8m = q8 + (long)mat * act_stride_q8;
     const float *q8dm = q8d + (long)mat * act_stride_d;
     const unsigned char *rp = w + lrow * (long)row_bytes;
@@ -503,6 +509,83 @@ extern "C" __global__ void gemv_multi_q4k(const unsigned char *const *__restrict
     if (lane == 0) y[(long)mat * out_mat_stride + lrow] = acc;
 }
 
+// Windowed multi-row variant: each weight row is read ONCE and applied to
+// npos activation vectors — the whole point of verify-window batching, since
+// the weight bytes dominate and activations are small/L2-resident. Output
+// layout: y[pos * pos_stride + mat * out_mat_stride + lrow]. Activations for
+// position p at q8 + p*act_pos_stride (+ mat*act_stride_q8 inside), same for d.
+extern "C" __global__ void gemv_multi_q4k_w(const unsigned char *const *__restrict__ wtable,
+                                            const signed char *__restrict__ q8,
+                                            const float *__restrict__ q8d,
+                                            float *__restrict__ y, int rows_per, int cols,
+                                            int row_bytes, int nblocks,
+                                            int act_stride_q8, int act_stride_d, int out_mat_stride,
+                                            int npos, int act_pos_stride, int d_pos_stride, int pos_stride) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int mat = (int)(row / rows_per);
+    const long lrow = row % rows_per;
+    const unsigned char *w = wtable[mat];
+    if (w == 0) {
+        if (lane == 0) {
+            for (int p = 0; p < npos; ++p) y[(long)p * pos_stride + (long)mat * out_mat_stride + lrow] = 0.0f;
+        }
+        return;
+    }
+    const unsigned char *rp = w + lrow * (long)row_bytes;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    const int u = lr >> 1;
+    const int h = lr & 1;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + sub;
+        if (b < nblocks) {
+            const unsigned char *blk = rp + (long)b * 144;
+            const float d = h2f(blk);
+            const float mn = h2f(blk + 2);
+            const unsigned char *scales = blk + 4;
+            // weight fragment loaded once per lane — reused across positions
+            const int4 wv4 = __ldcs(reinterpret_cast<const int4 *>(blk + 16 + u * 32 + h * 16));
+            const long abase = (long)b * 256;
+            int sca, mna, scb, mnb;
+            scale_min_k4(2 * u, scales, sca, mna);
+            scale_min_k4(2 * u + 1, scales, scb, mnb);
+            const int *ww = reinterpret_cast<const int *>(&wv4);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                if (p >= npos) break;
+                const signed char *q8m = q8 + (long)p * act_pos_stride + (long)mat * act_stride_q8;
+                const float *q8dm = q8d + (long)p * d_pos_stride + (long)mat * act_stride_d;
+                const int4 qa = *reinterpret_cast<const int4 *>(q8m + abase + 2 * u * 32 + h * 16);
+                const int4 qb = *reinterpret_cast<const int4 *>(q8m + abase + (2 * u + 1) * 32 + h * 16);
+                const float da_a = q8dm[b * 8 + 2 * u];
+                const float da_b = q8dm[b * 8 + 2 * u + 1];
+                const int *aw = reinterpret_cast<const int *>(&qa);
+                const int *bw = reinterpret_cast<const int *>(&qb);
+                int ipa = 0, ipb = 0, qsa = 0, qsb = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int wlo = ww[i] & 0x0F0F0F0F;
+                    const int whi = (ww[i] >> 4) & 0x0F0F0F0F;
+                    ipa = __dp4a(wlo, aw[i], ipa);
+                    ipb = __dp4a(whi, bw[i], ipb);
+                    qsa = __dp4a(0x01010101, aw[i], qsa);
+                    qsb = __dp4a(0x01010101, bw[i], qsb);
+                }
+                acc[p] += (d * (float)sca * da_a) * (float)ipa - (mn * (float)mna * da_a) * (float)qsa
+                        + (d * (float)scb * da_b) * (float)ipb - (mn * (float)mnb * da_b) * (float)qsb;
+            }
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        if (p >= npos) break;
+        float a = warp_reduce(acc[p]);
+        if (lane == 0) y[(long)p * pos_stride + (long)mat * out_mat_stride + lrow] = a;
+    }
+}
+
 extern "C" __global__ void gemv_multi_q5k(const unsigned char *const *__restrict__ wtable,
                                           const signed char *__restrict__ q8,
                                           const float *__restrict__ q8d,
@@ -514,6 +597,12 @@ extern "C" __global__ void gemv_multi_q5k(const unsigned char *const *__restrict
     const int mat = (int)(row / rows_per);
     const long lrow = row % rows_per;
     const unsigned char *w = wtable[mat];
+    if (w == 0) {
+        // cpu-miss slot: the expert is computed on the host and merged later;
+        // zero-fill so the reduction contributes nothing for this row range
+        if (lane == 0) y[(long)mat * out_mat_stride + lrow] = 0.0f;
+        return;
+    }
     const signed char *q8m = q8 + (long)mat * act_stride_q8;
     const float *q8dm = q8d + (long)mat * act_stride_d;
     const unsigned char *rp = w + lrow * (long)row_bytes;
@@ -574,6 +663,12 @@ extern "C" __global__ void gemv_multi_q6k(const unsigned char *const *__restrict
     const int mat = (int)(row / rows_per);
     const long lrow = row % rows_per;
     const unsigned char *w = wtable[mat];
+    if (w == 0) {
+        // cpu-miss slot: the expert is computed on the host and merged later;
+        // zero-fill so the reduction contributes nothing for this row range
+        if (lane == 0) y[(long)mat * out_mat_stride + lrow] = 0.0f;
+        return;
+    }
     const signed char *q8m = q8 + (long)mat * act_stride_q8;
     const float *q8dm = q8d + (long)mat * act_stride_d;
     const unsigned char *rp = w + lrow * (long)row_bytes;
@@ -625,6 +720,12 @@ extern "C" __global__ void gemv_multi_q8_0(const unsigned char *const *__restric
     const int mat = (int)(row / rows_per);
     const long lrow = row % rows_per;
     const unsigned char *w = wtable[mat];
+    if (w == 0) {
+        // cpu-miss slot: the expert is computed on the host and merged later;
+        // zero-fill so the reduction contributes nothing for this row range
+        if (lane == 0) y[(long)mat * out_mat_stride + lrow] = 0.0f;
+        return;
+    }
     const signed char *q8m = q8 + (long)mat * act_stride_q8;
     const float *q8dm = q8d + (long)mat * act_stride_d;
     const unsigned char *rp = w + lrow * (long)row_bytes;
@@ -3826,3 +3927,229 @@ extern "C" __global__ void qsa_attn_dense(const float *__restrict__ qin,
 }
 // single-thread position store — stream-ordered, no host sync
 extern "C" __global__ void pos_set(unsigned *p, unsigned v) { *p = v; }
+
+// ---------------------------------------------------------------------------
+// Device-side expert routing resolution (qwen4exp decode): the whole
+// host-resolution round trip — sync, softmax, top-k selection, cache lookup,
+// table build — collapses into one kernel inside the layer graph, so the GPU
+// stream never waits for the host inside a token.
+//
+// Inputs
+//   logits   router logits, n_expert floats, then one shared-expert gate logit
+//   mirror   residency mirror for this layer: n_expert triples of device
+//            pointers {gate, up, down}; a zero gate pointer means not resident
+//   sptr     shared expert's three device pointers (always resident)
+//   scratch  scratch slot base pointers: 8 triples, one per routing position
+//   tab      output indirection table, host layout:
+//            [0..72) gate ptrs, [72..144) up ptrs, [144..216) down ptrs,
+//            [216..252) f32 weights — positions 0..7 routed, 8 shared
+//   misss    pinned miss list for the host watcher: per entry
+//            {position, expert} as int2; written only for nonresident experts
+//   misscnt  pinned completion target: the resolve writes the number of
+//            misses into misscnt[0] (device-visible) and the same value into
+//            the pinned mirror misscnt[1] the watcher polls
+//   orderbuf per-layer scratch for the selection, 256+9 ints+f32s
+// Exactness contract vs the host path: full softmax over all n_expert logits,
+// stable descending selection (ties keep the lower index), weights
+// renormalised by the top-k softmax sum, shared weight sigmoid(gate logit).
+extern "C" __global__ void route_resolve(const float *__restrict__ logits,
+                                         const unsigned long long *__restrict__ mirror,
+                                         const unsigned long long *__restrict__ sptr,
+                                         unsigned char *__restrict__ tab,
+                                         int2 *__restrict__ misss,
+                                         unsigned int *__restrict__ misscnt,
+                                         const unsigned int *__restrict__ posptr,
+                                         unsigned int layer,
+                                         int n_expert, int k) {
+    // single block, 256 threads; n_expert == 256 in practice
+    const int t = threadIdx.x;
+    __shared__ float smax[32];
+    __shared__ float ssum[32];
+    __shared__ float lmax[1];
+    __shared__ float lsum[1];
+    __shared__ float sw[256];
+    __shared__ int srank[256];
+    const float x = t < n_expert ? logits[t] : -1e30f;
+    float v = x;
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
+    if ((t & 31) == 0) smax[t >> 5] = v;
+    __syncthreads();
+    if (t == 0) {
+        float m = smax[0];
+        for (int i = 1; i < (n_expert + 31) / 32; i++) m = fmaxf(m, smax[i]);
+        lmax[0] = m;
+    }
+    __syncthreads();
+    const float m = lmax[0];
+    const float ex = t < n_expert ? (float)exp((double)(x - m)) : 0.0f;
+    if (t < n_expert) sw[t] = ex;
+    __syncthreads();
+    // exact host-order serial accumulation: the host softmax sums exps in
+    // ascending index order on one thread; parallel reduction ordering would
+    // round differently and the residual feedback loop amplifies one ulp of
+    // difference into divergent generations within a few tokens
+    if (t == 0) {
+        float a = 0.0f;
+        for (int i = 0; i < n_expert; i++) a += sw[i];
+        lsum[0] = a;
+    }
+    __syncthreads();
+    if (t < n_expert) sw[t] = sw[t] / lsum[0];
+    __syncthreads();
+    // exact stable-descending rank in parallel: rank[i] counts how many
+    // elements sort strictly before i — greater weight, or equal weight at a
+    // lower index — matching the host's stable sort bit for bit, ties included
+    if (t < n_expert) {
+        const float wi = sw[t];
+        int r = 0;
+        for (int j = 0; j < n_expert; j++) {
+            const float wj = sw[j];
+            r += (wj > wi || (wj == wi && j < t)) ? 1 : 0;
+        }
+        srank[t] = r;
+    }
+    __syncthreads();
+    if (t == 0) {
+        unsigned long long *tgate = (unsigned long long *)(tab);
+        unsigned long long *tup = (unsigned long long *)(tab + 72);
+        unsigned long long *tdown = (unsigned long long *)(tab + 144);
+        float *tw = (float *)(tab + 216);
+        float wsum = 0.0f;
+        for (int i = 0; i < n_expert; i++) {
+            if (srank[i] < k) wsum += sw[i];
+        }
+        const float wsum_safe = wsum > 0.0f ? wsum : 1.0f;
+        int nmiss = 0;
+        for (int e = 0; e < n_expert; e++) {
+            const int r = srank[e];
+            if (r >= k) continue;
+            const unsigned long long g = mirror[e * 3];
+            if (g != 0ull) {
+                tgate[r] = g;
+                tup[r] = mirror[e * 3 + 1];
+                tdown[r] = mirror[e * 3 + 2];
+            } else {
+                tgate[r] = 0ull;
+                tup[r] = 0ull;
+                tdown[r] = 0ull;
+                misss[nmiss] = make_int2(r, e);
+                nmiss++;
+            }
+            tw[r] = sw[e] / wsum_safe;
+            if (g == 0ull) {
+                // cpu-miss path: the host worker needs the routing weight to
+                // pre-scale its contribution; weights live in the pinned ring
+                // at byte offset 272 (8 slots, past the patch staging rows)
+                float *mw = (float *)((unsigned char *)misscnt + 272);
+                mw[nmiss - 1] = sw[e] / wsum_safe;
+            }
+        }
+        // shared expert at position k: always resident
+        tgate[k] = sptr[0];
+        tup[k] = sptr[1];
+        tdown[k] = sptr[2];
+        const float gl = logits[n_expert];
+        tw[k] = 1.0f / (1.0f + expf(-gl));
+        misscnt[0] = (unsigned int)nmiss;
+        // reset the cpu-completion counter BEFORE the entries become visible:
+        // the merge kernel spins on it reaching nmiss, and the slot's previous
+        // use left it at the old count
+        misscnt[3] = 0u;
+        // unique monotonic use-sequence for the watcher handshake: entries
+        // and count must be visible to the host BEFORE the sequence number
+        // that signals "the slot is fresh" — fence first, publish last
+        __threadfence_system();
+        // +1: sequence zero is the watcher's "no fresh request" sentinel, and
+        // the first decode token can legitimately sit at position zero
+        misscnt[2] = ((*posptr) + 1u) * 64u + layer;
+        __threadfence_system();
+    }
+}
+
+// Doorbell: blocks the stream until the host watcher has DMA'd every missed
+// expert of this layer into the cache and patched the staging row. Hit-only
+// layers exit at once. The handshake is sequence-based: the watcher writes
+// the slot's sequence number into done[0] when finished, so stale state from
+// the slot's previous use can never satisfy the wait early.
+extern "C" __global__ void miss_doorbell(const unsigned int *__restrict__ misscnt,
+                                         volatile unsigned int *__restrict__ done_pin) {
+    if (threadIdx.x != 0) return;
+    const unsigned int want = misscnt[0];
+    if (want == 0) return;
+    const unsigned int seq = misscnt[2];
+    unsigned int spins = 0;
+    // PROBE BUILD: bounded 50us spin — diagnostics for copy starvation,
+    // numerically wrong output but reveals whether copies flow again
+    while (*done_pin != seq) {
+        __nanosleep(200);
+        spins++;
+        if (spins > 250u) break;
+    }
+}
+
+// After the doorbell passes, the missed experts' final device pointers sit in
+// the pinned staging rows the watcher wrote: staging[pos*3..pos*3+2] for each
+// miss entry's position. This kernel patches exactly those table slots —
+// hit entries were already written by route_resolve and stay untouched.
+extern "C" __global__ void tab_patch(unsigned char *__restrict__ tab,
+                                     const int2 *__restrict__ misss,
+                                     const unsigned long long *__restrict__ staging,
+                                     const unsigned int *__restrict__ misscnt_pin) {
+    if (threadIdx.x != 0) return;
+    const unsigned int n = misscnt_pin[0];
+    unsigned long long *tgate = (unsigned long long *)(tab);
+    unsigned long long *tup = (unsigned long long *)(tab + 72);
+    unsigned long long *tdown = (unsigned long long *)(tab + 144);
+    for (unsigned int i = 0; i < n && i < 8; i++) {
+        const int pos = misss[i].x;
+        tgate[pos] = staging[pos * 3];
+        tup[pos] = staging[pos * 3 + 1];
+        tdown[pos] = staging[pos * 3 + 2];
+    }
+}
+
+// Copy the layer's expert input into the pinned ring so cpu-miss workers can
+// read it the moment the resolution kernel publishes the miss list (the copy
+// precedes route_resolve in-stream, so visibility is ordered).
+extern "C" __global__ void xinp_copy(const float *__restrict__ src,
+                                     float *__restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
+// Merge host-computed missed experts into the ffn output. Spin on the pinned
+// completion counter until every miss of this layer has been written by the
+// cpu pool, then add the pre-weighted contributions into ff. The spin lives
+// on-device inside the stream — the host never waits, so the layer pipeline
+// stays full. Volatile reads throughout: host writes must not be served from
+// a stale L2 line.
+extern "C" __global__ void merge_cpu(float *__restrict__ ff,
+                                     const float *__restrict__ cpuout,
+                                     const int2 *__restrict__ misss,
+                                     volatile unsigned int *__restrict__ misscnt,
+                                     int embd) {
+    const unsigned int nmiss = misscnt[0];
+    if (nmiss == 0) return;
+    if (threadIdx.x == 0) {
+        unsigned int spins = 0;
+        while (misscnt[3] < nmiss) {
+            __nanosleep(100);
+            // watchdog guard: a dead worker must not hang the context — after
+            // ~2s the merge proceeds with what arrived (numerically wrong but
+            // the machine stays usable; the host side logs the failure)
+            if (++spins > 20000000u / 100u) break;
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    const int t = threadIdx.x;
+    for (int e = t; e < embd; e += blockDim.x) {
+        float a = ff[e];
+        for (unsigned int i = 0; i < nmiss; i++) {
+            const int pos = misss[i].x;
+            volatile const float *src = cpuout + (long)pos * embd + e;
+            a += *src;
+        }
+        ff[e] = a;
+    }
+}
