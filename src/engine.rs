@@ -4411,10 +4411,20 @@ impl Engine {
                 }
             }
             let theta = cfg.rope_theta_layer(l);
+            // llama.cpp applies rope frequency scaling per layer TYPE: global
+            // layers scale (gemma3: linear 1/8), local/SWA layers do not
+            // (freq_scale_swa = 1.0 — verified in llama.cpp print_info).
+            // Scaling local rotations 8x corrupts attention in 5 of 6 layers.
+            let swa = cfg.is_swa(l);
+            let (stype, sfactor) = if swa {
+                ("none", 1.0)
+            } else {
+                (cfg.rope_scale_type.as_str(), cfg.rope_factor)
+            };
             rope_full(&mut q, cfg.n_head, hd, pos, theta, cfg.rope_neox,
-                      &cfg.rope_scale_type, cfg.rope_factor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
+                      stype, sfactor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
             rope_full(&mut k, cfg.n_head_kv, hd, pos, theta, cfg.rope_neox,
-                      &cfg.rope_scale_type, cfg.rope_factor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
+                      stype, sfactor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
             self.kv[l].put(phys(pos), &k, &v);
 
             let mut attn = vec![0f32; cfg.n_head * hd];
@@ -4632,7 +4642,7 @@ impl Engine {
                         bail!("qk-norm kernel failed at layer {l}");
                     }
                 }
-                if !cu.rope_dev(&f.q, &f.k, &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta_layer(l), cfg.rope_neox, rope_scaling_args(&cfg))
+                if !cu.rope_dev(&f.q, &f.k, &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta_layer(l), cfg.rope_neox, rope_scaling_args_layer(&cfg, l))
                 {
                     bail!("rope kernel failed at layer {l}");
                 }
@@ -6979,7 +6989,7 @@ impl Engine {
                 }
                                 { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", format!("layer {l} rope"), st); capbad = true; } } }
                 if !cu.rope_batch_pos(&b.q, &b.k, &f.pos_multi, cfg.n_head, cfg.n_head_kv,
-                                      hd, cfg.rope_theta_layer(l), batch, cfg.rope_neox, rope_scaling_args(&cfg)) {
+                                      hd, cfg.rope_theta_layer(l), batch, cfg.rope_neox, rope_scaling_args_layer(&cfg, l)) {
                     bail!("rope_batch_pos failed at layer {l}");
                 }
                 if int8_kv {
@@ -7963,6 +7973,15 @@ pub fn rope_scaling_args(cfg: &crate::model::Config) -> (i32, f32, f32, f32, f32
         _ => 0,
     };
     (st, cfg.rope_factor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len)
+}
+
+/// Per-layer variant: llama.cpp scales frequencies only on global layers —
+/// SWA/local layers always use freq_scale 1.0 (gemma3 print_info evidence).
+pub fn rope_scaling_args_layer(cfg: &crate::model::Config, l: usize) -> (i32, f32, f32, f32, f32) {
+    if cfg.is_swa(l) {
+        return (0, 1.0, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
+    }
+    rope_scaling_args(cfg)
 }
 
 #[allow(clippy::too_many_arguments)]
