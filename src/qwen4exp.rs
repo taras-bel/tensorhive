@@ -738,6 +738,13 @@ pub static MOE_SPIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static MOE_ROUTER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_CPUFB_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ATTN_PROJ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CH_SYNC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CH_UPL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CH_ISSUE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CH_SYNC2_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static GRAPH_OK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static GRAPH_REPLAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CH_DL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ATTN_REC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ATTN_OUT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ATTN_MISC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -751,6 +758,12 @@ pub struct Q4Exp {
     expws: Option<ExpWorkspace>,
     hcws: Option<HcWorkspace>,
     gdndev: Vec<Option<GdnDev>>,
+    /// Captured per-layer chain graphs: gdn attention side and ffn prologue.
+    /// Kernel launches cost ~10us each of WDDM submission latency; a graph
+    /// replay submits the whole chain as one unit. Weights are cache-resident
+    /// with stable pointers, so captured launches stay valid.
+    gdn_graphs: std::sync::Mutex<Vec<Option<usize>>>,
+    ffn_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     pub w: Weights,
     // decoded f32 side weights cached at load (compact per-type indexing)
     hc_attn_norm: Vec<Vec<f32>>,  // per layer
@@ -820,6 +833,8 @@ impl Q4Exp {
             expws: None,
             hcws: None,
             gdndev: Vec::new(),
+            gdn_graphs: std::sync::Mutex::new(Vec::new()),
+            ffn_graphs: std::sync::Mutex::new(Vec::new()),
         };
         for l in 0..n {
             e.hc_attn_norm.push(e.w.vec_f32(&format!("blk.{l}.hc_attn_norm.weight"))?);
@@ -1076,6 +1091,16 @@ impl Q4Exp {
     /// gate mix run back-to-back on the compute stream behind a single sync.
     /// Falls back to None when any piece is unavailable; exact same math as
     /// the host path up to float rounding in the transcendentals.
+    fn hc_upload_res(ws: &HcWorkspace, cu: &crate::cuda::Cuda, res_flat: &[f32]) -> Option<()> {
+        let res_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(res_flat.as_ptr() as *const u8, res_flat.len() * 4)
+        };
+        if !cu.upload_bytes(&ws.res, res_bytes) {
+            return None;
+        }
+        Some(())
+    }
+
     /// Launch the hyper-connection mixing chain on the compute stream without
     /// syncing: norm, down+inject gemv, silu, up gemv, gate-mix. Callers append
     /// further dependent launches (e.g. attention projections) before the sync
@@ -1083,6 +1108,21 @@ impl Q4Exp {
     fn hc_chain_launch(
         &self,
         res_flat: &[f32],
+        l: usize,
+        ffn: bool,
+        down_inject_name: &str,
+        up_name: &str,
+    ) -> Option<()> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        Self::hc_upload_res(ws, cu, res_flat)?;
+        self.hc_chain_kernels(l, ffn, down_inject_name, up_name)
+    }
+
+    /// The launch-only part of the mixing chain: assumes the residual streams
+    /// are already uploaded into the workspace. Graph-capturable.
+    fn hc_chain_kernels(
+        &self,
         l: usize,
         ffn: bool,
         down_inject_name: &str,
@@ -1107,14 +1147,6 @@ impl Q4Exp {
         let u_rows: usize = ut.dims[1..].iter().product::<u64>() as usize;
         let dwptr = cu.quant_weight_ptr(down_inject_name, d_rows, d_cols, dt.dtype, db)?;
         let uwptr = cu.quant_weight_ptr(up_name, u_rows, u_cols, ut.dtype, ub)?;
-
-        // upload residual streams (one small copy, no sync needed yet)
-        let res_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(res_flat.as_ptr() as *const u8, res_flat.len() * 4)
-        };
-        if !cu.upload_bytes(&ws.res, res_bytes) {
-            return None;
-        }
 
         // 1. grouped rmsnorm, one block per stream
         let gamma = &ws.gammas[l * 2 + usize::from(ffn)];
@@ -1182,6 +1214,32 @@ impl Q4Exp {
         Some(())
     }
 
+    /// Capturable ffn-side kernel sequence: hc mixing chain plus the router
+    /// projection, both reading device-resident state.
+    fn ffn_chain_tail(&self, l: usize) -> Option<()> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        self.hc_chain_kernels(
+            l,
+            true,
+            &format!("blk.{l}.hc_ffn_down_inject.weight"),
+            &format!("blk.{l}.hc_ffn_up.weight"),
+        )?;
+        let rn = format!("blk.{l}.ffn_gate_inp.weight");
+        let rt = self.w.t(&rn).ok()?;
+        let rb = self.w.g.tensor_bytes(rt).ok()?;
+        let r_cols = rt.dims[0] as usize;
+        let r_rows: usize = rt.dims[1..].iter().product::<u64>() as usize;
+        if r_rows > 1024 {
+            return None;
+        }
+        let rwptr = cu.quant_weight_ptr(&rn, r_rows, r_cols, rt.dtype, rb)?;
+        if !cu.gemv_dev_raw_float(rwptr, r_rows, r_cols, rt.dtype, &ws.mixed, &ws.proj2) {
+            return None;
+        }
+        Some(())
+    }
+
     /// FFN-side prologue behind one sync: the hc mixing chain plus the router
     /// projection reading the device-resident mixed vector. The router matvec
     /// is memory-bound on the host (~80MB/token streamed across layers) while
@@ -1196,24 +1254,13 @@ impl Q4Exp {
         let hclr = cfg.hc_lr;
         let inv = 1.0 / hc as f32;
 
-        self.hc_chain_launch(
-            res_flat,
-            l,
-            true,
-            &format!("blk.{l}.hc_ffn_down_inject.weight"),
-            &format!("blk.{l}.hc_ffn_up.weight"),
-        )?;
+        Self::hc_upload_res(ws, cu, res_flat)?;
 
-        let rn = format!("blk.{l}.ffn_gate_inp.weight");
-        let rt = self.w.t(&rn).ok()?;
-        let rb = self.w.g.tensor_bytes(rt).ok()?;
-        let r_cols = rt.dims[0] as usize;
-        let r_rows: usize = rt.dims[1..].iter().product::<u64>() as usize;
-        if r_rows > 1024 {
-            return None;
-        }
-        let rwptr = cu.quant_weight_ptr(&rn, r_rows, r_cols, rt.dtype, rb)?;
-        if !cu.gemv_dev_raw_float(rwptr, r_rows, r_cols, rt.dtype, &ws.mixed, &ws.proj2) {
+        let r_rows = cfg.n_expert;
+        let ran = self.run_maybe_graphed(&self.ffn_graphs, l, cu, |eng| {
+            eng.ffn_chain_tail(l)
+        });
+        if !ran {
             return None;
         }
 
@@ -1286,13 +1333,120 @@ impl Q4Exp {
         let qkvz_rows = conv_ch + val_dim;
         let n_embd = cfg.n_embd;
 
-        self.hc_chain_launch(
-            res_flat,
+        // upload outside any capture: the host source vector is reallocated
+        // per token, while a captured copy node would bake its address.
+        let t_up = std::time::Instant::now();
+        Self::hc_upload_res(ws, cu, res_flat)?;
+        CH_UPL_NS.fetch_add(t_up.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+
+        // session-start state reset, ordered before use on the same stream —
+        // also outside the capture so the graph stays session-independent
+        if reset {
+            Self::gdn_dev_zero(cu, gd, conv_ch, dc_const(cfg), nvh, hd)?;
+        }
+
+        let t_issue = std::time::Instant::now();
+        let ran = self.run_maybe_graphed(&self.gdn_graphs, l, cu, |eng| {
+            eng.gdn_chain_tail(l, conv_ch, qkvz_rows, nvh, hd, nkh, n_embd)
+        });
+        CH_ISSUE_NS.fetch_add(t_issue.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if !ran {
+            return None;
+        }
+
+        let t_sy = std::time::Instant::now();
+        if !cu.sync_dev() {
+            return None;
+        }
+        CH_SYNC2_NS.fetch_add(t_sy.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t_dl = std::time::Instant::now();
+        let mut attnout = vec![0f32; n_embd];
+        let mut lo_inj = vec![0f32; hclr + hc];
+        let total = n_embd + hclr + hc;
+        if !ws.pin.is_null() && total <= ws.pin_floats {
+            let p = ws.pin as *mut f32;
+            let mut ok = cu.download_pin(ws.attnout.ptr(), p, n_embd);
+            if ok {
+                unsafe { std::ptr::copy_nonoverlapping(p, attnout.as_mut_ptr(), n_embd) };
+                ok = cu.download_pin(ws.lo_inj.ptr(), unsafe { p.add(n_embd) }, hclr + hc);
+                if ok {
+                    unsafe { std::ptr::copy_nonoverlapping(p.add(n_embd), lo_inj.as_mut_ptr(), hclr + hc) };
+                }
+            }
+            if !ok {
+                return None;
+            }
+        } else {
+            if !cu.download(&ws.attnout, &mut attnout) {
+                return None;
+            }
+            if !cu.download(&ws.lo_inj, &mut lo_inj) {
+                return None;
+            }
+        }
+        let inject: Vec<f32> = lo_inj[hclr..hclr + hc].iter().map(|v| v * inv).collect();
+        CH_DL_NS.fetch_add(t_dl.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        Some((attnout, inject))
+    }
+
+    fn gdn_dev_zero(
+        cu: &crate::cuda::Cuda,
+        gd: &GdnDev,
+        conv_ch: usize,
+        dc: usize,
+        nvh: usize,
+        hd: usize,
+    ) -> Option<()> {
+        {
+            let mut a_p = gd.hist.ptr();
+            let n = conv_ch * (dc - 1);
+            let mut a_n = n as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_p),
+                crate::cuda::Cuda::arg_i32(&mut a_n),
+            ];
+            if !cu.launch("dev_zero", ((n + 255) / 256) as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        {
+            let mut a_p = gd.state.ptr();
+            let n = nvh * hd * hd;
+            let mut a_n = n as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_p),
+                crate::cuda::Cuda::arg_i32(&mut a_n),
+            ];
+            if !cu.launch("dev_zero", ((n + 255) / 256) as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// The capturable kernel sequence of a GDN layer: hc mixing chain, fused
+    /// projections, conv, recurrence, output projection. No uploads, syncs or
+    /// downloads — pure dependent launches on the compute stream.
+    fn gdn_chain_tail(
+        &self,
+        l: usize,
+        conv_ch: usize,
+        _qkvz_rows: usize,
+        nvh: usize,
+        hd: usize,
+        nkh: usize,
+        _n_embd: usize,
+    ) -> Option<()> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let cfg = &self.cfg;
+        self.hc_chain_kernels(
             l,
             false,
             &format!("blk.{l}.hc_attn_down_inject.weight"),
             &format!("blk.{l}.hc_attn_up.weight"),
         )?;
+        let gd = self.gdndev.get(l)?.as_ref()?;
 
         // fused qkvz + beta/alpha projections into the workspace slabs
         let qn = format!("blk.{l}.attn_qkv_gate.weight");
@@ -1310,39 +1464,14 @@ impl Q4Exp {
         }
         let qwptr = cu.quant_weight_ptr(&qn, q_rows, q_cols, qt.dtype, qb)?;
         let bwptr = cu.quant_weight_ptr(&bn, b_rows, b_cols, bt.dtype, bb)?;
+        if std::env::var_os("TENSORHIVE_Q4_DTDBG").is_some() && l < 3 {
+            eprintln!("[dtdbg] qkvz dtype {} rows {q_rows} cols {q_cols} bytes {} | ba dtype {} | ssm_out later", qt.dtype, qb.len(), bt.dtype);
+        }
         if !cu.gemv_dev_raw_float(qwptr, q_rows, q_cols, qt.dtype, &ws.mixed, &ws.proj) {
             return None;
         }
         if !cu.gemv_dev_raw_float(bwptr, b_rows, b_cols, bt.dtype, &ws.mixed, &ws.proj2) {
             return None;
-        }
-
-        // session-start state reset, ordered before use on the same stream
-        if reset {
-            {
-                let mut a_p = gd.hist.ptr();
-                let mut a_n = (conv_ch * (dc_const(cfg) - 1)) as i32;
-                let mut args = [
-                    crate::cuda::Cuda::arg_ptr(&mut a_p),
-                    crate::cuda::Cuda::arg_i32(&mut a_n),
-                ];
-                let n = conv_ch * (dc_const(cfg) - 1);
-                if !cu.launch("dev_zero", ((n + 255) / 256) as u32, 256, 0, &mut args) {
-                    return None;
-                }
-            }
-            {
-                let mut a_p = gd.state.ptr();
-                let n = nvh * hd * hd;
-                let mut a_n = n as i32;
-                let mut args = [
-                    crate::cuda::Cuda::arg_ptr(&mut a_p),
-                    crate::cuda::Cuda::arg_i32(&mut a_n),
-                ];
-                if !cu.launch("dev_zero", ((n + 255) / 256) as u32, 256, 0, &mut args) {
-                    return None;
-                }
-            }
         }
 
         // conv + silu + history shift
@@ -1399,39 +1528,100 @@ impl Q4Exp {
         let s_cols = st.dims[0] as usize;
         let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
         let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st.dtype, sb)?;
+        if std::env::var_os("TENSORHIVE_Q4_DTDBG").is_some() && l < 3 {
+            eprintln!("[dtdbg] ssm_out dtype {} rows {s_rows} cols {s_cols} bytes {}", st.dtype, sb.len());
+        }
         if !cu.gemv_dev_raw_float(swptr, s_rows, s_cols, st.dtype, &ws.recout, &ws.attnout) {
             return None;
         }
+        let _ = cfg;
+        Some(())
+    }
 
-        if !cu.sync_dev() {
-            return None;
+    /// Run a capturable launch sequence either as a graph replay (after the
+    /// first token captured it) or directly. Capture is per-layer lazy: the
+    /// first invocation records the launches, instantiates and immediately
+    /// replays — captured kernels do not execute during recording, so the
+    /// replay is what produces real output even on the capture pass.
+    /// Tri-state per layer: None = virgin (run imperatively, warming the
+    /// weight cache), Some(usize::MAX) = warmed (capture on this pass),
+    /// Some(g) = replay graph g. Capture must not happen on the virgin pass:
+    /// first-use weight uploads are memcpys that would be recorded as copy
+    /// nodes — they do not execute during recording, so the weights would
+    /// never actually land in VRAM.
+    fn run_maybe_graphed(
+        &self,
+        store: &std::sync::Mutex<Vec<Option<usize>>>,
+        l: usize,
+        cu: &crate::cuda::Cuda,
+        kernels: impl Fn(&Self) -> Option<()>,
+    ) -> bool {
+        const WARMED: usize = usize::MAX;
+        const DISABLED: usize = usize::MAX - 1;
+        if std::env::var_os("TENSORHIVE_Q4_NOGRAPH").is_some() || !cu.graphs_available() {
+            return kernels(self).is_some();
         }
-        let mut attnout = vec![0f32; n_embd];
-        let mut lo_inj = vec![0f32; hclr + hc];
-        let total = n_embd + hclr + hc;
-        if !ws.pin.is_null() && total <= ws.pin_floats {
-            let p = ws.pin as *mut f32;
-            let mut ok = cu.download_pin(ws.attnout.ptr(), p, n_embd);
-            if ok {
-                unsafe { std::ptr::copy_nonoverlapping(p, attnout.as_mut_ptr(), n_embd) };
-                ok = cu.download_pin(ws.lo_inj.ptr(), unsafe { p.add(n_embd) }, hclr + hc);
-                if ok {
-                    unsafe { std::ptr::copy_nonoverlapping(p.add(n_embd), lo_inj.as_mut_ptr(), hclr + hc) };
+        {
+            if let Ok(v) = store.lock() {
+                match v.get(l) {
+                    Some(Some(g)) if *g != WARMED && *g != DISABLED => {
+                        GRAPH_REPLAY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return cu.launch_graph(*g);
+                    }
+                    Some(Some(g)) if *g == DISABLED => {
+                        return kernels(self).is_some();
+                    }
+                    _ => {}
                 }
             }
-            if !ok {
-                return None;
-            }
-        } else {
-            if !cu.download(&ws.attnout, &mut attnout) {
-                return None;
-            }
-            if !cu.download(&ws.lo_inj, &mut lo_inj) {
-                return None;
+        }
+        let mut warmed = false;
+        {
+            if let Ok(mut v) = store.lock() {
+                if v.len() < 64 {
+                    v.resize(64, None);
+                }
+                match v[l] {
+                    None => {
+                        v[l] = Some(WARMED);
+                        return kernels(self).is_some();
+                    }
+                    Some(WARMED) => {
+                        warmed = true;
+                    }
+                    _ => {}
+                }
             }
         }
-        let inject: Vec<f32> = lo_inj[hclr..hclr + hc].iter().map(|v| v * inv).collect();
-        Some((attnout, inject))
+        if !warmed {
+            return kernels(self).is_some();
+        }
+        // second use: weights are resident — capture records only kernel
+        // launches, then replay produces this pass's real output.
+        let _guard = cu.capture_lock();
+        if !cu.begin_capture() {
+            if let Ok(mut v) = store.lock() {
+                v[l] = Some(DISABLED);
+            }
+            return kernels(self).is_some();
+        }
+        let rec_ok = kernels(self).is_some();
+        let exec = cu.end_capture_instantiate();
+        match exec {
+            Some(g) if rec_ok => {
+                if let Ok(mut v) = store.lock() {
+                    v[l] = Some(g);
+                }
+                GRAPH_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                cu.launch_graph(g)
+            }
+            _ => {
+                if let Ok(mut v) = store.lock() {
+                    v[l] = Some(DISABLED);
+                }
+                kernels(self).is_some()
+            }
+        }
     }
 
     /// Full attention-side prologue for a GDN layer behind one sync: the hc
@@ -2987,12 +3177,19 @@ impl Q4Exp {
             let are = ATTN_REC_NS.swap(0, Relaxed) as f64 / 1e6;
             let aou = ATTN_OUT_NS.swap(0, Relaxed) as f64 / 1e6;
             let amsc = ATTN_MISC_NS.swap(0, Relaxed) as f64 / 1e6;
+            let chs = CH_SYNC_NS.swap(0, Relaxed) as f64 / 1e6;
+            let chd = CH_DL_NS.swap(0, Relaxed) as f64 / 1e6;
+            let chu = CH_UPL_NS.swap(0, Relaxed) as f64 / 1e6;
+            let chi = CH_ISSUE_NS.swap(0, Relaxed) as f64 / 1e6;
+            let chs2 = CH_SYNC2_NS.swap(0, Relaxed) as f64 / 1e6;
+            let gok = GRAPH_OK.load(Relaxed);
+            let grep = GRAPH_REPLAY.swap(0, Relaxed);
             let mvu = crate::cuda::MV_UPL_NS.swap(0, Relaxed) as f64 / 1e6;
             let mvs = crate::cuda::MV_SYNC_NS.swap(0, Relaxed) as f64 / 1e6;
             let mvd = crate::cuda::MV_DNL_NS.swap(0, Relaxed) as f64 / 1e6;
             let mvn = crate::cuda::MV_N.swap(0, Relaxed);
             eprintln!(
-                "[q4time] hc {t_hc:.1} attn {t_attn:.1} (proj {apr:.1} rec {are:.1} aout {aou:.1} amsc {amsc:.1}) moe {t_moe:.1} (issue {issue:.1} rslv {resolv:.1} ens {ens:.1} spin {spin:.1} rtr {routert:.1} cpufb {cpufb:.1} upl {upl:.1}x{upln} tail {tail:.1} wrk cv{wcv:.1} st{wst:.1} ht{wht:.1} j{wj}) ple {t_ple:.1} outproj {t_out:.1} | mv u{mvu:.1} s{mvs:.1} d{mvd:.1} n{mvn} ms"
+                "[q4time] hc {t_hc:.1} attn {t_attn:.1} (proj {apr:.1} rec {are:.1} aout {aou:.1} amsc {amsc:.1}) moe {t_moe:.1} (issue {issue:.1} rslv {resolv:.1} ens {ens:.1} spin {spin:.1} rtr {routert:.1} cpufb {cpufb:.1} upl {upl:.1}x{upln} tail {tail:.1} wrk cv{wcv:.1} st{wst:.1} ht{wht:.1} j{wj}) ple {t_ple:.1} outproj {t_out:.1} | chup {chu:.1} chis {chi:.1} chsy {chs2:.1} chdl {chd:.1} g{gok}/{grep} | mv u{mvu:.1} s{mvs:.1} d{mvd:.1} n{mvn} ms"
             );
         }
         Ok(logits)
