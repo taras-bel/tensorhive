@@ -22,6 +22,7 @@ pub const GGML_TYPE_Q5_K: u32 = 13;
 pub const GGML_TYPE_Q6_K: u32 = 14;
 pub const GGML_TYPE_Q8_K: u32 = 15;
 pub const GGML_TYPE_IQ4_NL: u32 = 20;
+pub const GGML_TYPE_IQ4_XS: u32 = 23;
 pub const GGML_TYPE_BF16: u32 = 30;
 
 pub fn type_name(t: u32) -> &'static str {
@@ -41,6 +42,7 @@ pub fn type_name(t: u32) -> &'static str {
         GGML_TYPE_Q6_K => "Q6_K",
         GGML_TYPE_Q8_K => "Q8_K",
         GGML_TYPE_IQ4_NL => "IQ4_NL",
+        GGML_TYPE_IQ4_XS => "IQ4_XS",
         GGML_TYPE_BF16 => "BF16",
         _ => "unsupported",
     }
@@ -54,6 +56,7 @@ pub fn block_size(t: u32) -> Option<usize> {
         GGML_TYPE_Q2_K | GGML_TYPE_Q3_K | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K
         | GGML_TYPE_Q6_K | GGML_TYPE_Q8_K => 256,
         GGML_TYPE_IQ4_NL => 32,
+        GGML_TYPE_IQ4_XS => 256,
         GGML_TYPE_BF16 => 1,
         _ => return None,
     })
@@ -76,6 +79,7 @@ pub fn type_size(t: u32) -> Option<usize> {
         GGML_TYPE_Q6_K => 210,
         GGML_TYPE_Q8_K => 292,
         GGML_TYPE_IQ4_NL => 18,
+        GGML_TYPE_IQ4_XS => 136,
         GGML_TYPE_BF16 => 2,
         _ => return None,
     })
@@ -340,6 +344,29 @@ fn dequant_block(t: u32, b: &[u8], out: &mut [f32]) {
             for j in 0..16 {
                 out[j] = d * GRID[(qs[j] & 0x0F) as usize] as f32;
                 out[j + 16] = d * GRID[(qs[j] >> 4) as usize] as f32;
+            }
+        }
+        GGML_TYPE_IQ4_XS => {
+            // llama.cpp dequantize_row_iq4_xs: superblock of 256 values in
+            // 8 sub-blocks of 32. fp16 super-scale, 6-bit sub-scales (low
+            // nibble in scales_l, high 2 bits in scales_h), offset -32,
+            // values from the shared non-linear 4-bit grid.
+            const GRID: [i8; 16] = [
+                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+            ];
+            let d = f16_at(b, 0);
+            let scales_h = u16::from_le_bytes([b[2], b[3]]);
+            let scales_l = &b[4..8];
+            let qs = &b[8..136];
+            for ib in 0..8 {
+                let ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32
+                    | (((scales_h >> (2 * ib)) & 3) as i32) << 4;
+                let dl = d * (ls - 32) as f32;
+                let qrow = &qs[ib * 16..ib * 16 + 16];
+                for j in 0..16 {
+                    out[ib * 32 + j] = dl * GRID[(qrow[j] & 0x0F) as usize] as f32;
+                    out[ib * 32 + j + 16] = dl * GRID[(qrow[j] >> 4) as usize] as f32;
+                }
             }
         }
         GGML_TYPE_BF16 => {

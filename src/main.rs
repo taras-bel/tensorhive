@@ -944,6 +944,210 @@ fn passport_cmd(
     Ok(())
 }
 
+/// Quick architecture probe — decide the engine before committing to the
+/// classic model loader.
+fn gguf_arch(path: &PathBuf) -> Option<String> {
+    let g = Gguf::open(path).ok()?;
+    g.get_str("general.architecture").map(|s| s.to_string())
+}
+
+/// qwen4exp generation path: hybrid GDN/QSA forward through the reference
+/// engine. Prefill is a loop of decode steps (correctness first); timing
+/// reports prefill and decode separately, same as the classic engine.
+#[allow(clippy::too_many_arguments)]
+fn generate_qwen4exp(
+    path: &PathBuf,
+    prompt: &str,
+    params: GenParams,
+    bos: bool,
+    quiet: bool,
+    chat_template: &str,
+    ids_override: Option<Vec<u32>>,
+) -> Result<()> {
+    use tensorhive::qwen4exp::{Q4Exp, Q4State};
+    use tensorhive::sample::Sampler;
+
+    let t0 = std::time::Instant::now();
+    let eng = std::sync::Arc::new(Q4Exp::load(path).context("loading qwen4exp model")?);
+    let gg = Gguf::open(path)?;
+    let tok = Tokenizer::from_gguf(&gg)?;
+    let mut ids = match ids_override {
+        Some(v) => v,
+        None => {
+            let segments = wrap_segments(prompt, chat_template);
+            let mut ids = tok.encode_segments(&segments);
+            if bos {
+                if let Some(b) = gg.get_u64("tokenizer.ggml.bos_token_id") {
+                    ids.insert(0, b as u32);
+                }
+            }
+            ids
+        }
+    };
+    if ids.is_empty() {
+        anyhow::bail!("prompt produced no tokens");
+    }
+    eprintln!(
+        "[*] {} | qwen4exp reference engine | prompt {} tok | load {:.1}s",
+        path.display(),
+        ids.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    if !quiet {
+        print!("{}", prompt);
+        std::io::stdout().flush().ok();
+    }
+
+    let mut st = Q4State::new(&eng.cfg);
+    let mut sampler = Sampler::new(params.seed);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut recent: Vec<u32> = Vec::new();
+
+    // prefill: decode-step recursion over the prompt; the last prompt token's
+    // logits produce the first generated token
+    let t_prefill = std::time::Instant::now();
+    let mut logits = Vec::new();
+    for &t in &ids {
+        logits = eng.forward(&mut st, t)?;
+    }
+    let prefill_ms = t_prefill.elapsed().as_millis();
+
+    let mut generated = 0usize;
+    let mut decode_ms = 0f32;
+    let mut token_ms: Vec<f32> = Vec::new();
+    let stop_bytes: Vec<Vec<u8>> = params
+        .stop
+        .iter()
+        .map(|s| s.clone().into_bytes())
+        .collect();
+    let mut out_bytes: Vec<u8> = Vec::new();
+    for _ in 0..params.max_tokens {
+        let t_step = std::time::Instant::now();
+        let next = if params.temperature <= 0.0 {
+            tensorhive::sample::greedy(&logits, &params, &recent)
+        } else {
+            sampler.sample(&logits, &params, &recent)
+        };
+        if tok.is_stop(next) {
+            break;
+        }
+        let piece = tok.decode_bytes(&[next]);
+        out_bytes.extend_from_slice(&piece);
+        emit_utf8(&mut pending, &piece);
+        // stop-sequence check on the rolling output
+        if stop_bytes.iter().any(|s| {
+            !s.is_empty() && out_bytes.len() >= s.len() && out_bytes.ends_with(s)
+        }) {
+            break;
+        }
+        recent.push(next);
+        generated += 1;
+        if generated >= params.max_tokens {
+            break;
+        }
+        logits = eng.forward(&mut st, next)?;
+        let ms = t_step.elapsed().as_secs_f32() * 1000.0;
+        decode_ms += ms;
+        token_ms.push(ms);
+    }
+    if !pending.is_empty() {
+        print!("{}", String::from_utf8_lossy(&pending));
+    }
+    std::io::stdout().flush().ok();
+    println!();
+    let decode_toks = token_ms.len().max(1) as f64;
+    eprintln!(
+        "[+] {} tokens | prefill {} tok in {:.1}s ({:.2} tok/s) | decode {:.2} tok/s ({:.1} ms/tok)",
+        generated,
+        ids.len(),
+        prefill_ms as f64 / 1000.0,
+        ids.len() as f64 / (prefill_ms as f64 / 1000.0).max(1e-9),
+        decode_toks / (decode_ms as f64 / 1000.0).max(1e-9),
+        decode_ms as f64 / decode_toks
+    );
+    Ok(())
+}
+
+/// qwen4exp teacher-forcing logits dump — identical JSON shape to the
+/// classic engine's dump so refcompare.py consumes both transparently.
+fn logits_qwen4exp(
+    path: &PathBuf,
+    text: Option<String>,
+    ids: Option<String>,
+    topk: usize,
+    full: Option<PathBuf>,
+) -> Result<()> {
+    use tensorhive::qwen4exp::{Q4Exp, Q4State};
+
+    let eng = std::sync::Arc::new(Q4Exp::load(path).context("loading qwen4exp model")?);
+    let gg = Gguf::open(path)?;
+    let tok = Tokenizer::from_gguf(&gg)?;
+    let ids: Vec<u32> = if let Some(csv) = ids {
+        csv.split(',')
+            .map(|t| t.trim().parse::<u32>())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("bad --ids: {e}"))?
+    } else if let Some(t) = text {
+        let mut v = tok.encode(&t);
+        if let Some(b) = gg.get_u64("tokenizer.ggml.bos_token_id") {
+            v.insert(0, b as u32);
+        }
+        v
+    } else {
+        anyhow::bail!("either --text or --ids required");
+    };
+    if ids.len() < 2 {
+        anyhow::bail!("need at least 2 tokens for a forcing sweep");
+    }
+    let mut st = Q4State::new(&eng.cfg);
+    let mut per_pos: Vec<Vec<f32>> = Vec::with_capacity(ids.len());
+    for &t in &ids {
+        per_pos.push(eng.forward(&mut st, t)?);
+    }
+    let mut positions = Vec::new();
+    for (i, row) in per_pos.iter().enumerate() {
+        let mut order: Vec<usize> = (0..row.len()).collect();
+        order.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap_or(std::cmp::Ordering::Equal));
+        let top: Vec<serde_json::Value> = order
+            .iter()
+            .take(topk)
+            .map(|&j| serde_json::json!([j, row[j]]))
+            .collect();
+        let margin = if row.len() > 1 {
+            row[order[0]] - row[order[1]]
+        } else {
+            0.0
+        };
+        positions.push(serde_json::json!({
+            "pos": i,
+            "in": ids[i],
+            "top": top,
+            "margin": margin,
+        }));
+    }
+    if let Some(fp) = &full {
+        use std::io::Write;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(fp)?);
+        for row in &per_pos {
+            for v in row {
+                f.write_all(&v.to_le_bytes())?;
+            }
+        }
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "model": path.display().to_string(),
+            "device": "cpu",
+            "mode": "seq",
+            "n_positions": positions.len(),
+            "vocab": per_pos.first().map(|r| r.len()).unwrap_or(0),
+            "positions": positions,
+        })
+    );
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate(
     path: &PathBuf,
@@ -961,6 +1165,9 @@ fn generate(
     chat_template: &str,
     ids_override: Option<Vec<u32>>,
 ) -> Result<()> {
+    if gguf_arch(path).as_deref() == Some("qwen4exp") {
+        return generate_qwen4exp(path, prompt, params, bos, quiet, chat_template, ids_override);
+    }
     let dev = tensorhive::gpu::Device::parse(device)?;
     let model = Model::open_device_shares(path, dev, gpu_share, vram_share)
         .context("loading model")?;
@@ -1342,6 +1549,9 @@ fn logits_dump(
     topk: usize,
     full: Option<PathBuf>,
 ) -> Result<()> {
+    if gguf_arch(path).as_deref() == Some("qwen4exp") {
+        return logits_qwen4exp(path, text, ids, topk, full);
+    }
     let dev = tensorhive::gpu::Device::parse(device)?;
     let model = Model::open_device_shares(path, dev, 1.0, 0.82).context("loading model")?;
     let ids: Vec<u32> = if let Some(csv) = ids {
