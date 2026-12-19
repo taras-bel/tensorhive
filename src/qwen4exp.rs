@@ -5047,6 +5047,13 @@ impl Q4Exp {
             if !Self::combine_launch(ws, cu, &ews.ff, n_embd, hc, hclr, inv) {
                 anyhow::bail!("ffn combine launch l{l}");
             }
+            // WDDM submission batching experiment: without a flush kick the
+            // driver may hold the expert work in the user-mode buffer until
+            // the next sync point, extending the GPU-idle resolution window
+            static FLUSHK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *FLUSHK.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_FLUSHK").is_some()) {
+                cu.flush_stream();
+            }
             if timing && !layer_evts.is_empty() {
                 cu.evt_mark(layer_evts[l * 3 + 2]);
             }
@@ -5057,15 +5064,29 @@ impl Q4Exp {
             cu.evt_mark(ev_b);
         }
         // head: download the streams once, mix on host, output projection
+        let te0 = std::time::Instant::now();
         if !cu.sync_dev() {
             anyhow::bail!("final sync");
         }
+        let te1 = std::time::Instant::now();
         let mut res_final = vec![0f32; n_embd * hc];
         if !cu.download(&ws.res, &mut res_final) {
             anyhow::bail!("final res download");
         }
+        let te2 = std::time::Instant::now();
         let mixed = self.hc_mix_head(&res_final)?;
+        let te3 = std::time::Instant::now();
         let logits = self.w.matvec("output.weight", &mixed)?;
+        let te4 = std::time::Instant::now();
+        if timing && pos % 16 == 0 {
+            eprintln!(
+                "[tend] sync {}us dl {}us mix {}us headmv {}us",
+                (te1 - te0).as_micros(),
+                (te2 - te1).as_micros(),
+                (te3 - te2).as_micros(),
+                (te4 - te3).as_micros()
+            );
+        }
         st.pos += 1;
         if timing {
             let ens = MOE_ENSURE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
