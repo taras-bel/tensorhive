@@ -314,137 +314,34 @@ impl Model {
     /// (hybrid architectures, missing per-layer tensors) stay fatal because
     /// the forward pass would panic rather than degrade.
     pub fn check_runnable(&self) -> Result<()> {
+        // Single source of truth: compile the recipe from the live metadata
+        // view and validate with the same rule set the offline passport
+        // uses (C10). Structural defects are always fatal — the forward
+        // pass would panic, not degrade; semantic defects are downgraded
+        // to warnings by TENSORHIVE_UNSAFE_RUN for research comparison.
         let unsafe_run = std::env::var("TENSORHIVE_UNSAFE_RUN").is_ok();
-        let mut semantic_rejects: Vec<String> = Vec::new();
-        if self.cfg.arch == "qwen4exp" {
+        let recipe = crate::recipe::compile(&self.gguf);
+        let rep = crate::recipe::validate(&recipe);
+        if !rep.structural.is_empty() {
             bail!(
-                "Qwen4 (qwen4exp) combines hybrid SSM/GDN layers, QSA compressed \
-                 attention, hyper-connections and PLE n-gram embeddings; this engine \
-                 can read and inspect the GGUF but does not implement that forward pass"
+                "model cannot run in this engine — structural problems:
+  {}",
+                rep.structural.join("
+  ")
             );
         }
-        // Hybrid architectures mix attention with SSM/GDN/linear layers, so
-        // the plain attention tensor set is absent for some layers. Refuse up
-        // front instead of failing later on a missing tensor mid-forward.
-        if !self.has("blk.0.attn_q.weight") && self.has("blk.0.attn_norm.weight") {
-            bail!(
-                "architecture '{}' is a hybrid (no blk.0.attn_q.weight); this engine \
-                 implements dense/MoE transformer attention only and can inspect \
-                 this GGUF but not run it",
-                self.cfg.arch
-            );
-        }
-        // --- per-layer tensor and bias scan (A10/A13) -----------------
-        // Not just layer 0: a model with a plain first layer and an
-        // unsupported operation deeper in must be rejected all the same.
-        for l in 0..self.cfg.n_layer {
-            for required in ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"] {
-                if !self.has(&format!("blk.{l}.{required}")) {
-                    bail!(
-                        "layer {l} is missing blk.{l}.{required}: hybrid or nonstandard \
-                         architecture — this engine implements dense/MoE transformer \
-                         attention only"
-                    );
-                }
-            }
-            if self.cfg.is_moe() {
-                if !self.has(&format!("blk.{l}.ffn_gate_inp.weight")) {
-                    bail!("layer {l} is missing the MoE router blk.{l}.ffn_gate_inp.weight");
-                }
-            } else {
-                for required in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
-                    if !self.has(&format!("blk.{l}.{required}")) {
-                        bail!(
-                            "layer {l} is missing blk.{l}.{required}: ungated or nonstandard \
-                             FFN is not implemented"
-                        );
-                    }
-                }
-            }
-            // Biases the forward pass cannot apply (A10). Q/K/V biases ARE
-            // implemented in both CPU and device paths; these are not:
-            for suffix in ["ffn_gate.bias", "ffn_up.bias", "ffn_down.bias", "attn_output.bias"] {
-                if self.has(&format!("blk.{l}.{suffix}")) {
-                    semantic_rejects.push(format!(
-                        "blk.{l}.{suffix}: FFN/output-projection biases are not applied \
-                         by any forward path"
-                    ));
-                }
-            }
-            // Router correction bias (DeepSeek-style aux-free balancing) is a
-            // different operation from an FFN bias — selection-time addition
-            // to routing logits — and is likewise not implemented.
-            for suffix in ["ffn_gate_inp.bias", "exp_weights_b.weight"] {
-                if self.has(&format!("blk.{l}.{suffix}")) {
-                    semantic_rejects.push(format!(
-                        "blk.{l}.{suffix}: router correction bias is not implemented \
-                         (routing would ignore it)"
-                    ));
-                }
-            }
-        }
-
-        // --- semantic registry scan (C07) -------------------------------
-        if !matches!(
-            self.cfg.rope_scale_type.as_str(),
-            "none" | "linear" | "llama3" | ""
-        ) {
-            semantic_rejects.push(format!(
-                "{}.rope.scaling.type='{}': only none/linear/llama3 are implemented \
-                 (yarn and others would silently misrotate past the original context)",
-                self.cfg.arch, self.cfg.rope_scale_type
-            ));
-        }
-        const KNOWN_ARCHS: &[&str] = &[
-            "llama", "mistral", "mixtral", "qwen2", "qwen2moe", "qwen2vl", "qwen3",
-            "qwen3moe", "gemma", "gemma2", "gemma3", "gptneox", "gptj", "gpt2",
-            "falcon", "phi", "phi2", "phi3", "stablelm", "openelm", "olmo", "olmo2",
-            "grok", "deepseek2",
-        ];
-        if !KNOWN_ARCHS.contains(&self.cfg.arch.as_str()) {
-            semantic_rejects.push(format!(
-                "general.architecture='{}' is not in the semantics registry: activation, \
-                 norm type, rope pairing and embedding scaling would be guessed",
-                self.cfg.arch
-            ));
-        }
-        // gemma2-style logit softcapping is not implemented anywhere.
-        for key in ["attention.logit_softcapping", "attention.final_logit_softcapping"] {
-            if self
-                .gguf
-                .get_f32(&format!("{}.{key}", self.cfg.arch))
-                .map(|v| v != 0.0)
-                .unwrap_or(false)
-            {
-                semantic_rejects.push(format!(
-                    "{}.{key}: softcapped attention/final logits are not implemented",
-                    self.cfg.arch
-                ));
-            }
-        }
-        // Sliding window without a pattern: only gemma has the hardcoded 5:1
-        // family rule; for anything else the local/global split is unknown.
-        if self.cfg.sliding_window > 0 && self.cfg.swa_pattern == 0 {
-            semantic_rejects.push(format!(
-                "{}.attention.sliding_window={} without sliding_window_pattern: \
-                 the local/global layer assignment is unknown for this family",
-                self.cfg.arch, self.cfg.sliding_window
-            ));
-        }
-
-        if !semantic_rejects.is_empty() {
-            let msg = semantic_rejects.join("
+        if !rep.semantic.is_empty() {
+            let msg = rep.semantic.join("
   ");
             if unsafe_run {
                 eprintln!(
-                    "[model] WARNING: running with unsupported semantics (TENSORHIVE_UNSAFE_RUN):\n  {msg}"
+                    "[model] WARNING: running with unsupported semantics (TENSORHIVE_UNSAFE_RUN):
+  {msg}"
                 );
             } else {
                 bail!(
-                    "model uses semantics this engine does not implement; output would be \
-                     wrong rather than absent. First problems:
+                    "model uses semantics this engine does not implement; output would be                      wrong rather than absent. First problems:
   {msg}
-\
                      Set TENSORHIVE_UNSAFE_RUN=1 to run anyway for research comparison."
                 );
             }

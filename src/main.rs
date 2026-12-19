@@ -709,13 +709,20 @@ fn passport_local_depth(root: &std::path::Path, depth: usize) -> Result<tensorhi
     // Cross-validate GGUF split headers for every variant that has gguf parts.
     let mut checks = Vec::new();
     for v in &mut p.variants {
-        let is_gguf = v
-            .files
-            .first()
-            .map(|f| f.name.to_ascii_lowercase().ends_with(".gguf"))
-            .unwrap_or(false);
+        let first = v.files.first().map(|f| f.name.to_ascii_lowercase()).unwrap_or_default();
+        let is_gguf = first.ends_with(".gguf") || first.ends_with(".gguf_file");
         if is_gguf {
             tp::cross_validate_gguf(root, v, &mut checks);
+        } else if v.compat.is_none() {
+            // Non-GGUF weight formats: the engine has no execution path for
+            // them today (W0 plans minimal safetensors). Say so honestly
+            // instead of leaving the verdict ambiguous.
+            let mut rep = tensorhive::recipe::CompatReport::default();
+            rep.structural.push(format!(
+                "{} weights: execution not implemented — the engine runs GGUF only (inspection/validation still applies)",
+                if first.ends_with(".safetensors") { "safetensors" } else { "non-gguf" }
+            ));
+            v.compat = Some(rep);
         }
     }
     p.header_checks = checks;
@@ -745,16 +752,27 @@ fn print_passport(p: &tensorhive::passport::Passport) {
         let renamed = if v.renamed_layout { "  [renamed .gguf_file layout]" } else { "" };
         let arch = v.gguf_arch.as_deref().unwrap_or("-");
         let dtypes = if v.dtypes.is_empty() { String::new() } else { format!("  [{}]", v.dtypes.join(",")) };
+        let run = match &v.compat {
+            Some(c) if c.runnable() => "run:YES",
+            Some(_) => "run:NO ",
+            None => "run:?  ",
+        };
         println!(
-            "  {:52} {:10} {:8.2} GB  parts {}  {:10}{}{}",
+            "  {:52} {:10} {:8.2} GB  parts {}  {:10}{}{} {}",
             v.key,
             st,
             v.total_bytes as f64 / 1e9,
             v.files.len(),
             arch,
             dtypes,
-            renamed
+            renamed,
+            run
         );
+        if let Some(c) = &v.compat {
+            if let Some(fb) = c.first_blocker() {
+                println!("      blocker: {fb}");
+            }
+        }
         for r in &v.reasons {
             println!("      ! {r}");
         }
@@ -772,8 +790,23 @@ fn print_passport(p: &tensorhive::passport::Passport) {
         println!("header      : {c}");
     }
     if p.blockers.is_empty() {
-        if p.has_runnable_candidate() {
-            println!("status      : runnable candidate present (inspection only — not a correctness verdict)");
+        let complete = p.variants.iter().filter(|v| v.status == VariantStatus::Complete).count();
+        let runnable = p
+            .variants
+            .iter()
+            .filter(|v| v.status == VariantStatus::Complete && v.compat.as_ref().map(|c| c.runnable()).unwrap_or(false))
+            .count();
+        let unknown = p
+            .variants
+            .iter()
+            .filter(|v| v.status == VariantStatus::Complete && v.compat.is_none())
+            .count();
+        if runnable > 0 {
+            println!("status      : {runnable} runnable variant(s) — execution rules pass (semantics not reference-verified)");
+        } else if complete > 0 && unknown == complete {
+            println!("status      : complete variant(s) present, compat unknown (inspection only — not a correctness verdict)");
+        } else if complete > 0 {
+            println!("status      : {complete} complete variant(s) but NONE runnable in this engine — see blockers above");
         }
     } else {
         for b in &p.blockers {

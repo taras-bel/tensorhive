@@ -184,6 +184,10 @@ pub struct WeightVariant {
     pub gguf_arch: Option<String>,
     #[serde(default)]
     pub dtypes: Vec<String>,
+    /// C10 compat verdict compiled from the merged tensor inventory of all
+    /// parts — same rule set the engine applies at load time.
+    #[serde(default)]
+    pub compat: Option<crate::recipe::CompatReport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -304,6 +308,7 @@ pub fn group_variants(weights: &[FileEntry]) -> Vec<WeightVariant> {
             reasons,
             gguf_arch: None,
             dtypes: vec![],
+            compat: None,
         });
     }
 
@@ -321,6 +326,7 @@ pub fn group_variants(weights: &[FileEntry]) -> Vec<WeightVariant> {
             reasons: vec![],
             gguf_arch: None,
             dtypes: vec![],
+            compat: None,
         });
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
@@ -398,8 +404,9 @@ pub struct GgufHead {
     pub metadata: BTreeMap<String, MetaValue>,
     /// Array-valued metadata: key -> (element type, element count).
     pub arrays: BTreeMap<String, (u32, u64)>,
-    /// (name, dtype, offset) per tensor entry.
-    pub tensors: Vec<(String, u32, u64)>,
+    /// (name, dims, dtype, offset) per tensor entry. Dims are kept because
+    /// shape validation (C10) needs them; they cost a few bytes per tensor.
+    pub tensors: Vec<(String, Vec<u64>, u32, u64)>,
     /// Bytes consumed by the header — everything after this is tensor data,
     /// which the inspector never reads.
     pub header_bytes: u64,
@@ -567,12 +574,13 @@ pub fn inspect_gguf_head(path: &Path) -> Result<GgufHead> {
         if n_dims > 8 {
             bail!("tensor {name} has {n_dims} dimensions");
         }
+        let mut dims = Vec::with_capacity(n_dims as usize);
         for _ in 0..n_dims {
-            r.u64()?;
+            dims.push(r.u64()?);
         }
         let dtype = r.u32()?;
         let offset = r.u64()?;
-        tensors.push((name, dtype, offset));
+        tensors.push((name, dims, dtype, offset));
     }
     Ok(GgufHead {
         version,
@@ -750,6 +758,11 @@ pub fn cross_validate_gguf(
     let mut tensor_sum: u64 = 0;
     let mut expect_total: Option<u64> = None;
     let mut dtypes = std::collections::BTreeSet::new();
+    // Merged tensor inventory across all parts — a split kit's graph is
+    // only visible whole when the per-shard tables are unioned (C10).
+    let mut union_tensors: Vec<(String, Vec<u64>, u32, u64)> = Vec::new();
+    let mut first_metadata: Option<BTreeMap<String, MetaValue>> = None;
+    let mut first_arrays: Option<BTreeMap<String, (u32, u64)>> = None;
     for f in &variant.files {
         let path: PathBuf = root.join(f.name.replace('/', std::path::MAIN_SEPARATOR_STR));
         let head = match inspect_gguf_head(&path) {
@@ -759,10 +772,15 @@ pub fn cross_validate_gguf(
                 continue;
             }
         };
+        if first_metadata.is_none() {
+            first_metadata = Some(head.metadata.clone());
+            first_arrays = Some(head.arrays.clone());
+        }
+        union_tensors.extend(head.tensors.iter().cloned());
         if variant.gguf_arch.is_none() {
             variant.gguf_arch = head.get_str("general.architecture").map(|s| s.to_string());
         }
-        for (_, dt, _) in &head.tensors {
+        for (_, _, dt, _) in &head.tensors {
             dtypes.insert(dtype_label(*dt));
         }
         tensor_sum += head.tensors.len() as u64;
@@ -809,4 +827,43 @@ pub fn cross_validate_gguf(
         }
     }
     variant.dtypes = dtypes.into_iter().collect();
+
+    // C10: compile the graph recipe from the merged inventory and validate
+    // it against the engine rule set. GGUF continuation shards carry only
+    // the split keys — full metadata lives in part 1 — so a kit missing its
+    // first part has no compilable recipe at all, and an incomplete kit's
+    // first blocker must be the missing parts themselves, not a downstream
+    // finding that assumes a whole graph.
+    if let (Some(metadata), Some(arrays)) = (first_metadata, first_arrays) {
+        let has_recipe_keys = metadata.contains_key("general.architecture")
+            && metadata.keys().any(|k| k.ends_with(".block_count"));
+        let merged = GgufHead {
+            version: 3,
+            metadata,
+            arrays,
+            tensors: union_tensors,
+            header_bytes: 0,
+            file_len: 0,
+        };
+        let recipe = crate::recipe::compile(&merged);
+        let mut report = crate::recipe::validate(&recipe);
+        if !variant.missing.is_empty() {
+            report.structural.insert(
+                0,
+                format!(
+                    "split kit incomplete: {} of {} parts present — merged tensor inventory is partial",
+                    variant.files.len(),
+                    variant.split_total.map(|t| t.to_string()).unwrap_or_else(|| "?".into())
+                ),
+            );
+        }
+        if !has_recipe_keys {
+            report.structural.insert(
+                0,
+                "full GGUF metadata unavailable (lives in split part 1) — recipe not compilable"
+                    .to_string(),
+            );
+        }
+        variant.compat = Some(report);
+    }
 }
