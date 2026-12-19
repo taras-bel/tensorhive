@@ -773,6 +773,7 @@ pub struct Q4Exp {
     ffn_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     layer_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     bf16sh: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    prev_experts: std::sync::Mutex<Vec<Vec<usize>>>,
     qsa1_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     qsa2_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     pub w: Weights,
@@ -848,6 +849,7 @@ impl Q4Exp {
             ffn_graphs: std::sync::Mutex::new(Vec::new()),
             layer_graphs: std::sync::Mutex::new(Vec::new()),
             bf16sh: std::sync::Mutex::new(std::collections::HashMap::new()),
+            prev_experts: std::sync::Mutex::new(Vec::new()),
             qsa1_graphs: std::sync::Mutex::new(Vec::new()),
             qsa2_graphs: std::sync::Mutex::new(Vec::new()),
         };
@@ -866,6 +868,7 @@ impl Q4Exp {
                 e.idx_k_norm.push(e.w.vec_f32(&format!("blk.{l}.indexer.k_norm.weight"))?);
             }
             e.shexp_gate.push(e.w.vec_f32(&format!("blk.{l}.ffn_gate_inp_shexp.weight"))?);
+            e.prev_experts.lock().unwrap().push(Vec::new());
             // Router weights decoded once into anonymous memory: the mmap
             // pages of small dense tensors are evicted under expert streaming
             // pressure, and re-faulting 2MB per layer per token cost ~15ms.
@@ -2724,6 +2727,87 @@ impl Q4Exp {
     /// round trip), and the weighted reduction stays in ws.ff on the device —
     /// the caller chains the residual combine kernel right behind it. The
     /// shared-expert gate logit arrives precomputed from the chain.
+    /// Speculative expert prefetch: queue uploads for the experts the
+    /// PREVIOUS token used at layer `l`, so the copies overlap the chain
+    /// execution and sync waits of the layers in between. Purely a latency
+    /// trick — the real resolution still ensures whatever the actual routing
+    /// picks, so a wrong prediction costs bandwidth but never correctness.
+    fn speculate_layer(&self, l: usize) {
+        if l >= self.cfg.n_layer {
+            return;
+        }
+        let prev: Vec<usize> = match self.prev_experts.lock() {
+            Ok(p) => match p.get(l) {
+                Some(v) if !v.is_empty() => v.clone(),
+                _ => return,
+            },
+            Err(_) => return,
+        };
+        let cfg = &self.cfg;
+        let embd = cfg.n_embd;
+        let ff = cfg.ff_exp;
+        let (Ok(gate_t), Ok(up_t), Ok(down_t)) = (
+            self.w.t(&format!("blk.{l}.ffn_gate_exps.weight")),
+            self.w.t(&format!("blk.{l}.ffn_up_exps.weight")),
+            self.w.t(&format!("blk.{l}.ffn_down_exps.weight")),
+        ) else {
+            return;
+        };
+        let (Ok(grb_src), Ok(urb_src), Ok(drb_src)) = (
+            quant::nbytes(gate_t.dtype, embd),
+            quant::nbytes(up_t.dtype, embd),
+            quant::nbytes(down_t.dtype, ff),
+        ) else {
+            return;
+        };
+        let (Ok(gfull), Ok(ufull), Ok(dfull)) = (
+            self.w.g.tensor_bytes(gate_t),
+            self.w.g.tensor_bytes(up_t),
+            self.w.g.tensor_bytes(down_t),
+        ) else {
+            return;
+        };
+        let g_rows = gate_t.dims[1] as usize;
+        let d_rows = down_t.dims[1] as usize;
+        let spec = [
+            (gate_t.dtype, embd),
+            (up_t.dtype, embd),
+            (down_t.dtype, ff),
+        ];
+        let mut ev = match &self.expv {
+            Some(e) => e.lock().unwrap(),
+            None => return,
+        };
+        for &e in &prev {
+            if (e + 1) * g_rows * grb_src > gfull.len() || (e + 1) * d_rows * drb_src > dfull.len() {
+                continue;
+            }
+            let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
+            let ub = &ufull[e * g_rows * urb_src..(e + 1) * g_rows * urb_src];
+            let db = &dfull[e * d_rows * drb_src..(e + 1) * d_rows * drb_src];
+            let _ = ev.ensure((l, e), gb, ub, db, spec);
+        }
+        // the shared expert is used at every token — keeping it hot is free
+        if let (Ok(sg_t), Ok(su_t), Ok(sd_t)) = (
+            self.w.t(&format!("blk.{l}.ffn_gate_shexp.weight")),
+            self.w.t(&format!("blk.{l}.ffn_up_shexp.weight")),
+            self.w.t(&format!("blk.{l}.ffn_down_shexp.weight")),
+        ) {
+            if let (Ok(sgfull), Ok(sufull), Ok(sdfull)) = (
+                self.w.g.tensor_bytes(sg_t),
+                self.w.g.tensor_bytes(su_t),
+                self.w.g.tensor_bytes(sd_t),
+            ) {
+                let sspec = [
+                    (sg_t.dtype, embd),
+                    (su_t.dtype, embd),
+                    (sd_t.dtype, ff),
+                ];
+                let _ = ev.ensure((l, usize::MAX), sgfull, sufull, sdfull, sspec);
+            }
+        }
+    }
+
     fn moe_gpu_multi_devin(
         &self,
         mixed: &crate::cuda::DevBuf,
@@ -3450,7 +3534,15 @@ impl Q4Exp {
         let nexp_logits = cfg.n_expert + 1; // router logits + shared gate logit
         let mut logits_buf = vec![0f32; nexp_logits];
 
+        let spec_k: usize = std::env::var("TENSORHIVE_Q4_SPECK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        let speculate = std::env::var_os("TENSORHIVE_Q4_NOSPEC").is_none();
         for l in 0..cfg.n_layer {
+            if speculate {
+                self.speculate_layer(l + spec_k);
+            }
             if cfg.ple_layer == Some(l) {
                 // host PLE: roundtrip the residual streams once per token
                 if !cu.sync_dev() {
@@ -3568,6 +3660,11 @@ impl Q4Exp {
             order.truncate(k);
             let wsum: f32 = order.iter().map(|&e| router[e]).sum();
             let renorm = if wsum > 0.0 { wsum } else { 1.0 };
+            if let Ok(mut p) = self.prev_experts.lock() {
+                if let Some(slot) = p.get_mut(l) {
+                    *slot = order.clone();
+                }
+            }
 
             let tr = std::time::Instant::now();
             let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm)?;
@@ -3599,11 +3696,29 @@ impl Q4Exp {
         let logits = self.w.matvec("output.weight", &mixed)?;
         st.pos += 1;
         if timing {
+            let ens = MOE_ENSURE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
+            let spin = MOE_SPIN_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
+            if let Some((h, m, usedmb)) = self.expv_stats() {
+                static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let tot = h + m;
+                let prev = LAST.swap(tot, std::sync::atomic::Ordering::Relaxed);
+                if tot >= prev && pos % 16 == 0 {
+                    eprintln!("[q4dev] expv hits {} misses {} used {}mb", h, m, usedmb);
+                }
+            }
+            let stage = WRK_STAGE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
+            let htod = WRK_HTOD_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
+            let conv = WRK_CONV_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
             eprintln!(
-                "[q4dev] fwd {:.1} sync {:.1} rslv+moe-issue {:.1} ms",
+                "[q4dev] fwd {:.1} sync {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) wrk(st {:.1} ht {:.1} cv {:.1}) ms",
                 t_fwd.elapsed().as_secs_f32() * 1000.0,
                 t_sync,
-                t_rslv
+                t_rslv,
+                ens,
+                spin,
+                stage,
+                htod,
+                conv
             );
         }
         Ok(logits)
