@@ -3900,15 +3900,18 @@ impl Q4Exp {
         if std::env::var_os("TENSORHIVE_Q4_NOPREWARM").is_some() {
             return;
         }
-        // default OFF: measured neutral (hit% and spin unchanged) — the popular
-        // head is already covered by prev-token speculation, and the broad tail
-        // is bandwidth-neutral to prefetch (same bytes, just earlier — and the
-        // trickle cannot reach deep tail within one generation anyway). Kept
-        // opt-in for future analysis; the .pop persistence is useful regardless.
+        // history: trickle prewarm measured neutral because it could never
+        // reach the tail within one generation; the upfront burst is what works.
         let per_token: usize = std::env::var("TENSORHIVE_Q4_PREWARM")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+            .unwrap_or(5120);
+        // default ON as an upfront burst: the first tick drains the entire
+        // popularity order, so first-touch misses inside the head never
+        // serialize into spin at all. Measured interleaved A/B: decode 57.5
+        // vs 31.5 tok/s, spin-late 2.8 vs 8.6ms, spin-early 1.9 vs 28.9ms.
+        // Coverage of the persisted head: top-96 94.9% / top-128 98.5% of
+        // decode routing mass, and it self-improves across processes.
         if per_token == 0 {
             return;
         }
@@ -3935,7 +3938,7 @@ impl Q4Exp {
                 let cap: usize = std::env::var("TENSORHIVE_Q4_PREWARM_TOP")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(48);
+                    .unwrap_or(128);
                 let mut per_layer: Vec<Vec<usize>> = Vec::with_capacity(cfg.n_layer);
                 for l in 0..cfg.n_layer {
                     let mut v: Vec<(u32, usize)> = (0..cfg.n_expert)
