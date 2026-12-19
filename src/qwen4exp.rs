@@ -386,6 +386,9 @@ struct ExpEnt {
     gate: *mut std::ffi::c_void,
     up: *mut std::ffi::c_void,
     down: *mut std::ffi::c_void,
+    glen: usize,
+    ulen: usize,
+    dlen: usize,
     bytes: usize,
     hot: bool,
 }
@@ -435,9 +438,10 @@ pub struct ExpVram {
     /// time completes only after every kernel enqueued so far — including all
     /// potential readers — has finished. Avoids the full-device sync stall
     /// the exact-free design paid per eviction in the resolution hot path.
-    deferred: std::collections::VecDeque<(*mut std::ffi::c_void, [*mut std::ffi::c_void; 3])>,
+    deferred: std::collections::VecDeque<(*mut std::ffi::c_void, [*mut std::ffi::c_void; 3], [usize; 3])>,
     evts_idle: Vec<*mut std::ffi::c_void>,
     pub evictions: usize,
+    pool: std::collections::HashMap<usize, Vec<*mut std::ffi::c_void>>,
 }
 
 struct UploadJob {
@@ -693,20 +697,41 @@ impl ExpVram {
             deferred: std::collections::VecDeque::new(),
             evts_idle: Vec::new(),
             evictions: 0,
+            pool: std::collections::HashMap::new(),
         }
+    }
+
+    /// Expert allocations recycle through a size-keyed pool instead of the
+    /// driver: cudaMalloc/cudaFree pairs cost 300-800us on WDDM (allocbench),
+    /// and every cache miss used to pay three allocs while every eviction
+    /// paid three frees on the resolution thread. Expert pieces are uniform
+    /// sizes per model, so the pool converges to the working set and steady
+    /// state costs zero driver calls. Blocks enter the pool only after their
+    /// completion event fires, so reuse is exactly as safe as freeing was.
+    fn pool_alloc(&mut self, bytes: usize) -> Option<*mut std::ffi::c_void> {
+        if let Some(v) = self.pool.get_mut(&bytes) {
+            if let Some(p) = v.pop() {
+                return Some(p);
+            }
+        }
+        self.cu.alloc_raw(bytes)
+    }
+
+    fn pool_free(&mut self, ptr: *mut std::ffi::c_void, bytes: usize) {
+        self.pool.entry(bytes).or_default().push(ptr);
     }
 
     /// Free every deferred block whose completion event has fired. Cheap:
     /// a host-side query per pending eviction, and the list is empty unless
     /// the cache is churning at the budget wall.
     fn reap_deferred(&mut self) {
-        while let Some((evt, _)) = self.deferred.front() {
+        while let Some((evt, _, _)) = self.deferred.front() {
             if !self.cu.evt_query(*evt) {
                 break; // in-order: an unfinished event gates all later ones
             }
-            let (evt, ptrs) = self.deferred.pop_front().unwrap();
-            for p in ptrs {
-                self.cu.free_raw(p);
+            let (evt, ptrs, sizes) = self.deferred.pop_front().unwrap();
+            for (p, sz) in ptrs.into_iter().zip(sizes) {
+                self.pool_free(p, sz);
             }
             self.evts_idle.push(evt);
         }
@@ -741,7 +766,7 @@ impl ExpVram {
                 self.used -= ent.bytes;
                 let evt = self.evts_idle.pop().unwrap_or_else(|| self.cu.evt_new());
                 if !evt.is_null() && self.cu.evt_record_main(evt) {
-                    self.deferred.push_back((evt, [ent.gate, ent.up, ent.down]));
+                    self.deferred.push_back((evt, [ent.gate, ent.up, ent.down], [ent.glen, ent.ulen, ent.dlen]));
                 } else {
                     // No event primitives (or a failed record): correctness
                     // first — fall back to the synchronizing free.
@@ -749,9 +774,9 @@ impl ExpVram {
                         self.evts_idle.push(evt);
                     }
                     self.cu.sync_dev();
-                    self.cu.free_raw(ent.gate);
-                    self.cu.free_raw(ent.up);
-                    self.cu.free_raw(ent.down);
+                    self.pool_free(ent.gate, ent.glen);
+                    self.pool_free(ent.up, ent.ulen);
+                    self.pool_free(ent.down, ent.dlen);
                 }
                 return;
             }
@@ -803,13 +828,13 @@ impl ExpVram {
                 break; // everything in flight is still uploading — wait it out
             }
         }
-        let g = match self.cu.alloc_raw(glen) {
+        let g = match self.pool_alloc(glen) {
             Some(p) => p,
             None => {
                 // Physical VRAM may be pinned by not-yet-reaped deferred
                 // blocks: wait out the oldest event and retry once.
                 let mut spins = 0usize;
-                while let Some((evt, _)) = self.deferred.front() {
+                while let Some((evt, _, _)) = self.deferred.front() {
                     if self.cu.evt_query(*evt) {
                         break;
                     }
@@ -820,9 +845,9 @@ impl ExpVram {
                         // Query primitive missing or stuck: a full device
                         // sync makes freeing unconditionally safe.
                         self.cu.sync_dev();
-                        while let Some((e, ptrs)) = self.deferred.pop_front() {
-                            for p in ptrs {
-                                self.cu.free_raw(p);
+                        while let Some((e, ptrs, sizes)) = self.deferred.pop_front() {
+                            for (p, sz) in ptrs.into_iter().zip(sizes) {
+                                self.pool_free(p, sz);
                             }
                             self.evts_idle.push(e);
                         }
@@ -830,21 +855,21 @@ impl ExpVram {
                     }
                 }
                 self.reap_deferred();
-                self.cu.alloc_raw(glen)?
+                self.pool_alloc(glen)?
             }
         };
-        let u = match self.cu.alloc_raw(ulen) {
+        let u = match self.pool_alloc(ulen) {
             Some(p) => p,
             None => {
-                self.cu.free_raw(g);
+                self.pool_free(g, glen);
                 return None;
             }
         };
-        let d = match self.cu.alloc_raw(dlen) {
+        let d = match self.pool_alloc(dlen) {
             Some(p) => p,
             None => {
-                self.cu.free_raw(g);
-                self.cu.free_raw(u);
+                self.pool_free(g, glen);
+                self.pool_free(u, ulen);
                 return None;
             }
         };
@@ -865,12 +890,12 @@ impl ExpVram {
             flag: flag.clone(),
         };
         if self.tx.send(job).is_err() {
-            self.cu.free_raw(g);
-            self.cu.free_raw(u);
-            self.cu.free_raw(d);
+            self.pool_free(g, glen);
+            self.pool_free(u, ulen);
+            self.pool_free(d, dlen);
             return None;
         }
-        self.map.insert(key, ExpEnt { gate: g, up: u, down: d, bytes, hot: true });
+        self.map.insert(key, ExpEnt { gate: g, up: u, down: d, glen, ulen, dlen, bytes, hot: true });
         self.pending.insert(key, flag.clone());
         self.lru.push_back(key);
         self.used += bytes;
@@ -898,11 +923,16 @@ impl Drop for ExpVram {
         }
         // The device sync above completes every recorded event: the deferred
         // blocks are safe to free regardless of query state.
-        for (evt, ptrs) in self.deferred.drain(..) {
+        for (evt, ptrs, _) in self.deferred.drain(..) {
             for p in ptrs {
                 self.cu.free_raw(p);
             }
             self.cu.evt_free(evt);
+        }
+        for (_, v) in self.pool.drain() {
+            for p in v {
+                self.cu.free_raw(p);
+            }
         }
         for evt in self.evts_idle.drain(..) {
             self.cu.evt_free(evt);
