@@ -380,6 +380,7 @@ struct ExpEnt {
     up: *mut std::ffi::c_void,
     down: *mut std::ffi::c_void,
     bytes: usize,
+    hot: bool,
 }
 
 /// A cache miss is serviced by a background worker: the main thread reserves
@@ -579,13 +580,23 @@ impl ExpVram {
     }
 
     fn evict_one(&mut self) {
-        // the stream must be idle before freeing memory kernels might read;
-        // entries whose upload is still in flight are rotated, not evicted.
+        // Clock (second-chance) eviction: entries rotate while their use bit
+        // is set, the first cold one dies. Hits then cost O(1) instead of an
+        // O(n) deque scan per lookup. The stream must be idle before freeing
+        // memory kernels might read; in-flight uploads rotate untouched.
         self.cu.sync_dev();
         let n = self.lru.len();
-        for _ in 0..n {
+        for _ in 0..n * 2 {
             let Some(k) = self.lru.pop_front() else { return };
             if self.pending.contains_key(&k) {
+                self.lru.push_back(k);
+                continue;
+            }
+            let hot = self.map.get(&k).map(|e| e.hot).unwrap_or(false);
+            if hot {
+                if let Some(e) = self.map.get_mut(&k) {
+                    e.hot = false;
+                }
                 self.lru.push_back(k);
                 continue;
             }
@@ -614,10 +625,9 @@ impl ExpVram {
         spec: [(u32, usize); 3],
         fpos: [(i32, u64); 3],
     ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, Option<std::sync::Arc<std::sync::atomic::AtomicU8>>)> {
-        if let Some(ent) = self.map.get(&key) {
+        if let Some(ent) = self.map.get_mut(&key) {
             self.hits += 1;
-            self.lru.retain(|&k| k != key);
-            self.lru.push_back(key);
+            ent.hot = true;
             let flag = self.pending.get(&key).cloned();
             if let Some(f) = &flag {
                 if f.load(std::sync::atomic::Ordering::Acquire) != 0 {
@@ -680,7 +690,7 @@ impl ExpVram {
             self.cu.free_raw(d);
             return None;
         }
-        self.map.insert(key, ExpEnt { gate: g, up: u, down: d, bytes });
+        self.map.insert(key, ExpEnt { gate: g, up: u, down: d, bytes, hot: true });
         self.pending.insert(key, flag.clone());
         self.lru.push_back(key);
         self.used += bytes;
