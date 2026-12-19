@@ -247,6 +247,8 @@ static ENTRIES: &[CapEntry] = &[
     e(KvGather, Q8K, Any, CudaCustom, DeviceVerified, "kv_gather_int8", false, "int8 dequant gather, windowed"),
     // ---- attention ----
     e(Attention, F32, Decode1, CudaCustom, DeviceVerified, "attn", false, ""),
+    e(Attention, F32, Decode1, CudaCustom, DeviceVerified, "qsa_attn_dense", false, "qwen4exp dense-regime causal attention with sigmoid output gate; exact while pos+1<=idx_top_k"),
+    e(Rope, F32, Decode1, CudaCustom, DeviceVerified, "qsa_prep", false, "composite: per-head rmsnorm+partial-neox rope+kv append+gate split for qsa decode"),
     e(Attention, Q8K, Decode1, CudaCustom, DeviceVerified, "attn_int8", false, ""),
     e(Attention, F32, NarrowBatch, CudaCustom, DeviceVerified, "attn_paged_batch", false, ""),
     e(Attention, Q8K, NarrowBatch, CudaCustom, DeviceVerified, "attn_paged_int8_batch", false, ""),

@@ -3340,3 +3340,189 @@ extern "C" __global__ void hc_combine_dev(float *__restrict__ res,
     const float w = 2.0f / (1.0f + expf(-iv));
     res[idx] += out[d] * w;
 }
+
+// ---------------------------------------------------------------------------
+// QSA dense-regime decode attention (qwen4exp): exact for pos+1 <= idx_top_k
+// because the indexer selection then covers every position. The sparse
+// selection path stays on the host beyond that horizon.
+
+// qsa_prep: per-head rms-norm, partial-neox rope and KV cache append for one
+// decode step. Grid: nh + 2*nkv blocks of 256 threads.
+//   blocks [0, nh)            -> q heads (norm + rope + gate copy)
+//   blocks [nh, nh+nkv)       -> k heads (norm + rope + append at pos)
+//   blocks [nh+nkv, nh+2nkv)  -> v heads (raw append at pos)
+extern "C" __global__ void qsa_prep(const float *__restrict__ proj,
+                                    int q_off, int k_off, int v_off,
+                                    float *__restrict__ qout,
+                                    float *__restrict__ gout,
+                                    float *__restrict__ kvk,
+                                    float *__restrict__ kvv,
+                                    const float *__restrict__ qn,
+                                    const float *__restrict__ kn,
+                                    const unsigned *__restrict__ posptr,
+                                    int nh, int nkv, int hd,
+                                    int rope_dim, float rope_base, float eps,
+                                    int ik_off, float *__restrict__ idxk,
+                                    int idx_dim, int cap) {
+    extern __shared__ float sm[]; // hd floats + reduction scratch 32 floats
+    float *red = sm + hd;
+    const int t = threadIdx.x;
+    const int pos = (int)(*posptr);
+    const unsigned bid = blockIdx.x;
+    if (pos + 1 > cap) return; // sparse regime: the host path owns everything
+    if (bid == (unsigned)(nh + 2 * nkv)) {
+        // raw indexer-key append: idx_dim floats at row pos
+        const float *src = proj + ik_off;
+        float *dst = idxk + (long long)pos * idx_dim;
+        for (int i = t; i < idx_dim; i += 256) dst[i] = src[i];
+        return;
+    }
+    if (bid > (unsigned)(nh + 2 * nkv)) return;
+    const bool is_q = bid < (unsigned)nh;
+    const bool is_k = !is_q && bid < (unsigned)(nh + nkv);
+    const int h = is_q ? (int)bid : (int)bid - (is_k ? nh : nh + nkv);
+
+    if (!is_q && !is_k) {
+        // raw v append: row (pos*nkv + h)*hd
+        const float *src = proj + v_off + h * hd;
+        float *dst = kvv + ((long long)pos * nkv + h) * hd;
+        for (int i = t; i < hd; i += 256) dst[i] = src[i];
+        return;
+    }
+
+    const float *src = is_q ? proj + q_off + h * 2 * hd : proj + k_off + h * hd;
+    const float *gamma = is_q ? qn : kn;
+    if (t < (unsigned)hd) sm[t] = src[t];
+    __syncthreads();
+
+    // block sum of squares
+    float v = t < (unsigned)hd ? sm[t] * sm[t] : 0.0f;
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if ((t & 31) == 0) red[t >> 5] = v;
+    __syncthreads();
+    if (t < 32) {
+        v = (t < (unsigned)((hd + 31) / 32)) ? red[t] : 0.0f;
+        // hd=256 -> exactly 8 warps of partials
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (t == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float ss = red[0];
+    const float scale = 1.0f / sqrtf(ss / (float)hd + eps);
+    // normed values back into smem so rope pairs can read across threads
+    if (t < (unsigned)hd) sm[t] = sm[t] * scale * gamma[t];
+    __syncthreads();
+
+    const int half = rope_dim / 2;
+    float mine;
+    if (t < (unsigned)half) {
+        const float freq = powf(rope_base, -2.0f * (float)t / (float)rope_dim);
+        const float ang = (float)pos * freq;
+        const float c = cosf(ang), s = sinf(ang);
+        const float a = sm[t];
+        const float b = sm[t + half];
+        mine = a * c - b * s;
+        // write the partner half through the sibling thread mapping: thread t
+        // produces BOTH rotated entries for its pair to avoid a second pass.
+        const float bval = a * s + b * c;
+        if (is_q) {
+            qout[h * hd + t] = mine;
+            qout[h * hd + t + half] = bval;
+        } else {
+            float *dst = kvk + ((long long)pos * nkv + h) * hd;
+            dst[t] = mine;
+            dst[t + half] = bval;
+        }
+    }
+    // untouched tail dims (rope_dim..hd) copy straight
+    for (int i = rope_dim + t; i < hd; i += 256) {
+        if (is_q) {
+            qout[h * hd + i] = sm[i];
+        } else {
+            float *dst = kvk + ((long long)pos * nkv + h) * hd;
+            dst[i] = sm[i];
+        }
+    }
+    if (is_q) {
+        // gate half rides along unmodified
+        const float *gsrc = proj + q_off + h * 2 * hd + hd;
+        for (int i = t; i < hd; i += 256) gout[h * hd + i] = gsrc[i];
+    }
+}
+
+// qsa_attn_dense: one block per q head, 256 threads. Exact dense causal
+// attention over positions [0, pos], softmax + sigmoid output gate.
+// smem: scores cap 2048 positions (the exact dense regime bound).
+extern "C" __global__ void qsa_attn_dense(const float *__restrict__ qin,
+                                          const float *__restrict__ gates,
+                                          const float *__restrict__ kvk,
+                                          const float *__restrict__ kvv,
+                                          const unsigned *__restrict__ posptr,
+                                          float *__restrict__ out,
+                                          int nh, int nkv, int hd,
+                                          float scale, int cap) {
+    extern __shared__ float sm[]; // [0,2048) scores, then hd q values, then 32 reduction
+    float *sc = sm;
+    float *qs = sm + 2048;
+    float *red = qs + hd;
+    const int t = threadIdx.x;
+    const int h = blockIdx.x;
+    const int grp = nh / nkv;
+    const int kh = h / grp;
+    const int pos = (int)(*posptr);
+    const int npos = pos + 1;
+    if (npos > cap) return; // host fallback owns this regime
+
+    if (t < (unsigned)hd) qs[t] = qin[h * hd + t];
+    __syncthreads();
+
+    // scores: warp w covers positions w, w+8, ... lane-strided channel dots
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int nwarp = 256 / 32;
+    const int ch_per_lane = hd / 32; // 8 for hd 256
+    for (int p = warp; p < npos; p += nwarp) {
+        const float *krow = kvk + ((long long)p * nkv + kh) * hd;
+        float acc = 0.0f;
+        for (int c = lane * ch_per_lane; c < (lane + 1) * ch_per_lane; c++) {
+            acc += qs[c] * krow[c];
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) sc[p] = acc * scale;
+    }
+    __syncthreads();
+
+    // softmax max+sum reductions on warp 0
+    if (warp == 0) {
+        float mx = -1e30f;
+        for (int p = lane; p < npos; p += 32) mx = fmaxf(mx, sc[p]);
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+        if (lane == 0) red[0] = mx;
+    }
+    __syncthreads();
+    const float mx = red[0];
+    if (warp == 0) {
+        float sum = 0.0f;
+        for (int p = lane; p < npos; p += 32) {
+            const float e = expf(sc[p] - mx);
+            sc[p] = e;
+            sum += e;
+        }
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) red[1] = sum;
+    }
+    __syncthreads();
+    const float inv = red[1] > 0.0f ? 1.0f / red[1] : 0.0f;
+
+    // accumulate: thread per output channel
+    if (t < (unsigned)hd) {
+        float acc = 0.0f;
+        for (int p = 0; p < npos; p++) {
+            acc += sc[p] * inv * kvv[((long long)p * nkv + kh) * hd + t];
+        }
+        const float g = gates[h * hd + t];
+        out[h * hd + t] = acc / (1.0f + expf(-g));
+    }
+}
+// single-thread position store — stream-ordered, no host sync
+extern "C" __global__ void pos_set(unsigned *p, unsigned v) { *p = v; }
