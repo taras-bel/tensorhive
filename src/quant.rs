@@ -496,7 +496,9 @@ pub fn quantize_act(x: &[f32]) -> Q8Act {
 
 /// Whether an integer dot path exists for this tensor type.
 pub fn has_int_path(t: u32) -> bool {
-    if std::env::var_os("TENSORHIVE_FLOAT_MATVEC").is_some() {
+    // Cached for the same reason as dot_q8: env lookups lock globally.
+    static FLOAT_MATVEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FLOAT_MATVEC.get_or_init(|| std::env::var_os("TENSORHIVE_FLOAT_MATVEC").is_some()) {
         return false;
     }
     matches!(
@@ -616,8 +618,16 @@ unsafe fn unpack32(qs: &[u8], high: bool) -> [u8; 32] {
 pub fn dot_q8(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::env::var_os("TENSORHIVE_SCALAR_Q8").is_none() && std::is_x86_feature_detected!("avx2") {
-            // SAFETY: the AVX2 feature was just detected.
+        // The env override is cached: reading the environment takes a global
+        // lock on some platforms, and this function runs once per matrix row
+        // on every worker thread — an uncached lookup measured as a total
+        // convoy (parallel throughput below single-threaded).
+        static USE_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_avx2 = *USE_AVX2.get_or_init(|| {
+            std::env::var_os("TENSORHIVE_SCALAR_Q8").is_none() && std::is_x86_feature_detected!("avx2")
+        });
+        if use_avx2 {
+            // SAFETY: the AVX2 feature was detected at initialization.
             return unsafe { dot_q8_avx2(t, bytes, act) };
         }
     }
