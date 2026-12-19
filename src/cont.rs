@@ -556,6 +556,30 @@ mod tests {
     /// to the code under test.
     static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+
+    /// Restore mutated process env at scope end: tests share one process, and
+    /// a leaked TENSORHIVE_* variable silently reconfigures the engines of
+    /// later tests (the cancel-flag regression failure was exactly this).
+    struct EnvGuard(Vec<(&'static str, Option<String>)>);
+    impl EnvGuard {
+        fn set(vars: &[&'static str]) -> Self {
+            let saved = vars.iter().map(|v| (*v, std::env::var(v).ok())).collect();
+            EnvGuard(saved)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.0 {
+                unsafe {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+    }
+
     fn model_path() -> Option<&'static str> {
         let p = r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf";
         if std::path::Path::new(p).exists() {
@@ -631,6 +655,7 @@ mod tests {
         // Prefill numerics must match the sibling test's integer path:
         // batched f16/cuBLAS prefill diverges from single-token decode at
         // fp tie-breaks, which is numerics noise, not batching error.
+        let _env = EnvGuard::set(&["TENSORHIVE_NO_PREFILL_F16", "TENSORHIVE_ATTN"]);
         unsafe { std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1") };
         unsafe { std::env::set_var("TENSORHIVE_ATTN", "batch") };
         let Some(path) = model_path() else { return; };
@@ -685,6 +710,7 @@ mod tests {
     #[test]
     fn decode_batch_wider_than_scap() {
         let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = EnvGuard::set(&["TENSORHIVE_NO_PREFILL_F16", "TENSORHIVE_ATTN", "TENSORHIVE_ATTN_SCAP"]);
         unsafe { std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1") };
         unsafe { std::env::set_var("TENSORHIVE_ATTN", "batch") };
         // The overflow condition is batch width > scores cap; shrinking the

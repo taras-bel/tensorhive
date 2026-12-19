@@ -178,6 +178,13 @@ static ENTRIES: &[CapEntry] = &[
     e(Matvec, Q4K, Decode1, CudaDp4a, Accelerated, "gemv_q4_k_q8", false, "v1 superseded by v2; retained for fallback"),
     e(Matvec, Q6K, Decode1, CudaDp4a, Accelerated, "gemv_q6_k_q8", false, "v1 superseded by v2; retained for fallback"),
     // ---- narrow-batch matvec: multi-row batch kernels ----
+    // ---- multi-expert decode gemv: one launch per dtype-group covers all
+    // selected experts (qwen4exp chained MoE path); numerics validated
+    // bit-exact against the sequential per-expert chain on-device ----
+    e(Matvec, Q4K, Decode1, CudaDp4a, DeviceVerified, "gemv_multi_q4k", false, "multi-expert grouped launch; per-expert q8 activation strides via table"),
+    e(Matvec, Q5K, Decode1, CudaDp4a, DeviceVerified, "gemv_multi_q5k", false, "multi-expert grouped launch"),
+    e(Matvec, Q6K, Decode1, CudaDp4a, DeviceVerified, "gemv_multi_q6k", false, "multi-expert grouped launch; 4-group nibble assembly identical to v2 single"),
+    e(Matvec, Q8_0, Decode1, CudaDp4a, DeviceVerified, "gemv_multi_q8_0", false, "multi-expert grouped launch; shared-expert path"),
     e(Matmul, Q2K, NarrowBatch, CudaDp4a, DeviceVerified, "gemv_q2_k_batchv3", false, "token-grouped batch rows"),
     e(Matmul, Q3K, NarrowBatch, CudaDp4a, DeviceVerified, "gemv_q3_k_batchv3", false, ""),
     e(Matmul, Q4K, NarrowBatch, CudaDp4a, DeviceVerified, "gemv_q4_k_batchv3", false, ""),

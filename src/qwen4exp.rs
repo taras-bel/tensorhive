@@ -984,7 +984,7 @@ pub struct Q4Exp {
     // NOTE: field order is drop order — the expert cache and device workspace
     // must be released while the Cuda instance inside `w` is still alive,
     // hence they are declared before it.
-    expv: Option<std::sync::Mutex<ExpVram>>,
+    expv: Option<std::sync::Arc<std::sync::Mutex<ExpVram>>>,
     expws: Option<ExpWorkspace>,
     hcws: Option<HcWorkspace>,
     gdndev: Vec<Option<GdnDev>>,
@@ -1194,7 +1194,7 @@ impl Q4Exp {
                         .take_while(|p| p.is_some())
                         .map(|p| p.unwrap().to_path_buf())
                         .collect();
-                    e.expv = Some(std::sync::Mutex::new(ExpVram::new(cu.clone(), paths)));
+                    e.expv = Some(std::sync::Arc::new(std::sync::Mutex::new(ExpVram::new(cu.clone(), paths))));
                     e.expws = Some(ws);
 
                     // hc-chain workspace + per-layer norm gamma uploads

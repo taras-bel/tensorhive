@@ -4357,7 +4357,8 @@ impl Engine {
             // Research knob: skip the whole layer (docs/CORE-SLICING-CONCEPT).
             if skip.contains(&l) {
                 if slice_dump {
-                    eprintln!("[slicedump] pos={pos} l={l} skip 1");
+                    let n0 = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+                    eprintln!("[slicedump] pos={pos} l={l} skip 1 n1={n0:.3}");
                 }
                 if let Some(s) = crate::slice::layer_scales().get(&l) {
                     for v in x.iter_mut() {
@@ -4968,6 +4969,9 @@ impl Engine {
             softmax(&mut probs);
             let mut order: Vec<usize> = (0..probs.len()).collect();
             order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap_or(std::cmp::Ordering::Equal));
+            if !crate::slice::drop_experts().is_empty() {
+                order.retain(|&e| !crate::slice::drop_experts().contains(&(l, e)));
+            }
             order.truncate(k);
             let wsum: f32 = order.iter().map(|&e| probs[e]).sum();
             let wnorm = if cfg.expert_weights_norm {
@@ -4982,6 +4986,9 @@ impl Engine {
                 }
             }
             routes.push(picked);
+            if let Ok(path) = std::env::var("TENSORHIVE_SLICE_RDUMP") {
+                let _ = crate::slice::route_stats(l, &probs, &order, &path);
+            }
         }
         PF_ROUTE_NS.fetch_add(t_route0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         {
@@ -6939,6 +6946,10 @@ impl Engine {
             let mut layer_ms: Vec<(usize, f64, f64, f64)> = Vec::with_capacity(cfg.n_layer as usize);
             let mut t_layer = std::time::Instant::now();
             for l in 0..cfg.n_layer {
+                // Research knob: skip the whole layer (docs/CORE-SLICING-CONCEPT).
+                if crate::slice::skip_layers().contains(&l) {
+                    continue;
+                }
                 { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", format!("layer {l} entry"), st); capbad = true; } } }
                 let t_attn_seg = std::time::Instant::now();
                 if !cu.rmsnorm_batch(&b.x, &f.attn_norm[l], &b.norm, es, batch, cfg.eps) {
@@ -8066,8 +8077,23 @@ mod tests {
     fn batch_prefill_matches_sequential_logits() {
         // f16 tensor-core prefill has ~1e-4 rounding per layer; compare the
         // exact integer batch path here (greedy text parity is checked by hand).
+        let saved_pf = std::env::var("TENSORHIVE_NO_PREFILL_F16").ok();
+        let saved_at = std::env::var("TENSORHIVE_ATTN").ok();
         std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1");
         std::env::set_var("TENSORHIVE_ATTN", "batch");
+        struct EnvRestore(&'static str, Option<String>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.1 {
+                        Some(v) => std::env::set_var(self.0, v),
+                        None => std::env::remove_var(self.0),
+                    }
+                }
+            }
+        }
+        let _r1 = EnvRestore("TENSORHIVE_NO_PREFILL_F16", saved_pf);
+        let _r2 = EnvRestore("TENSORHIVE_ATTN", saved_at);
         let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
         if !path.exists() {
             return;
