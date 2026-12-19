@@ -373,3 +373,19 @@
   нужна внешняя сверка (llama-cli greedy continuation, CPU, -ngl 0)
 - РЕСУРСЫ: не запускать два тяжёлых прогона параллельно — машина уходит в swap
   (52GB модель x2 процесса + 24 потока каждый); llama-cli на полной модели ~0.7 tok/s
+
+## qwen4exp engine (2026-07, commits 4221718..fe3ae46) — машинные факты
+- **env-lock convoy**: std::env::var_os в hot path (dot_q8 per-row) — глобальная блокировка
+  stdlib на Windows убивала parallel int kernels в 12-470x. Кэшировать env в OnceLock ВЕЗДЕ.
+- **field order = drop order в Rust**: CUDA-буферы и cache должны дропаться ДО контекста —
+  иначе flaky segfault на teardown, проявляется только при некоторых состояниях машины.
+- **llama-server CUDA-сборки держит VRAM даже с -ngl 0** — убивать перед любыми замерами,
+  иначе бюджеты/скорость плывут (9.3GB обнаружено занятым).
+- MoE GPU decode: cost = host-side launches (~14us каждый на WDDM, 2160 launches/токен
+  в moe!) + miss uploads (pageable cudaMemcpy ~1.8GB/s); GPU execution только 3ms/токен.
+  Плато без CUDA graphs: ~5.5-5.9 tok/s на этой машине.
+- pinned-staging workers: нейтрально/хуже — host memcpy конкурирует за DRAM bandwidth.
+  Несколько pageable-copy workers не масштабируются (driver staging serialization).
+- hit-rate в коротких тестах working-set-limited, не capacity — мерить на 64+ токенах.
+- Улучшения в порядке приоритета: CUDA graphs per-layer chains > batch prefill GEMM >
+  quantize hoisting > cudaHostRegister экспертов.
