@@ -25,7 +25,7 @@ use std::sync::Mutex;
 type CudaMalloc = unsafe extern "C" fn(*mut *mut c_void, usize) -> i32;
 type CudaFree = unsafe extern "C" fn(*mut c_void) -> i32;
 type CudaMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32) -> i32;
-type CudaMemcpyAsync =
+pub type CudaMemcpyAsync =
     unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, *mut c_void) -> i32;
 type CudaSetDeviceFlags = unsafe extern "C" fn(i32) -> i32;
 type CudaHostRegister = unsafe extern "C" fn(*mut c_void, usize, u32) -> i32;
@@ -482,6 +482,12 @@ fn kernel_name_batch(dtype: u32) -> Option<(&'static str, usize)> {
 }
 
 static CUDA_CAPTURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True when a gemv kernel exists for this dtype — the filter warmup uses
+/// to decide which weights are worth preloading into the device cache.
+pub fn gemv_kernel_supported(dtype: u32) -> bool {
+    kernel_name(dtype).is_some()
+}
 
 fn kernel_name(dtype: u32) -> Option<(&'static str, usize)> {
     use quant::*;
@@ -3614,6 +3620,11 @@ pub fn gemv_batch_dp4a_raw(
         let mut total = 0usize;
         let rc = unsafe { (self.mem_get_info)(&mut freeb, &mut total) };
         if rc == 0 { Some((freeb, total)) } else { None }
+    }
+
+    /// Raw cudaMemcpyAsync binding for worker-side pipelined uploads.
+    pub fn memcpy_async_fn(&self) -> Option<CudaMemcpyAsync> {
+        self.memcpy_async
     }
 
     pub fn copy_stream_raw(&self) -> *mut c_void {

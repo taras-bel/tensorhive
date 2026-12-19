@@ -389,6 +389,15 @@ struct ExpEnt {
 /// complete; the chain spins on it before first use. Because the copies are
 /// synchronous cudaMemcpy calls, a flipped flag means the bytes are fully
 /// landed — stream ordering against later launches is then trivially safe.
+/// Real-routing popularity counters: (layer, expert) visit counts, indexed
+/// layer-major. Written only where the router output is authoritative (never
+/// by speculative prefetches), dumpable for offline skew analysis.
+pub static POP_COUNT: [std::sync::atomic::AtomicU32; 64 * 512] = {
+    #[allow(clippy::declare_interior_mutable_const)]
+    const Z: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    [Z; 64 * 512]
+};
+
 fn multi_dbg(reason: &str) {
     if std::env::var_os("TENSORHIVE_Q4_MULTIDBG").is_some() {
         eprintln!("[multi-none] {reason}");
@@ -516,6 +525,86 @@ unsafe fn upload_piece(
         ok
     }
 }
+/// Upload one expert as a pipeline: stage each piece into its own region of
+/// the pinned slot (positioned file read or memcpy), hand it to the copy
+/// engine with an async memcpy on the worker's private stream, and only then
+/// start reading the next piece — the disk read of piece N+1 overlaps the DMA
+/// of piece N. The completion flag is set only after the worker stream is
+/// fully drained, which keeps the exact same memory-visibility guarantee the
+/// old synchronous copies provided. Falls back to synchronous copies per
+/// piece whenever pipelining is impossible (conversion, oversized, no stream).
+unsafe fn upload_expert_pipelined(
+    j: &UploadJob,
+    slot: *mut u8,
+    slot_len: usize,
+    copystream: *mut std::ffi::c_void,
+    shard_files: &[std::sync::Arc<std::fs::File>],
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let cu = &j.cu;
+    let pieces: [(*const u8, usize, (u32, usize), *mut std::ffi::c_void, (i32, u64)); 3] = [
+        (j.gate, j.gate_len, j.spec[0], j.dst_g, j.fpos[0]),
+        (j.up, j.up_len, j.spec[1], j.dst_u, j.fpos[1]),
+        (j.down, j.down_len, j.spec[2], j.dst_d, j.fpos[2]),
+    ];
+    // Fast path preconditions: no conversions anywhere (their host-side
+    // scratch is pageable and shared), everything fits in the slot, the copy
+    // stream exists and async memcpys are available.
+    let conv_free = pieces.iter().all(|p| p.2 .0 != quant::GGML_TYPE_IQ4_XS);
+    let total: usize = pieces.iter().map(|p| p.1).sum();
+    if conv_free && !slot.is_null() && total <= slot_len && !copystream.is_null() {
+        if let Some(memcpy_async) = cu.memcpy_async_fn() {
+            let mut off = 0usize;
+            let mut ok = true;
+            for (src, src_len, _spec, dst, fpos) in pieces {
+                let ts = std::time::Instant::now();
+                let region = slot.add(off);
+                let mut direct = false;
+                if fpos.0 >= 0 {
+                    if let Some(f) = shard_files.get(fpos.0 as usize) {
+                        use std::os::windows::fs::FileExt;
+                        let dstd = std::slice::from_raw_parts_mut(region, src_len);
+                        if f.seek_read(dstd, fpos.1).is_ok() {
+                            direct = true;
+                        }
+                    }
+                }
+                if !direct {
+                    std::ptr::copy_nonoverlapping(src, region, src_len);
+                }
+                WRK_STAGE_NS.fetch_add(ts.elapsed().as_nanos() as u64, Relaxed);
+                let th = std::time::Instant::now();
+                let rc = memcpy_async(
+                    dst,
+                    region as *const std::ffi::c_void,
+                    src_len,
+                    1, // cudaMemcpyHostToDevice
+                    copystream,
+                );
+                WRK_HTOD_NS.fetch_add(th.elapsed().as_nanos() as u64, Relaxed);
+                if rc != 0 {
+                    ok = false;
+                    break;
+                }
+                off += src_len;
+            }
+            if ok {
+                let th = std::time::Instant::now();
+                let drained = cu.sync_stream(copystream);
+                WRK_HTOD_NS.fetch_add(th.elapsed().as_nanos() as u64, Relaxed);
+                return drained;
+            }
+            // A partial pipelined failure cannot be trusted: fall through to
+            // the synchronous path which re-uploads every piece cleanly.
+            cu.sync_stream(copystream);
+        }
+    }
+    let base = slot;
+    upload_piece(cu, j.gate, j.gate_len, j.spec[0].0, j.spec[0].1, j.dst_g, base, slot_len, j.fpos[0], shard_files)
+        && upload_piece(cu, j.up, j.up_len, j.spec[1].0, j.spec[1].1, j.dst_u, base, slot_len, j.fpos[1], shard_files)
+        && upload_piece(cu, j.down, j.down_len, j.spec[2].0, j.spec[2].1, j.dst_d, base, slot_len, j.fpos[2], shard_files)
+}
+
 unsafe impl Send for UploadJob {}
 
 unsafe impl Send for ExpVram {}
@@ -546,28 +635,34 @@ impl ExpVram {
         // several workers: pageable staged copies serialize poorly per thread,
         // and concurrent copies overlap through independent driver staging
         let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-        for _ in 0..6 {
+        let nworkers: usize = std::env::var("TENSORHIVE_Q4_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10);
+        for _ in 0..nworkers {
             let rx = rx.clone();
             let shard_files_w = shard_files.clone();
             std::thread::spawn(move || {
                 // Per-worker pinned staging slot: pageable uploads run through
                 // the driver bounce buffer at ~1.8 GB/s, while a host memcpy
                 // into pinned memory plus a DMA copy lands the same bytes in
-                // a fraction of the time. The slot is sized for a whole expert
-                // so all three pieces stage before the device copies start.
+                // a fraction of the time. The slot holds all three pieces of
+                // one expert in DISJOINT regions, so the DMA copy of piece N
+                // overlaps the staged file read of piece N+1 — disk and PCIe
+                // pipeline instead of serializing inside every expert.
                 let mut slot: *mut std::ffi::c_void = std::ptr::null_mut();
                 let mut slot_len = 0usize;
+                let mut copystream: *mut std::ffi::c_void = std::ptr::null_mut();
                 while let Ok(j) = rx.lock().unwrap().recv() {
                 unsafe {
                     if slot.is_null() {
-                        slot = j.cu.pinned_alloc(2 << 20);
-                        slot_len = if slot.is_null() { 0 } else { 2 << 20 };
+                        slot = j.cu.pinned_alloc(4 << 20);
+                        slot_len = if slot.is_null() { 0 } else { 4 << 20 };
+                        copystream = j.cu.create_stream().unwrap_or(std::ptr::null_mut());
                     }
                     let base = slot as *mut u8;
                     WRK_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let ok = upload_piece(&j.cu, j.gate, j.gate_len, j.spec[0].0, j.spec[0].1, j.dst_g, base, slot_len, j.fpos[0], &shard_files_w)
-                        && upload_piece(&j.cu, j.up, j.up_len, j.spec[1].0, j.spec[1].1, j.dst_u, base, slot_len, j.fpos[1], &shard_files_w)
-                        && upload_piece(&j.cu, j.down, j.down_len, j.spec[2].0, j.spec[2].1, j.dst_d, base, slot_len, j.fpos[2], &shard_files_w);
+                    let ok = upload_expert_pipelined(&j, base, slot_len, copystream, &shard_files_w);
                     j.flag.store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
                 }
             }
@@ -1221,22 +1316,29 @@ impl Q4Exp {
                 let tw = std::time::Instant::now();
                 // resolve byte slices up front: the mmap outlives the joined
                 // workers, so the raw pointers stay valid for the warmup
+                // Every per-layer gemv weight plus the output head: the lazy
+                // first-use upload would otherwise serialize megabytes of
+                // memcpy inside the first token's chains (~7 ms per layer).
+                // Expert superblocks stay lazy (they are the 20 GB tier the
+                // expert cache manages); dtypes without a gemv kernel (the
+                // BF16 indexer projections use f32 shadows) are skipped.
                 let mut jobs: Vec<(String, usize, usize, u32, usize, usize)> = Vec::new();
-                for l in 0..e.cfg.n_layer {
-                    let names: &[&str] = if e.cfg.recurrent[l] {
-                        &["attn_qkv_gate.weight", "ssm_out.weight"]
-                    } else {
-                        &["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"]
-                    };
-                    for n in names {
-                        let full = format!("blk.{l}.{n}");
-                        if let Ok(t) = e.w.t(&full) {
-                            let cols = t.dims[0] as usize;
-                            let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
-                            if let Ok(b) = e.w.g.tensor_bytes(t) {
-                                jobs.push((full, rows, cols, t.dtype, b.as_ptr() as usize, b.len()));
-                            }
-                        }
+                for t in &e.w.g.tensors {
+                    let per_layer = t.name.starts_with("blk.");
+                    let head = t.name == "output.weight";
+                    if !(per_layer || head) {
+                        continue;
+                    }
+                    if !t.name.ends_with(".weight") || t.name.contains("_exps") {
+                        continue;
+                    }
+                    if !crate::cuda::gemv_kernel_supported(t.dtype) {
+                        continue;
+                    }
+                    let cols = t.dims[0] as usize;
+                    let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+                    if let Ok(b) = e.w.g.tensor_bytes(t) {
+                        jobs.push((t.name.clone(), rows, cols, t.dtype, b.as_ptr() as usize, b.len()));
                     }
                 }
                 let jobs = std::sync::Arc::new(std::sync::Mutex::new(jobs.into_iter()));
@@ -3826,6 +3928,9 @@ impl Q4Exp {
                 if timing {
                     t_launch += tcl.elapsed().as_secs_f32() * 1000.0;
                 }
+                if std::env::var_os("TENSORHIVE_Q4_LNDBG").is_some() && pos < 3 {
+                    eprintln!("[lndbg] pos{pos} l{l} gdn-chain {:.2}ms", tcl.elapsed().as_secs_f32() * 1000.0);
+                }
                 if !ran {
                     anyhow::bail!("gdn merged chain failed l{l}");
                 }
@@ -3924,6 +4029,12 @@ impl Q4Exp {
             order.truncate(k);
             let wsum: f32 = order.iter().map(|&e| router[e]).sum();
             let renorm = if wsum > 0.0 { wsum } else { 1.0 };
+            for &e in &order {
+                let idx = l * 512 + e.min(511);
+                if idx < POP_COUNT.len() {
+                    POP_COUNT[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             if let Ok(mut p) = self.prev_experts.lock() {
                 if let Some(slot) = p.get_mut(l) {
                     *slot = order.clone();
@@ -3968,6 +4079,13 @@ impl Q4Exp {
                 let prev = LAST.swap(tot, std::sync::atomic::Ordering::Relaxed);
                 if tot >= prev && pos % 16 == 0 {
                     eprintln!("[q4dev] expv hits {} misses {} used {}mb ev {}", h, m, usedmb, self.expv_evictions().unwrap_or(0));
+                    if let Some(path) = std::env::var_os("TENSORHIVE_Q4_POPDUMP") {
+                        let mut v = Vec::with_capacity(POP_COUNT.len() * 4);
+                        for c in POP_COUNT.iter() {
+                            v.extend_from_slice(&c.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
+                        }
+                        let _ = std::fs::write(&path, v);
+                    }
                 }
             }
             let stage = WRK_STAGE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
