@@ -102,6 +102,7 @@ type CuEventCreate = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type CuEventRecord = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 type CuEventElapsed = unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> i32;
 type CuEventDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
+type CuEventQuery = unsafe extern "C" fn(*mut c_void) -> i32;
 type CuModuleLoadData = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> i32;
 type CuModuleGetFunction = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const i8) -> i32;
 type CuLaunchKernel = unsafe extern "C" fn(
@@ -291,7 +292,8 @@ pub struct Cuda {
     evt_create: Option<CuEventCreate>,
     evt_record: Option<CuEventRecord>,
     evt_elapsed: Option<CuEventElapsed>,
-    evt_destroy: Option<CuEventDestroy>,
+    evt_destroy: Option<CuEventDestroy>
+    ,evt_query: Option<CuEventQuery>,
     graph_instantiate: Option<CuGraphInstantiate>,
     graph_instantiate_v2: Option<CuGraphInstantiateV2>,
     graph_launch: Option<CuGraphLaunch>,
@@ -604,6 +606,7 @@ impl Cuda {
             let mut evt_record = None;
             let mut evt_elapsed = None;
             let mut evt_destroy = None;
+            let mut evt_query = None;
             let mut graph_instantiate = None;
             let mut graph_instantiate_v2 = None;
             let mut graph_launch = None;
@@ -923,6 +926,7 @@ impl Cuda {
                 evt_record,
                 evt_elapsed,
                 evt_destroy,
+                evt_query,
                 graph_instantiate,
                 graph_instantiate_v2,
                 graph_launch,
@@ -3838,6 +3842,26 @@ pub fn gemv_batch_dp4a_raw(
             if !a.is_null() && !b.is_null() { unsafe { f(&mut ms, a, b) }; }
         }
         ms
+    }
+
+    /// True when the event has completed (all stream work before its record
+    /// point is done). Host-side query, legal any time.
+    pub fn evt_query(&self, e: *mut c_void) -> bool {
+        if let (Some(f), false) = (self.evt_query, e.is_null()) {
+            unsafe { f(e) == 0 }
+        } else {
+            // No query primitive: treat as complete only if there is no event
+            // at all; a real event we cannot query must be presumed in flight.
+            e.is_null()
+        }
+    }
+    /// Record on the main compute stream; false when the record failed.
+    pub fn evt_record_main(&self, e: *mut c_void) -> bool {
+        if let (Some(f), false) = (self.evt_record, e.is_null()) {
+            unsafe { f(e, self.stream) == 0 }
+        } else {
+            false
+        }
     }
     #[allow(dead_code)]
     pub fn evt_free(&self, e: *mut c_void) {

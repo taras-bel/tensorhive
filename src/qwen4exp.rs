@@ -410,6 +410,14 @@ pub struct ExpVram {
     pub hits: usize,
     pub misses: usize,
     tx: std::sync::mpsc::Sender<UploadJob>,
+    /// Evicted blocks whose freeing is deferred until the GPU provably stops
+    /// reading them: the event recorded on the compute stream at eviction
+    /// time completes only after every kernel enqueued so far — including all
+    /// potential readers — has finished. Avoids the full-device sync stall
+    /// the exact-free design paid per eviction in the resolution hot path.
+    deferred: std::collections::VecDeque<(*mut std::ffi::c_void, [*mut std::ffi::c_void; 3])>,
+    evts_idle: Vec<*mut std::ffi::c_void>,
+    pub evictions: usize,
 }
 
 struct UploadJob {
@@ -576,15 +584,37 @@ impl ExpVram {
             hits: 0,
             misses: 0,
             tx,
+            deferred: std::collections::VecDeque::new(),
+            evts_idle: Vec::new(),
+            evictions: 0,
+        }
+    }
+
+    /// Free every deferred block whose completion event has fired. Cheap:
+    /// a host-side query per pending eviction, and the list is empty unless
+    /// the cache is churning at the budget wall.
+    fn reap_deferred(&mut self) {
+        while let Some((evt, _)) = self.deferred.front() {
+            if !self.cu.evt_query(*evt) {
+                break; // in-order: an unfinished event gates all later ones
+            }
+            let (evt, ptrs) = self.deferred.pop_front().unwrap();
+            for p in ptrs {
+                self.cu.free_raw(p);
+            }
+            self.evts_idle.push(evt);
         }
     }
 
     fn evict_one(&mut self) {
         // Clock (second-chance) eviction: entries rotate while their use bit
         // is set, the first cold one dies. Hits then cost O(1) instead of an
-        // O(n) deque scan per lookup. The stream must be idle before freeing
-        // memory kernels might read; in-flight uploads rotate untouched.
-        self.cu.sync_dev();
+        // O(n) deque scan per lookup. In-flight uploads rotate untouched.
+        // The victim's memory is freed lazily: an event recorded NOW on the
+        // single compute stream completes only after every kernel enqueued
+        // so far — including any reader of this memory — has finished, so
+        // reaping it after the event is exact. The budget is debited at once
+        // (the transient physical overlap is a few MB at most).
         let n = self.lru.len();
         for _ in 0..n * 2 {
             let Some(k) = self.lru.pop_front() else { return };
@@ -601,10 +631,22 @@ impl ExpVram {
                 continue;
             }
             if let Some(ent) = self.map.remove(&k) {
-                self.cu.free_raw(ent.gate);
-                self.cu.free_raw(ent.up);
-                self.cu.free_raw(ent.down);
+                self.evictions += 1;
                 self.used -= ent.bytes;
+                let evt = self.evts_idle.pop().unwrap_or_else(|| self.cu.evt_new());
+                if !evt.is_null() && self.cu.evt_record_main(evt) {
+                    self.deferred.push_back((evt, [ent.gate, ent.up, ent.down]));
+                } else {
+                    // No event primitives (or a failed record): correctness
+                    // first — fall back to the synchronizing free.
+                    if !evt.is_null() {
+                        self.evts_idle.push(evt);
+                    }
+                    self.cu.sync_dev();
+                    self.cu.free_raw(ent.gate);
+                    self.cu.free_raw(ent.up);
+                    self.cu.free_raw(ent.down);
+                }
                 return;
             }
         }
@@ -625,6 +667,9 @@ impl ExpVram {
         spec: [(u32, usize); 3],
         fpos: [(i32, u64); 3],
     ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, Option<std::sync::Arc<std::sync::atomic::AtomicU8>>)> {
+        if !self.deferred.is_empty() {
+            self.reap_deferred();
+        }
         if let Some(ent) = self.map.get_mut(&key) {
             self.hits += 1;
             ent.hot = true;
@@ -652,7 +697,36 @@ impl ExpVram {
                 break; // everything in flight is still uploading — wait it out
             }
         }
-        let g = self.cu.alloc_raw(glen)?;
+        let g = match self.cu.alloc_raw(glen) {
+            Some(p) => p,
+            None => {
+                // Physical VRAM may be pinned by not-yet-reaped deferred
+                // blocks: wait out the oldest event and retry once.
+                let mut spins = 0usize;
+                while let Some((evt, _)) = self.deferred.front() {
+                    if self.cu.evt_query(*evt) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                    self.reap_deferred();
+                    spins += 1;
+                    if spins > 100_000 {
+                        // Query primitive missing or stuck: a full device
+                        // sync makes freeing unconditionally safe.
+                        self.cu.sync_dev();
+                        while let Some((e, ptrs)) = self.deferred.pop_front() {
+                            for p in ptrs {
+                                self.cu.free_raw(p);
+                            }
+                            self.evts_idle.push(e);
+                        }
+                        break;
+                    }
+                }
+                self.reap_deferred();
+                self.cu.alloc_raw(glen)?
+            }
+        };
         let u = match self.cu.alloc_raw(ulen) {
             Some(p) => p,
             None => {
@@ -702,6 +776,10 @@ impl ExpVram {
     pub fn stats(&self) -> (usize, usize, usize) {
         (self.hits, self.misses, self.used / (1 << 20))
     }
+
+    fn eviction_count(&self) -> usize {
+        self.evictions
+    }
 }
 
 impl Drop for ExpVram {
@@ -711,6 +789,17 @@ impl Drop for ExpVram {
             self.cu.free_raw(ent.gate);
             self.cu.free_raw(ent.up);
             self.cu.free_raw(ent.down);
+        }
+        // The device sync above completes every recorded event: the deferred
+        // blocks are safe to free regardless of query state.
+        for (evt, ptrs) in self.deferred.drain(..) {
+            for p in ptrs {
+                self.cu.free_raw(p);
+            }
+            self.cu.evt_free(evt);
+        }
+        for evt in self.evts_idle.drain(..) {
+            self.cu.evt_free(evt);
         }
     }
 }
@@ -3645,6 +3734,11 @@ impl Q4Exp {
         self.expv.as_ref().and_then(|m| m.lock().ok().map(|e| e.stats()))
     }
 
+    /// Telemetry complement: cumulative eviction count (cache-wall churn).
+    pub fn expv_evictions(&self) -> Option<usize> {
+        self.expv.as_ref().and_then(|m| m.lock().ok().map(|e| e.eviction_count()))
+    }
+
     /// Device-resident decode path: the hyper-connection residual streams
     /// live in VRAM for the whole token. A GDN layer costs exactly one host
     /// sync (the router-logit download), a QSA layer two (the attention core
@@ -3873,7 +3967,7 @@ impl Q4Exp {
                 let tot = h + m;
                 let prev = LAST.swap(tot, std::sync::atomic::Ordering::Relaxed);
                 if tot >= prev && pos % 16 == 0 {
-                    eprintln!("[q4dev] expv hits {} misses {} used {}mb", h, m, usedmb);
+                    eprintln!("[q4dev] expv hits {} misses {} used {}mb ev {}", h, m, usedmb, self.expv_evictions().unwrap_or(0));
                 }
             }
             let stage = WRK_STAGE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
