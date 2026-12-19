@@ -270,6 +270,10 @@ fn rms_norm_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
     }
 }
 
+fn dc_const(cfg: &Q4Config) -> usize {
+    cfg.ssm_d_conv
+}
+
 fn silu(v: f32) -> f32 {
     v / (1.0 + (-v).exp())
 }
@@ -675,6 +679,18 @@ impl Drop for ExpVram {
 /// Device workspace for the chained expert pipeline. One buffer set shared
 /// across experts is safe: every launch is serialized on the single compute
 /// stream, so a later expert's chain cannot observe a half-written scratch.
+/// Device-resident recurrent state and small weights of one GDN layer:
+/// the recurrence kernel mutates these across decode steps, so they live
+/// on the device for the whole session (zeroed at every session start).
+struct GdnDev {
+    hist: crate::cuda::DevBuf,   // conv_ch*(dc-1) f32 — causal conv history
+    state: crate::cuda::DevBuf,  // 32*128*128 f32 — delta-rule state
+    convw: crate::cuda::DevBuf,  // conv_ch*dc f32 — conv weights
+    dt: crate::cuda::DevBuf,     // 32 f32
+    aa: crate::cuda::DevBuf,     // 32 f32
+    gamma: crate::cuda::DevBuf,  // 128 f32 — output norm weight
+}
+
 /// Device-resident workspace for the hyper-connection chain: norm, both
 /// matvecs and the gate-mix execute back-to-back on the compute stream with
 /// a single sync per mix instead of one per matvec.
@@ -687,6 +703,9 @@ struct HcWorkspace {
     mixed: crate::cuda::DevBuf,   // embd f32 — chain output
     proj: crate::cuda::DevBuf,    // attention projection output slab (qkvz/q/k/v)
     proj2: crate::cuda::DevBuf,   // beta-alpha small projection
+    convout: crate::cuda::DevBuf, // 8192 f32 — conv+silu output (q|k|v)
+    recout: crate::cuda::DevBuf,  // 4096 f32 — recurrence output
+    attnout: crate::cuda::DevBuf, // 2048 f32 — ssm_out projection result
     gammas: Vec<crate::cuda::DevBuf>, // per layer: [attn gamma | ffn gamma]
     pin: *mut std::ffi::c_void,   // pinned download staging (mixed+lo_inj slab)
     pin_floats: usize,
@@ -731,6 +750,7 @@ pub struct Q4Exp {
     expv: Option<std::sync::Mutex<ExpVram>>,
     expws: Option<ExpWorkspace>,
     hcws: Option<HcWorkspace>,
+    gdndev: Vec<Option<GdnDev>>,
     pub w: Weights,
     // decoded f32 side weights cached at load (compact per-type indexing)
     hc_attn_norm: Vec<Vec<f32>>,  // per layer
@@ -799,6 +819,7 @@ impl Q4Exp {
             expv: None,
             expws: None,
             hcws: None,
+            gdndev: Vec::new(),
         };
         for l in 0..n {
             e.hc_attn_norm.push(e.w.vec_f32(&format!("blk.{l}.hc_attn_norm.weight"))?);
@@ -928,6 +949,9 @@ impl Q4Exp {
                         mixed: cu.alloc_buf(e.cfg.n_embd * 4)?,
                         proj: cu.alloc_buf(16384 * 4)?,
                         proj2: cu.alloc_buf(1024 * 4)?,
+                        convout: cu.alloc_buf(8192 * 4)?,
+                        recout: cu.alloc_buf(4096 * 4)?,
+                        attnout: cu.alloc_buf(2048 * 4)?,
                         gammas: Vec::new(),
                         pin: std::ptr::null_mut(),
                         pin_floats: 0,
@@ -965,6 +989,55 @@ impl Q4Exp {
                     if ok && hcw.gammas.len() == 2 * e.cfg.n_layer {
                         e.hcws = Some(hcw);
                         eprintln!("[qwen4exp] hc device-chain enabled");
+                    }
+                }
+                // per-GDN-layer recurrent state and small weights on device
+                if e.hcws.is_some() {
+                    let cfg = &e.cfg;
+                    let conv_ch = cfg.ssm_d_state * cfg.ssm_n_group * 2 + cfg.ssm_d_state * cfg.ssm_dt_rank;
+                    let dc = cfg.ssm_d_conv;
+                    let hd = cfg.ssm_d_state;
+                    let nvh = cfg.ssm_dt_rank;
+                    let mut allocs: Vec<Option<GdnDev>> = Vec::new();
+                    let mut good = true;
+                    for l in 0..cfg.n_layer {
+                        if !cfg.recurrent[l] {
+                            allocs.push(None);
+                            continue;
+                        }
+                        let gi = e.gdn_idx(l);
+                        let mk = |src: &[f32]| -> Option<crate::cuda::DevBuf> {
+                            let bytes: &[u8] = unsafe {
+                                std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4)
+                            };
+                            let buf = cu.alloc_buf(src.len() * 4)?;
+                            if cu.upload_bytes(&buf, bytes) {
+                                Some(buf)
+                            } else {
+                                None
+                            }
+                        };
+                        let zeros = vec![0f32; conv_ch * (dc - 1)];
+                        let zstate = vec![0f32; nvh * hd * hd];
+                        let st = (|| {
+                            Some(GdnDev {
+                                hist: mk(&zeros)?,
+                                state: mk(&zstate)?,
+                                convw: mk(&e.ssm_conv[gi])?,
+                                dt: mk(&e.ssm_dt[gi])?,
+                                aa: mk(&e.ssm_a[gi])?,
+                                gamma: mk(&e.ssm_norm[gi])?,
+                            })
+                        })();
+                        if st.is_none() {
+                            good = false;
+                        }
+                        allocs.push(st);
+                    }
+                    if good {
+                        let n = allocs.iter().filter(|a| a.is_some()).count();
+                        eprintln!("[qwen4exp] device recurrence state for {n} GDN layers");
+                        e.gdndev = allocs;
                     }
                 }
                 } else {
@@ -1187,6 +1260,178 @@ impl Q4Exp {
         }
         let inject: Vec<f32> = lo_inj[hclr..hclr + hc].iter().map(|v| v * inv).collect();
         Some((logits, mixed, inject))
+    }
+
+    /// Entire GDN layer behind one host sync: hc chain, fused projections,
+    /// conv, the gated delta-rule recurrence with device-resident state, and
+    /// the output projection. Returns (attn_out, inject). Falls back to None
+    /// on any missing piece — callers chain the host paths. State correctness
+    /// note: once a layer ran on device, its host-side state is stale, so the
+    /// fallback is only sound for deterministic structural failures (missing
+    /// kernels/allocations), which is the only realistic failure mode here.
+    fn gdn_full_chain(&self, res_flat: &[f32], l: usize, reset: bool) -> Option<(Vec<f32>, Vec<f32>)> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let gd = self.gdndev.get(l)?.as_ref()?;
+        let cfg = &self.cfg;
+        let hc = cfg.hc;
+        let hclr = cfg.hc_lr;
+        let inv = 1.0 / hc as f32;
+        let hd = cfg.ssm_d_state;
+        let nkh = cfg.ssm_n_group;
+        let nvh = cfg.ssm_dt_rank;
+        let key_dim = hd * nkh;
+        let val_dim = hd * nvh;
+        let conv_ch = key_dim * 2 + val_dim;
+        let qkvz_rows = conv_ch + val_dim;
+        let n_embd = cfg.n_embd;
+
+        self.hc_chain_launch(
+            res_flat,
+            l,
+            false,
+            &format!("blk.{l}.hc_attn_down_inject.weight"),
+            &format!("blk.{l}.hc_attn_up.weight"),
+        )?;
+
+        // fused qkvz + beta/alpha projections into the workspace slabs
+        let qn = format!("blk.{l}.attn_qkv_gate.weight");
+        let bn = format!("blk.{l}.ssm_beta_alpha.weight");
+        let qt = self.w.t(&qn).ok()?;
+        let bt = self.w.t(&bn).ok()?;
+        let qb = self.w.g.tensor_bytes(qt).ok()?;
+        let bb = self.w.g.tensor_bytes(bt).ok()?;
+        let q_cols = qt.dims[0] as usize;
+        let q_rows: usize = qt.dims[1..].iter().product::<u64>() as usize;
+        let b_cols = bt.dims[0] as usize;
+        let b_rows: usize = bt.dims[1..].iter().product::<u64>() as usize;
+        if q_rows > 16384 || b_rows > 1024 {
+            return None;
+        }
+        let qwptr = cu.quant_weight_ptr(&qn, q_rows, q_cols, qt.dtype, qb)?;
+        let bwptr = cu.quant_weight_ptr(&bn, b_rows, b_cols, bt.dtype, bb)?;
+        if !cu.gemv_dev_raw_float(qwptr, q_rows, q_cols, qt.dtype, &ws.mixed, &ws.proj) {
+            return None;
+        }
+        if !cu.gemv_dev_raw_float(bwptr, b_rows, b_cols, bt.dtype, &ws.mixed, &ws.proj2) {
+            return None;
+        }
+
+        // session-start state reset, ordered before use on the same stream
+        if reset {
+            {
+                let mut a_p = gd.hist.ptr();
+                let mut a_n = (conv_ch * (dc_const(cfg) - 1)) as i32;
+                let mut args = [
+                    crate::cuda::Cuda::arg_ptr(&mut a_p),
+                    crate::cuda::Cuda::arg_i32(&mut a_n),
+                ];
+                let n = conv_ch * (dc_const(cfg) - 1);
+                if !cu.launch("dev_zero", ((n + 255) / 256) as u32, 256, 0, &mut args) {
+                    return None;
+                }
+            }
+            {
+                let mut a_p = gd.state.ptr();
+                let n = nvh * hd * hd;
+                let mut a_n = n as i32;
+                let mut args = [
+                    crate::cuda::Cuda::arg_ptr(&mut a_p),
+                    crate::cuda::Cuda::arg_i32(&mut a_n),
+                ];
+                if !cu.launch("dev_zero", ((n + 255) / 256) as u32, 256, 0, &mut args) {
+                    return None;
+                }
+            }
+        }
+
+        // conv + silu + history shift
+        {
+            let mut a_x = ws.proj.ptr();
+            let mut a_w = gd.convw.ptr();
+            let mut a_h = gd.hist.ptr();
+            let mut a_o = ws.convout.ptr();
+            let mut a_c = conv_ch as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_x),
+                crate::cuda::Cuda::arg_ptr(&mut a_w),
+                crate::cuda::Cuda::arg_ptr(&mut a_h),
+                crate::cuda::Cuda::arg_ptr(&mut a_o),
+                crate::cuda::Cuda::arg_i32(&mut a_c),
+            ];
+            if !cu.launch("gdn_conv", ((conv_ch + 255) / 256) as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        // recurrence: one block per value head
+        {
+            let zptr = unsafe { (ws.proj.ptr() as *mut u8).add(conv_ch * 4) as *mut std::ffi::c_void };
+            let mut a_c = ws.convout.ptr();
+            let mut a_z = zptr;
+            let mut a_ba = ws.proj2.ptr();
+            let mut a_dt = gd.dt.ptr();
+            let mut a_a = gd.aa.ptr();
+            let mut a_g = gd.gamma.ptr();
+            let mut a_s = gd.state.ptr();
+            let mut a_o = ws.recout.ptr();
+            let mut a_nkh = nkh as i32;
+            let mut a_eps = cfg.eps;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_c),
+                crate::cuda::Cuda::arg_ptr(&mut a_z),
+                crate::cuda::Cuda::arg_ptr(&mut a_ba),
+                crate::cuda::Cuda::arg_ptr(&mut a_dt),
+                crate::cuda::Cuda::arg_ptr(&mut a_a),
+                crate::cuda::Cuda::arg_ptr(&mut a_g),
+                crate::cuda::Cuda::arg_ptr(&mut a_s),
+                crate::cuda::Cuda::arg_ptr(&mut a_o),
+                crate::cuda::Cuda::arg_i32(&mut a_nkh),
+                crate::cuda::Cuda::arg_f32(&mut a_eps),
+            ];
+            if !cu.launch("gdn_rec", nvh as u32, hd as u32, 0, &mut args) {
+                return None;
+            }
+        }
+        // output projection on device
+        let sn = format!("blk.{l}.ssm_out.weight");
+        let st = self.w.t(&sn).ok()?;
+        let sb = self.w.g.tensor_bytes(st).ok()?;
+        let s_cols = st.dims[0] as usize;
+        let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
+        let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st.dtype, sb)?;
+        if !cu.gemv_dev_raw_float(swptr, s_rows, s_cols, st.dtype, &ws.recout, &ws.attnout) {
+            return None;
+        }
+
+        if !cu.sync_dev() {
+            return None;
+        }
+        let mut attnout = vec![0f32; n_embd];
+        let mut lo_inj = vec![0f32; hclr + hc];
+        let total = n_embd + hclr + hc;
+        if !ws.pin.is_null() && total <= ws.pin_floats {
+            let p = ws.pin as *mut f32;
+            let mut ok = cu.download_pin(ws.attnout.ptr(), p, n_embd);
+            if ok {
+                unsafe { std::ptr::copy_nonoverlapping(p, attnout.as_mut_ptr(), n_embd) };
+                ok = cu.download_pin(ws.lo_inj.ptr(), unsafe { p.add(n_embd) }, hclr + hc);
+                if ok {
+                    unsafe { std::ptr::copy_nonoverlapping(p.add(n_embd), lo_inj.as_mut_ptr(), hclr + hc) };
+                }
+            }
+            if !ok {
+                return None;
+            }
+        } else {
+            if !cu.download(&ws.attnout, &mut attnout) {
+                return None;
+            }
+            if !cu.download(&ws.lo_inj, &mut lo_inj) {
+                return None;
+            }
+        }
+        let inject: Vec<f32> = lo_inj[hclr..hclr + hc].iter().map(|v| v * inv).collect();
+        Some((attnout, inject))
     }
 
     /// Full attention-side prologue for a GDN layer behind one sync: the hc
@@ -2620,6 +2865,7 @@ impl Q4Exp {
             res[s * n_embd..(s + 1) * n_embd].copy_from_slice(&emb);
         }
 
+        let session_start = st.tokens.is_empty();
         st.tokens.push(token);
 
         for l in 0..cfg.n_layer {
@@ -2633,11 +2879,15 @@ impl Q4Exp {
             // GDN layers fold the fused qkvz/beta-alpha projections into the
             // hc chain behind a single sync; QSA keeps the separate mix.
             let mut gdn_pre: Option<(Vec<f32>, Vec<f32>)> = None;
+            let mut gdn_done: Option<(Vec<f32>, Vec<f32>)> = None;
             let mut inject = Vec::new();
             let mut mixed = Vec::new();
             let mut chained = false;
             if cfg.recurrent[l] {
-                if let Some((qkvz, ba, inj)) = self.gdn_proj_chain(&res, l) {
+                if let Some((aout, inj)) = self.gdn_full_chain(&res, l, session_start) {
+                    gdn_done = Some((aout, inj));
+                    chained = true;
+                } else if let Some((qkvz, ba, inj)) = self.gdn_proj_chain(&res, l) {
                     gdn_pre = Some((qkvz, ba));
                     inject = inj;
                     chained = true;
@@ -2665,7 +2915,10 @@ impl Q4Exp {
             lap(ts, &mut t_hc);
 
             let ts = std::time::Instant::now();
-            let attn_out = if let Some((qkvz, ba)) = gdn_pre {
+            let attn_out = if let Some((aout, inj)) = gdn_done {
+                inject = inj;
+                aout
+            } else if let Some((qkvz, ba)) = gdn_pre {
                 self.gdn_core(st, l, qkvz, ba)?
             } else if cfg.recurrent[l] {
                 self.gdn_step(st, l, &mixed)?

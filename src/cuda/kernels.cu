@@ -3155,3 +3155,172 @@ extern "C" __global__ void hc_gatemix(const float *__restrict__ xn,
         mixed[d] = acc * inv;
     }
 }
+
+// ---- GDN (gated delta net) decode-step kernels ---------------------------
+//
+// Depthwise causal conv + silu over qkv channels, fused with the history
+// shift. Weight layout w[k + dc*c] with dc=4 taps, history hist[c*3 + k]
+// oldest-first; tap 3 multiplies the current raw input. In-place safe per
+// channel: each thread reads its x[c] before writing out[c].
+extern "C" __global__ void gdn_conv(const float *__restrict__ x,
+                                    const float *__restrict__ w,
+                                    float *__restrict__ hist,
+                                    float *__restrict__ out, int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const float *wc = w + 4 * c;
+    float *h = hist + 3 * c;
+    const float h0 = h[0];
+    const float h1 = h[1];
+    const float h2 = h[2];
+    const float xv = x[c];
+    const float acc = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * xv;
+    out[c] = acc / (1.0f + expf(-acc));
+    h[0] = h1;
+    h[1] = h2;
+    h[2] = xv;
+}
+
+// Gated delta-rule recurrence for one decode step, one block per value head
+// (32 blocks x 128 threads). Folds in: l2-normalization of q/k, the decayed
+// delta-rule state update, the output readout against the updated state, and
+// the gated output norm. State layout per head: row j at s[j*128+i] (row-major
+// [128][128], matching the host reference layout exactly).
+extern "C" __global__ void gdn_rec(const float *__restrict__ convout,
+                                   const float *__restrict__ zslab,
+                                   const float *__restrict__ ba,
+                                   const float *__restrict__ dtv,
+                                   const float *__restrict__ av,
+                                   const float *__restrict__ gamma,
+                                   float *__restrict__ S,
+                                   float *__restrict__ out, int nkh,
+                                   float eps) {
+    const int hd = 128;
+    const int vh = blockIdx.x;
+    const int kh = vh % nkh;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float sk[128], sq[128], sv[128], sz[128], sdelta[128], so[128];
+    __shared__ float red[32];
+
+    // per-head scalar params (recomputed redundantly per thread — trivial)
+    const float beta_in = ba[vh];
+    const float alpha_in = ba[32 + vh];
+    const float beta = 1.0f / (1.0f + expf(-beta_in));
+    const float ap = alpha_in + dtv[vh];
+    const float alpha = ap > 20.0f ? ap : logf(1.0f + expf(ap));
+    const float decay = expf(alpha * av[vh]);
+
+    // load head slices: q/k shared across groups of v-heads, v/z per head
+    const float *qh = convout + kh * hd;
+    const float *khp = convout + 2048 + kh * hd;
+    const float *vhp = convout + 4096 + vh * hd;
+    const float *zh = zslab + vh * hd;
+    if (tid < hd) {
+        sq[tid] = qh[tid];
+        sk[tid] = khp[tid];
+        sv[tid] = vhp[tid];
+        sz[tid] = zh[tid];
+    }
+    __syncthreads();
+
+    // l2-normalize q,k: scale = 1/sqrt(sum_sq + eps) — plain sum, no mean
+    float pq = sq[tid] * sq[tid];
+    float pk = sk[tid] * sk[tid];
+    for (int off = 16; off > 0; off >>= 1) {
+        pq += __shfl_down_sync(0xffffffffu, pq, off);
+        pk += __shfl_down_sync(0xffffffffu, pk, off);
+    }
+    if (lane == 0) {
+        red[warp] = pq;
+        red[16 + warp] = pk;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        red[0] = red[0] + red[1] + red[2] + red[3];
+        red[16] = red[16] + red[17] + red[18] + red[19];
+    }
+    __syncthreads();
+    const float qscale = rsqrtf(red[0] + eps);
+    const float kscale = rsqrtf(red[16] + eps);
+    if (tid < hd) {
+        sq[tid] *= qscale;
+        sk[tid] *= kscale;
+    }
+    __syncthreads();
+
+    float *s = S + (long)vh * hd * hd;
+
+    // 1. decay the whole head state
+    for (int idx = tid; idx < hd * hd; idx += hd) {
+        s[idx] *= decay;
+    }
+    __syncthreads();
+
+    // 2. delta[j] = (v[j] - dot(row_j, k)) * beta — warp per row group
+    for (int j = warp; j < hd; j += 4) {
+        const float *row = s + j * hd;
+        float acc = 0.0f;
+        for (int i = lane; i < hd; i += 32) {
+            acc += row[i] * sk[i];
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0) {
+            sdelta[j] = (sv[j] - acc) * beta;
+        }
+    }
+    __syncthreads();
+
+    // 3. rank-1 update S[i][j] += k[i] * delta[j] — coalesced elementwise
+    for (int idx = tid; idx < hd * hd; idx += hd) {
+        const int j = idx >> 7;
+        const int i = idx & 127;
+        s[idx] += sk[i] * sdelta[j];
+    }
+    __syncthreads();
+
+    // 4. out[j] = dot(row_j, q) — updated state
+    for (int j = warp; j < hd; j += 4) {
+        const float *row = s + j * hd;
+        float acc = 0.0f;
+        for (int i = lane; i < hd; i += 32) {
+            acc += row[i] * sq[i];
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0) {
+            so[j] = acc * rsqrtf((float)hd);
+        }
+    }
+    __syncthreads();
+
+    // 5. gated output norm: mean-square over the head, gamma, sigmoid(z) gate
+    float v = so[tid] * so[tid];
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    if (lane == 0) {
+        red[warp] = v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        red[0] = red[0] + red[1] + red[2] + red[3];
+    }
+    __syncthreads();
+    const float rscale = rsqrtf(red[0] / (float)hd + eps);
+    if (tid < hd) {
+        const float zz = sz[tid];
+        out[vh * hd + tid] = so[tid] * rscale * gamma[tid] / (1.0f + expf(-zz));
+    }
+}
+
+// generic device buffer zeroing (state reset between sessions)
+extern "C" __global__ void dev_zero(float *__restrict__ p, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] = 0.0f;
+}
