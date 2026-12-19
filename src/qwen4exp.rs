@@ -1770,6 +1770,24 @@ impl Q4Exp {
         Some(ptr)
     }
 
+    /// QSA combine sequence with the output projection chained in: the
+    /// gated attention vector sits at the start of the proj slab, project it
+    /// into ws.attnout, then run the shared combine+ffn tail.
+    fn qsa_outproj_combine_tail(&self, l: usize) -> Option<()> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let n = format!("blk.{l}.attn_output.weight");
+        let t = self.w.t(&n).ok()?;
+        let b = self.w.g.tensor_bytes(t).ok()?;
+        let cols = t.dims[0] as usize;
+        let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+        let wptr = cu.quant_weight_ptr(&n, rows, cols, t.dtype, b)?;
+        if !cu.gemv_dev_raw_float_ptr(wptr, rows, cols, t.dtype, ws.proj.ptr(), ws.attnout.ptr()) {
+            return None;
+        }
+        self.ffn_combine_tail(l)
+    }
+
     /// QSA attention-side capturable sequence: hc mixing chain plus the five
     /// projections (q, k, v, indexer q, indexer k) written contiguously into
     /// the proj slab. Returns nothing — the caller downloads the slab after
@@ -2347,7 +2365,8 @@ impl Q4Exp {
         }
         let q_idx_flat = self.w.matvec(&format!("blk.{l}.indexer.q_proj.weight"), x)?;
         let k_idx_raw = self.w.matvec(&format!("blk.{l}.indexer.k_proj.weight"), x)?;
-        self.qsa_core(st, l, q_full, k_cur, v_cur, q_idx_flat, k_idx_raw, pos)
+        let gated = self.qsa_core(st, l, q_full, k_cur, v_cur, q_idx_flat, k_idx_raw, pos)?;
+        self.w.matvec(&format!("blk.{l}.attn_output.weight"), &gated)
     }
 
     /// QSA attention with precomputed projections — shared by the host-matvec
@@ -2494,27 +2513,22 @@ impl Q4Exp {
             let mut att = Vec::with_capacity(positions.len());
             for &p in &positions {
                 let kb = &st.kv_k[l][(p * nkv + kh) * hd..(p * nkv + kh) * hd + hd];
-                let mut dot = 0f32;
-                for d in 0..hd {
-                    dot += q[d] * kb[d];
-                }
-                att.push(dot * scale);
+                att.push(crate::simd::dot(q, kb) * scale);
             }
             softmax(&mut att);
+            let oh = &mut out[h * hd..(h + 1) * hd];
             for (pi, &p) in positions.iter().enumerate() {
                 let vb = &st.kv_v[l][(p * nkv + kh) * hd..(p * nkv + kh) * hd + hd];
-                let wgt = att[pi];
-                for d in 0..hd {
-                    out[h * hd + d] += wgt * vb[d];
-                }
+                crate::simd::waxpy(oh, att[pi], vb);
             }
         }
 
-        // output gate then the output projection
+        // output gate; the projection itself is applied by the caller — the
+        // device path chains it, the host path matvecs it
         for d in 0..nh * hd {
             out[d] *= sigmoid(gates[d]);
         }
-        self.w.matvec(&format!("blk.{l}.attn_output.weight"), &out)
+        Ok(out)
     }
 
     // ---- PLE ----------------------------------------------------------------
@@ -3529,6 +3543,7 @@ impl Q4Exp {
         let t_fwd = std::time::Instant::now();
         let mut t_sync = 0f32;
         let mut t_rslv = 0f32;
+        let mut t_qsa = 0f32;
 
 
         let nexp_logits = cfg.n_expert + 1; // router logits + shared gate logit
@@ -3608,17 +3623,23 @@ impl Q4Exp {
                 let q_idx = slab[rq + rk + rv..rq + rk + rv + riq].to_vec();
                 let k_idx = slab[rq + rk + rv + riq..].to_vec();
                 if devdbg { eprintln!("[devdbg] l{} slab downloaded, entering core", l); }
+                let tqc = std::time::Instant::now();
                 let attn_out = self.qsa_core(st, l, q_full, k_cur, v_cur, q_idx, k_idx, pos)?;
+                // attn_out is the gated PRE-projection attention vector now
+                if timing {
+                    t_qsa += tqc.elapsed().as_secs_f32() * 1000.0;
+                }
                 if devdbg { eprintln!("[devdbg] l{} core done", l); }
-                // upload the attention output, then the combine+ffn chain
+                // stage the gated vector in the proj slab, then the chain
+                // projects it into ws.attnout and runs combine+ffn
                 let bytes: &[u8] = unsafe {
                     std::slice::from_raw_parts(attn_out.as_ptr() as *const u8, attn_out.len() * 4)
                 };
-                if !cu.upload_bytes(&ws.attnout, bytes) {
+                if !cu.upload_bytes(&ws.proj, bytes) {
                     anyhow::bail!("attnout upload l{l}");
                 }
                 let ran = self.run_maybe_graphed(&self.qsa2_graphs, l, cu, |eng| {
-                    eng.ffn_combine_tail(l)
+                    eng.qsa_outproj_combine_tail(l)
                 });
                 if !ran {
                     anyhow::bail!("qsa combine chain failed l{l}");
@@ -3710,12 +3731,13 @@ impl Q4Exp {
             let htod = WRK_HTOD_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
             let conv = WRK_CONV_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
             eprintln!(
-                "[q4dev] fwd {:.1} sync {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) wrk(st {:.1} ht {:.1} cv {:.1}) ms",
+                "[q4dev] fwd {:.1} sync {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} wrk(st {:.1} ht {:.1} cv {:.1}) ms",
                 t_fwd.elapsed().as_secs_f32() * 1000.0,
                 t_sync,
                 t_rslv,
                 ens,
                 spin,
+                t_qsa,
                 stage,
                 htod,
                 conv

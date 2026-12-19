@@ -138,3 +138,45 @@ mod tests {
         assert!(dot(&[], &[]).abs() < 1e-6);
     }
 }
+
+/// out += w * v — vector scaling accumulate, the attention output inner loop.
+#[inline]
+pub fn waxpy(out: &mut [f32], w: f32, v: &[f32]) {
+    debug_assert_eq!(out.len(), v.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            unsafe { waxpy_avx2(out, w, v) }
+        } else {
+            for (o, x) in out.iter_mut().zip(v.iter()) {
+                *o += w * x;
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for (o, x) in out.iter_mut().zip(v.iter()) {
+            *o += w * x;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn waxpy_avx2(out: &mut [f32], w: f32, v: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    let wv = _mm256_set1_ps(w);
+    let mut i = 0;
+    while i + 8 <= n {
+        let o = _mm256_loadu_ps(out.as_ptr().add(i));
+        let x = _mm256_loadu_ps(v.as_ptr().add(i));
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), _mm256_fmadd_ps(wv, x, o));
+        i += 8;
+    }
+    while i < n {
+        out[i] += w * v[i];
+        i += 1;
+    }
+}
