@@ -2145,7 +2145,7 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_i32(&mut a_nkh),
                 crate::cuda::Cuda::arg_f32(&mut a_eps),
             ];
-            if !cu.launch("gdn_rec2", nvh as u32, hd as u32, 0, &mut args) {
+            if !cu.launch("gdn_rec3", nvh as u32, 1024, 0, &mut args) {
                 return None;
             }
         }
@@ -2355,7 +2355,7 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_i32(&mut a_nkh),
                 crate::cuda::Cuda::arg_f32(&mut a_eps),
             ];
-            if !cu.launch("gdn_rec2", nvh as u32, hd as u32, 0, &mut args) {
+            if !cu.launch("gdn_rec3", nvh as u32, 1024, 0, &mut args) {
                 return None;
             }
         }

@@ -3492,6 +3492,120 @@ extern "C" __global__ void gdn_rec2(const float *__restrict__ convout,
     }
 }
 
+// gdn_rec v3: warp-per-row fused single pass, rec3bench-validated (5.4us vs
+// 9.3 in-graph, reorder-only drift ~5e-4). Each warp owns rows strided by
+// warp count; the row lives in lane registers as one float4 per lane, so
+// state is read once and written once (vs two read passes in rec2) and every
+// load is fully coalesced. Launch: grid nvh, block 1024 (32 warps).
+extern "C" __global__ void gdn_rec3(const float *__restrict__ convout,
+                                    const float *__restrict__ zslab,
+                                    const float *__restrict__ ba,
+                                    const float *__restrict__ dtv,
+                                    const float *__restrict__ av,
+                                    const float *__restrict__ gamma,
+                                    float *__restrict__ S,
+                                    float *__restrict__ out, int nkh,
+                                    float eps) {
+    const int hd = 128;
+    const int vh = blockIdx.x;
+    const int kh = vh % nkh;
+    const int tid = threadIdx.x;
+
+    __shared__ float sk[128], sq[128], sv[128], sz[128], so[128];
+    __shared__ float red[32];
+
+    const float beta_in = ba[vh];
+    const float alpha_in = ba[32 + vh];
+    const float beta = 1.0f / (1.0f + expf(-beta_in));
+    const float ap = alpha_in + dtv[vh];
+    const float alpha = ap > 20.0f ? ap : logf(1.0f + expf(ap));
+    const float decay = expf(alpha * av[vh]);
+
+    const float *qh = convout + kh * hd;
+    const float *khp = convout + 2048 + kh * hd;
+    const float *vhp = convout + 4096 + vh * hd;
+    const float *zh = zslab + vh * hd;
+    if (tid < hd) {
+        sq[tid] = qh[tid];
+        sk[tid] = khp[tid];
+        sv[tid] = vhp[tid];
+        sz[tid] = zh[tid];
+    }
+    __syncthreads();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (tid < hd) {
+        float pq = sq[tid] * sq[tid];
+        float pk = sk[tid] * sk[tid];
+        for (int off = 16; off > 0; off >>= 1) {
+            pq += __shfl_down_sync(0xffffffffu, pq, off);
+            pk += __shfl_down_sync(0xffffffffu, pk, off);
+        }
+        if (lane == 0) {
+            red[warp] = pq;
+            red[16 + warp] = pk;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        red[0] = red[0] + red[1] + red[2] + red[3];
+        red[16] = red[16] + red[17] + red[18] + red[19];
+    }
+    __syncthreads();
+    const float qscale = rsqrtf(red[0] + eps);
+    const float kscale = rsqrtf(red[16] + eps);
+    if (tid < hd) {
+        sq[tid] *= qscale;
+        sk[tid] *= kscale;
+    }
+    __syncthreads();
+
+    float4 sk4 = *reinterpret_cast<const float4 *>(sk + lane * 4);
+    float4 sq4 = *reinterpret_cast<const float4 *>(sq + lane * 4);
+
+    float *shead = S + (long)vh * hd * hd;
+    const int nwarp = blockDim.x >> 5;
+    for (int row = warp; row < hd; row += nwarp) {
+        float4 *rowp = reinterpret_cast<float4 *>(shead + (long)row * hd);
+        float4 r = rowp[lane];
+        float d0 = decay * r.x, d1 = decay * r.y, d2 = decay * r.z, d3 = decay * r.w;
+        float acc = d0 * sk4.x + d1 * sk4.y + d2 * sk4.z + d3 * sk4.w;
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        acc = __shfl_sync(0xffffffffu, acc, 0);
+        const float dv = (sv[row] - acc) * beta;
+        r.x = d0 + sk4.x * dv;
+        r.y = d1 + sk4.y * dv;
+        r.z = d2 + sk4.z * dv;
+        r.w = d3 + sk4.w * dv;
+        rowp[lane] = r;
+        float acco = r.x * sq4.x + r.y * sq4.y + r.z * sq4.z + r.w * sq4.w;
+        for (int off = 16; off > 0; off >>= 1) acco += __shfl_down_sync(0xffffffffu, acco, off);
+        if (lane == 0) so[row] = acco * rsqrtf((float)hd);
+    }
+    __syncthreads();
+
+    if (tid < hd) {
+        float v = so[tid] * so[tid];
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (lane == 0) {
+            red[warp] = v;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        red[0] = red[0] + red[1] + red[2] + red[3];
+    }
+    __syncthreads();
+    const float rscale = rsqrtf(red[0] / (float)hd + eps);
+    if (tid < hd) {
+        const float zz = sz[tid];
+        out[vh * hd + tid] = so[tid] * rscale * gamma[tid] / (1.0f + expf(-zz));
+    }
+}
+
 // generic device buffer zeroing (state reset between sessions)
 extern "C" __global__ void dev_zero(float *__restrict__ p, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
