@@ -12,6 +12,8 @@ pub mod npu;
 pub mod opencl;
 pub mod passport;
 pub mod quant;
+pub mod safetensors;
+pub mod convert;
 pub mod recipe;
 pub mod reffwd;
 pub mod sample;

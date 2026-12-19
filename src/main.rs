@@ -28,6 +28,19 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Convert a Hugging Face safetensors kit (directory with config.json)
+    /// into a GGUF the engine runs natively (W0). Offline, bytes→bytes:
+    /// hf names map to the ggml namespace, experts fuse into superblocks,
+    /// float weights normalize to F16 — a correctness path, not a
+    /// performance one. Quantized HF formats (GPTQ/AWQ) are not supported.
+    Convert {
+        /// Source directory with config.json + *.safetensors
+        #[arg(short, long)]
+        src: PathBuf,
+        /// Output .gguf file
+        #[arg(short, long)]
+        out: PathBuf,
+    },
     /// Artifact passport (C09): inspect a model kit — local dir/file or a
     /// Hugging Face repo — without loading or downloading any weights.
     /// Groups split parts, validates completeness, separates mmproj/draft
@@ -356,6 +369,23 @@ fn main() -> Result<()> {
     match cli.cmd {
         Cmd::Info { model, json } => info(&model, json),
         Cmd::Passport { model, scan, repo, json } => passport_cmd(model, scan, repo, json),
+        Cmd::Convert { src, out } => {
+            let rep = tensorhive::convert::convert_dir(&src, &out)?;
+            println!(
+                "converted   : {} tensors, {:.2} GB payload, arch {}",
+                rep.tensors_written,
+                rep.bytes_written as f64 / 1e9,
+                rep.arch
+            );
+            for w in &rep.warnings {
+                println!("  warning   : {w}");
+            }
+            for s in &rep.skipped {
+                println!("  skipped   : {s}");
+            }
+            println!("written     : {}", out.display());
+            Ok(())
+        }
         Cmd::Generate {
             model,
             prompt,
