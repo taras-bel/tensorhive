@@ -452,7 +452,7 @@ struct UploadJob {
     down: *const u8,
     down_len: usize,
     // per-piece (shard, absolute file offset); shard < 0 means "no direct
-    // read — fall back to the mmap memcpy path"
+    // read -- fall back to the mmap memcpy path"
     fpos: [(i32, u64); 3],
     // per-piece (dtype, cols): pieces whose dtype lacks a device kernel are
     // requantized to Q8_0 inside the worker before the upload
@@ -564,7 +564,12 @@ unsafe fn upload_expert_pipelined(
     ];
     // Fast path preconditions: no conversions anywhere (their host-side
     // scratch is pageable and shared), everything fits in the slot, the copy
-    // stream exists and async memcpys are available.
+    // stream exists and async memcpys are available. The three pieces stage
+    // into DISJOINT slot regions so the DMA of piece N overlaps the file
+    // read of piece N+1, and a single drain at the end batches the DMA
+    // submissions -- piece-granular jobs with per-piece syncs measured
+    // 2.5x WORSE (spin 15.6 vs 6ms): 24 unbatched submits per layer lose
+    // more to WDDM submission overhead than parallel reads gain.
     let conv_free = pieces.iter().all(|p| p.2 .0 != quant::GGML_TYPE_IQ4_XS);
     let total: usize = pieces.iter().map(|p| p.1).sum();
     if conv_free && !slot.is_null() && total <= slot_len && !copystream.is_null() {
@@ -908,6 +913,10 @@ impl ExpVram {
         (self.hits, self.misses, self.used / (1 << 20))
     }
 
+    fn occupancy(&self) -> f32 {
+        self.used as f32 / self.budget.max(1) as f32
+    }
+
     fn eviction_count(&self) -> usize {
         self.evictions
     }
@@ -1039,6 +1048,44 @@ pub static ATTN_REC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static ATTN_OUT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ATTN_MISC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Popularity-ordered prewarm driver state: the flat order interleaves
+/// per-layer top experts rank-by-rank, so every layer's hottest experts
+/// land first even when the tick budget truncates the walk.
+struct PrewarmState {
+    order: Vec<(usize, usize)>,
+    pos: usize,
+    built: bool,
+}
+
+
+impl Drop for Q4Exp {
+    fn drop(&mut self) {
+        // persist the merged popularity counters — the prewarm order of the
+        // next process comes from real usage, not a cold start
+        if self.pop_path.as_os_str().is_empty() {
+            return;
+        }
+        let nl = self.cfg.n_layer;
+        let ne = self.cfg.n_expert;
+        let mut out = Vec::with_capacity(13 + nl * ne * 4);
+        out.extend_from_slice(b"Q4POP");
+        out.extend_from_slice(&(nl as u32).to_le_bytes());
+        out.extend_from_slice(&(ne as u32).to_le_bytes());
+        for l in 0..nl {
+            for x in 0..ne {
+                let idx = l * 512 + x.min(511);
+                let c = if idx < POP_COUNT.len() {
+                    POP_COUNT[idx].load(std::sync::atomic::Ordering::Relaxed)
+                } else {
+                    0
+                };
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let _ = std::fs::write(&self.pop_path, out);
+    }
+}
+
 pub struct Q4Exp {
     pub cfg: Q4Config,
     // NOTE: field order is drop order — the expert cache and device workspace
@@ -1061,6 +1108,8 @@ pub struct Q4Exp {
     prev_experts: std::sync::Mutex<Vec<Vec<usize>>>,
     qsa1_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     qsa2_graphs: std::sync::Mutex<Vec<Option<usize>>>,
+    prewarm: std::sync::Mutex<PrewarmState>,
+    pop_path: std::path::PathBuf,
     pub w: Weights,
     // decoded f32 side weights cached at load (compact per-type indexing)
     hc_attn_norm: Vec<Vec<f32>>,  // per layer
@@ -1139,6 +1188,12 @@ impl Q4Exp {
             prev_experts: std::sync::Mutex::new(Vec::new()),
             qsa1_graphs: std::sync::Mutex::new(Vec::new()),
             qsa2_graphs: std::sync::Mutex::new(Vec::new()),
+            prewarm: std::sync::Mutex::new(PrewarmState { order: Vec::new(), pos: 0, built: false }),
+            pop_path: {
+                let mut p = path.as_os_str().to_os_string();
+                p.push(".pop");
+                std::path::PathBuf::from(p)
+            },
         };
         for l in 0..n {
             e.hc_attn_norm.push(e.w.vec_f32(&format!("blk.{l}.hc_attn_norm.weight"))?);
@@ -1473,6 +1528,34 @@ impl Q4Exp {
                     h.join().ok();
                 }
                 eprintln!("[qwen4exp] dense weights warmed in {:.1}s", tw.elapsed().as_secs_f32());
+            }
+        }
+                // persisted popularity: counts survive process restarts, so the
+        // prewarm order is available from the first token of later runs.
+        // Merged additively — the static counters accumulate across both.
+        if let Ok(bytes) = std::fs::read(&e.pop_path) {
+            if bytes.len() >= 12 && &bytes[0..5] == b"Q4POP" {
+                let nl = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
+                let ne = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+                if nl == e.cfg.n_layer && ne == e.cfg.n_expert && bytes.len() >= 13 + nl * ne * 4 {
+                    let mut loaded = 0usize;
+                    for l in 0..nl {
+                        for x in 0..ne {
+                            let off = 13 + (l * ne + x) * 4;
+                            let c = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+                            if c > 0 {
+                                let idx = l * 512 + x.min(511);
+                                if idx < POP_COUNT.len() {
+                                    POP_COUNT[idx].fetch_add(c, std::sync::atomic::Ordering::Relaxed);
+                                    loaded += 1;
+                                }
+                            }
+                        }
+                    }
+                    if loaded > 0 {
+                        eprintln!("[qwen4exp] popularity loaded: {loaded} nonzero experts");
+                    }
+                }
             }
         }
         Ok(e)
@@ -3653,17 +3736,7 @@ impl Q4Exp {
         }
     }
 
-    fn speculate_layer(&self, l: usize) {
-        if l >= self.cfg.n_layer {
-            return;
-        }
-        let prev: Vec<usize> = match self.prev_experts.lock() {
-            Ok(p) => match p.get(l) {
-                Some(v) if !v.is_empty() => v.clone(),
-                _ => return,
-            },
-            Err(_) => return,
-        };
+    fn enqueue_expert(&self, ev: &mut ExpVram, l: usize, e: usize) {
         let cfg = &self.cfg;
         let embd = cfg.n_embd;
         let ff = cfg.ff_exp;
@@ -3690,54 +3763,154 @@ impl Q4Exp {
         };
         let g_rows = gate_t.dims[1] as usize;
         let d_rows = down_t.dims[1] as usize;
+        if (e + 1) * g_rows * grb_src > gfull.len() || (e + 1) * d_rows * drb_src > dfull.len() {
+            return;
+        }
         let spec = [
             (gate_t.dtype, embd),
             (up_t.dtype, embd),
             (down_t.dtype, ff),
         ];
+        let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
+        let ub = &ufull[e * g_rows * urb_src..(e + 1) * g_rows * urb_src];
+        let db = &dfull[e * d_rows * drb_src..(e + 1) * d_rows * drb_src];
+        let fpos = [
+            self.piece_fpos(gate_t, e * g_rows * grb_src),
+            self.piece_fpos(up_t, e * g_rows * urb_src),
+            self.piece_fpos(down_t, e * d_rows * drb_src),
+        ];
+        let _ = ev.ensure((l, e), gb, ub, db, spec, fpos);
+    }
+
+    /// Popularity prewarm tick: enqueue a few of the hottest not-yet-resident
+    /// experts per token. First-touch misses are the dominant residual spin
+    /// cost (the cache sits below budget, so nothing is eviction-driven);
+    /// the routing tail is too broad for prev-token speculation to cover, but
+    /// the popularity head is stable across prompts — prefetching it converts
+    /// first-touch misses into hits before they happen. Trickle-paced through
+    /// the same upload queue: demand misses are rare enough that FIFO order
+    /// never meaningfully delays them.
+    fn prewarm_tick(&self) {
+        if std::env::var_os("TENSORHIVE_Q4_NOPREWARM").is_some() {
+            return;
+        }
+        // default OFF: measured neutral (hit% and spin unchanged) — the popular
+        // head is already covered by prev-token speculation, and the broad tail
+        // is bandwidth-neutral to prefetch (same bytes, just earlier — and the
+        // trickle cannot reach deep tail within one generation anyway). Kept
+        // opt-in for future analysis; the .pop persistence is useful regardless.
+        let per_token: usize = std::env::var("TENSORHIVE_Q4_PREWARM")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if per_token == 0 {
+            return;
+        }
+        let cfg = &self.cfg;
+        // build the order lazily once popularity data exists
+        {
+            let mut pw = match self.prewarm.lock() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            if !pw.built || pw.order.is_empty() {
+                // empty orders rebuild every tick: the first process generation
+                // accumulates counts online, and a usable order materializes
+                // mid-run instead of only in the next process
+                let total: u64 = POP_COUNT[..512]
+                    .iter()
+                    .map(|c| c.load(std::sync::atomic::Ordering::Relaxed) as u64)
+                    .sum();
+                if pw.built && total < 256 {
+                    // no real routing seen yet anywhere — nothing to build from
+                    return;
+                }
+                pw.built = true;
+                let cap: usize = std::env::var("TENSORHIVE_Q4_PREWARM_TOP")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(48);
+                let mut per_layer: Vec<Vec<usize>> = Vec::with_capacity(cfg.n_layer);
+                for l in 0..cfg.n_layer {
+                    let mut v: Vec<(u32, usize)> = (0..cfg.n_expert)
+                        .filter_map(|e| {
+                            let idx = l * 512 + e.min(511);
+                            if idx < POP_COUNT.len() {
+                                let c = POP_COUNT[idx].load(std::sync::atomic::Ordering::Relaxed);
+                                if c > 0 { Some((c, e)) } else { None }
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    v.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                    per_layer.push(v.into_iter().take(cap).map(|(_, e)| e).collect());
+                }
+                // interleave rank-by-rank so every layer's hottest land first
+                let mut order = Vec::new();
+                for r in 0.. {
+                    let mut any = false;
+                    for (l, list) in per_layer.iter().enumerate() {
+                        if let Some(&e) = list.get(r) {
+                            order.push((l, e));
+                            any = true;
+                        }
+                    }
+                    if !any {
+                        break;
+                    }
+                    if r > cfg.n_expert {
+                        break;
+                    }
+                }
+                pw.order = order;
+                if !pw.order.is_empty() {
+                    eprintln!("[qwen4exp] prewarm order: {} experts", pw.order.len());
+                }
+            }
+        }
+        let mut ev = match &self.expv {
+            Some(e) => e.lock().unwrap(),
+            None => return,
+        };
+        // stop prewarming under cache pressure: evicting hot experts to make
+        // room for lukewarm ones is a losing trade
+        if ev.occupancy() > 0.85 {
+            return;
+        }
+        let mut issued = 0usize;
+        let mut pw = match self.prewarm.lock() {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        while issued < per_token && pw.pos < pw.order.len() {
+            let (l, e) = pw.order[pw.pos];
+            pw.pos += 1;
+            self.enqueue_expert(&mut ev, l, e);
+            issued += 1;
+        }
+    }
+
+    fn speculate_layer(&self, l: usize) {
+        if l >= self.cfg.n_layer {
+            return;
+        }
+        let prev: Vec<usize> = match self.prev_experts.lock() {
+            Ok(p) => match p.get(l) {
+                Some(v) if !v.is_empty() => v.clone(),
+                _ => return,
+            },
+            Err(_) => return,
+        };
         let mut ev = match &self.expv {
             Some(e) => e.lock().unwrap(),
             None => return,
         };
         for &e in &prev {
-            if (e + 1) * g_rows * grb_src > gfull.len() || (e + 1) * d_rows * drb_src > dfull.len() {
-                continue;
-            }
-            let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
-            let ub = &ufull[e * g_rows * urb_src..(e + 1) * g_rows * urb_src];
-            let db = &dfull[e * d_rows * drb_src..(e + 1) * d_rows * drb_src];
-            let fpos = [
-                self.piece_fpos(gate_t, e * g_rows * grb_src),
-                self.piece_fpos(up_t, e * g_rows * urb_src),
-                self.piece_fpos(down_t, e * d_rows * drb_src),
-            ];
-            let _ = ev.ensure((l, e), gb, ub, db, spec, fpos);
-        }
-        // the shared expert is used at every token — keeping it hot is free
-        if let (Ok(sg_t), Ok(su_t), Ok(sd_t)) = (
-            self.w.t(&format!("blk.{l}.ffn_gate_shexp.weight")),
-            self.w.t(&format!("blk.{l}.ffn_up_shexp.weight")),
-            self.w.t(&format!("blk.{l}.ffn_down_shexp.weight")),
-        ) {
-            if let (Ok(sgfull), Ok(sufull), Ok(sdfull)) = (
-                self.w.g.tensor_bytes(sg_t),
-                self.w.g.tensor_bytes(su_t),
-                self.w.g.tensor_bytes(sd_t),
-            ) {
-                let sspec = [
-                    (sg_t.dtype, embd),
-                    (su_t.dtype, embd),
-                    (sd_t.dtype, ff),
-                ];
-                let sfpos = [
-                    self.piece_fpos(sg_t, 0),
-                    self.piece_fpos(su_t, 0),
-                    self.piece_fpos(sd_t, 0),
-                ];
-                let _ = ev.ensure((l, usize::MAX), sgfull, sufull, sdfull, sspec, sfpos);
-            }
+            self.enqueue_expert(&mut ev, l, e);
         }
     }
+
 
     fn moe_gpu_multi_devin(
         &self,
@@ -4506,6 +4679,9 @@ impl Q4Exp {
             (std::ptr::null_mut(), std::ptr::null_mut())
         };
         for l in 0..cfg.n_layer {
+            if l == 0 {
+                self.prewarm_tick();
+            }
             if speculate {
                 self.speculate_layer(l + spec_k);
             }
