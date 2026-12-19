@@ -377,15 +377,38 @@ struct ExpEnt {
     bytes: usize,
 }
 
+/// A cache miss is serviced by a background worker: the main thread reserves
+/// device memory and keeps launching hit chains while the worker performs
+/// the blocking host-to-device copies. The flag flips to 1 when the copy is
+/// complete; the chain spins on it before first use. Because the copies are
+/// synchronous cudaMemcpy calls, a flipped flag means the bytes are fully
+/// landed — stream ordering against later launches is then trivially safe.
 pub struct ExpVram {
     cu: Arc<crate::cuda::Cuda>,
     map: std::collections::HashMap<(usize, usize), ExpEnt>,
+    pending: std::collections::HashMap<(usize, usize), std::sync::Arc<std::sync::atomic::AtomicU8>>,
     lru: std::collections::VecDeque<(usize, usize)>,
     used: usize,
     budget: usize,
     pub hits: usize,
     pub misses: usize,
+    tx: std::sync::mpsc::Sender<UploadJob>,
 }
+
+struct UploadJob {
+    gate: *const u8,
+    gate_len: usize,
+    up: *const u8,
+    up_len: usize,
+    down: *const u8,
+    down_len: usize,
+    dst_g: *mut std::ffi::c_void,
+    dst_u: *mut std::ffi::c_void,
+    dst_d: *mut std::ffi::c_void,
+    cu: Arc<crate::cuda::Cuda>,
+    flag: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+unsafe impl Send for UploadJob {}
 
 unsafe impl Send for ExpVram {}
 
@@ -407,21 +430,50 @@ impl ExpVram {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(dynamic)
             << 20;
+        let (tx, rx) = std::sync::mpsc::channel::<UploadJob>();
+        // several workers: pageable staged copies serialize poorly per thread,
+        // and concurrent copies overlap through independent driver staging
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for _ in 0..4 {
+            let rx = rx.clone();
+            std::thread::spawn(move || {
+                while let Ok(j) = rx.lock().unwrap().recv() {
+                unsafe {
+                    let gb = std::slice::from_raw_parts(j.gate, j.gate_len);
+                    let ub = std::slice::from_raw_parts(j.up, j.up_len);
+                    let db = std::slice::from_raw_parts(j.down, j.down_len);
+                    let ok = j.cu.upload_bytes_raw(j.dst_g, gb)
+                        && j.cu.upload_bytes_raw(j.dst_u, ub)
+                        && j.cu.upload_bytes_raw(j.dst_d, db);
+                    j.flag.store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
+                }
+            }
+            });
+        }
         ExpVram {
             cu,
             map: std::collections::HashMap::new(),
+            pending: std::collections::HashMap::new(),
             lru: std::collections::VecDeque::new(),
             used: 0,
             budget,
             hits: 0,
             misses: 0,
+            tx,
         }
     }
 
     fn evict_one(&mut self) {
-        // the stream must be idle before freeing memory kernels might read
+        // the stream must be idle before freeing memory kernels might read;
+        // entries whose upload is still in flight are rotated, not evicted.
         self.cu.sync_dev();
-        while let Some(k) = self.lru.pop_front() {
+        let n = self.lru.len();
+        for _ in 0..n {
+            let Some(k) = self.lru.pop_front() else { return };
+            if self.pending.contains_key(&k) {
+                self.lru.push_back(k);
+                continue;
+            }
             if let Some(ent) = self.map.remove(&k) {
                 self.cu.free_raw(ent.gate);
                 self.cu.free_raw(ent.up);
@@ -433,20 +485,29 @@ impl ExpVram {
     }
 
     /// Ensure the expert's three matrices are device-resident; return the
-    /// pointers on success. `upload` closures yield the host bytes for each
-    /// matrix on a miss.
+    /// pointers plus an optional pending flag the caller must spin on before
+    /// first use. Misses are serviced by the background upload worker: device
+    /// memory is reserved here (the budget authority) and the blocking copies
+    /// overlap the remaining hit launches.
     fn ensure(
         &mut self,
         key: (usize, usize),
         gate: &[u8],
         up: &[u8],
         down: &[u8],
-    ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void)> {
+    ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, Option<std::sync::Arc<std::sync::atomic::AtomicU8>>)> {
         if let Some(ent) = self.map.get(&key) {
             self.hits += 1;
             self.lru.retain(|&k| k != key);
             self.lru.push_back(key);
-            return Some((ent.gate, ent.up, ent.down));
+            let flag = self.pending.get(&key).cloned();
+            if let Some(f) = &flag {
+                if f.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                    self.pending.remove(&key);
+                    return Some((ent.gate, ent.up, ent.down, None));
+                }
+            }
+            return Some((ent.gate, ent.up, ent.down, flag));
         }
         self.misses += 1;
         let bytes = gate.len() + up.len() + down.len();
@@ -454,17 +515,21 @@ impl ExpVram {
             return None;
         }
         while self.used + bytes > self.budget && !self.lru.is_empty() {
+            let before = self.used;
             self.evict_one();
+            if self.used == before {
+                break; // everything in flight is still uploading — wait it out
+            }
         }
-        let g = self.cu.upload_raw_unmanaged(gate)?;
-        let u = match self.cu.upload_raw_unmanaged(up) {
+        let g = self.cu.alloc_raw(gate.len())?;
+        let u = match self.cu.alloc_raw(up.len()) {
             Some(p) => p,
             None => {
                 self.cu.free_raw(g);
                 return None;
             }
         };
-        let d = match self.cu.upload_raw_unmanaged(down) {
+        let d = match self.cu.alloc_raw(down.len()) {
             Some(p) => p,
             None => {
                 self.cu.free_raw(g);
@@ -472,10 +537,31 @@ impl ExpVram {
                 return None;
             }
         };
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let job = UploadJob {
+            gate: gate.as_ptr(),
+            gate_len: gate.len(),
+            up: up.as_ptr(),
+            up_len: up.len(),
+            down: down.as_ptr(),
+            down_len: down.len(),
+            dst_g: g,
+            dst_u: u,
+            dst_d: d,
+            cu: self.cu.clone(),
+            flag: flag.clone(),
+        };
+        if self.tx.send(job).is_err() {
+            self.cu.free_raw(g);
+            self.cu.free_raw(u);
+            self.cu.free_raw(d);
+            return None;
+        }
         self.map.insert(key, ExpEnt { gate: g, up: u, down: d, bytes });
+        self.pending.insert(key, flag.clone());
         self.lru.push_back(key);
         self.used += bytes;
-        Some((g, u, d))
+        Some((g, u, d, Some(flag)))
     }
 }
 
@@ -507,6 +593,13 @@ pub struct ExpWorkspace {
     sd: crate::cuda::DevBuf,    // embd f32 — down projection output
     ff: crate::cuda::DevBuf,    // embd f32 — weighted accumulation
 }
+
+// coarse decomposition of the GPU moe path under TENSORHIVE_Q4_TIME:
+// host-side chain issue vs the final sync+download vs cache-miss uploads
+pub static MOE_ISSUE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_TAIL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_UPLOAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MOE_UPLOAD_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct Q4Exp {
     pub cfg: Q4Config,
@@ -1252,23 +1345,19 @@ impl Q4Exp {
         let mut ev = self.expv.as_ref().unwrap().lock().unwrap();
 
         // upload x once; zero the accumulator; then chain everything
+        let t_chain = std::time::Instant::now();
         if !cu.upload(&ws.norm, x) || !cu.fill_zero_dev(&ws.ff, embd) {
             return Ok(None);
         }
 
-        let chain = |ev: &mut ExpVram,
-                     key: (usize, usize),
-                     gb: &[u8],
-                     ub: &[u8],
-                     db: &[u8],
+        let chain = |gp: *mut std::ffi::c_void,
+                     up: *mut std::ffi::c_void,
+                     dp: *mut std::ffi::c_void,
                      gm: &Mat,
                      um: &Mat,
                      dm: &Mat,
                      wgt: f32|
          -> bool {
-            let Some((gp, up, dp)) = ev.ensure(key, gb, ub, db) else {
-                return false;
-            };
             cu.gemv_dev_dp4a_raw(gp, gm.rb, gm.nb, gm.rows, gm.cols, gm.dtype, &ws.norm, &ws.gate)
                 && cu.gemv_dev_dp4a_raw(up, um.rb, um.nb, um.rows, um.cols, um.dtype, &ws.norm, &ws.up)
                 && cu.silu_mul_dev(&ws.gate, &ws.up, &ws.act, ff)
@@ -1276,20 +1365,62 @@ impl Q4Exp {
                 && cu.axpy_dev(&ws.ff, &ws.sd, wgt, embd)
         };
 
+        // pre-pass: submit every miss to the upload worker before launching
+        // anything, so the copies overlap the hit chains below
+        struct Job<'a> {
+            key: (usize, usize),
+            wgt: f32,
+            gm: &'a Mat,
+            um: &'a Mat,
+            dm: &'a Mat,
+        }
+        let mut jobs = Vec::with_capacity(order.len() + 1);
+        let mut resolved = Vec::with_capacity(order.len() + 1);
         for &e in order {
-            let gb = &gfull[e * gm.rows * gm.rb..(e + 1) * gm.rows * gm.rb];
-            let ub = &ufull[e * um.rows * um.rb..(e + 1) * um.rows * um.rb];
-            let db = &dfull[e * dm.rows * dm.rb..(e + 1) * dm.rows * dm.rb];
-            let wgt = router[e] / renorm;
-            if !chain(&mut ev, (l, e), gb, ub, db, &gm, &um, &dm, wgt) {
+            jobs.push(Job {
+                key: (l, e),
+                wgt: router[e] / renorm,
+                gm: &gm,
+                um: &um,
+                dm: &dm,
+            });
+        }
+        jobs.push(Job { key: (l, usize::MAX), wgt: shared_w, gm: &sgm, um: &sum, dm: &sdm });
+        for j in &jobs {
+            let (gb, ub, db) = if j.key.1 == usize::MAX {
+                (sgfull, sufull, sdfull)
+            } else {
+                let e = j.key.1;
+                (
+                    &gfull[e * gm.rows * gm.rb..(e + 1) * gm.rows * gm.rb],
+                    &ufull[e * um.rows * um.rb..(e + 1) * um.rows * um.rb],
+                    &dfull[e * dm.rows * dm.rb..(e + 1) * dm.rows * dm.rb],
+                )
+            };
+            match ev.ensure(j.key, gb, ub, db) {
+                Some(r) => resolved.push((j, r)),
+                None => return Ok(None),
+            }
+        }
+        for (j, (gp, up, dp, flag)) in resolved {
+            if let Some(f) = flag {
+                // spin on the upload completion; failures poison the layer
+                loop {
+                    match f.load(std::sync::atomic::Ordering::Acquire) {
+                        0 => std::hint::spin_loop(),
+                        1 => break,
+                        _ => return Ok(None),
+                    }
+                }
+            }
+            if !chain(gp, up, dp, j.gm, j.um, j.dm, j.wgt) {
                 return Ok(None);
             }
         }
-        if !chain(&mut ev, (l, usize::MAX), sgfull, sufull, sdfull, &sgm, &sum, &sdm, shared_w) {
-            return Ok(None);
-        }
         drop(ev);
+        MOE_ISSUE_NS.fetch_add(t_chain.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 
+        let t_tail = std::time::Instant::now();
         if !cu.sync_dev() {
             return Ok(None);
         }
@@ -1297,6 +1428,7 @@ impl Q4Exp {
         if !cu.download(&ws.ff, &mut out) {
             return Ok(None);
         }
+        MOE_TAIL_NS.fetch_add(t_tail.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(Some(out))
     }
 
@@ -1534,8 +1666,13 @@ impl Q4Exp {
         let t_out = ts.elapsed().as_secs_f32() * 1000.0;
         st.pos += 1;
         if timing {
+            use std::sync::atomic::Ordering::Relaxed;
+            let issue = MOE_ISSUE_NS.swap(0, Relaxed) as f64 / 1e6;
+            let tail = MOE_TAIL_NS.swap(0, Relaxed) as f64 / 1e6;
+            let upl = MOE_UPLOAD_NS.swap(0, Relaxed) as f64 / 1e6;
+            let upln = MOE_UPLOAD_N.swap(0, Relaxed);
             eprintln!(
-                "[q4time] hc {t_hc:.1} attn {t_attn:.1} moe {t_moe:.1} ple {t_ple:.1} outproj {t_out:.1} ms"
+                "[q4time] hc {t_hc:.1} attn {t_attn:.1} moe {t_moe:.1} (issue {issue:.1} upl {upl:.1}x{upln} tail {tail:.1}) ple {t_ple:.1} outproj {t_out:.1} ms"
             );
         }
         Ok(logits)

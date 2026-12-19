@@ -2415,6 +2415,23 @@ impl Cuda {
     }
 
     /// Raw byte upload (e.g. zeroing an int8 buffer before first use).
+    /// Synchronous host-to-device copy into a raw device allocation.
+    /// Blocks until the bytes have fully landed; safe to consume from any
+    /// stream afterwards.
+    pub fn upload_bytes_raw(&self, dst: *mut c_void, src: &[u8]) -> bool {
+        if dst.is_null() {
+            return false;
+        }
+        unsafe {
+            (self.memcpy)(
+                dst,
+                src.as_ptr() as *const c_void,
+                src.len(),
+                CUDA_MEMCPY_HOST_TO_DEVICE,
+            ) == 0
+        }
+    }
+
     pub fn upload_bytes(&self, dst: &DevBuf, src: &[u8]) -> bool {
         if src.len() > dst.bytes {
             return false;
