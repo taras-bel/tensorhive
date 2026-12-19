@@ -150,6 +150,9 @@ impl Weights {
     }
 
     /// y = W x for a 2D weight stored [in, out] ggml-style (in fastest).
+    /// Uses the integer-activation kernels for the types that have them
+    /// (same production paths as the classic engine); TENSORHIVE_Q4_FLOAT=1
+    /// forces the fp32 dequant reference path for cross-checking.
     pub fn matvec(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
         let t = self.t(name)?;
         let cols = t.dims[0] as usize;
@@ -161,12 +164,24 @@ impl Weights {
         let data = self.g.tensor_bytes(t)?;
         let bs = quant::block_size(t.dtype).unwrap_or(1).max(1);
         let dtype = t.dtype;
+        let int_act = if quant::has_int_path(dtype)
+            && x.len() % 32 == 0
+            && std::env::var_os("TENSORHIVE_Q4_FLOAT").is_none()
+        {
+            Some(quant::quantize_act(x))
+        } else {
+            None
+        };
         (0..rows)
             .into_par_iter()
             .map_init(
                 || vec![0f32; bs],
                 |buf, r| {
-                    quant::dot_buf(dtype, &data[r * rb..(r + 1) * rb], x, buf)
+                    let row = &data[r * rb..(r + 1) * rb];
+                    match &int_act {
+                        Some(act) => quant::dot_q8(dtype, row, act),
+                        None => quant::dot_buf(dtype, row, x, buf),
+                    }
                 },
             )
             .collect::<Result<Vec<f32>>>()
@@ -201,13 +216,25 @@ impl Weights {
         let base = expert * rows * rb_row;
         let bs = quant::block_size(t.dtype).unwrap_or(1).max(1);
         let dtype = t.dtype;
+        let int_act = if quant::has_int_path(dtype)
+            && x.len() % 32 == 0
+            && std::env::var_os("TENSORHIVE_Q4_FLOAT").is_none()
+        {
+            Some(quant::quantize_act(x))
+        } else {
+            None
+        };
         (0..rows)
             .into_par_iter()
             .map_init(
                 || vec![0f32; bs],
                 |buf, r| {
                     let off = base + r * rb_row;
-                    quant::dot_buf(dtype, &data[off..off + rb_row], x, buf)
+                    let row = &data[off..off + rb_row];
+                    match &int_act {
+                        Some(act) => quant::dot_q8(dtype, row, act),
+                        None => quant::dot_buf(dtype, row, x, buf),
+                    }
                 },
             )
             .collect::<Result<Vec<f32>>>()
@@ -564,52 +591,53 @@ impl Q4Exp {
         l2(&mut q);
         l2(&mut k);
 
-        // recurrence per value head; k/q shared by groups of v-heads (vh % nkh)
+        // recurrence per value head; k/q shared by groups of v-heads (vh % nkh).
+        // Heads are independent: parallel over heads, vectorized inner dots —
+        // this loop is pure fp32 compute and measured as a major decode cost.
         let state = &mut st.gdn_state[l];
-        let mut out = vec![0f32; val_dim];
         let scale = 1.0 / (hd as f32).sqrt();
-        for vh in 0..nvh {
-            let beta = sigmoid(beta_in[vh]);
-            let alpha = softplus(alpha_in[vh] + self.ssm_dt[gi][vh]);
-            let g = alpha * self.ssm_a[gi][vh];
-            let decay = g.exp();
-            let kh = vh % nkh;
-            let q_h = &q[kh * hd..(kh + 1) * hd];
-            let k_h = &k[kh * hd..(kh + 1) * hd];
-            let v_h = &v[vh * hd..(vh + 1) * hd];
-            let s = &mut state[vh * hd * hd..(vh + 1) * hd * hd];
-            // decay: S *= exp(g) — scalar per head (non-KDA form)
-            for x in s.iter_mut() {
-                *x *= decay;
-            }
-            // delta[j] = (v[j] - sum_i S[i][j] k[i]) * beta; s[j*hd+i] = S[i][j]
-            let mut delta = vec![0f32; hd];
-            for j in 0..hd {
-                let row = &s[j * hd..(j + 1) * hd];
-                let mut dot = 0f32;
-                for i in 0..hd {
-                    dot += row[i] * k_h[i];
+        let ssm_dt = &self.ssm_dt[gi];
+        let ssm_a = &self.ssm_a[gi];
+        let head_out: Vec<f32> = state
+            .par_chunks_mut(hd * hd)
+            .enumerate()
+            .flat_map(|(vh, s)| {
+                let beta = sigmoid(beta_in[vh]);
+                let alpha = softplus(alpha_in[vh] + ssm_dt[vh]);
+                let g = alpha * ssm_a[vh];
+                let decay = g.exp();
+                let kh = vh % nkh;
+                let q_h = &q[kh * hd..(kh + 1) * hd];
+                let k_h = &k[kh * hd..(kh + 1) * hd];
+                let v_h = &v[vh * hd..(vh + 1) * hd];
+                // decay: S *= exp(g) — scalar per head (non-KDA form)
+                for x in s.iter_mut() {
+                    *x *= decay;
                 }
-                delta[j] = (v_h[j] - dot) * beta;
-            }
-            // S[i][j] += k[i] * delta[j]
-            for j in 0..hd {
-                let row = &mut s[j * hd..(j + 1) * hd];
-                let dj = delta[j];
-                for i in 0..hd {
-                    row[i] += k_h[i] * dj;
+                // delta[j] = (v[j] - sum_i S[i][j] k[i]) * beta; s[j*hd+i] = S[i][j]
+                let mut delta = [0f32; 128];
+                for j in 0..hd {
+                    let row = &s[j * hd..(j + 1) * hd];
+                    delta[j] = (v_h[j] - crate::simd::dot(row, k_h)) * beta;
                 }
-            }
-            // out[j] = sum_i S[i][j] q[i] / sqrt(hd) — uses the UPDATED state
-            for j in 0..hd {
-                let row = &s[j * hd..(j + 1) * hd];
-                let mut dot = 0f32;
-                for i in 0..hd {
-                    dot += row[i] * q_h[i];
+                // S[i][j] += k[i] * delta[j]
+                for j in 0..hd {
+                    let row = &mut s[j * hd..(j + 1) * hd];
+                    let dj = delta[j];
+                    for i in 0..hd {
+                        row[i] += k_h[i] * dj;
+                    }
                 }
-                out[vh * hd + j] = dot * scale;
-            }
-        }
+                // out[j] = sum_i S[i][j] q[i] / sqrt(hd) — uses the UPDATED state
+                let mut o = [0f32; 128];
+                for j in 0..hd {
+                    let row = &s[j * hd..(j + 1) * hd];
+                    o[j] = crate::simd::dot(row, q_h) * scale;
+                }
+                o.to_vec()
+            })
+            .collect();
+        let mut out = head_out;
 
         // gated output norm per head: o * rsqrt(mean(o^2)+eps) * gamma * sigmoid(z)
         let norm_w = &self.ssm_norm[gi];
@@ -921,34 +949,137 @@ impl Q4Exp {
         let wsum: f32 = order.iter().map(|&e| router[e]).sum();
         let renorm = if wsum > 0.0 { wsum } else { 1.0 };
 
-        let mut out = vec![0f32; cfg.n_embd];
-        for &e in &order {
-            let gate = self.w.expert_matvec(&format!("blk.{l}.ffn_gate_exps.weight"), e, x)?;
-            let up = self.w.expert_matvec(&format!("blk.{l}.ffn_up_exps.weight"), e, x)?;
-            let ff = cfg.ff_exp;
+        // Fused-parallel MoE: one fork-join per phase per layer instead of one
+        // per expert matrix (24 small matvecs per layer measured as pure
+        // dispatch overhead dominating the memory streaming).
+        let ff = cfg.ff_exp;
+        let embd = cfg.n_embd;
+        let ne = order.len();
+
+        let gate_t = self.w.t(&format!("blk.{l}.ffn_gate_exps.weight"))?;
+        let up_t = self.w.t(&format!("blk.{l}.ffn_up_exps.weight"))?;
+        let down_t = self.w.t(&format!("blk.{l}.ffn_down_exps.weight"))?;
+        let sg_t = self.w.t(&format!("blk.{l}.ffn_gate_shexp.weight"))?;
+        let su_t = self.w.t(&format!("blk.{l}.ffn_up_shexp.weight"))?;
+        let sd_t = self.w.t(&format!("blk.{l}.ffn_down_shexp.weight"))?;
+
+        let gq = quant::quantize_act(x);
+
+        // phase A: gate+up rows for every selected expert plus the shared
+        // expert in a single parallel region.
+        // layout of work index: e_idx * (2*ff + 2*ff_shexp padding) — simpler:
+        // expert rows first then shared rows, row id within gate/up pair.
+        struct MatSpec<'a> {
+            dtype: u32,
+            rb: usize,
+            data: &'a [u8],
+            rows: usize,
+        }
+        let spec = |t: &TensorInfo, expert: Option<usize>| -> Result<MatSpec<'_>> {
+            let cols = t.dims[0] as usize;
+            let rows = t.dims[1] as usize;
+            let rb = quant::nbytes(t.dtype, cols)?;
+            let full = self.w.g.tensor_bytes(t)?;
+            let data = match expert {
+                Some(e) => &full[e * rows * rb..(e + 1) * rows * rb],
+                None => full,
+            };
+            Ok(MatSpec { dtype: t.dtype, rb, data, rows })
+        };
+        let gate_specs: Vec<MatSpec> = order
+            .iter()
+            .map(|&e| spec(gate_t, Some(e)))
+            .collect::<Result<_>>()?;
+        let up_specs: Vec<MatSpec> = order
+            .iter()
+            .map(|&e| spec(up_t, Some(e)))
+            .collect::<Result<_>>()?;
+        let sg_spec = spec(sg_t, None)?;
+        let su_spec = spec(su_t, None)?;
+
+        // work item: (expert slot or shared, matrix 0=gate/1=up, row)
+        let per_expert_items = 2 * ff;
+        let shared_items = 2 * cfg.ff_shexp;
+        let total_items = ne * per_expert_items + shared_items;
+        let phase_a: Vec<f32> = (0..total_items)
+            .into_par_iter()
+            .map(|idx| {
+                let (m, item) = if idx < ne * per_expert_items {
+                    let ei = idx / per_expert_items;
+                    let rest = idx % per_expert_items;
+                    let mi = rest / ff;
+                    let row = rest % ff;
+                    let s = if mi == 0 { &gate_specs[ei] } else { &up_specs[ei] };
+                    (s, row)
+                } else {
+                    let rest = idx - ne * per_expert_items;
+                    let mi = rest / cfg.ff_shexp;
+                    let row = rest % cfg.ff_shexp;
+                    let s = if mi == 0 { &sg_spec } else { &su_spec };
+                    (s, row)
+                };
+                let row_bytes = &m.data[item * m.rb..(item + 1) * m.rb];
+                quant::dot_q8(m.dtype, row_bytes, &gq).unwrap_or(0.0)
+            })
+            .collect();
+
+        // phase B: activations + per-expert down-input quantization
+        let mut acts: Vec<Vec<f32>> = Vec::with_capacity(ne + 1);
+        let mut acts_q: Vec<quant::Q8Act> = Vec::with_capacity(ne + 1);
+        for ei in 0..ne {
+            let base = ei * per_expert_items;
             let mut act = vec![0f32; ff];
             for i in 0..ff {
-                act[i] = silu(gate[i]) * up[i];
+                act[i] = silu(phase_a[base + i]) * phase_a[base + ff + i];
             }
-            let down = self.w.expert_matvec(&format!("blk.{l}.ffn_down_exps.weight"), e, &act)?;
-            let wgt = router[e] / renorm;
-            for d in 0..cfg.n_embd {
-                out[d] += wgt * down[d];
-            }
+            acts_q.push(quant::quantize_act(&act));
+            acts.push(act);
         }
+        {
+            let base = ne * per_expert_items;
+            let mut act = vec![0f32; cfg.ff_shexp];
+            for i in 0..cfg.ff_shexp {
+                act[i] = silu(phase_a[base + i]) * phase_a[base + cfg.ff_shexp + i];
+            }
+            acts_q.push(quant::quantize_act(&act));
+            acts.push(act);
+        }
+        let _ = &acts;
 
-        // shared expert with its scalar sigmoid gate
-        let sg = self.w.matvec(&format!("blk.{l}.ffn_gate_shexp.weight"), x)?;
-        let su = self.w.matvec(&format!("blk.{l}.ffn_up_shexp.weight"), x)?;
-        let mut act = vec![0f32; cfg.ff_shexp];
-        for i in 0..cfg.ff_shexp {
-            act[i] = silu(sg[i]) * su[i];
+        // phase C: down projections in one parallel region
+        let down_specs: Vec<MatSpec> = order
+            .iter()
+            .map(|&e| spec(down_t, Some(e)))
+            .collect::<Result<_>>()?;
+        let sd_spec = spec(sd_t, None)?;
+        let total_down = ne * embd + embd;
+        let down_out: Vec<f32> = (0..total_down)
+            .into_par_iter()
+            .map(|idx| {
+                let ei = idx / embd;
+                let row = idx % embd;
+                let (m, act) = if ei < ne {
+                    (&down_specs[ei], &acts_q[ei])
+                } else {
+                    (&sd_spec, &acts_q[ne])
+                };
+                let row_bytes = &m.data[row * m.rb..(row + 1) * m.rb];
+                quant::dot_q8(m.dtype, row_bytes, act).unwrap_or(0.0)
+            })
+            .collect();
+
+        // weighted reduction
+        let mut out = vec![0f32; embd];
+        for (ei, &e) in order.iter().enumerate() {
+            let wgt = router[e] / renorm;
+            for d in 0..embd {
+                out[d] += wgt * down_out[ei * embd + d];
+            }
         }
-        let sd = self.w.matvec(&format!("blk.{l}.ffn_down_shexp.weight"), &act)?;
         let gate_logit: f32 = self.shexp_gate[l].iter().zip(x.iter()).map(|(a, b)| a * b).sum();
         let gs = sigmoid(gate_logit);
-        for d in 0..cfg.n_embd {
-            out[d] += gs * sd[d];
+        for d in 0..embd {
+            out[d] += gs * down_out[ne * embd + d];
         }
         Ok(out)
     }
@@ -961,6 +1092,16 @@ impl Q4Exp {
         let pos = st.pos;
         let n_embd = cfg.n_embd;
         let hc = cfg.hc;
+        let timing = std::env::var_os("TENSORHIVE_Q4_TIME").is_some();
+        let mut t_hc = 0f32;
+        let mut t_attn = 0f32;
+        let mut t_moe = 0f32;
+        let mut t_ple = 0f32;
+        let lap = |since: std::time::Instant, acc: &mut f32| {
+            if timing {
+                *acc += since.elapsed().as_secs_f32() * 1000.0;
+            }
+        };
 
         // embedding row, broadcast to hc identical streams
         let embd_t = self.w.t("token_embd.weight")?;
@@ -974,37 +1115,55 @@ impl Q4Exp {
         st.tokens.push(token);
 
         for l in 0..cfg.n_layer {
+            let ts = std::time::Instant::now();
             if cfg.ple_layer == Some(l) {
                 self.ple_step(st, l, &mut res)?;
             }
+            lap(ts, &mut t_ple);
 
+            let ts = std::time::Instant::now();
             let (mixed, inject) = self.hc_mix(
                 &res,
                 &self.hc_attn_norm[l],
                 &format!("blk.{l}.hc_attn_down_inject.weight"),
                 &format!("blk.{l}.hc_attn_up.weight"),
             )?;
+            lap(ts, &mut t_hc);
 
+            let ts = std::time::Instant::now();
             let attn_out = if cfg.recurrent[l] {
                 self.gdn_step(st, l, &mixed)?
             } else {
                 self.qsa_step(st, l, &mixed, pos)?
             };
+            lap(ts, &mut t_attn);
             self.hc_combine(&mut res, &attn_out, &inject);
 
+            let ts = std::time::Instant::now();
             let (mixed_f, inject_f) = self.hc_mix(
                 &res,
                 &self.hc_ffn_norm[l],
                 &format!("blk.{l}.hc_ffn_down_inject.weight"),
                 &format!("blk.{l}.hc_ffn_up.weight"),
             )?;
+            lap(ts, &mut t_hc);
+
+            let ts = std::time::Instant::now();
             let ffn_out = self.moe_step(&mixed_f, l)?;
+            lap(ts, &mut t_moe);
             self.hc_combine(&mut res, &ffn_out, &inject_f);
         }
 
+        let ts = std::time::Instant::now();
         let mixed = self.hc_mix_head(&res)?;
         let logits = self.w.matvec("output.weight", &mixed)?;
+        let t_out = ts.elapsed().as_secs_f32() * 1000.0;
         st.pos += 1;
+        if timing {
+            eprintln!(
+                "[q4time] hc {t_hc:.1} attn {t_attn:.1} moe {t_moe:.1} ple {t_ple:.1} outproj {t_out:.1} ms"
+            );
+        }
         Ok(logits)
     }
 }
