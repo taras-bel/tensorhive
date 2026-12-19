@@ -685,6 +685,8 @@ struct HcWorkspace {
     lo: crate::cuda::DevBuf,      // hc_lr f32 — low-rank activation
     gate: crate::cuda::DevBuf,    // hc*embd f32 — up projection
     mixed: crate::cuda::DevBuf,   // embd f32 — chain output
+    proj: crate::cuda::DevBuf,    // attention projection output slab (qkvz/q/k/v)
+    proj2: crate::cuda::DevBuf,   // beta-alpha small projection
     gammas: Vec<crate::cuda::DevBuf>, // per layer: [attn gamma | ffn gamma]
     pin: *mut std::ffi::c_void,   // pinned download staging (mixed+lo_inj slab)
     pin_floats: usize,
@@ -924,14 +926,17 @@ impl Q4Exp {
                         lo: cu.alloc_buf((hclr + 8) * 4)?,
                         gate: cu.alloc_buf(hce * 4)?,
                         mixed: cu.alloc_buf(e.cfg.n_embd * 4)?,
+                        proj: cu.alloc_buf(16384 * 4)?,
+                        proj2: cu.alloc_buf(1024 * 4)?,
                         gammas: Vec::new(),
                         pin: std::ptr::null_mut(),
                         pin_floats: 0,
                     })
                 })();
                 if let Some(mut hcw) = hcw {
-                    hcw.pin = cu.alloc_pinned((e.cfg.n_embd + e.cfg.hc_lr + e.cfg.hc + 64) * 4).unwrap_or(std::ptr::null_mut());
-                    hcw.pin_floats = if hcw.pin.is_null() { 0 } else { e.cfg.n_embd + e.cfg.hc_lr + e.cfg.hc + 64 };
+                    let pin_floats = 16384 + 1024 + e.cfg.n_embd + e.cfg.hc_lr + e.cfg.hc + 64;
+                    hcw.pin = cu.alloc_pinned(pin_floats * 4).unwrap_or(std::ptr::null_mut());
+                    hcw.pin_floats = if hcw.pin.is_null() { 0 } else { pin_floats };
                     let mut ok = true;
                     for l in 0..e.cfg.n_layer {
                         for src in [&e.hc_attn_norm[l], &e.hc_ffn_norm[l]] {
@@ -998,20 +1003,23 @@ impl Q4Exp {
     /// gate mix run back-to-back on the compute stream behind a single sync.
     /// Falls back to None when any piece is unavailable; exact same math as
     /// the host path up to float rounding in the transcendentals.
-    fn hc_mix_dev(
+    /// Launch the hyper-connection mixing chain on the compute stream without
+    /// syncing: norm, down+inject gemv, silu, up gemv, gate-mix. Callers append
+    /// further dependent launches (e.g. attention projections) before the sync
+    /// so the whole per-layer prologue costs one host round trip.
+    fn hc_chain_launch(
         &self,
         res_flat: &[f32],
         l: usize,
         ffn: bool,
         down_inject_name: &str,
         up_name: &str,
-    ) -> Option<(Vec<f32>, Vec<f32>)> {
+    ) -> Option<()> {
         let ws = self.hcws.as_ref()?;
         let cu = self.w.cuda.as_ref()?;
         let cfg = &self.cfg;
         let hc = cfg.hc;
         let n_embd = cfg.n_embd;
-        let hce = hc * n_embd;
         let hclr = cfg.hc_lr;
         let inv = 1.0 / hc as f32;
 
@@ -1098,6 +1106,120 @@ impl Q4Exp {
                 return None;
             }
         }
+        Some(())
+    }
+
+    /// Full attention-side prologue for a GDN layer behind one sync: the hc
+    /// mixing chain plus the qkvz and beta/alpha projections reading the
+    /// device-resident mixed vector. Returns (qkvz, ba, inject).
+    fn gdn_proj_chain(&self, res_flat: &[f32], l: usize) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let cfg = &self.cfg;
+        let hc = cfg.hc;
+        let n_embd = cfg.n_embd;
+        let hclr = cfg.hc_lr;
+        let inv = 1.0 / hc as f32;
+        let conv_ch = cfg.ssm_d_state * cfg.ssm_n_group * 2 + cfg.ssm_d_state * cfg.ssm_dt_rank;
+        let val_dim = cfg.ssm_d_state * cfg.ssm_dt_rank;
+        let qkvz_rows = conv_ch + val_dim;
+        let nvh = cfg.ssm_dt_rank;
+
+        self.hc_chain_launch(
+            res_flat,
+            l,
+            false,
+            &format!("blk.{l}.hc_attn_down_inject.weight"),
+            &format!("blk.{l}.hc_attn_up.weight"),
+        )?;
+
+        // projection weights
+        let qn = format!("blk.{l}.attn_qkv_gate.weight");
+        let bn = format!("blk.{l}.ssm_beta_alpha.weight");
+        let qt = self.w.t(&qn).ok()?;
+        let bt = self.w.t(&bn).ok()?;
+        let qb = self.w.g.tensor_bytes(qt).ok()?;
+        let bb = self.w.g.tensor_bytes(bt).ok()?;
+        let q_cols = qt.dims[0] as usize;
+        let q_rows: usize = qt.dims[1..].iter().product::<u64>() as usize;
+        let b_cols = bt.dims[0] as usize;
+        let b_rows: usize = bt.dims[1..].iter().product::<u64>() as usize;
+        if q_rows > 16384 || b_rows > 1024 {
+            return None;
+        }
+        let qwptr = cu.quant_weight_ptr(&qn, q_rows, q_cols, qt.dtype, qb)?;
+        let bwptr = cu.quant_weight_ptr(&bn, b_rows, b_cols, bt.dtype, bb)?;
+
+        // both projections read the chain's device-resident mixed output
+        if !cu.gemv_dev_raw_float(qwptr, q_rows, q_cols, qt.dtype, &ws.mixed, &ws.proj) {
+            return None;
+        }
+        if !cu.gemv_dev_raw_float(bwptr, b_rows, b_cols, bt.dtype, &ws.mixed, &ws.proj2) {
+            return None;
+        }
+
+        if !cu.sync_dev() {
+            return None;
+        }
+        let mut qkvz = vec![0f32; qkvz_rows];
+        let mut ba = vec![0f32; 2 * nvh];
+        let mut lo_inj = vec![0f32; hclr + hc];
+        let total = qkvz_rows + 2 * nvh + hclr + hc;
+        if !ws.pin.is_null() && total <= ws.pin_floats {
+            let p = ws.pin as *mut f32;
+            let mut off = 0usize;
+            let mut ok = true;
+            for (src, n) in [
+                (ws.proj.ptr(), qkvz_rows),
+                (ws.proj2.ptr(), 2 * nvh),
+                (ws.lo_inj.ptr(), hclr + hc),
+            ] {
+                if ok && cu.download_pin(src, unsafe { p.add(off) }, n) {
+                    off += n;
+                } else {
+                    ok = false;
+                }
+            }
+            if !ok {
+                return None;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(p, qkvz.as_mut_ptr(), qkvz_rows);
+                std::ptr::copy_nonoverlapping(p.add(qkvz_rows), ba.as_mut_ptr(), 2 * nvh);
+                std::ptr::copy_nonoverlapping(p.add(qkvz_rows + 2 * nvh), lo_inj.as_mut_ptr(), hclr + hc);
+            }
+        } else {
+            if !cu.download(&ws.proj, &mut qkvz) {
+                return None;
+            }
+            if !cu.download(&ws.proj2, &mut ba) {
+                return None;
+            }
+            if !cu.download(&ws.lo_inj, &mut lo_inj) {
+                return None;
+            }
+        }
+        let inject: Vec<f32> = lo_inj[hclr..hclr + hc].iter().map(|v| v * inv).collect();
+        let _ = n_embd;
+        Some((qkvz, ba, inject))
+    }
+
+    fn hc_mix_dev(
+        &self,
+        res_flat: &[f32],
+        l: usize,
+        ffn: bool,
+        down_inject_name: &str,
+        up_name: &str,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let cfg = &self.cfg;
+        let hc = cfg.hc;
+        let n_embd = cfg.n_embd;
+        let hclr = cfg.hc_lr;
+        let inv = 1.0 / hc as f32;
+        self.hc_chain_launch(res_flat, l, ffn, down_inject_name, up_name)?;
 
         // single sync for the whole chain, then downloads through pinned
         // staging: pageable DtoH copies pay driver bounce-buffer latency
@@ -1208,6 +1330,16 @@ impl Q4Exp {
 
     /// One decode step of a Gated DeltaNet layer. Mutates state.
     fn gdn_step(&self, st: &mut Q4State, l: usize, x: &[f32]) -> Result<Vec<f32>> {
+        let tp = std::time::Instant::now();
+        let qkvz = self.w.matvec(&format!("blk.{l}.attn_qkv_gate.weight"), x)?;
+        let ba = self.w.matvec(&format!("blk.{l}.ssm_beta_alpha.weight"), x)?;
+        ATTN_PROJ_NS.fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        self.gdn_core(st, l, qkvz, ba)
+    }
+
+    /// GDN recurrence and output projection with precomputed fused
+    /// projections — shared by the host-matvec path and the device chain.
+    fn gdn_core(&self, st: &mut Q4State, l: usize, qkvz: Vec<f32>, ba: Vec<f32>) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
         let hd = cfg.ssm_d_state;       // 128
         let nkh = cfg.ssm_n_group;      // 16
@@ -1218,15 +1350,8 @@ impl Q4Exp {
         let dc = cfg.ssm_d_conv;        // 4
         let gi = self.gdn_idx(l);
 
-        // fused projection: rows [qkv (conv_ch) | z (val_dim)]
-        let tp = std::time::Instant::now();
-        let qkvz = self.w.matvec(&format!("blk.{l}.attn_qkv_gate.weight"), x)?;
         let qkv = qkvz[..conv_ch].to_vec();
         let z = &qkvz[conv_ch..];
-
-        // beta/alpha projections (fused: beta rows then alpha rows)
-        let ba = self.w.matvec(&format!("blk.{l}.ssm_beta_alpha.weight"), x)?;
-        ATTN_PROJ_NS.fetch_add(tp.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let tm = std::time::Instant::now();
         let beta_in = &ba[..nvh];
         let alpha_in = &ba[nvh..];
@@ -2418,25 +2543,44 @@ impl Q4Exp {
             lap(ts, &mut t_ple);
 
             let ts = std::time::Instant::now();
-            let (mixed, inject) = match self.hc_mix_dev(
-                &res,
-                l,
-                false,
-                &format!("blk.{l}.hc_attn_down_inject.weight"),
-                &format!("blk.{l}.hc_attn_up.weight"),
-            ) {
-                Some(v) => v,
-                None => self.hc_mix(
+            // GDN layers fold the fused qkvz/beta-alpha projections into the
+            // hc chain behind a single sync; QSA keeps the separate mix.
+            let mut gdn_pre: Option<(Vec<f32>, Vec<f32>)> = None;
+            let mut inject = Vec::new();
+            let mut mixed = Vec::new();
+            let mut chained = false;
+            if cfg.recurrent[l] {
+                if let Some((qkvz, ba, inj)) = self.gdn_proj_chain(&res, l) {
+                    gdn_pre = Some((qkvz, ba));
+                    inject = inj;
+                    chained = true;
+                }
+            }
+            if !chained {
+                let (m, inj) = match self.hc_mix_dev(
                     &res,
-                    &self.hc_attn_norm[l],
+                    l,
+                    false,
                     &format!("blk.{l}.hc_attn_down_inject.weight"),
                     &format!("blk.{l}.hc_attn_up.weight"),
-                )?,
-            };
+                ) {
+                    Some(v) => v,
+                    None => self.hc_mix(
+                        &res,
+                        &self.hc_attn_norm[l],
+                        &format!("blk.{l}.hc_attn_down_inject.weight"),
+                        &format!("blk.{l}.hc_attn_up.weight"),
+                    )?,
+                };
+                mixed = m;
+                inject = inj;
+            }
             lap(ts, &mut t_hc);
 
             let ts = std::time::Instant::now();
-            let attn_out = if cfg.recurrent[l] {
+            let attn_out = if let Some((qkvz, ba)) = gdn_pre {
+                self.gdn_core(st, l, qkvz, ba)?
+            } else if cfg.recurrent[l] {
                 self.gdn_step(st, l, &mixed)?
             } else {
                 self.qsa_step(st, l, &mixed, pos)?
