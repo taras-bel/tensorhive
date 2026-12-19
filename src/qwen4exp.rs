@@ -711,6 +711,13 @@ struct HcWorkspace {
     pin_floats: usize,
 }
 
+/// Result of the multi-expert device pipeline: either downloaded to host
+/// (legacy path) or left resident in the workspace accumulation buffer.
+enum MoeOut {
+    Host(Vec<f32>),
+    Dev,
+}
+
 pub struct ExpWorkspace {
     norm: crate::cuda::DevBuf,  // embd f32 — layer input x
     gate: crate::cuda::DevBuf,  // ff f32
@@ -764,6 +771,10 @@ pub struct Q4Exp {
     /// with stable pointers, so captured launches stay valid.
     gdn_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     ffn_graphs: std::sync::Mutex<Vec<Option<usize>>>,
+    layer_graphs: std::sync::Mutex<Vec<Option<usize>>>,
+    bf16sh: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    qsa1_graphs: std::sync::Mutex<Vec<Option<usize>>>,
+    qsa2_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     pub w: Weights,
     // decoded f32 side weights cached at load (compact per-type indexing)
     hc_attn_norm: Vec<Vec<f32>>,  // per layer
@@ -835,6 +846,10 @@ impl Q4Exp {
             gdndev: Vec::new(),
             gdn_graphs: std::sync::Mutex::new(Vec::new()),
             ffn_graphs: std::sync::Mutex::new(Vec::new()),
+            layer_graphs: std::sync::Mutex::new(Vec::new()),
+            bf16sh: std::sync::Mutex::new(std::collections::HashMap::new()),
+            qsa1_graphs: std::sync::Mutex::new(Vec::new()),
+            qsa2_graphs: std::sync::Mutex::new(Vec::new()),
         };
         for l in 0..n {
             e.hc_attn_norm.push(e.w.vec_f32(&format!("blk.{l}.hc_attn_norm.weight"))?);
@@ -1543,6 +1558,295 @@ impl Q4Exp {
     /// first invocation records the launches, instantiates and immediately
     /// replays — captured kernels do not execute during recording, so the
     /// replay is what produces real output even on the capture pass.
+    /// Launch the device residual combine for one block output:
+    /// res[s*E+d] += out[d] * 2*sigmoid(lo_inj[hclr+s] * inv). All pointers
+    /// are workspace-static, so the launch is graph-capturable.
+    fn combine_launch(
+        ws: &HcWorkspace,
+        cu: &crate::cuda::Cuda,
+        out: &crate::cuda::DevBuf,
+        n_embd: usize,
+        hc: usize,
+        hclr: usize,
+        inv: f32,
+    ) -> bool {
+        let inj = unsafe { (ws.lo_inj.ptr() as *mut u8).add(hclr * 4) as *mut std::ffi::c_void };
+        let mut a_r = ws.res.ptr();
+        let mut a_o = out.ptr();
+        let mut a_i = inj;
+        let mut a_e = n_embd as i32;
+        let mut a_hc = hc as i32;
+        let mut a_inv = inv;
+        let mut args = [
+            crate::cuda::Cuda::arg_ptr(&mut a_r),
+            crate::cuda::Cuda::arg_ptr(&mut a_o),
+            crate::cuda::Cuda::arg_ptr(&mut a_i),
+            crate::cuda::Cuda::arg_i32(&mut a_e),
+            crate::cuda::Cuda::arg_i32(&mut a_hc),
+            crate::cuda::Cuda::arg_f32(&mut a_inv),
+        ];
+        cu.launch("hc_combine_dev", ((n_embd * hc + 255) / 256) as u32, 256, 0, &mut args)
+    }
+
+    /// The ffn-side capturable sequence of the merged layer chain: residual
+    /// combine of the attention output (already in attnout), then the ffn hc
+    /// mixing chain, the router projection and the shared-expert gate logit —
+    /// logits land in proj2[0..n_expert], the gate logit in proj2[n_expert].
+    fn ffn_combine_tail(&self, l: usize) -> Option<()> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let cfg = &self.cfg;
+        let inv = 1.0 / cfg.hc as f32;
+        if !Self::combine_launch(ws, cu, &ws.attnout, cfg.n_embd, cfg.hc, cfg.hc_lr, inv) {
+            return None;
+        }
+        self.hc_chain_kernels(
+            l,
+            true,
+            &format!("blk.{l}.hc_ffn_down_inject.weight"),
+            &format!("blk.{l}.hc_ffn_up.weight"),
+        )?;
+        let rn = format!("blk.{l}.ffn_gate_inp.weight");
+        let rt = self.w.t(&rn).ok()?;
+        let rb = self.w.g.tensor_bytes(rt).ok()?;
+        let r_cols = rt.dims[0] as usize;
+        let r_rows: usize = rt.dims[1..].iter().product::<u64>() as usize;
+        if r_rows > 512 {
+            return None;
+        }
+        let rwptr = cu.quant_weight_ptr(&rn, r_rows, r_cols, rt.dtype, rb)?;
+        if !cu.gemv_dev_raw_float(rwptr, r_rows, r_cols, rt.dtype, &ws.mixed, &ws.proj2) {
+            return None;
+        }
+        // shared-expert gate logit: 1-row gemv, scalar output downloaded with
+        // the router logits (proj2 layout: [logits][gate])
+        let gn = format!("blk.{l}.ffn_gate_inp_shexp.weight");
+        let gt = self.w.t(&gn).ok()?;
+        let gb = self.w.g.tensor_bytes(gt).ok()?;
+        let g_cols = gt.dims[0] as usize;
+        let g_rows: usize = 1;
+        if r_rows + 2 > 1024 {
+            return None;
+        }
+        let gwptr = cu.quant_weight_ptr(&gn, g_rows, g_cols, gt.dtype, gb)?;
+        {
+            let yout = unsafe { (ws.proj2.ptr() as *mut u8).add(r_rows * 4) as *mut std::ffi::c_void };
+            let mut a_w = gwptr;
+            let mut a_x = ws.mixed.ptr();
+            let mut a_y = yout;
+            // reuse the raw-float gemv through a raw-ptr variant if present;
+            // fall back to a scratch DevBuf-less launch via gemv_dev_raw_ptr
+            if !cu.gemv_dev_raw_float_ptr(gwptr, g_rows, g_cols, gt.dtype, ws.mixed.ptr(), yout) {
+                return None;
+            }
+            let _ = (a_w, a_x, a_y);
+        }
+        Some(())
+    }
+
+    /// The attention half of a GDN layer (everything up to and including the
+    /// ssm_out projection), device-resident throughout.
+    fn gdn_attn_part(&self, l: usize, conv_ch: usize, nvh: usize, hd: usize, nkh: usize) -> Option<()> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let cfg = &self.cfg;
+        self.hc_chain_kernels(
+            l,
+            false,
+            &format!("blk.{l}.hc_attn_down_inject.weight"),
+            &format!("blk.{l}.hc_attn_up.weight"),
+        )?;
+        let gd = self.gdndev.get(l)?.as_ref()?;
+        let qn = format!("blk.{l}.attn_qkv_gate.weight");
+        let bn = format!("blk.{l}.ssm_beta_alpha.weight");
+        let qt = self.w.t(&qn).ok()?;
+        let bt = self.w.t(&bn).ok()?;
+        let qb = self.w.g.tensor_bytes(qt).ok()?;
+        let bb = self.w.g.tensor_bytes(bt).ok()?;
+        let q_cols = qt.dims[0] as usize;
+        let q_rows: usize = qt.dims[1..].iter().product::<u64>() as usize;
+        let b_cols = bt.dims[0] as usize;
+        let b_rows: usize = bt.dims[1..].iter().product::<u64>() as usize;
+        if q_rows > 16384 || b_rows > 1024 {
+            return None;
+        }
+        let qwptr = cu.quant_weight_ptr(&qn, q_rows, q_cols, qt.dtype, qb)?;
+        let bwptr = cu.quant_weight_ptr(&bn, b_rows, b_cols, bt.dtype, bb)?;
+        if !cu.gemv_dev_raw_float(qwptr, q_rows, q_cols, qt.dtype, &ws.mixed, &ws.proj) {
+            return None;
+        }
+        if !cu.gemv_dev_raw_float(bwptr, b_rows, b_cols, bt.dtype, &ws.mixed, &ws.proj2) {
+            return None;
+        }
+        // conv + silu + history shift
+        {
+            let mut a_x = ws.proj.ptr();
+            let mut a_w = gd.convw.ptr();
+            let mut a_h = gd.hist.ptr();
+            let mut a_o = ws.convout.ptr();
+            let mut a_c = conv_ch as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_x),
+                crate::cuda::Cuda::arg_ptr(&mut a_w),
+                crate::cuda::Cuda::arg_ptr(&mut a_h),
+                crate::cuda::Cuda::arg_ptr(&mut a_o),
+                crate::cuda::Cuda::arg_i32(&mut a_c),
+            ];
+            if !cu.launch("gdn_conv", ((conv_ch + 255) / 256) as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        // recurrence: one block per value head
+        {
+            let zptr = unsafe { (ws.proj.ptr() as *mut u8).add(conv_ch * 4) as *mut std::ffi::c_void };
+            let mut a_c = ws.convout.ptr();
+            let mut a_z = zptr;
+            let mut a_ba = ws.proj2.ptr();
+            let mut a_dt = gd.dt.ptr();
+            let mut a_a = gd.aa.ptr();
+            let mut a_g = gd.gamma.ptr();
+            let mut a_s = gd.state.ptr();
+            let mut a_o = ws.recout.ptr();
+            let mut a_nkh = nkh as i32;
+            let mut a_eps = cfg.eps;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_c),
+                crate::cuda::Cuda::arg_ptr(&mut a_z),
+                crate::cuda::Cuda::arg_ptr(&mut a_ba),
+                crate::cuda::Cuda::arg_ptr(&mut a_dt),
+                crate::cuda::Cuda::arg_ptr(&mut a_a),
+                crate::cuda::Cuda::arg_ptr(&mut a_g),
+                crate::cuda::Cuda::arg_ptr(&mut a_s),
+                crate::cuda::Cuda::arg_ptr(&mut a_o),
+                crate::cuda::Cuda::arg_i32(&mut a_nkh),
+                crate::cuda::Cuda::arg_f32(&mut a_eps),
+            ];
+            if !cu.launch("gdn_rec", nvh as u32, hd as u32, 0, &mut args) {
+                return None;
+            }
+        }
+        let sn = format!("blk.{l}.ssm_out.weight");
+        let st = self.w.t(&sn).ok()?;
+        let sb = self.w.g.tensor_bytes(st).ok()?;
+        let s_cols = st.dims[0] as usize;
+        let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
+        let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st.dtype, sb)?;
+        if !cu.gemv_dev_raw_float(swptr, s_rows, s_cols, st.dtype, &ws.recout, &ws.attnout) {
+            return None;
+        }
+        Some(())
+    }
+
+    /// Device pointer to an F32 shadow of a BF16 weight tensor, converted
+    /// once and cached (bf16 bits << 16 == f32 bits — exact). Used for the
+    /// indexer projections which have no bf16 gemv kernel.
+    fn shadow_f32_ptr(&self, cu: &crate::cuda::Cuda, name: &str) -> Option<*mut std::ffi::c_void> {
+        if let Ok(m) = self.bf16sh.lock() {
+            if let Some(&p) = m.get(name) {
+                return Some(p as *mut std::ffi::c_void);
+            }
+        }
+        let t = self.w.t(name).ok()?;
+        if t.dtype != quant::GGML_TYPE_BF16 {
+            return None;
+        }
+        let b = self.w.g.tensor_bytes(t).ok()?;
+        let n = b.len() / 2;
+        let mut out = vec![0f32; n];
+        for i in 0..n {
+            let bits = u16::from_le_bytes([b[2 * i], b[2 * i + 1]]) as u32;
+            out[i] = f32::from_bits(bits << 16);
+        }
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 4)
+        };
+        let ptr = cu.upload_raw(bytes)?;
+        if let Ok(mut m) = self.bf16sh.lock() {
+            m.insert(name.to_string(), ptr as usize);
+        }
+        Some(ptr)
+    }
+
+    /// QSA attention-side capturable sequence: hc mixing chain plus the five
+    /// projections (q, k, v, indexer q, indexer k) written contiguously into
+    /// the proj slab. Returns nothing — the caller downloads the slab after
+    /// the sync using the row counts from qsa_proj_layout.
+    fn qsa_attn_tail(&self, l: usize) -> Option<()> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        self.hc_chain_kernels(
+            l,
+            false,
+            &format!("blk.{l}.hc_attn_down_inject.weight"),
+            &format!("blk.{l}.hc_attn_up.weight"),
+        )?;
+        let names = [
+            format!("blk.{l}.attn_q.weight"),
+            format!("blk.{l}.attn_k.weight"),
+            format!("blk.{l}.attn_v.weight"),
+            format!("blk.{l}.indexer.q_proj.weight"),
+            format!("blk.{l}.indexer.k_proj.weight"),
+        ];
+        let mut off = 0usize;
+        let devdbg = std::env::var_os("TENSORHIVE_Q4_DEVDBG").is_some();
+        for n in &names {
+            let t = self.w.t(n).ok()?;
+            let b = self.w.g.tensor_bytes(t).ok()?;
+            let cols = t.dims[0] as usize;
+            let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+            if devdbg { eprintln!("[devdbg] qsa proj {} rows {} cols {} dt {} off {}", n, rows, cols, t.dtype, off); }
+            if off + rows > 16384 {
+                return None;
+            }
+            let (wptr, eff_dt) = if t.dtype == quant::GGML_TYPE_BF16 {
+                (self.shadow_f32_ptr(cu, n)?, quant::GGML_TYPE_F32)
+            } else {
+                (cu.quant_weight_ptr(n, rows, cols, t.dtype, b)?, t.dtype)
+            };
+            if devdbg { eprintln!("[devdbg] qsa proj {} wptr ok", n); }
+            let yout = unsafe { (ws.proj.ptr() as *mut u8).add(off * 4) as *mut std::ffi::c_void };
+            if !cu.gemv_dev_raw_float_ptr(wptr, rows, cols, eff_dt, ws.mixed.ptr(), yout) {
+                return None;
+            }
+            if devdbg { eprintln!("[devdbg] qsa proj {} launched", n); }
+            off += rows;
+        }
+        Some(())
+    }
+
+    /// Row layout of the qsa projection slab: (rows of q, k, v, idxq, idxk).
+    fn qsa_proj_layout(&self, l: usize) -> Option<[usize; 5]> {
+        let mut out = [0usize; 5];
+        let names = [
+            format!("blk.{l}.attn_q.weight"),
+            format!("blk.{l}.attn_k.weight"),
+            format!("blk.{l}.attn_v.weight"),
+            format!("blk.{l}.indexer.q_proj.weight"),
+            format!("blk.{l}.indexer.k_proj.weight"),
+        ];
+        for (i, n) in names.iter().enumerate() {
+            let t = self.w.t(n).ok()?;
+            out[i] = t.dims[1..].iter().product::<u64>() as usize;
+        }
+        Some(out)
+    }
+
+    /// Entire GDN layer prologue as one capturable sequence: attention hc
+    /// chain, fused projections, conv, recurrence, output projection, the
+    /// residual combine, then the ffn chain with router and gate logits.
+    /// One graph replay per layer per token.
+    fn gdn_merged_tail(&self, l: usize) -> Option<()> {
+        let cfg = &self.cfg;
+        let hd = cfg.ssm_d_state;
+        let nkh = cfg.ssm_n_group;
+        let nvh = cfg.ssm_dt_rank;
+        let key_dim = hd * nkh;
+        let val_dim = hd * nvh;
+        let conv_ch = key_dim * 2 + val_dim;
+        self.gdn_attn_part(l, conv_ch, nvh, hd, nkh)?;
+        self.ffn_combine_tail(l)
+    }
+
     /// Tri-state per layer: None = virgin (run imperatively, warming the
     /// weight cache), Some(usize::MAX) = warmed (capture on this pass),
     /// Some(g) = replay graph g. Capture must not happen on the virgin pass:
@@ -2038,6 +2342,29 @@ impl Q4Exp {
             k_cur = self.w.matvec(&format!("blk.{l}.attn_k.weight"), x)?;
             v_cur = self.w.matvec(&format!("blk.{l}.attn_v.weight"), x)?;
         }
+        let q_idx_flat = self.w.matvec(&format!("blk.{l}.indexer.q_proj.weight"), x)?;
+        let k_idx_raw = self.w.matvec(&format!("blk.{l}.indexer.k_proj.weight"), x)?;
+        self.qsa_core(st, l, q_full, k_cur, v_cur, q_idx_flat, k_idx_raw, pos)
+    }
+
+    /// QSA attention with precomputed projections — shared by the host-matvec
+    /// path and the device-chain path.
+    fn qsa_core(
+        &self,
+        st: &mut Q4State,
+        l: usize,
+        q_full: Vec<f32>,
+        k_cur: Vec<f32>,
+        v_cur: Vec<f32>,
+        q_idx_flat: Vec<f32>,
+        k_idx_raw: Vec<f32>,
+        pos: usize,
+    ) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let hd = cfg.head_dim;          // 256
+        let nh = cfg.n_head;            // 16
+        let nkv = cfg.n_head_kv;        // 2
+        let ai = self.attn_idx(l);
         let mut k_cur = k_cur;
 
         // per-head rms norm on q and k; split q and gate
@@ -2071,8 +2398,6 @@ impl Q4Exp {
         // ---- indexer ----
         let idx_dim = cfg.idx_dim;
         let ratio = cfg.compress_ratio;
-        let q_idx_flat = self.w.matvec(&format!("blk.{l}.indexer.q_proj.weight"), x)?;
-        let k_idx_raw = self.w.matvec(&format!("blk.{l}.indexer.k_proj.weight"), x)?;
         st.idx_raw[l].extend_from_slice(&k_idx_raw);
 
         // complete a block when (pos+1) % ratio == 0: mean of raw keys,
@@ -2388,6 +2713,42 @@ impl Q4Exp {
         router: &[f32],
         renorm: f32,
     ) -> Result<Option<Vec<f32>>> {
+        match self.moe_gpu_multi_impl(None, Some(x), l, order, router, renorm, true)? {
+            Some(MoeOut::Host(v)) => Ok(Some(v)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Device-resident-output variant for the chained decode path: the expert
+    /// input is quantized straight from the hc chain's mixed buffer (no host
+    /// round trip), and the weighted reduction stays in ws.ff on the device —
+    /// the caller chains the residual combine kernel right behind it. The
+    /// shared-expert gate logit arrives precomputed from the chain.
+    fn moe_gpu_multi_devin(
+        &self,
+        mixed: &crate::cuda::DevBuf,
+        shared_logit: f32,
+        l: usize,
+        order: &[usize],
+        router: &[f32],
+        renorm: f32,
+    ) -> Result<Option<()>> {
+        match self.moe_gpu_multi_impl(Some((mixed, shared_logit)), None, l, order, router, renorm, false)? {
+            Some(MoeOut::Dev) => Ok(Some(())),
+            _ => Ok(None),
+        }
+    }
+
+    fn moe_gpu_multi_impl(
+        &self,
+        devin: Option<(&crate::cuda::DevBuf, f32)>,
+        x: Option<&[f32]>,
+        l: usize,
+        order: &[usize],
+        router: &[f32],
+        renorm: f32,
+        want_host: bool,
+    ) -> Result<Option<MoeOut>> {
         let cfg = &self.cfg;
         let embd = cfg.n_embd;
         let ff = cfg.ff_exp;
@@ -2477,7 +2838,11 @@ impl Q4Exp {
         let sufull = self.w.g.tensor_bytes(su_t)?;
         let sdfull = self.w.g.tensor_bytes(sd_t)?;
 
-        let gate_logit: f32 = self.shexp_gate[l].iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+        let gate_logit: f32 = match (&devin, &x) {
+            (Some((_, pre)), _) => *pre,
+            (None, Some(xh)) => self.shexp_gate[l].iter().zip(xh.iter()).map(|(a, b)| a * b).sum(),
+            _ => return Ok(None),
+        };
         let shared_w = sigmoid(gate_logit);
 
         let t_resolv = std::time::Instant::now();
@@ -2591,8 +2956,13 @@ impl Q4Exp {
             tb[144 + e * 8..144 + e * 8 + 8].copy_from_slice(&(d as u64).to_le_bytes());
             tb[216 + e * 4..216 + e * 4 + 4].copy_from_slice(&wgts[e].to_le_bytes());
         }
-        if !cu.upload(&ws.norm, x) || !cu.upload_bytes_raw(ws.table.ptr(), &tb[..252]) {
+        if !cu.upload_bytes_raw(ws.table.ptr(), &tb[..252]) {
             return Ok(None);
+        }
+        if let Some(xh) = x {
+            if !cu.upload(&ws.norm, xh) {
+                return Ok(None);
+            }
         }
 
         // q8 slab layout: values at base (16-aligned), scales after
@@ -2605,7 +2975,11 @@ impl Q4Exp {
         let routed = nexp - 1;
 
         // quantize the shared input once; phase A reads it with stride 0
-        if !cu.quantize_q8_batch_to(&ws.norm, 1, embd, q8x_vals, q8x_sc) {
+        let xsrc = match &devin {
+            Some((mixed, _)) => *mixed,
+            None => &ws.norm,
+        };
+        if !cu.quantize_q8_batch_to(xsrc, 1, embd, q8x_vals, q8x_sc) {
             return Ok(None);
         }
         // phase A routed gates: out rows land at expert-interleaved positions
@@ -2658,6 +3032,11 @@ impl Q4Exp {
         }
         MOE_ISSUE_NS.fetch_add(t_chain.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 
+        if !want_host {
+            // device-resident output: the residual combine chains behind the
+            // reduction on the same stream — no sync, no download.
+            return Ok(Some(MoeOut::Dev));
+        }
         let t_tail = std::time::Instant::now();
         if !cu.sync_dev() {
             return Ok(None);
@@ -2667,7 +3046,7 @@ impl Q4Exp {
             return Ok(None);
         }
         MOE_TAIL_NS.fetch_add(t_tail.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        Ok(Some(out))
+        Ok(Some(MoeOut::Host(out)))
     }
 
     fn moe_gpu_chain(
@@ -3030,7 +3409,215 @@ impl Q4Exp {
         self.expv.as_ref().and_then(|m| m.lock().ok().map(|e| e.stats()))
     }
 
+    /// Device-resident decode path: the hyper-connection residual streams
+    /// live in VRAM for the whole token. A GDN layer costs exactly one host
+    /// sync (the router-logit download), a QSA layer two (the attention core
+    /// still runs on the host). Expert execution chains behind the combine
+    /// with no tail sync at all, so consecutive layers overlap on the GPU.
+    fn forward_dev(&self, st: &mut Q4State, token: u32) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let pos = st.pos;
+        let n_embd = cfg.n_embd;
+        let hc = cfg.hc;
+        let hclr = cfg.hc_lr;
+        let inv = 1.0 / hc as f32;
+        let ws = self.hcws.as_ref().ok_or_else(|| anyhow::anyhow!("no hcws"))?;
+        let cu_arc = self.w.cuda.as_ref().ok_or_else(|| anyhow::anyhow!("no cuda"))?.clone();
+        let cu = &*cu_arc;
+        let session_start = st.tokens.is_empty();
+        let timing = std::env::var_os("TENSORHIVE_Q4_TIME").is_some();
+
+        // embedding row broadcast into the persistent device residual streams
+        let embd_t = self.w.t("token_embd.weight")?;
+        let mut emb = vec![0f32; n_embd];
+        self.w.row_f32(embd_t, token as usize, &mut emb)?;
+        let mut res_host = vec![0f32; n_embd * hc];
+        for s in 0..hc {
+            res_host[s * n_embd..(s + 1) * n_embd].copy_from_slice(&emb);
+        }
+        if Self::hc_upload_res(ws, cu, &res_host).is_none() {
+            anyhow::bail!("res upload failed");
+        }
+
+        let devdbg = std::env::var_os("TENSORHIVE_Q4_DEVDBG").is_some();
+        st.tokens.push(token);
+        if devdbg { eprintln!("[devdbg] embed done"); }
+        let t_fwd = std::time::Instant::now();
+        let mut t_sync = 0f32;
+        let mut t_rslv = 0f32;
+
+
+        let nexp_logits = cfg.n_expert + 1; // router logits + shared gate logit
+        let mut logits_buf = vec![0f32; nexp_logits];
+
+        for l in 0..cfg.n_layer {
+            if cfg.ple_layer == Some(l) {
+                // host PLE: roundtrip the residual streams once per token
+                if !cu.sync_dev() {
+                    anyhow::bail!("sync before ple");
+                }
+                let mut rh = vec![0f32; n_embd * hc];
+                if !cu.download(&ws.res, &mut rh) {
+                    anyhow::bail!("res download for ple");
+                }
+                self.ple_step(st, l, &mut rh)?;
+                if Self::hc_upload_res(ws, cu, &rh).is_none() {
+                    anyhow::bail!("res upload after ple");
+                }
+            }
+
+            if devdbg { eprintln!("[devdbg] layer {} start rec={}", l, cfg.recurrent[l]); }
+            if cfg.recurrent[l] {
+                if session_start {
+                    let hd = cfg.ssm_d_state;
+                    let nvh = cfg.ssm_dt_rank;
+                    let conv_ch = cfg.ssm_d_state * cfg.ssm_n_group * 2 + cfg.ssm_d_state * cfg.ssm_dt_rank;
+                    if let Some(gd) = self.gdndev.get(l).and_then(|g| g.as_ref()) {
+                        if Self::gdn_dev_zero(cu, gd, conv_ch, dc_const(cfg), nvh, hd).is_none() {
+                            anyhow::bail!("dev zero failed");
+                        }
+                    }
+                }
+                let ran = self.run_maybe_graphed(&self.layer_graphs, l, cu, |eng| {
+                    eng.gdn_merged_tail(l)
+                });
+                if !ran {
+                    anyhow::bail!("gdn merged chain failed l{l}");
+                }
+                if devdbg && l == 0 { eprintln!("[devdbg] l0 merged chain launched"); }
+            } else {
+                // QSA: attention prologue chain, host core, then combine chain
+                let ran = self.run_maybe_graphed(&self.qsa1_graphs, l, cu, |eng| {
+                    eng.qsa_attn_tail(l)
+                });
+                if !ran {
+                    anyhow::bail!("qsa attn chain failed l{l}");
+                }
+                if devdbg { eprintln!("[devdbg] l{} qsa chain launched", l); }
+                let tq = std::time::Instant::now();
+                if !cu.sync_dev() {
+                    anyhow::bail!("qsa sync l{l}");
+                }
+                if timing {
+                    t_sync += tq.elapsed().as_secs_f32() * 1000.0;
+                }
+                let layout = self.qsa_proj_layout(l).ok_or_else(|| anyhow::anyhow!("qsa layout"))?;
+                let total: usize = layout.iter().sum();
+                let mut slab = vec![0f32; total];
+                if !cu.download_pin(ws.proj.ptr(), slab.as_mut_ptr(), total) {
+                    if !cu.download(&ws.proj, &mut slab) {
+                        anyhow::bail!("qsa slab download");
+                    }
+                }
+                let (rq, rk, rv, riq, rik) = (layout[0], layout[1], layout[2], layout[3], layout[4]);
+                let q_full = slab[..rq].to_vec();
+                let k_cur = slab[rq..rq + rk].to_vec();
+                let v_cur = slab[rq + rk..rq + rk + rv].to_vec();
+                let q_idx = slab[rq + rk + rv..rq + rk + rv + riq].to_vec();
+                let k_idx = slab[rq + rk + rv + riq..].to_vec();
+                if devdbg { eprintln!("[devdbg] l{} slab downloaded, entering core", l); }
+                let attn_out = self.qsa_core(st, l, q_full, k_cur, v_cur, q_idx, k_idx, pos)?;
+                if devdbg { eprintln!("[devdbg] l{} core done", l); }
+                // upload the attention output, then the combine+ffn chain
+                let bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(attn_out.as_ptr() as *const u8, attn_out.len() * 4)
+                };
+                if !cu.upload_bytes(&ws.attnout, bytes) {
+                    anyhow::bail!("attnout upload l{l}");
+                }
+                let ran = self.run_maybe_graphed(&self.qsa2_graphs, l, cu, |eng| {
+                    eng.ffn_combine_tail(l)
+                });
+                if !ran {
+                    anyhow::bail!("qsa combine chain failed l{l}");
+                }
+                if devdbg { eprintln!("[devdbg] l{} combine chain launched", l); }
+            }
+
+            // one sync per layer: router logits + shared gate logit
+            if devdbg && l == 0 { eprintln!("[devdbg] l0 pre-sync"); }
+            let ts2 = std::time::Instant::now();
+            if !cu.sync_dev() {
+                anyhow::bail!("router sync l{l}");
+            }
+            if timing {
+                t_sync += ts2.elapsed().as_secs_f32() * 1000.0;
+            }
+            let pinned = !ws.pin.is_null() && nexp_logits + hclr + hc <= ws.pin_floats;
+            let mut dl_ok = false;
+            if pinned {
+                let p = ws.pin as *mut f32;
+                if cu.download_pin(ws.proj2.ptr(), p, nexp_logits) {
+                    unsafe { std::ptr::copy_nonoverlapping(p, logits_buf.as_mut_ptr(), nexp_logits) };
+                    dl_ok = true;
+                }
+            }
+            if !dl_ok && !cu.download(&ws.proj2, &mut logits_buf) {
+                anyhow::bail!("logits download l{l}");
+            }
+            if devdbg && l == 0 { eprintln!("[devdbg] l0 logits downloaded"); }
+            let gate_logit = logits_buf[cfg.n_expert];
+            let router: Vec<f32> = logits_buf[..cfg.n_expert].to_vec();
+
+            // expert selection on host
+            let mut router = router;
+            softmax(&mut router);
+            let k = cfg.n_expert_used.min(cfg.n_expert);
+            let mut order: Vec<usize> = (0..router.len()).collect();
+            order.sort_by(|&a, &b| router[b].partial_cmp(&router[a]).unwrap_or(std::cmp::Ordering::Equal));
+            order.truncate(k);
+            let wsum: f32 = order.iter().map(|&e| router[e]).sum();
+            let renorm = if wsum > 0.0 { wsum } else { 1.0 };
+
+            let tr = std::time::Instant::now();
+            let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm)?;
+            if timing {
+                t_rslv += tr.elapsed().as_secs_f32() * 1000.0;
+            }
+            if dev.is_none() {
+                anyhow::bail!("device moe incomplete l{l}");
+            }
+            if devdbg && l == 0 { eprintln!("[devdbg] l0 moe done"); }
+            // residual combine of the expert output chains behind the moe
+            // reduction with no sync — the next layer's graph queues behind it
+            let ews = self.expws.as_ref().ok_or_else(|| anyhow::anyhow!("no expws"))?;
+            if !Self::combine_launch(ws, cu, &ews.ff, n_embd, hc, hclr, inv) {
+                anyhow::bail!("ffn combine launch l{l}");
+            }
+        }
+
+        if devdbg { eprintln!("[devdbg] layers done"); }
+        // head: download the streams once, mix on host, output projection
+        if !cu.sync_dev() {
+            anyhow::bail!("final sync");
+        }
+        let mut res_final = vec![0f32; n_embd * hc];
+        if !cu.download(&ws.res, &mut res_final) {
+            anyhow::bail!("final res download");
+        }
+        let mixed = self.hc_mix_head(&res_final)?;
+        let logits = self.w.matvec("output.weight", &mixed)?;
+        st.pos += 1;
+        if timing {
+            eprintln!(
+                "[q4dev] fwd {:.1} sync {:.1} rslv+moe-issue {:.1} ms",
+                t_fwd.elapsed().as_secs_f32() * 1000.0,
+                t_sync,
+                t_rslv
+            );
+        }
+        Ok(logits)
+    }
+
     pub fn forward(&self, st: &mut Q4State, token: u32) -> Result<Vec<f32>> {
+        if std::env::var_os("TENSORHIVE_Q4_NODEVRES").is_none()
+            && self.hcws.is_some()
+            && self.expws.is_some()
+            && !self.gdndev.is_empty()
+            && self.gdndev.iter().zip(self.cfg.recurrent.iter()).all(|(g, r)| !r || g.is_some())
+        {
+            return self.forward_dev(st, token);
+        }
         let cfg = &self.cfg;
         let pos = st.pos;
         let n_embd = cfg.n_embd;

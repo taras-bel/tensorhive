@@ -832,6 +832,7 @@ impl Cuda {
                             "gdn_conv",
                             "gdn_rec",
                             "dev_zero",
+                            "hc_combine_dev",
                             "f32_to_f16",
                             "dequant_q4_k_f16",
                             "dequant_q6_k_f16",
@@ -1826,7 +1827,7 @@ impl Cuda {
         }
     }
 
-    fn upload_raw(&self, bytes: &[u8]) -> Option<*mut c_void> {
+    pub fn upload_raw(&self, bytes: &[u8]) -> Option<*mut c_void> {
         let need = bytes.len();
         if CUDA_CAPTURING.load(Ordering::Relaxed) {
             eprintln!("[capbug] upload_raw {} bytes DURING CAPTURE", need);
@@ -3515,6 +3516,65 @@ pub fn gemv_batch_dp4a_raw(
         let mut a_w = wptr;
         let mut a_x = x.ptr();
         let mut a_y = y.ptr();
+        let mut a_rows = rows as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let args = [
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rows),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+        ];
+        let mut args = args;
+        unsafe {
+            cu_launch(
+                func, grid, 1, 1, warps * 32, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+    /// Raw-pointer variant of gemv_dev_raw_float for chained outputs that do
+    /// not live in a DevBuf of their own (offset slots in a shared slab).
+    pub fn gemv_dev_raw_float_ptr(
+        &self,
+        wptr: *mut c_void,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        x: *mut c_void,
+        y: *mut c_void,
+    ) -> bool {
+        let (kname, block_bytes) = match kernel_name(dtype) {
+            Some(v) => v,
+            None => return false,
+        };
+        let func = match self.kernels.get(kname) {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let row_bytes = match quant::nbytes(dtype, cols) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let nblocks = row_bytes / block_bytes.max(1);
+        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let grid = if is_splitk(kname) {
+            rows as u32
+        } else {
+            ((rows as u32) + warps - 1) / warps
+        };
+        let mut a_w = wptr;
+        let mut a_x = x;
+        let mut a_y = y;
         let mut a_rows = rows as i32;
         let mut a_cols = cols as i32;
         let mut a_rb = row_bytes as i32;

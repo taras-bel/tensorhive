@@ -3324,3 +3324,19 @@ extern "C" __global__ void dev_zero(float *__restrict__ p, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) p[i] = 0.0f;
 }
+
+// hyper-connection residual combine on device:
+// res[s*E+d] += out[d] * 2*sigmoid(inj_raw[s] * inv)
+// inj_raw points at the inject tail of the chain's lo_inj buffer.
+extern "C" __global__ void hc_combine_dev(float *__restrict__ res,
+                                          const float *__restrict__ out,
+                                          const float *__restrict__ inj_raw,
+                                          int E, int hc, float inv) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= E * hc) return;
+    const int s = idx / E;
+    const int d = idx - s * E;
+    const float iv = inj_raw[s] * inv;
+    const float w = 2.0f / (1.0f + expf(-iv));
+    res[idx] += out[d] * w;
+}
