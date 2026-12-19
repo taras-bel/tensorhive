@@ -3091,3 +3091,67 @@ extern "C" __global__ void attn_paged_int8_batch(const float *__restrict__ q,
         oh[d] = acc;
     }
 }
+
+// ---- hc-chain kernels (qwen4exp hyper-connections) ----
+
+// Grouped rmsnorm over hc streams: stream s occupies rows [s*E, (s+1)*E) of
+// both res and gamma. xn[s*E+d] = res[s*E+d] / sqrt(mean(res_s^2)+eps) * gamma[s*E+d].
+// One block per stream.
+extern "C" __global__ void hc_norm(const float *__restrict__ res,
+                                   const float *__restrict__ gamma,
+                                   float *__restrict__ xn, int E, float eps) {
+    const int s = blockIdx.x;
+    const float *row = res + (long)s * E;
+    __shared__ float red[32];
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < E; d += blockDim.x) {
+        const float v = row[d];
+        ss += v * v;
+    }
+    // warp+block reduction
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_down_sync(0xffffffffu, ss, off);
+    }
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = (threadIdx.x < (blockDim.x + 31) / 32) ? red[threadIdx.x] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float scale = rsqrtf(red[0] / (float)E + eps);
+    const float *g = gamma + (long)s * E;
+    float *o = xn + (long)s * E;
+    for (int d = threadIdx.x; d < E; d += blockDim.x) {
+        o[d] = row[d] * scale * g[d];
+    }
+}
+
+// lo[i] = silu(lo_inject[i] * inv) for i in [0, n)
+extern "C" __global__ void hc_lo(const float *__restrict__ lo_inject,
+                                 float *__restrict__ lo, int n, float inv) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float v = lo_inject[i] * inv;
+        lo[i] = v / (1.0f + expf(-v));
+    }
+}
+
+// mixed[d] = (sum_s xn[s*E+d] * sigmoid(gate[s*E+d])) * inv for d in [0, E)
+extern "C" __global__ void hc_gatemix(const float *__restrict__ xn,
+                                      const float *__restrict__ gate,
+                                      float *__restrict__ mixed, int E, int hc,
+                                      float inv) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d < E) {
+        float acc = 0.0f;
+        for (int s = 0; s < hc; ++s) {
+            const float g = gate[s * E + d];
+            acc += xn[s * E + d] / (1.0f + expf(-g));
+        }
+        mixed[d] = acc * inv;
+    }
+}

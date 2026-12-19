@@ -826,6 +826,9 @@ impl Cuda {
                             "gemv_multi_q6k",
                             "silu_mul_multi",
                             "waxpy_reduce",
+                            "hc_norm",
+                            "hc_lo",
+                            "hc_gatemix",
                             "f32_to_f16",
                             "dequant_q4_k_f16",
                             "dequant_q6_k_f16",
@@ -2244,9 +2247,27 @@ impl Cuda {
                 eprintln!("[gpu-time] {name} {kname} {rows}x{cols} {ms:.2} ms");
             }
         }
+        // Pinned sync download experiment: plain cudaMemcpy into pinned memory
+        // skips the driver bounce-buffer staging that pageable copies pay, but
+        // unlike the async variant it does not add a stream operation.
+        let use_psync = std::env::var_os("TENSORHIVE_NOPINNED_SYNC").is_none()
+            && self.ensure_host_scratch(&mut s, 0, count);
         let ok = if use_pinned {
             unsafe { std::ptr::copy_nonoverlapping(s.hy as *const f32, out.as_mut_ptr(), count) };
             true
+        } else if use_psync {
+            let rc = unsafe {
+                (self.memcpy)(
+                    s.hy,
+                    s.y,
+                    count * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST,
+                )
+            };
+            if rc == 0 {
+                unsafe { std::ptr::copy_nonoverlapping(s.hy as *const f32, out.as_mut_ptr(), count) };
+            }
+            rc == 0
         } else {
             let rc = unsafe {
                 (self.memcpy)(
@@ -2798,6 +2819,19 @@ impl Cuda {
 
     /// Debug helper: copy raw bytes out of an arbitrary device pointer.
     #[doc(hidden)]
+    /// Plain synchronous DtoH memcpy into a pinned host buffer. Skips the
+    /// pageable bounce-buffer staging; the caller copies out afterwards.
+    pub fn download_pin(&self, src: *mut c_void, dst: *mut f32, floats: usize) -> bool {
+        unsafe {
+            (self.memcpy)(
+                dst as *mut c_void,
+                src,
+                floats * 4,
+                CUDA_MEMCPY_DEVICE_TO_HOST,
+            ) == 0
+        }
+    }
+
     pub fn download_ptr(&self, ptr: *mut c_void, dst: &mut [u8]) -> bool {
         unsafe {
             (self.memcpy)(
@@ -3534,7 +3568,7 @@ pub fn gemv_batch_dp4a_raw(
     /// silu_mul_dev; this re-exports nothing, kept for clarity of the expert
     /// chain call sites.
 
-    fn launch(
+    pub fn launch(
         &self,
         kname: &str,
         grid: u32,
@@ -3765,15 +3799,15 @@ pub fn gemv_batch_dp4a_raw(
         }
     }
 
-    fn arg_ptr(p: &mut *mut c_void) -> *mut c_void {
+    pub fn arg_ptr(p: &mut *mut c_void) -> *mut c_void {
         p as *mut *mut c_void as *mut c_void
     }
 
-    fn arg_i32(v: &mut i32) -> *mut c_void {
+    pub fn arg_i32(v: &mut i32) -> *mut c_void {
         v as *mut i32 as *mut c_void
     }
 
-    fn arg_f32(v: &mut f32) -> *mut c_void {
+    pub fn arg_f32(v: &mut f32) -> *mut c_void {
         v as *mut f32 as *mut c_void
     }
 
@@ -5000,6 +5034,28 @@ pub fn gemv_batch_dp4a_raw(
     /// startup overlaps the disk-bound expert-tier fill, when PCIe would
     /// otherwise sit idle. Returns true when the cache holds the tensor on
     /// return (either pre-existing or freshly uploaded).
+    /// Device pointer of a resident quant weight, uploading on first use.
+    /// The chain launchers need raw pointers; the cache key is the tensor name.
+    pub fn quant_weight_ptr(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+    ) -> Option<*mut c_void> {
+        if !self.preload_quant_weight(name, rows, cols, dtype, bytes) {
+            return None;
+        }
+        let cache = self.tensors.lock().ok()?;
+        let w = cache.get(name)?;
+        if w.rows == rows && w.cols == cols && w.kind == Kind::Quant {
+            Some(w.ptr)
+        } else {
+            None
+        }
+    }
+
     pub fn preload_quant_weight(
         &self,
         name: &str,

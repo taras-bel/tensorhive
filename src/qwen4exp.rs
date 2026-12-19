@@ -675,6 +675,21 @@ impl Drop for ExpVram {
 /// Device workspace for the chained expert pipeline. One buffer set shared
 /// across experts is safe: every launch is serialized on the single compute
 /// stream, so a later expert's chain cannot observe a half-written scratch.
+/// Device-resident workspace for the hyper-connection chain: norm, both
+/// matvecs and the gate-mix execute back-to-back on the compute stream with
+/// a single sync per mix instead of one per matvec.
+struct HcWorkspace {
+    res: crate::cuda::DevBuf,     // hc*embd f32 — uploaded residual streams
+    xn: crate::cuda::DevBuf,      // hc*embd f32 — normed streams
+    lo_inj: crate::cuda::DevBuf,  // (hc_lr+hc) f32 — down+inject projection
+    lo: crate::cuda::DevBuf,      // hc_lr f32 — low-rank activation
+    gate: crate::cuda::DevBuf,    // hc*embd f32 — up projection
+    mixed: crate::cuda::DevBuf,   // embd f32 — chain output
+    gammas: Vec<crate::cuda::DevBuf>, // per layer: [attn gamma | ffn gamma]
+    pin: *mut std::ffi::c_void,   // pinned download staging (mixed+lo_inj slab)
+    pin_floats: usize,
+}
+
 pub struct ExpWorkspace {
     norm: crate::cuda::DevBuf,  // embd f32 — layer input x
     gate: crate::cuda::DevBuf,  // ff f32
@@ -713,6 +728,7 @@ pub struct Q4Exp {
     // hence they are declared before it.
     expv: Option<std::sync::Mutex<ExpVram>>,
     expws: Option<ExpWorkspace>,
+    hcws: Option<HcWorkspace>,
     pub w: Weights,
     // decoded f32 side weights cached at load (compact per-type indexing)
     hc_attn_norm: Vec<Vec<f32>>,  // per layer
@@ -780,6 +796,7 @@ impl Q4Exp {
             hc_head_norm: Vec::new(),
             expv: None,
             expws: None,
+            hcws: None,
         };
         for l in 0..n {
             e.hc_attn_norm.push(e.w.vec_f32(&format!("blk.{l}.hc_attn_norm.weight"))?);
@@ -895,6 +912,56 @@ impl Q4Exp {
                     eprintln!("[qwen4exp] VRAM expert cache budget {mb} MB");
                     e.expv = Some(std::sync::Mutex::new(ExpVram::new(cu.clone())));
                     e.expws = Some(ws);
+
+                    // hc-chain workspace + per-layer norm gamma uploads
+                let hce = e.cfg.n_embd * e.cfg.hc;
+                let hclr = e.cfg.hc_lr;
+                let hcw = (|| {
+                    Some(HcWorkspace {
+                        res: cu.alloc_buf(hce * 4)?,
+                        xn: cu.alloc_buf(hce * 4)?,
+                        lo_inj: cu.alloc_buf((hclr + e.cfg.hc + 8) * 4)?,
+                        lo: cu.alloc_buf((hclr + 8) * 4)?,
+                        gate: cu.alloc_buf(hce * 4)?,
+                        mixed: cu.alloc_buf(e.cfg.n_embd * 4)?,
+                        gammas: Vec::new(),
+                        pin: std::ptr::null_mut(),
+                        pin_floats: 0,
+                    })
+                })();
+                if let Some(mut hcw) = hcw {
+                    hcw.pin = cu.alloc_pinned((e.cfg.n_embd + e.cfg.hc_lr + e.cfg.hc + 64) * 4).unwrap_or(std::ptr::null_mut());
+                    hcw.pin_floats = if hcw.pin.is_null() { 0 } else { e.cfg.n_embd + e.cfg.hc_lr + e.cfg.hc + 64 };
+                    let mut ok = true;
+                    for l in 0..e.cfg.n_layer {
+                        for src in [&e.hc_attn_norm[l], &e.hc_ffn_norm[l]] {
+                            let bytes: &[u8] = unsafe {
+                                std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4)
+                            };
+                            match cu.alloc_buf(src.len() * 4) {
+                                Some(buf) => {
+                                    if cu.upload_bytes(&buf, bytes) {
+                                        hcw.gammas.push(buf);
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    if ok && hcw.gammas.len() == 2 * e.cfg.n_layer {
+                        e.hcws = Some(hcw);
+                        eprintln!("[qwen4exp] hc device-chain enabled");
+                    }
+                }
                 } else {
                     eprintln!("[qwen4exp] expert workspace alloc failed — CPU experts");
                 }
@@ -925,6 +992,144 @@ impl Q4Exp {
             rms_norm_into(row, g, self.cfg.eps, &mut out[s * n_embd..(s + 1) * n_embd]);
         }
         out
+    }
+
+    /// Device-chain variant of hc_mix: norm, the down/up projections and the
+    /// gate mix run back-to-back on the compute stream behind a single sync.
+    /// Falls back to None when any piece is unavailable; exact same math as
+    /// the host path up to float rounding in the transcendentals.
+    fn hc_mix_dev(
+        &self,
+        res_flat: &[f32],
+        l: usize,
+        ffn: bool,
+        down_inject_name: &str,
+        up_name: &str,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let cfg = &self.cfg;
+        let hc = cfg.hc;
+        let n_embd = cfg.n_embd;
+        let hce = hc * n_embd;
+        let hclr = cfg.hc_lr;
+        let inv = 1.0 / hc as f32;
+
+        // weight device pointers (resident via cache)
+        let dt = self.w.t(down_inject_name).ok()?;
+        let ut = self.w.t(up_name).ok()?;
+        let db = self.w.g.tensor_bytes(dt).ok()?;
+        let ub = self.w.g.tensor_bytes(ut).ok()?;
+        let d_cols = dt.dims[0] as usize;
+        let d_rows: usize = dt.dims[1..].iter().product::<u64>() as usize;
+        let u_cols = ut.dims[0] as usize;
+        let u_rows: usize = ut.dims[1..].iter().product::<u64>() as usize;
+        let dwptr = cu.quant_weight_ptr(down_inject_name, d_rows, d_cols, dt.dtype, db)?;
+        let uwptr = cu.quant_weight_ptr(up_name, u_rows, u_cols, ut.dtype, ub)?;
+
+        // upload residual streams (one small copy, no sync needed yet)
+        let res_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(res_flat.as_ptr() as *const u8, res_flat.len() * 4)
+        };
+        if !cu.upload_bytes(&ws.res, res_bytes) {
+            return None;
+        }
+
+        // 1. grouped rmsnorm, one block per stream
+        let gamma = &ws.gammas[l * 2 + usize::from(ffn)];
+        {
+            let mut a_res = ws.res.ptr();
+            let mut a_g = gamma.ptr();
+            let mut a_xn = ws.xn.ptr();
+            let mut a_e = n_embd as i32;
+            let mut a_eps = cfg.eps;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_res),
+                crate::cuda::Cuda::arg_ptr(&mut a_g),
+                crate::cuda::Cuda::arg_ptr(&mut a_xn),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_f32(&mut a_eps),
+            ];
+            if !cu.launch("hc_norm", hc as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        // 2. down+inject projection: rows (hc_lr+hc), cols hc*embd
+        if !cu.gemv_dev_raw_float(dwptr, d_rows, d_cols, dt.dtype, &ws.xn, &ws.lo_inj) {
+            return None;
+        }
+        // 3. lo = silu(lo_inj * inv) elementwise
+        {
+            let mut a_li = ws.lo_inj.ptr();
+            let mut a_lo = ws.lo.ptr();
+            let mut a_n = hclr as i32;
+            let mut a_inv = inv;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_li),
+                crate::cuda::Cuda::arg_ptr(&mut a_lo),
+                crate::cuda::Cuda::arg_i32(&mut a_n),
+                crate::cuda::Cuda::arg_f32(&mut a_inv),
+            ];
+            if !cu.launch("hc_lo", ((hclr + 255) / 256) as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        // 4. up projection: rows hc*embd, cols hc_lr
+        if !cu.gemv_dev_raw_float(uwptr, u_rows, u_cols, ut.dtype, &ws.lo, &ws.gate) {
+            return None;
+        }
+        // 5. gate mix into mixed[embd]
+        {
+            let mut a_xn = ws.xn.ptr();
+            let mut a_g = ws.gate.ptr();
+            let mut a_m = ws.mixed.ptr();
+            let mut a_e = n_embd as i32;
+            let mut a_hc = hc as i32;
+            let mut a_inv = inv;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_xn),
+                crate::cuda::Cuda::arg_ptr(&mut a_g),
+                crate::cuda::Cuda::arg_ptr(&mut a_m),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_i32(&mut a_hc),
+                crate::cuda::Cuda::arg_f32(&mut a_inv),
+            ];
+            if !cu.launch("hc_gatemix", ((n_embd + 255) / 256) as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+
+        // single sync for the whole chain, then downloads through pinned
+        // staging: pageable DtoH copies pay driver bounce-buffer latency
+        // (~70us each on WDDM) that dominates the chain's small results.
+        if !cu.sync_dev() {
+            return None;
+        }
+        let mut mixed = vec![0f32; n_embd];
+        let mut lo_inj = vec![0f32; hclr + hc];
+        if !ws.pin.is_null() && n_embd + hclr + hc <= ws.pin_floats {
+            let p = ws.pin as *mut f32;
+            let mut ok = cu.download_pin(ws.mixed.ptr(), p, n_embd);
+            if ok {
+                unsafe { std::ptr::copy_nonoverlapping(p, mixed.as_mut_ptr(), n_embd) };
+                ok = cu.download_pin(ws.lo_inj.ptr(), unsafe { p.add(n_embd) }, hclr + hc);
+                if ok {
+                    unsafe { std::ptr::copy_nonoverlapping(p.add(n_embd), lo_inj.as_mut_ptr(), hclr + hc) };
+                }
+            }
+            if !ok {
+                return None;
+            }
+        } else {
+            if !cu.download(&ws.mixed, &mut mixed) {
+                return None;
+            }
+            if !cu.download(&ws.lo_inj, &mut lo_inj) {
+                return None;
+            }
+        }
+        let inject: Vec<f32> = lo_inj[hclr..hclr + hc].iter().map(|v| v * inv).collect();
+        Some((mixed, inject))
     }
 
     /// hc_mix: mixed [n_embd] stream input for a block, plus inject [hc].
@@ -2213,12 +2418,21 @@ impl Q4Exp {
             lap(ts, &mut t_ple);
 
             let ts = std::time::Instant::now();
-            let (mixed, inject) = self.hc_mix(
+            let (mixed, inject) = match self.hc_mix_dev(
                 &res,
-                &self.hc_attn_norm[l],
+                l,
+                false,
                 &format!("blk.{l}.hc_attn_down_inject.weight"),
                 &format!("blk.{l}.hc_attn_up.weight"),
-            )?;
+            ) {
+                Some(v) => v,
+                None => self.hc_mix(
+                    &res,
+                    &self.hc_attn_norm[l],
+                    &format!("blk.{l}.hc_attn_down_inject.weight"),
+                    &format!("blk.{l}.hc_attn_up.weight"),
+                )?,
+            };
             lap(ts, &mut t_hc);
 
             let ts = std::time::Instant::now();
@@ -2231,12 +2445,21 @@ impl Q4Exp {
             self.hc_combine(&mut res, &attn_out, &inject);
 
             let ts = std::time::Instant::now();
-            let (mixed_f, inject_f) = self.hc_mix(
+            let (mixed_f, inject_f) = match self.hc_mix_dev(
                 &res,
-                &self.hc_ffn_norm[l],
+                l,
+                true,
                 &format!("blk.{l}.hc_ffn_down_inject.weight"),
                 &format!("blk.{l}.hc_ffn_up.weight"),
-            )?;
+            ) {
+                Some(v) => v,
+                None => self.hc_mix(
+                    &res,
+                    &self.hc_ffn_norm[l],
+                    &format!("blk.{l}.hc_ffn_down_inject.weight"),
+                    &format!("blk.{l}.hc_ffn_up.weight"),
+                )?,
+            };
             lap(ts, &mut t_hc);
 
             let ts = std::time::Instant::now();
