@@ -1851,7 +1851,7 @@ impl Q4Exp {
         if std::env::var_os("TENSORHIVE_Q4_DTDBG").is_some() && l < 3 {
             eprintln!("[dtdbg] qkvz dtype {} rows {q_rows} cols {q_cols} bytes {} | ba dtype {} | ssm_out later", qt.dtype, qb.len(), bt.dtype);
         }
-        let q8ok = cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
         let done_q = if q8ok {
             Self::gemv_chain_q8(cu, ws, qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
         } else {
@@ -1926,7 +1926,7 @@ impl Q4Exp {
         if std::env::var_os("TENSORHIVE_Q4_DTDBG").is_some() && l < 3 {
             eprintln!("[dtdbg] ssm_out dtype {} rows {s_rows} cols {s_cols} bytes {}", st.dtype, sb.len());
         }
-        let q8ok = cu.quantize_q8_ptr(ws.recout.ptr(), s_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.recout.ptr(), s_cols, ws.q8v.ptr(), ws.q8s.ptr());
         let done_s = if q8ok {
             Self::gemv_chain_q8(cu, ws, swptr, s_rows, s_cols, st.dtype, ws.recout.ptr(), ws.attnout.ptr())
         } else {
@@ -2061,7 +2061,7 @@ impl Q4Exp {
         }
         let qwptr = cu.quant_weight_ptr(&qn, q_rows, q_cols, qt.dtype, qb)?;
         let bwptr = cu.quant_weight_ptr(&bn, b_rows, b_cols, bt.dtype, bb)?;
-        let q8ok = cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
         let done_q = if q8ok {
             Self::gemv_chain_q8(cu, ws, qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
         } else {
@@ -2131,7 +2131,7 @@ impl Q4Exp {
         let s_cols = st.dims[0] as usize;
         let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
         let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st.dtype, sb)?;
-        let q8ok = cu.quantize_q8_ptr(ws.recout.ptr(), s_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.recout.ptr(), s_cols, ws.q8v.ptr(), ws.q8s.ptr());
         let done_s = if q8ok {
             Self::gemv_chain_q8(cu, ws, swptr, s_rows, s_cols, st.dtype, ws.recout.ptr(), ws.attnout.ptr())
         } else {
@@ -2185,7 +2185,7 @@ impl Q4Exp {
         let cols = t.dims[0] as usize;
         let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
         let wptr = cu.quant_weight_ptr(&n, rows, cols, t.dtype, b)?;
-        let q8ok = cu.quantize_q8_ptr(ws.proj.ptr(), cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.proj.ptr(), cols, ws.q8v.ptr(), ws.q8s.ptr());
         let done = if q8ok {
             Self::gemv_chain_q8(cu, ws, wptr, rows, cols, t.dtype, ws.proj.ptr(), ws.attnout.ptr())
         } else {
@@ -2221,7 +2221,7 @@ impl Q4Exp {
         let devdbg = std::env::var_os("TENSORHIVE_Q4_DEVDBG").is_some();
         // quantize the shared input once for every dp4a-eligible projection
         let embd = self.cfg.n_embd;
-        let q8ok = cu.quantize_q8_ptr(ws.mixed.ptr(), embd, ws.q8v.ptr(), ws.q8s.ptr());
+        let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.mixed.ptr(), embd, ws.q8v.ptr(), ws.q8s.ptr());
         for n in &names {
             let t = self.w.t(n).ok()?;
             let b = self.w.g.tensor_bytes(t).ok()?;
@@ -2566,6 +2566,12 @@ impl Q4Exp {
         Some(())
     }
 
+    #[inline]
+    fn dp4a_enabled() -> bool {
+        static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ONCE.get_or_init(|| std::env::var_os("TENSORHIVE_GEMV_DP4A").is_some())
+    }
+
     fn run_maybe_graphed(
         &self,
         store: &std::sync::Mutex<Vec<Option<usize>>>,
@@ -2683,7 +2689,7 @@ impl Q4Exp {
         let bwptr = cu.quant_weight_ptr(&bn, b_rows, b_cols, bt.dtype, bb)?;
 
         // both projections read the chain's device-resident mixed output
-        let q8ok = cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
         let done_q = if q8ok {
             Self::gemv_chain_q8(cu, ws, qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
         } else {
