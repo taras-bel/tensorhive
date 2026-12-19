@@ -1078,6 +1078,55 @@ impl Q4Exp {
                 }
             }
         }
+        // Eager dense-weight warmup: the big per-layer projections would
+        // otherwise upload lazily inside the first token's chain syncs,
+        // serializing megabytes of memcpy against the critical path. Doing it
+        // here overlaps the copies across worker threads and moves the cost
+        // into load time, which users tolerate far better than token latency.
+        if let Some(cu) = &e.w.cuda {
+            if std::env::var_os("TENSORHIVE_Q4_NOWARMUP").is_none() {
+                let tw = std::time::Instant::now();
+                // resolve byte slices up front: the mmap outlives the joined
+                // workers, so the raw pointers stay valid for the warmup
+                let mut jobs: Vec<(String, usize, usize, u32, usize, usize)> = Vec::new();
+                for l in 0..e.cfg.n_layer {
+                    let names: &[&str] = if e.cfg.recurrent[l] {
+                        &["attn_qkv_gate.weight", "ssm_out.weight"]
+                    } else {
+                        &["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"]
+                    };
+                    for n in names {
+                        let full = format!("blk.{l}.{n}");
+                        if let Ok(t) = e.w.t(&full) {
+                            let cols = t.dims[0] as usize;
+                            let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+                            if let Ok(b) = e.w.g.tensor_bytes(t) {
+                                jobs.push((full, rows, cols, t.dtype, b.as_ptr() as usize, b.len()));
+                            }
+                        }
+                    }
+                }
+                let jobs = std::sync::Arc::new(std::sync::Mutex::new(jobs.into_iter()));
+                let mut handles = Vec::new();
+                for _ in 0..3 {
+                    let cu = cu.clone();
+                    let jobs = jobs.clone();
+                    handles.push(std::thread::spawn(move || loop {
+                        let job = {
+                            let mut j = jobs.lock().unwrap();
+                            j.next()
+                        };
+                        let Some((name, rows, cols, dtype, ptr, len)) = job else { break };
+                        let b = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+                        cu.preload_quant_weight(&name, rows, cols, dtype, b);
+                    }));
+                }
+                for h in handles {
+                    h.join().ok();
+                }
+                eprintln!("[qwen4exp] dense weights warmed in {:.1}s", tw.elapsed().as_secs_f32());
+            }
+        }
         Ok(e)
     }
 
