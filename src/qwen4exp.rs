@@ -142,6 +142,7 @@ impl Q4Config {
 
 pub struct Weights {
     g: Gguf,
+    cuda: Option<Arc<crate::cuda::Cuda>>,
 }
 
 impl Weights {
@@ -162,6 +163,17 @@ impl Weights {
         }
         let rb = quant::nbytes(t.dtype, cols)?;
         let data = self.g.tensor_bytes(t)?;
+        // GPU dense path: weights become VRAM-resident on first use (keyed by
+        // tensor name); per-call cost is activation upload + gemv + download.
+        // Small matrices stay on the CPU — the launch/sync overhead dominates
+        // below a megabyte or two of weight traffic.
+        if std::env::var_os("TENSORHIVE_Q4_NOGPU").is_none() && rows * rb >= (1 << 20) {
+            if let Some(cu) = &self.cuda {
+                if let Some(y) = cu.matvec(name, rows, cols, t.dtype, data, x) {
+                    return Ok(y);
+                }
+            }
+        }
         let bs = quant::block_size(t.dtype).unwrap_or(1).max(1);
         let dtype = t.dtype;
         let int_act = if quant::has_int_path(dtype)
@@ -351,8 +363,158 @@ impl Q4State {
 // ---------------------------------------------------------------------------
 // engine
 
+// ---------------------------------------------------------------------------
+// VRAM expert cache: per-(layer, expert) weight triples with LRU eviction.
+// Experts dominate the model size (~20 GB) but their decode traffic is what
+// the CPU memory system cannot feed; a VRAM-resident expert is processed at
+// device bandwidth. Managed independently of the dense tensor cache so that
+// eviction policy is under our control.
+
+struct ExpEnt {
+    gate: *mut std::ffi::c_void,
+    up: *mut std::ffi::c_void,
+    down: *mut std::ffi::c_void,
+    bytes: usize,
+}
+
+pub struct ExpVram {
+    cu: Arc<crate::cuda::Cuda>,
+    map: std::collections::HashMap<(usize, usize), ExpEnt>,
+    lru: std::collections::VecDeque<(usize, usize)>,
+    used: usize,
+    budget: usize,
+    pub hits: usize,
+    pub misses: usize,
+}
+
+unsafe impl Send for ExpVram {}
+
+impl ExpVram {
+    fn new(cu: Arc<crate::cuda::Cuda>) -> Self {
+        // Default: share the physical VRAM with the dense tensor cache, whose
+        // footprint is exactly known for this architecture (~2.8 GB). The
+        // unmanaged expert allocations must leave room for it plus the CUDA
+        // context and display pressure; coordinate by construction here.
+        let dynamic = cu
+            .mem_free_total()
+            .map(|(free, _)| {
+                let reserve = 3600usize << 20; // dense weights + workspace + slack
+                (free as usize).saturating_sub(reserve) / (1 << 20)
+            })
+            .unwrap_or(8000);
+        let budget = std::env::var("TENSORHIVE_Q4_EXPCACHE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(dynamic)
+            << 20;
+        ExpVram {
+            cu,
+            map: std::collections::HashMap::new(),
+            lru: std::collections::VecDeque::new(),
+            used: 0,
+            budget,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn evict_one(&mut self) {
+        // the stream must be idle before freeing memory kernels might read
+        self.cu.sync_dev();
+        while let Some(k) = self.lru.pop_front() {
+            if let Some(ent) = self.map.remove(&k) {
+                self.cu.free_raw(ent.gate);
+                self.cu.free_raw(ent.up);
+                self.cu.free_raw(ent.down);
+                self.used -= ent.bytes;
+                return;
+            }
+        }
+    }
+
+    /// Ensure the expert's three matrices are device-resident; return the
+    /// pointers on success. `upload` closures yield the host bytes for each
+    /// matrix on a miss.
+    fn ensure(
+        &mut self,
+        key: (usize, usize),
+        gate: &[u8],
+        up: &[u8],
+        down: &[u8],
+    ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void)> {
+        if let Some(ent) = self.map.get(&key) {
+            self.hits += 1;
+            self.lru.retain(|&k| k != key);
+            self.lru.push_back(key);
+            return Some((ent.gate, ent.up, ent.down));
+        }
+        self.misses += 1;
+        let bytes = gate.len() + up.len() + down.len();
+        if bytes > self.budget {
+            return None;
+        }
+        while self.used + bytes > self.budget && !self.lru.is_empty() {
+            self.evict_one();
+        }
+        let g = self.cu.upload_raw_unmanaged(gate)?;
+        let u = match self.cu.upload_raw_unmanaged(up) {
+            Some(p) => p,
+            None => {
+                self.cu.free_raw(g);
+                return None;
+            }
+        };
+        let d = match self.cu.upload_raw_unmanaged(down) {
+            Some(p) => p,
+            None => {
+                self.cu.free_raw(g);
+                self.cu.free_raw(u);
+                return None;
+            }
+        };
+        self.map.insert(key, ExpEnt { gate: g, up: u, down: d, bytes });
+        self.lru.push_back(key);
+        self.used += bytes;
+        Some((g, u, d))
+    }
+}
+
+impl ExpVram {
+    pub fn stats(&self) -> (usize, usize, usize) {
+        (self.hits, self.misses, self.used / (1 << 20))
+    }
+}
+
+impl Drop for ExpVram {
+    fn drop(&mut self) {
+        self.cu.sync_dev();
+        for (_, ent) in self.map.drain() {
+            self.cu.free_raw(ent.gate);
+            self.cu.free_raw(ent.up);
+            self.cu.free_raw(ent.down);
+        }
+    }
+}
+
+/// Device workspace for the chained expert pipeline. One buffer set shared
+/// across experts is safe: every launch is serialized on the single compute
+/// stream, so a later expert's chain cannot observe a half-written scratch.
+pub struct ExpWorkspace {
+    norm: crate::cuda::DevBuf,  // embd f32 — layer input x
+    gate: crate::cuda::DevBuf,  // ff f32
+    up: crate::cuda::DevBuf,    // ff f32
+    act: crate::cuda::DevBuf,   // ff f32 — silu(gate)*up
+    sd: crate::cuda::DevBuf,    // embd f32 — down projection output
+    ff: crate::cuda::DevBuf,    // embd f32 — weighted accumulation
+}
+
 pub struct Q4Exp {
     pub cfg: Q4Config,
+    // NOTE: field order is drop order — the expert cache and device workspace
+    // must be released while the Cuda instance inside `w` is still alive,
+    // hence they are declared before it.
+    expv: Option<std::sync::Mutex<ExpVram>>,
+    expws: Option<ExpWorkspace>,
     pub w: Weights,
     // decoded f32 side weights cached at load (compact per-type indexing)
     hc_attn_norm: Vec<Vec<f32>>,  // per layer
@@ -380,7 +542,21 @@ impl Q4Exp {
         let embd_t = g.tensor("token_embd.weight")
             .ok_or_else(|| anyhow::anyhow!("missing token_embd.weight"))?;
         cfg.vocab = embd_t.dims[1] as usize;
-        let w = Weights { g };
+        let cuda = if std::env::var_os("TENSORHIVE_Q4_NOGPU").is_some() {
+            None
+        } else {
+            match crate::cuda::Cuda::load() {
+                Some(cu) => {
+                    eprintln!("[qwen4exp] CUDA dense offload enabled");
+                    Some(Arc::new(cu))
+                }
+                None => {
+                    eprintln!("[qwen4exp] CUDA unavailable — CPU-only execution");
+                    None
+                }
+            }
+        };
+        let w = Weights { g, cuda };
 
         let n = cfg.n_layer;
         let mut e = Self {
@@ -402,6 +578,8 @@ impl Q4Exp {
             ple_norm_conv: Vec::new(),
             ple_conv_w: Vec::new(),
             hc_head_norm: Vec::new(),
+            expv: None,
+            expws: None,
         };
         for l in 0..n {
             e.hc_attn_norm.push(e.w.vec_f32(&format!("blk.{l}.hc_attn_norm.weight"))?);
@@ -426,6 +604,36 @@ impl Q4Exp {
             e.ple_conv_w = e.w.vec_f32(&format!("blk.{pl}.ple_conv1d.weight"))?;
         }
         e.hc_head_norm = e.w.vec_f32("output_hc_norm.weight")?;
+
+        // GPU expert pipeline: weight cache + workspace, when CUDA is live
+        // and the user did not opt out.
+        if std::env::var_os("TENSORHIVE_Q4_NOEXPGPU").is_none() {
+            if let Some(cu) = e.w.cuda.clone() {
+                let embd = e.cfg.n_embd * 4;
+                let ff = e.cfg.ff_exp * 4;
+                let ws = (|| {
+                    Some(ExpWorkspace {
+                        norm: cu.alloc_buf(embd)?,
+                        gate: cu.alloc_buf(ff)?,
+                        up: cu.alloc_buf(ff)?,
+                        act: cu.alloc_buf(ff)?,
+                        sd: cu.alloc_buf(embd)?,
+                        ff: cu.alloc_buf(embd)?,
+                    })
+                })();
+                if let Some(ws) = ws {
+                    let mb = std::env::var("TENSORHIVE_Q4_EXPCACHE_MB")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(13000);
+                    eprintln!("[qwen4exp] VRAM expert cache budget {mb} MB");
+                    e.expv = Some(std::sync::Mutex::new(ExpVram::new(cu.clone())));
+                    e.expws = Some(ws);
+                } else {
+                    eprintln!("[qwen4exp] expert workspace alloc failed — CPU experts");
+                }
+            }
+        }
         Ok(e)
     }
 
@@ -938,6 +1146,160 @@ impl Q4Exp {
 
     // ---- MoE ------------------------------------------------------------------
 
+    fn moe_gpu_dtypes_ok(&self, l: usize) -> bool {
+        let supported = |dt: u32| {
+            matches!(
+                dt,
+                quant::GGML_TYPE_Q4_0
+                    | quant::GGML_TYPE_Q8_0
+                    | quant::GGML_TYPE_Q2_K
+                    | quant::GGML_TYPE_Q3_K
+                    | quant::GGML_TYPE_Q4_K
+                    | quant::GGML_TYPE_Q5_K
+                    | quant::GGML_TYPE_Q6_K
+            )
+        };
+        for name in [
+            format!("blk.{l}.ffn_gate_exps.weight"),
+            format!("blk.{l}.ffn_up_exps.weight"),
+            format!("blk.{l}.ffn_down_exps.weight"),
+            format!("blk.{l}.ffn_gate_shexp.weight"),
+            format!("blk.{l}.ffn_up_shexp.weight"),
+            format!("blk.{l}.ffn_down_shexp.weight"),
+        ] {
+            match self.w.t(&name) {
+                Ok(t) if supported(t.dtype) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Device-chained MoE: every expert runs gate gemv → up gemv → silu-mul →
+    /// down gemv → weighted axpy as a serialized launch chain on one stream,
+    /// with a single sync+download per layer. Weights are VRAM-resident via
+    /// the LRU expert cache; the shared expert participates as a pseudo
+    /// expert keyed (layer, usize::MAX). Returns None when residency could
+    /// not be established and the caller should use the CPU path.
+    fn moe_gpu(
+        &self,
+        x: &[f32],
+        l: usize,
+        order: &[usize],
+        router: &[f32],
+        renorm: f32,
+    ) -> Result<Option<Vec<f32>>> {
+        let cfg = &self.cfg;
+        let embd = cfg.n_embd;
+        let ff = cfg.ff_exp;
+        let cu = match &self.w.cuda {
+            Some(c) => c.clone(),
+            None => return Ok(None),
+        };
+        let ws = match &self.expws {
+            Some(w) => w,
+            None => return Ok(None),
+        };
+
+        struct Mat {
+            dtype: u32,
+            rb: usize,
+            nb: usize,
+            rows: usize,
+            cols: usize,
+        }
+        let load_mat = |t: &TensorInfo| -> Result<Mat> {
+            let cols = t.dims[0] as usize;
+            let rows = t.dims[1] as usize;
+            let rb = quant::nbytes(t.dtype, cols)?;
+            let bb = match t.dtype {
+                quant::GGML_TYPE_Q8_0 => 34,
+                quant::GGML_TYPE_Q4_0 => 18,
+                quant::GGML_TYPE_Q2_K => 84,
+                quant::GGML_TYPE_Q3_K => 110,
+                quant::GGML_TYPE_Q4_K => 144,
+                quant::GGML_TYPE_Q5_K => 176,
+                quant::GGML_TYPE_Q6_K => 210,
+                _ => anyhow::bail!("no gpu kernel for dtype {}", t.dtype),
+            };
+            Ok(Mat { dtype: t.dtype, rb, nb: rb / bb, rows, cols })
+        };
+
+        let gate_t = self.w.t(&format!("blk.{l}.ffn_gate_exps.weight"))?;
+        let up_t = self.w.t(&format!("blk.{l}.ffn_up_exps.weight"))?;
+        let down_t = self.w.t(&format!("blk.{l}.ffn_down_exps.weight"))?;
+        let gm = load_mat(gate_t)?;
+        let um = load_mat(up_t)?;
+        let dm = load_mat(down_t)?;
+        let gfull = self.w.g.tensor_bytes(gate_t)?;
+        let ufull = self.w.g.tensor_bytes(up_t)?;
+        let dfull = self.w.g.tensor_bytes(down_t)?;
+
+        let sg_t = self.w.t(&format!("blk.{l}.ffn_gate_shexp.weight"))?;
+        let su_t = self.w.t(&format!("blk.{l}.ffn_up_shexp.weight"))?;
+        let sd_t = self.w.t(&format!("blk.{l}.ffn_down_shexp.weight"))?;
+        let sgm = load_mat(sg_t)?;
+        let sum = load_mat(su_t)?;
+        let sdm = load_mat(sd_t)?;
+        let sgfull = self.w.g.tensor_bytes(sg_t)?;
+        let sufull = self.w.g.tensor_bytes(su_t)?;
+        let sdfull = self.w.g.tensor_bytes(sd_t)?;
+
+        // scalar gate of the shared expert, on the CPU — one small dot
+        let gate_logit: f32 = self.shexp_gate[l].iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+        let shared_w = sigmoid(gate_logit);
+
+        let mut ev = self.expv.as_ref().unwrap().lock().unwrap();
+
+        // upload x once; zero the accumulator; then chain everything
+        if !cu.upload(&ws.norm, x) || !cu.fill_zero_dev(&ws.ff, embd) {
+            return Ok(None);
+        }
+
+        let chain = |ev: &mut ExpVram,
+                     key: (usize, usize),
+                     gb: &[u8],
+                     ub: &[u8],
+                     db: &[u8],
+                     gm: &Mat,
+                     um: &Mat,
+                     dm: &Mat,
+                     wgt: f32|
+         -> bool {
+            let Some((gp, up, dp)) = ev.ensure(key, gb, ub, db) else {
+                return false;
+            };
+            cu.gemv_dev_dp4a_raw(gp, gm.rb, gm.nb, gm.rows, gm.cols, gm.dtype, &ws.norm, &ws.gate)
+                && cu.gemv_dev_dp4a_raw(up, um.rb, um.nb, um.rows, um.cols, um.dtype, &ws.norm, &ws.up)
+                && cu.silu_mul_dev(&ws.gate, &ws.up, &ws.act, ff)
+                && cu.gemv_dev_dp4a_raw(dp, dm.rb, dm.nb, dm.rows, dm.cols, dm.dtype, &ws.act, &ws.sd)
+                && cu.axpy_dev(&ws.ff, &ws.sd, wgt, embd)
+        };
+
+        for &e in order {
+            let gb = &gfull[e * gm.rows * gm.rb..(e + 1) * gm.rows * gm.rb];
+            let ub = &ufull[e * um.rows * um.rb..(e + 1) * um.rows * um.rb];
+            let db = &dfull[e * dm.rows * dm.rb..(e + 1) * dm.rows * dm.rb];
+            let wgt = router[e] / renorm;
+            if !chain(&mut ev, (l, e), gb, ub, db, &gm, &um, &dm, wgt) {
+                return Ok(None);
+            }
+        }
+        if !chain(&mut ev, (l, usize::MAX), sgfull, sufull, sdfull, &sgm, &sum, &sdm, shared_w) {
+            return Ok(None);
+        }
+        drop(ev);
+
+        if !cu.sync_dev() {
+            return Ok(None);
+        }
+        let mut out = vec![0f32; embd];
+        if !cu.download(&ws.ff, &mut out) {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
     fn moe_step(&self, x: &[f32], l: usize) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
         let mut router = self.w.matvec(&format!("blk.{l}.ffn_gate_inp.weight"), x)?;
@@ -948,6 +1310,13 @@ impl Q4Exp {
         order.truncate(k);
         let wsum: f32 = order.iter().map(|&e| router[e]).sum();
         let renorm = if wsum > 0.0 { wsum } else { 1.0 };
+
+        if self.expv.is_some() && self.expws.is_some() && self.moe_gpu_dtypes_ok(l) {
+            if let Some(out) = self.moe_gpu(x, l, &order, &router, renorm)? {
+                return Ok(out);
+            }
+            eprintln!("[qwen4exp] gpu moe layer {l} incomplete — cpu fallback");
+        }
 
         // Fused-parallel MoE: one fork-join per phase per layer instead of one
         // per expert matrix (24 small matvecs per layer measured as pure
@@ -1087,6 +1456,11 @@ impl Q4Exp {
     // ---- forward --------------------------------------------------------------
 
     /// One decode step: append `token` at the current position, return logits.
+    /// VRAM expert cache telemetry: (hits, misses, resident MB).
+    pub fn expv_stats(&self) -> Option<(usize, usize, usize)> {
+        self.expv.as_ref().and_then(|m| m.lock().ok().map(|e| e.stats()))
+    }
+
     pub fn forward(&self, st: &mut Q4State, token: u32) -> Result<Vec<f32>> {
         let cfg = &self.cfg;
         let pos = st.pos;

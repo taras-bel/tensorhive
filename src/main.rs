@@ -1065,6 +1065,10 @@ fn generate_qwen4exp(
         decode_toks / (decode_ms as f64 / 1000.0).max(1e-9),
         decode_ms as f64 / decode_toks
     );
+    if let Some((h, m, mb)) = eng.expv_stats() {
+        let rate = h as f64 / (h + m).max(1) as f64 * 100.0;
+        eprintln!("[qwen4exp] expert cache: {h} hits {m} misses ({rate:.1}% hit) resident {mb} MB");
+    }
     Ok(())
 }
 
