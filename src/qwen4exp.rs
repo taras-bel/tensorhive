@@ -398,6 +398,10 @@ struct ExpEnt {
 /// Real-routing popularity counters: (layer, expert) visit counts, indexed
 /// layer-major. Written only where the router output is authoritative (never
 /// by speculative prefetches), dumpable for offline skew analysis.
+pub static SPEC_TOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SPEC_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SPEC_EXACT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SPEC_LAYERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static POP_COUNT: [std::sync::atomic::AtomicU32; 64 * 512] = {
     #[allow(clippy::declare_interior_mutable_const)]
     const Z: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1021,6 +1025,7 @@ pub struct Q4Exp {
     gdn_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     ffn_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     layer_graphs: std::sync::Mutex<Vec<Option<usize>>>,
+    expert_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     bf16sh: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     prev_experts: std::sync::Mutex<Vec<Vec<usize>>>,
     qsa1_graphs: std::sync::Mutex<Vec<Option<usize>>>,
@@ -1098,6 +1103,7 @@ impl Q4Exp {
             gdn_graphs: std::sync::Mutex::new(Vec::new()),
             ffn_graphs: std::sync::Mutex::new(Vec::new()),
             layer_graphs: std::sync::Mutex::new(Vec::new()),
+            expert_graphs: std::sync::Mutex::new(Vec::new()),
             bf16sh: std::sync::Mutex::new(std::collections::HashMap::new()),
             prev_experts: std::sync::Mutex::new(Vec::new()),
             qsa1_graphs: std::sync::Mutex::new(Vec::new()),
@@ -1906,7 +1912,7 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_i32(&mut a_nkh),
                 crate::cuda::Cuda::arg_f32(&mut a_eps),
             ];
-            if !cu.launch("gdn_rec", nvh as u32, hd as u32, 0, &mut args) {
+            if !cu.launch("gdn_rec2", nvh as u32, hd as u32, 0, &mut args) {
                 return None;
             }
         }
@@ -2115,7 +2121,7 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_i32(&mut a_nkh),
                 crate::cuda::Cuda::arg_f32(&mut a_eps),
             ];
-            if !cu.launch("gdn_rec", nvh as u32, hd as u32, 0, &mut args) {
+            if !cu.launch("gdn_rec2", nvh as u32, hd as u32, 0, &mut args) {
                 return None;
             }
         }
@@ -2468,6 +2474,98 @@ impl Q4Exp {
     /// first-use weight uploads are memcpys that would be recorded as copy
     /// nodes — they do not execute during recording, so the weights would
     /// never actually land in VRAM.
+    /// The captureable expert-chain kernel sequence: quantize input ->
+    /// gate/up multi (routed + shared) -> silu -> quantize acts -> down multi
+    /// -> waxpy reduce. Reads everything through static workspace buffers and
+    /// the indirection table, so a CUDA graph captured once replays correctly
+    /// for any routing decision — the table content is rewritten per token
+    /// outside the graph. x_mixed selects the device-resident chain input
+    /// (forward_dev) vs the host-uploaded normed vector; it is part of the
+    /// recorded topology, hence the caller only graphs the devin case.
+    #[allow(clippy::too_many_arguments)]
+    fn expert_chain_kernels(
+        &self,
+        gm: (u32, usize, usize),
+        um: (u32, usize, usize),
+        dm: (u32, usize, usize),
+        sgm: (u32, usize, usize),
+        sum: (u32, usize, usize),
+        sdm: (u32, usize, usize),
+        nexp: usize,
+        ff: usize,
+        embd: usize,
+        x_mixed: bool,
+    ) -> Option<()> {
+        let ws = self.expws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        // q8 slab layout: values at base (16-aligned), scales after
+        let q8x_vals = ws.q8x.ptr();
+        let q8x_sc = unsafe { ws.q8x.ptr().add((embd + 15) & !15) };
+        let q8a_vals = ws.q8act.ptr();
+        let q8a_sc = unsafe { ws.q8act.ptr().add((nexp * ff + 15) & !15) };
+        let tp = ws.table.ptr();
+        let gu = ws.gu.ptr();
+        let routed = nexp - 1;
+
+        // quantize the shared input once; phase A reads it with stride 0
+        let xsrc: &crate::cuda::DevBuf = if x_mixed {
+            let hcws = self.hcws.as_ref()?;
+            &hcws.mixed
+        } else {
+            &ws.norm
+        };
+        if !cu.quantize_q8_batch_to(xsrc, 1, embd, q8x_vals, q8x_sc) {
+            return None;
+        }
+        // phase A routed gates: out rows land at expert-interleaved positions
+        if !cu.gemv_multi_raw(gm.0, tp, ff, embd, gm.1, gm.2, routed, q8x_vals, q8x_sc, gu, 0, 0, 2 * ff) {
+            return None;
+        }
+        let sh_g_tab = unsafe { tp.add(routed * 8) };
+        let sh_g_y = unsafe { (gu as *mut f32).add(2 * routed * ff) } as *mut std::ffi::c_void;
+        if !cu.gemv_multi_raw(sgm.0, sh_g_tab, ff, embd, sgm.1, sgm.2, 1, q8x_vals, q8x_sc, sh_g_y, 0, 0, ff) {
+            return None;
+        }
+        // phase A routed ups: same positions shifted by ff
+        let up_tab = unsafe { tp.add(72) };
+        let up_y = unsafe { (gu as *mut f32).add(ff) } as *mut std::ffi::c_void;
+        if !cu.gemv_multi_raw(um.0, up_tab, ff, embd, um.1, um.2, routed, q8x_vals, q8x_sc, up_y, 0, 0, 2 * ff) {
+            return None;
+        }
+        let sh_u_tab = unsafe { tp.add(72 + routed * 8) };
+        let sh_u_y = unsafe { (gu as *mut f32).add((2 * routed + 1) * ff) } as *mut std::ffi::c_void;
+        if !cu.gemv_multi_raw(sum.0, sh_u_tab, ff, embd, sum.1, sum.2, 1, q8x_vals, q8x_sc, sh_u_y, 0, 0, ff) {
+            return None;
+        }
+        // silu(g)*u over the interleaved layout -> per-expert contiguous acts
+        if !cu.silu_mul_multi_dev(&ws.gu, &ws.act9, ff, nexp) {
+            return None;
+        }
+        // quantize per-expert activations in one launch (rows = experts)
+        if !cu.quantize_q8_batch_to(&ws.act9, nexp, ff, q8a_vals, q8a_sc) {
+            return None;
+        }
+        // phase B routed: rows_per = embd, activation strided per expert
+        let tb_down = unsafe { tp.add(144) };
+        if !cu.gemv_multi_raw(dm.0, tb_down, embd, ff, dm.1, dm.2, routed, q8a_vals, q8a_sc, gu, ff, ff / 32, embd) {
+            return None;
+        }
+        // phase B shared: single mat, activation pre-offset to the shared slot
+        let sh_b_tab = unsafe { tp.add(144 + routed * 8) };
+        let sh_q8 = unsafe { q8a_vals.add(routed * ff) };
+        let sh_q8d = unsafe { q8a_sc.add(routed * (ff / 32) * 4) };
+        let sh_b_y = unsafe { (gu as *mut f32).add(routed * embd) } as *mut std::ffi::c_void;
+        if !cu.gemv_multi_raw(sdm.0, sh_b_tab, embd, ff, sdm.1, sdm.2, 1, sh_q8, sh_q8d, sh_b_y, 0, 0, embd) {
+            return None;
+        }
+        // weighted reduction straight into the output buffer
+        let tw = unsafe { tp.add(216) };
+        if !cu.waxpy_reduce_dev(&ws.gu, tw, &ws.ff, embd, nexp) {
+            return None;
+        }
+        Some(())
+    }
+
     fn run_maybe_graphed(
         &self,
         store: &std::sync::Mutex<Vec<Option<usize>>>,
@@ -3415,6 +3513,95 @@ impl Q4Exp {
     /// execution and sync waits of the layers in between. Purely a latency
     /// trick — the real resolution still ensures whatever the actual routing
     /// picks, so a wrong prediction costs bandwidth but never correctness.
+    /// Speculative pre-resolution in the GPU-busy window: while the dense
+    /// chain of layer l executes on device, the host is otherwise idle in
+    /// sync. Warm/complete the uploads for the experts the previous token
+    /// routed to on this layer — with ~50% per-expert overlap most of the
+    /// real resolution's DMA wait disappears from the critical path. Spins
+    /// are budget-capped: any residue is re-waited post-sync only for the
+    /// experts the real routing actually picks, so a wrong guess costs at
+    /// most the budget of otherwise-idle host time.
+    fn spec_spin_layer(&self, l: usize) {
+        let prev: Vec<usize> = match self.prev_experts.lock() {
+            Ok(p) => match p.get(l) {
+                Some(v) if !v.is_empty() => v.clone(),
+                _ => return,
+            },
+            Err(_) => return,
+        };
+        let cfg = &self.cfg;
+        let embd = cfg.n_embd;
+        let ff = cfg.ff_exp;
+        let (Ok(gate_t), Ok(up_t), Ok(down_t)) = (
+            self.w.t(&format!("blk.{l}.ffn_gate_exps.weight")),
+            self.w.t(&format!("blk.{l}.ffn_up_exps.weight")),
+            self.w.t(&format!("blk.{l}.ffn_down_exps.weight")),
+        ) else {
+            return;
+        };
+        let (Ok(grb_src), Ok(urb_src), Ok(drb_src)) = (
+            quant::nbytes(gate_t.dtype, embd),
+            quant::nbytes(up_t.dtype, embd),
+            quant::nbytes(down_t.dtype, ff),
+        ) else {
+            return;
+        };
+        let (Ok(gfull), Ok(ufull), Ok(dfull)) = (
+            self.w.g.tensor_bytes(gate_t),
+            self.w.g.tensor_bytes(up_t),
+            self.w.g.tensor_bytes(down_t),
+        ) else {
+            return;
+        };
+        let g_rows = gate_t.dims[1] as usize;
+        let d_rows = down_t.dims[1] as usize;
+        let spec = [
+            (gate_t.dtype, embd),
+            (up_t.dtype, embd),
+            (down_t.dtype, ff),
+        ];
+        let mut flags = Vec::new();
+        {
+            let mut ev = match &self.expv {
+                Some(e) => e.lock().unwrap(),
+                None => return,
+            };
+            for &e in &prev {
+                if (e + 1) * g_rows * grb_src > gfull.len() || (e + 1) * d_rows * drb_src > dfull.len() {
+                    continue;
+                }
+                let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
+                let ub = &ufull[e * g_rows * urb_src..(e + 1) * g_rows * urb_src];
+                let db = &dfull[e * d_rows * drb_src..(e + 1) * d_rows * drb_src];
+                let fpos = [
+                    self.piece_fpos(gate_t, e * g_rows * grb_src),
+                    self.piece_fpos(up_t, e * g_rows * urb_src),
+                    self.piece_fpos(down_t, e * d_rows * drb_src),
+                ];
+                if let Some((_, _, _, fl)) = ev.ensure((l, e), gb, ub, db, spec, fpos) {
+                    if let Some(f) = fl {
+                        flags.push(f);
+                    }
+                }
+            }
+        }
+        // budget-capped spin: the dense chain gives ~200us of cover; anything
+        // still in flight past the budget falls back to the post-sync wait
+        let budget = std::time::Duration::from_micros(180);
+        let t0 = std::time::Instant::now();
+        for f in &flags {
+            loop {
+                if f.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                    break;
+                }
+                if t0.elapsed() > budget {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+        }
+    }
+
     fn speculate_layer(&self, l: usize) {
         if l >= self.cfg.n_layer {
             return;
@@ -3752,69 +3939,30 @@ impl Q4Exp {
             }
         }
 
-        // q8 slab layout: values at base (16-aligned), scales after
-        let q8x_vals = ws.q8x.ptr();
-        let q8x_sc = unsafe { ws.q8x.ptr().add((embd + 15) & !15) };
-        let q8a_vals = ws.q8act.ptr();
-        let q8a_sc = unsafe { ws.q8act.ptr().add((nexp * ff + 15) & !15) };
-        let tp = ws.table.ptr();
-        let gu = ws.gu.ptr();
         let routed = nexp - 1;
-
-        // quantize the shared input once; phase A reads it with stride 0
-        let xsrc = match &devin {
-            Some((mixed, _)) => *mixed,
-            None => &ws.norm,
+        let mats = (
+            (gm.dtype, gm.rb, gm.nb), (um.dtype, um.rb, um.nb), (dm.dtype, dm.rb, dm.nb),
+            (sgm.dtype, sgm.rb, sgm.nb), (sum.dtype, sum.rb, sum.nb), (sdm.dtype, sdm.rb, sdm.nb),
+        );
+        let x_mixed = devin.is_some();
+        let chain_ok = if x_mixed {
+            // the devin input lives in the static workspace, so the recorded
+            // topology is token-independent: capture once per layer, replay
+            // with whatever table content this token's resolution produced
+            self.run_maybe_graphed(&self.expert_graphs, l, &cu, |eng| {
+                eng.expert_chain_kernels(
+                    mats.0, mats.1, mats.2, mats.3, mats.4, mats.5,
+                    nexp, ff, embd, x_mixed,
+                )
+            })
+        } else {
+            self.expert_chain_kernels(
+                mats.0, mats.1, mats.2, mats.3, mats.4, mats.5,
+                nexp, ff, embd, x_mixed,
+            )
+            .is_some()
         };
-        if !cu.quantize_q8_batch_to(xsrc, 1, embd, q8x_vals, q8x_sc) {
-            return Ok(None);
-        }
-        // phase A routed gates: out rows land at expert-interleaved positions
-        // mat e -> rows [2e*ff, 2e*ff+ff) via the out_mat_stride kernel param
-        if !cu.gemv_multi_raw(gm.dtype, tp, ff, embd, gm.rb, gm.nb, routed, q8x_vals, q8x_sc, gu, 0, 0, 2 * ff) {
-            return Ok(None);
-        }
-        let sh_g_tab = unsafe { tp.add(routed * 8) };
-        let sh_g_y = unsafe { (gu as *mut f32).add(2 * routed * ff) } as *mut std::ffi::c_void;
-        if !cu.gemv_multi_raw(sgm.dtype, sh_g_tab, ff, embd, sgm.rb, sgm.nb, 1, q8x_vals, q8x_sc, sh_g_y, 0, 0, ff) {
-            return Ok(None);
-        }
-        // phase A routed ups: same positions shifted by ff
-        let up_tab = unsafe { tp.add(72) };
-        let up_y = unsafe { (gu as *mut f32).add(ff) } as *mut std::ffi::c_void;
-        if !cu.gemv_multi_raw(um.dtype, up_tab, ff, embd, um.rb, um.nb, routed, q8x_vals, q8x_sc, up_y, 0, 0, 2 * ff) {
-            return Ok(None);
-        }
-        let sh_u_tab = unsafe { tp.add(72 + routed * 8) };
-        let sh_u_y = unsafe { (gu as *mut f32).add((2 * routed + 1) * ff) } as *mut std::ffi::c_void;
-        if !cu.gemv_multi_raw(sum.dtype, sh_u_tab, ff, embd, sum.rb, sum.nb, 1, q8x_vals, q8x_sc, sh_u_y, 0, 0, ff) {
-            return Ok(None);
-        }
-        // silu(g)*u over the interleaved layout -> per-expert contiguous acts
-        if !cu.silu_mul_multi_dev(&ws.gu, &ws.act9, ff, nexp) {
-            return Ok(None);
-        }
-        // quantize per-expert activations in one launch (rows = experts)
-        if !cu.quantize_q8_batch_to(&ws.act9, nexp, ff, q8a_vals, q8a_sc) {
-            return Ok(None);
-        }
-        // phase B routed: rows_per = embd, activation strided per expert.
-        // output reuses gu (phase-A rows are dead past the silu launch).
-        let tb_down = unsafe { tp.add(144) };
-        if !cu.gemv_multi_raw(dm.dtype, tb_down, embd, ff, dm.rb, dm.nb, routed, q8a_vals, q8a_sc, gu, ff, ff / 32, embd) {
-            return Ok(None);
-        }
-        // phase B shared: single mat, activation pre-offset to the shared slot
-        let sh_b_tab = unsafe { tp.add(144 + routed * 8) };
-        let sh_q8 = unsafe { q8a_vals.add(routed * ff) };
-        let sh_q8d = unsafe { q8a_sc.add(routed * (ff / 32) * 4) };
-        let sh_b_y = unsafe { (gu as *mut f32).add(routed * embd) } as *mut std::ffi::c_void;
-        if !cu.gemv_multi_raw(sdm.dtype, sh_b_tab, embd, ff, sdm.rb, sdm.nb, 1, sh_q8, sh_q8d, sh_b_y, 0, 0, embd) {
-            return Ok(None);
-        }
-        // weighted reduction straight into the output buffer
-        let tw = unsafe { tp.add(216) };
-        if !cu.waxpy_reduce_dev(&ws.gu, tw, &ws.ff, embd, nexp) {
+        if !chain_ok {
             return Ok(None);
         }
         MOE_ISSUE_NS.fetch_add(t_chain.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -4477,6 +4625,17 @@ impl Q4Exp {
             }
             if let Ok(mut p) = self.prev_experts.lock() {
                 if let Some(slot) = p.get_mut(l) {
+                    // speculative-routing accuracy probe: overlap of this
+                    // token's top-8 with the previous token's
+                    if !slot.is_empty() {
+                        let same = slot.iter().filter(|e| order.contains(e)).count();
+                        SPEC_TOT.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
+                        SPEC_HIT.fetch_add(same as u64, std::sync::atomic::Ordering::Relaxed);
+                        if slot.as_slice() == order.as_slice() {
+                            SPEC_EXACT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        SPEC_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     *slot = order.clone();
                 }
             }
@@ -4549,7 +4708,7 @@ impl Q4Exp {
                 }
             }
             eprintln!(
-                "[q4dev] fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1}) ms",
+                "[q4dev] fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1}) spec {:.0}%x{:.2} ms",
                 t_fwd.elapsed().as_secs_f32() * 1000.0,
                 t_sync,
                 gpu_ms,
@@ -4563,7 +4722,11 @@ impl Q4Exp {
                 t_dload,
                 stage,
                 htod,
-                conv
+                conv,
+                100.0 * SPEC_HIT.swap(0, std::sync::atomic::Ordering::Relaxed) as f32
+                    / SPEC_TOT.swap(0, std::sync::atomic::Ordering::Relaxed).max(1) as f32,
+                SPEC_EXACT.swap(0, std::sync::atomic::Ordering::Relaxed) as f32
+                    / SPEC_LAYERS.swap(0, std::sync::atomic::Ordering::Relaxed).max(1) as f32
             );
         }
         Ok(logits)

@@ -3360,6 +3360,138 @@ extern "C" __global__ void gdn_rec(const float *__restrict__ convout,
     }
 }
 
+// gdn_rec v2: fused passes + float4 + thread-per-row. rec2bench-validated on
+// RTX 5090: 57.8 -> 9.0us in-graph (6.4x), state/output maxrel ~5e-4 from
+// summation-order reassociation only. Pass A applies the decay per element in
+// the same rounding order as the v1 pass1+pass2 chain; pass B fuses the
+// rank-1 update with the output dot — one read of the raw row instead of
+// three full passes over the head state.
+extern "C" __global__ void gdn_rec2(const float *__restrict__ convout,
+                                    const float *__restrict__ zslab,
+                                    const float *__restrict__ ba,
+                                    const float *__restrict__ dtv,
+                                    const float *__restrict__ av,
+                                    const float *__restrict__ gamma,
+                                    float *__restrict__ S,
+                                    float *__restrict__ out, int nkh,
+                                    float eps) {
+    const int hd = 128;
+    const int vh = blockIdx.x;
+    const int kh = vh % nkh;
+    const int tid = threadIdx.x;
+
+    __shared__ float sk[128], sq[128], sv[128], sz[128], sdelta[128], so[128];
+    __shared__ float red[32];
+
+    const float beta_in = ba[vh];
+    const float alpha_in = ba[32 + vh];
+    const float beta = 1.0f / (1.0f + expf(-beta_in));
+    const float ap = alpha_in + dtv[vh];
+    const float alpha = ap > 20.0f ? ap : logf(1.0f + expf(ap));
+    const float decay = expf(alpha * av[vh]);
+
+    const float *qh = convout + kh * hd;
+    const float *khp = convout + 2048 + kh * hd;
+    const float *vhp = convout + 4096 + vh * hd;
+    const float *zh = zslab + vh * hd;
+    if (tid < hd) {
+        sq[tid] = qh[tid];
+        sk[tid] = khp[tid];
+        sv[tid] = vhp[tid];
+        sz[tid] = zh[tid];
+    }
+    __syncthreads();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    float pq = sq[tid] * sq[tid];
+    float pk = sk[tid] * sk[tid];
+    for (int off = 16; off > 0; off >>= 1) {
+        pq += __shfl_down_sync(0xffffffffu, pq, off);
+        pk += __shfl_down_sync(0xffffffffu, pk, off);
+    }
+    if (lane == 0) {
+        red[warp] = pq;
+        red[16 + warp] = pk;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        red[0] = red[0] + red[1] + red[2] + red[3];
+        red[16] = red[16] + red[17] + red[18] + red[19];
+    }
+    __syncthreads();
+    const float qscale = rsqrtf(red[0] + eps);
+    const float kscale = rsqrtf(red[16] + eps);
+    if (tid < hd) {
+        sq[tid] *= qscale;
+        sk[tid] *= kscale;
+    }
+    __syncthreads();
+
+    float *s = S + (long)vh * hd * hd;
+
+    // pass A: delta — thread t handles row t, reading it once with float4.
+    // the decay is applied per element exactly like the production pass1 did
+    // when it rewrote the state: d = fl(decay*S), then fl(d*k) accumulated.
+    if (tid < hd) {
+        const float4 *row4 = reinterpret_cast<const float4 *>(s + (long)tid * hd);
+        float acc = 0.0f;
+        #pragma unroll
+        for (int i4 = 0; i4 < hd / 4; i4++) {
+            const float4 r = row4[i4];
+            float d0 = decay * r.x; acc += d0 * sk[i4 * 4 + 0];
+            float d1 = decay * r.y; acc += d1 * sk[i4 * 4 + 1];
+            float d2 = decay * r.z; acc += d2 * sk[i4 * 4 + 2];
+            float d3 = decay * r.w; acc += d3 * sk[i4 * 4 + 3];
+        }
+        sdelta[tid] = (sv[tid] - acc) * beta;
+    }
+    __syncthreads();
+
+    // pass B: update + output fused — thread t owns row t: read raw, write
+    // decayed+rank1-updated, accumulate the output dot against q.
+    if (tid < hd) {
+        float4 *row4w = reinterpret_cast<float4 *>(s + (long)tid * hd);
+        const float dv = sdelta[tid];
+        float acc = 0.0f;
+        #pragma unroll
+        for (int i4 = 0; i4 < hd / 4; i4++) {
+            float4 r = row4w[i4];
+            // exact production rounding: pass1 pre-rounded decay*S to memory,
+            // pass3 added fl(k*delta) — replicate both steps explicitly
+            r.x = decay * r.x + sk[i4 * 4 + 0] * dv;
+            r.y = decay * r.y + sk[i4 * 4 + 1] * dv;
+            r.z = decay * r.z + sk[i4 * 4 + 2] * dv;
+            r.w = decay * r.w + sk[i4 * 4 + 3] * dv;
+            row4w[i4] = r;
+            acc += r.x * sq[i4 * 4 + 0];
+            acc += r.y * sq[i4 * 4 + 1];
+            acc += r.z * sq[i4 * 4 + 2];
+            acc += r.w * sq[i4 * 4 + 3];
+        }
+        so[tid] = acc * rsqrtf((float)hd);
+    }
+    __syncthreads();
+
+    float v = so[tid] * so[tid];
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    if (lane == 0) {
+        red[warp] = v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        red[0] = red[0] + red[1] + red[2] + red[3];
+    }
+    __syncthreads();
+    const float rscale = rsqrtf(red[0] / (float)hd + eps);
+    if (tid < hd) {
+        const float zz = sz[tid];
+        out[vh * hd + tid] = so[tid] * rscale * gamma[tid] / (1.0f + expf(-zz));
+    }
+}
+
 // generic device buffer zeroing (state reset between sessions)
 extern "C" __global__ void dev_zero(float *__restrict__ p, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

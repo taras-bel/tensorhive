@@ -841,6 +841,7 @@ impl Cuda {
                             "hc_gatemix",
                             "gdn_conv",
                             "gdn_rec",
+                            "gdn_rec2",
                             "dev_zero",
                             "hc_combine_dev",
                             "qsa_prep",
