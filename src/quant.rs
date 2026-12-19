@@ -887,6 +887,7 @@ unsafe fn dot_q8_avx2(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
             use std::arch::x86_64::*;
             let m4 = _mm256_set1_epi8(0x0F);
             let m3 = _mm256_set1_epi8(0x03);
+            let one16 = _mm256_set1_epi16(1);
             for (bi, blk) in bytes.chunks_exact(210).enumerate() {
                 let d = f16_at(blk, 208);
                 let ql = &blk[0..128];
@@ -894,32 +895,50 @@ unsafe fn dot_q8_avx2(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
                 let sc: &[i8] =
                     std::slice::from_raw_parts(blk[192..208].as_ptr() as *const i8, 16);
                 let q8 = &act.qs[bi * 256..bi * 256 + 256];
+                // vectorized scale application: lanes 0..3 of the madd
+                // accumulator cover bytes 0..15 (scale s0), lanes 4..7 cover
+                // bytes 16..31 (scale s1). Values are exact in f32 — multiply
+                // by the per-lane scale vector and defer the horizontal sum
+                let mut vacc = _mm256_setzero_ps();
+                let mut corr = 0f64;
                 for n in (0..256).step_by(128) {
-                    let mut wv = [0u8; 4 * 32];
+                    let qlo0 = _mm256_loadu_si256(ql[n / 2..].as_ptr() as *const __m256i);
+                    let qlo1 = _mm256_loadu_si256(ql[n / 2 + 32..].as_ptr() as *const __m256i);
+                    let qhi = _mm256_loadu_si256(qh[n / 4..].as_ptr() as *const __m256i);
+                    let lo0 = _mm256_and_si256(qlo0, m4);
+                    let lo1 = _mm256_and_si256(qlo1, m4);
+                    let hi0 = _mm256_and_si256(_mm256_srli_epi16(qlo0, 4), m4);
+                    let hi1 = _mm256_and_si256(_mm256_srli_epi16(qlo1, 4), m4);
+                    let h0 = _mm256_slli_epi16(_mm256_and_si256(qhi, m3), 4);
+                    let h1 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhi, 2), m3), 4);
+                    let h2 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhi, 4), m3), 4);
+                    let h3 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhi, 6), m3), 4);
+                    let w0 = _mm256_or_si256(lo0, h0);
+                    let w1 = _mm256_or_si256(lo1, h1);
+                    let w2 = _mm256_or_si256(hi0, h2);
+                    let w3 = _mm256_or_si256(hi1, h3);
+                    let ws = [w0, w1, w2, w3];
                     for g in 0..4usize {
-                        for l in 0..32usize {
-                            wv[g * 32 + l] = match g {
-                                0 => (ql[n / 2 + l] & 0xF) | (((qh[n / 4 + l] >> 0) & 3) << 4),
-                                1 => (ql[n / 2 + l + 32] & 0xF) | (((qh[n / 4 + l] >> 2) & 3) << 4),
-                                2 => (ql[n / 2 + l] >> 4) | (((qh[n / 4 + l] >> 4) & 3) << 4),
-                                _ => (ql[n / 2 + l + 32] >> 4) | (((qh[n / 4 + l] >> 6) & 3) << 4),
-                            };
-                        }
-                    }
-                    let _ = (&m4, &m3);
-                    for g in 0..4usize {
-                        let w = &wv[g * 32..g * 32 + 32];
                         let base = n + g * 32;
-                        let q8g = &q8[base..base + 32];
+                        let q8g = _mm256_loadu_si256(q8[base..].as_ptr() as *const __m256i);
+                        let p16 = _mm256_maddubs_epi16(ws[g], q8g);
+                        let p32 = _mm256_madd_epi16(p16, one16);
                         let s0 = sc[n / 16 + 2 * g] as i32;
                         let s1 = sc[n / 16 + 2 * g + 1] as i32;
+                        let sv = _mm256_cvtepi32_ps(_mm256_setr_epi32(s0, s0, s0, s0, s1, s1, s1, s1));
+                        let pf = _mm256_cvtepi32_ps(p32);
                         let dxg = act.d[bi * 8 + n / 32 + g];
-                        let part = s0 * (dot16_u8_i8(&w[..16], &q8g[..16]) - 32 * sum16_i8(&q8g[..16]))
-                            + s1 * (dot16_u8_i8(&w[16..], &q8g[16..])
-                                - 32 * sum16_i8(&q8g[16..]));
-                        acc += d as f64 * dxg as f64 * part as f64;
+                        let scf = _mm256_set1_ps((d * dxg) as f32);
+                        vacc = _mm256_fmadd_ps(_mm256_mul_ps(pf, sv), scf, vacc);
+                        // bias correction: stored weights are value+32, so the
+                        // maddubs dot overcounts by 32*sum(q8) per scale group
+                        let qsum0 = sum16_i8(&q8[base..base + 16]) as i32;
+                        let qsum1 = sum16_i8(&q8[base + 16..base + 32]) as i32;
+                        corr -= d as f64 * dxg as f64 * 32.0 * (s0 * qsum0 + s1 * qsum1) as f64;
                     }
                 }
+                let accf = hsum_ps(vacc) as f64 + corr;
+                acc += accf;
             }
         }
         GGML_TYPE_Q2_K => {
@@ -985,6 +1004,321 @@ unsafe fn dot_q8_avx2(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
         _ => return dot_q8_scalar(t, bytes, act),
     }
     Ok(acc as f32)
+}
+
+
+// ---------------------------------------------------------------------------
+// Fast K-quant x Q8ActK dots (decode-CPU-path). llama.cpp/stride-style integer
+// kernels: scales applied in integer domain, fp touched once per superblock.
+// ---------------------------------------------------------------------------
+
+/// q4_K row x Q8ActK activation, AVX2+VNNI. bytes = one row (K/256 * 144).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_q4k_q8k_vnni_impl(bytes: &[u8], act: &Q8ActK) -> f32 {
+    use std::arch::x86_64::*;
+    let m4 = _mm256_set1_epi8(0x0F);
+    let mut accf = 0f32;
+    for (bi, blk) in bytes.chunks_exact(144).enumerate() {
+        let d = act.d[bi] * f16_at(blk, 0);
+        let dmn = act.d[bi] * f16_at(blk, 2);
+        let scales = &blk[4..16];
+        let qs = &blk[16..144];
+        let mut sc = [0i32; 8];
+        let mut mn = [0i32; 8];
+        for j in 0..8 {
+            let (s, m) = scale_min_k4(j, scales);
+            sc[j] = s as i32;
+            mn[j] = m as i32;
+        }
+        let q8 = act.qs.as_ptr().add(bi * 256);
+        let mut sumi = _mm256_setzero_si256();
+        for pair in 0..4usize {
+            let v = _mm256_loadu_si256(qs[pair * 32..].as_ptr() as *const __m256i);
+            let wlo = _mm256_and_si256(v, m4);
+            let whi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m4);
+            let qa = _mm256_loadu_si256(q8.add(pair * 64) as *const __m256i);
+            let qb = _mm256_loadu_si256(q8.add(pair * 64 + 32) as *const __m256i);
+            // maddubs: u8 weights x i8 acts -> i16 pairs (no saturation: <= 2*15*127)
+            let plo16 = _mm256_maddubs_epi16(wlo, qa);
+            let phi16 = _mm256_maddubs_epi16(whi, qb);
+            // scale in integer domain: madd pairs x broadcast scale -> i32
+            let plo32 = _mm256_madd_epi16(plo16, _mm256_set1_epi16(sc[2 * pair] as i16));
+            let phi32 = _mm256_madd_epi16(phi16, _mm256_set1_epi16(sc[2 * pair + 1] as i16));
+            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(plo32, phi32));
+        }
+        let mut corr = 0i32;
+        for g in 0..8 {
+            corr += mn[g] * (act.bsums[bi * 16 + 2 * g] as i32 + act.bsums[bi * 16 + 2 * g + 1] as i32);
+        }
+        accf += d * hsum_epi32(sumi) as f32 - dmn * corr as f32;
+    }
+    accf
+}
+
+/// q4_K x Q8ActK dispatch with feature detection.
+pub fn dot_q4k_q8k(bytes: &[u8], act: &Q8ActK) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static VNNI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let vnni = *VNNI.get_or_init(|| {
+            std::is_x86_feature_detected!("avx2")
+        });
+        if vnni {
+            return unsafe { dot_q4k_q8k_vnni_impl(bytes, act) };
+        }
+    }
+    dot_q4k_q8k_fallback(bytes, act)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn dot_q4k_q8k(bytes: &[u8], act: &Q8ActK) -> f32 {
+    dot_q4k_q8k_fallback(bytes, act)
+}
+
+/// Test hook: (vnni, fallback) pair for validation benches.
+pub fn dot_q4k_q8k_pubtest(bytes: &[u8], act: &Q8ActK) -> f32 {
+    dot_q4k_q8k(bytes, act)
+}
+
+// ---- q6_K x Q8ActK: values (v-32) stored as unsigned 0..63, bias via bsums
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_q6k_q8k_avx2_impl(bytes: &[u8], act: &Q8ActK) -> f32 {
+    use std::arch::x86_64::*;
+    let m4 = _mm256_set1_epi8(0x0F);
+    let m3 = _mm256_set1_epi8(0x03);
+    let mut accf = 0f32;
+    for (bi, blk) in bytes.chunks_exact(210).enumerate() {
+        let d = act.d[bi] * f16_at(blk, 208);
+        let ql = &blk[0..128];
+        let qh = &blk[128..192];
+        let sc: &[i8] = std::slice::from_raw_parts(blk[192..208].as_ptr() as *const i8, 16);
+        let q8 = act.qs.as_ptr().add(bi * 256);
+        let mut sumi = _mm256_setzero_si256();
+        let mut corr = 0i32;
+        for n in (0..256usize).step_by(128) {
+            let qlo0 = _mm256_loadu_si256(ql[n / 2..].as_ptr() as *const __m256i);
+            let qlo1 = _mm256_loadu_si256(ql[n / 2 + 32..].as_ptr() as *const __m256i);
+            let qhi = _mm256_loadu_si256(qh[n / 4..].as_ptr() as *const __m256i);
+            let lo0 = _mm256_and_si256(qlo0, m4);
+            let lo1 = _mm256_and_si256(qlo1, m4);
+            let hi0 = _mm256_and_si256(_mm256_srli_epi16(qlo0, 4), m4);
+            let hi1 = _mm256_and_si256(_mm256_srli_epi16(qlo1, 4), m4);
+            let h0 = _mm256_slli_epi16(_mm256_and_si256(qhi, m3), 4);
+            let h1 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhi, 2), m3), 4);
+            let h2 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhi, 4), m3), 4);
+            let h3 = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhi, 6), m3), 4);
+            let ws = [
+                _mm256_or_si256(lo0, h0),
+                _mm256_or_si256(lo1, h1),
+                _mm256_or_si256(hi0, h2),
+                _mm256_or_si256(hi1, h3),
+            ];
+            for g in 0..4usize {
+                let base = n + g * 32;
+                let q8g = _mm256_loadu_si256(q8.add(base) as *const __m256i);
+                let p16 = _mm256_maddubs_epi16(ws[g], q8g);
+                let s0 = sc[n / 16 + 2 * g] as i16;
+                let s1 = sc[n / 16 + 2 * g + 1] as i16;
+                let sv = _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_set1_epi16(s0)),
+                    _mm_set1_epi16(s1),
+                    1,
+                );
+                let p32 = _mm256_madd_epi16(p16, sv);
+                sumi = _mm256_add_epi32(sumi, p32);
+                corr += (s0 as i32) * act.bsums[bi * 16 + base / 16] as i32
+                    + (s1 as i32) * act.bsums[bi * 16 + base / 16 + 1] as i32;
+            }
+        }
+        // stored weights are (value + 32): subtract 32 * sc * sumq8 per group
+        accf += d * (hsum_epi32(sumi) - 32 * corr) as f32;
+    }
+    accf
+}
+
+pub fn dot_q6k_q8k(bytes: &[u8], act: &Q8ActK) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::env::var_os("TENSORHIVE_SCALAR_Q8").is_none() && std::is_x86_feature_detected!("avx2") {
+            return unsafe { dot_q6k_q8k_avx2_impl(bytes, act) };
+        }
+    }
+    dot_q6k_q8k_fallback(bytes, act)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn dot_q6k_q8k(bytes: &[u8], act: &Q8ActK) -> f32 {
+    dot_q6k_q8k_fallback(bytes, act)
+}
+
+fn dot_q6k_q8k_fallback(bytes: &[u8], act: &Q8ActK) -> f32 {
+    // scalar oracle following the exact ggml q6_K positional layout
+    let mut acc = 0f64;
+    for (bi, blk) in bytes.chunks_exact(210).enumerate() {
+        let d = f16_at(blk, 208) as f64;
+        let dx = act.d[bi] as f64;
+        let ql = &blk[0..128];
+        let qh = &blk[128..192];
+        let sc: &[i8] = unsafe { std::slice::from_raw_parts(blk[192..208].as_ptr() as *const i8, 16) };
+        for n in (0..256usize).step_by(128) {
+            for g in 0..4usize {
+                for lane in 0..32usize {
+                    // mirror simd structure: within a 128-half, w0=lo0|h0 covers
+                    // lanes of ql[n/2], w1=lo1|h1 ql[n/2+32], w2=hi0|h2, w3=hi1|h3
+                    let (loff, hshift, nibsel) = match g {
+                        0 => (n / 2, 0, false),
+                        1 => (n / 2 + 32, 2, false),
+                        2 => (n / 2, 4, true),
+                        _ => (n / 2 + 32, 6, true),
+                    };
+                    let qb = ql[loff + lane];
+                    let nib = if nibsel { qb >> 4 } else { qb & 15 } as i32;
+                    let hval = ((qh[n / 4 + lane] >> hshift) & 3) as i32;
+                    let w = (nib | (hval << 4)) - 32;
+                    let sidx = n / 16 + 2 * g + lane / 16;
+                    let xv = act.qs[bi * 256 + n + g * 32 + lane] as i32;
+                    acc += d * sc[sidx] as f64 * dx * (w * xv) as f64;
+                }
+            }
+        }
+    }
+    acc as f32
+}
+
+pub fn dot_q6k_q8k_pubtest(bytes: &[u8], act: &Q8ActK) -> f32 { dot_q6k_q8k(bytes, act) }
+pub fn dot_q6k_q8k_oracle(bytes: &[u8], act: &Q8ActK) -> f32 { dot_q6k_q8k_fallback(bytes, act) }
+
+// ---- q5_K x Q8ActK: nibble + high-bit plane, min correction like q4k
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_q5k_q8k_avx2_impl(bytes: &[u8], act: &Q8ActK) -> f32 {
+    use std::arch::x86_64::*;
+    let m4 = _mm256_set1_epi8(0x0F);
+    let mut accf = 0f32;
+    for (bi, blk) in bytes.chunks_exact(176).enumerate() {
+        let d = act.d[bi] * f16_at(blk, 0);
+        let dmn = act.d[bi] * f16_at(blk, 2);
+        let scales = &blk[4..16];
+        let qh = &blk[16..48];
+        let qs = &blk[48..176];
+        let mut sc = [0i32; 8];
+        let mut mn = [0i32; 8];
+        for j in 0..8 {
+            let (s, m) = scale_min_k4(j, scales);
+            sc[j] = s as i32;
+            mn[j] = m as i32;
+        }
+        let q8 = act.qs.as_ptr().add(bi * 256);
+        let mut sumi = _mm256_setzero_si256();
+        let hv = _mm256_loadu_si256(qh.as_ptr() as *const __m256i);
+        for pair in 0..4usize {
+            let v = _mm256_loadu_si256(qs[pair * 32..].as_ptr() as *const __m256i);
+            let wlo = _mm256_and_si256(v, m4);
+            let whi = _mm256_and_si256(_mm256_srli_epi16(v, 4), m4);
+            for (w, grp) in [(wlo, 2 * pair), (whi, 2 * pair + 1)] {
+                let mbit = _mm256_set1_epi8((1u8 << grp) as i8);
+                let tst = _mm256_and_si256(hv, mbit);
+                let is_zero = _mm256_cmpeq_epi8(tst, _mm256_setzero_si256());
+                let add = _mm256_andnot_si256(is_zero, _mm256_set1_epi8(16));
+                let wa = _mm256_add_epi8(w, add);
+                let qa = _mm256_loadu_si256(q8.add(grp * 32) as *const __m256i);
+                let p16 = _mm256_maddubs_epi16(wa, qa);
+                let p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(sc[grp] as i16));
+                sumi = _mm256_add_epi32(sumi, p32);
+            }
+        }
+        let mut corr = 0i32;
+        for g in 0..8 {
+            corr += mn[g] * (act.bsums[bi * 16 + 2 * g] as i32 + act.bsums[bi * 16 + 2 * g + 1] as i32);
+        }
+        accf += d * hsum_epi32(sumi) as f32 - dmn * corr as f32;
+    }
+    accf
+}
+
+pub fn dot_q5k_q8k(bytes: &[u8], act: &Q8ActK) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::env::var_os("TENSORHIVE_SCALAR_Q8").is_none() && std::is_x86_feature_detected!("avx2") {
+            return unsafe { dot_q5k_q8k_avx2_impl(bytes, act) };
+        }
+    }
+    dot_q5k_q8k_fallback(bytes, act)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn dot_q5k_q8k(bytes: &[u8], act: &Q8ActK) -> f32 {
+    dot_q5k_q8k_fallback(bytes, act)
+}
+
+fn dot_q5k_q8k_fallback(bytes: &[u8], act: &Q8ActK) -> f32 {
+    let mut acc = 0f64;
+    for (bi, blk) in bytes.chunks_exact(176).enumerate() {
+        let d = f16_at(blk, 0) as f64;
+        let mn = f16_at(blk, 2) as f64;
+        let scales = &blk[4..16];
+        let qh = &blk[16..48];
+        let qs = &blk[48..176];
+        let dx = act.d[bi] as f64;
+        for s in 0..8 {
+            let (sc, m) = scale_min_k4(s, scales);
+            let pair = s >> 1;
+            let high = s & 1 == 1;
+            let bit = 1u8 << s;
+            let mut ip = 0i64;
+            let mut sm = 0i64;
+            for i in 0..32 {
+                let qv = qs[pair * 32 + i];
+                let mut w = (if high { qv >> 4 } else { qv & 15 }) as i32;
+                if qh[i] & bit != 0 {
+                    w += 16;
+                }
+                let xv = act.qs[bi * 256 + s * 32 + i] as i32;
+                ip += w as i64 * xv as i64;
+                sm += xv as i64;
+            }
+            acc += d * sc as f64 * dx * ip as f64 - mn * m as f64 * dx * sm as f64;
+        }
+    }
+    acc as f32
+}
+
+pub fn dot_q5k_q8k_pubtest(bytes: &[u8], act: &Q8ActK) -> f32 { dot_q5k_q8k(bytes, act) }
+pub fn dot_q5k_q8k_oracle(bytes: &[u8], act: &Q8ActK) -> f32 { dot_q5k_q8k_fallback(bytes, act) }
+
+/// Test hook: scalar oracle.
+pub fn dot_q4k_q8k_oracle(bytes: &[u8], act: &Q8ActK) -> f32 {
+    dot_q4k_q8k_fallback(bytes, act)
+}
+
+/// Scalar reference for the q4k x q8k dot (also correctness oracle).
+fn dot_q4k_q8k_fallback(bytes: &[u8], act: &Q8ActK) -> f32 {
+    let mut acc = 0f64;
+    for (bi, blk) in bytes.chunks_exact(144).enumerate() {
+        let d = f16_at(blk, 0) as f64;
+        let mn = f16_at(blk, 2) as f64;
+        let scales = &blk[4..16];
+        let qs = &blk[16..144];
+        let dx = act.d[bi] as f64;
+        for s in 0..8 {
+            let (sc, m) = scale_min_k4(s, scales);
+            let pair = s >> 1;
+            let high = s & 1 == 1;
+            let mut ip = 0i64;
+            let mut sm = 0i64;
+            for i in 0..32 {
+                let qv = qs[pair * 32 + i];
+                let w = if high { qv >> 4 } else { qv & 15 } as i32;
+                let xv = act.qs[bi * 256 + s * 32 + i] as i32;
+                ip += w as i64 * xv as i64;
+                sm += xv as i64;
+            }
+            acc += d * sc as f64 * dx * ip as f64 - mn * m as f64 * dx * sm as f64;
+        }
+    }
+    acc as f32
 }
 
 /// Dot product of a quantized row and an f32 vector.
