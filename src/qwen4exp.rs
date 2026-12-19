@@ -1700,12 +1700,21 @@ impl Q4Exp {
         if r_rows > 512 {
             return None;
         }
+        // zero-copy logits: the gemvs write straight into pinned host memory
+        // (UVA — device-accessible through the same pointer), so the post-sync
+        // read needs no download memcpy at all. Fallback to the device slab
+        // when no pinned slab exists.
+        let lout = if ws.pin.is_null() {
+            ws.proj2.ptr()
+        } else {
+            ws.pin
+        };
         let rwptr = cu.quant_weight_ptr(&rn, r_rows, r_cols, rt.dtype, rb)?;
-        if !cu.gemv_dev_raw_float(rwptr, r_rows, r_cols, rt.dtype, &ws.mixed, &ws.proj2) {
+        if !cu.gemv_dev_raw_float_ptr(rwptr, r_rows, r_cols, rt.dtype, ws.mixed.ptr(), lout) {
             return None;
         }
-        // shared-expert gate logit: 1-row gemv, scalar output downloaded with
-        // the router logits (proj2 layout: [logits][gate])
+        // shared-expert gate logit: 1-row gemv, scalar output read with
+        // the router logits (layout: [logits][gate])
         let gn = format!("blk.{l}.ffn_gate_inp_shexp.weight");
         let gt = self.w.t(&gn).ok()?;
         let gb = self.w.g.tensor_bytes(gt).ok()?;
@@ -1716,16 +1725,10 @@ impl Q4Exp {
         }
         let gwptr = cu.quant_weight_ptr(&gn, g_rows, g_cols, gt.dtype, gb)?;
         {
-            let yout = unsafe { (ws.proj2.ptr() as *mut u8).add(r_rows * 4) as *mut std::ffi::c_void };
-            let mut a_w = gwptr;
-            let mut a_x = ws.mixed.ptr();
-            let mut a_y = yout;
-            // reuse the raw-float gemv through a raw-ptr variant if present;
-            // fall back to a scratch DevBuf-less launch via gemv_dev_raw_ptr
+            let yout = unsafe { (lout as *mut u8).add(r_rows * 4) as *mut std::ffi::c_void };
             if !cu.gemv_dev_raw_float_ptr(gwptr, g_rows, g_cols, gt.dtype, ws.mixed.ptr(), yout) {
                 return None;
             }
-            let _ = (a_w, a_x, a_y);
         }
         Some(())
     }
@@ -3669,6 +3672,8 @@ impl Q4Exp {
         let mut t_sync = 0f32;
         let mut t_rslv = 0f32;
         let mut t_qsa = 0f32;
+        let mut t_launch = 0f32;
+        let mut t_dload = 0f32;
 
 
         let nexp_logits = cfg.n_expert + 1; // router logits + shared gate logit
@@ -3710,18 +3715,26 @@ impl Q4Exp {
                         }
                     }
                 }
+                let tcl = std::time::Instant::now();
                 let ran = self.run_maybe_graphed(&self.layer_graphs, l, cu, |eng| {
                     eng.gdn_merged_tail(l)
                 });
+                if timing {
+                    t_launch += tcl.elapsed().as_secs_f32() * 1000.0;
+                }
                 if !ran {
                     anyhow::bail!("gdn merged chain failed l{l}");
                 }
                 if devdbg && l == 0 { eprintln!("[devdbg] l0 merged chain launched"); }
             } else {
                 // QSA: attention prologue chain, host core, then combine chain
+                let tcl = std::time::Instant::now();
                 let ran = self.run_maybe_graphed(&self.qsa1_graphs, l, cu, |eng| {
                     eng.qsa_attn_tail(l)
                 });
+                if timing {
+                    t_launch += tcl.elapsed().as_secs_f32() * 1000.0;
+                }
                 if !ran {
                     anyhow::bail!("qsa attn chain failed l{l}");
                 }
@@ -3781,19 +3794,20 @@ impl Q4Exp {
             if timing {
                 t_sync += ts2.elapsed().as_secs_f32() * 1000.0;
             }
-            let pinned = !ws.pin.is_null() && nexp_logits + hclr + hc <= ws.pin_floats;
-            let mut dl_ok = false;
-            if pinned {
-                let p = ws.pin as *mut f32;
-                if cu.download_pin(ws.proj2.ptr(), p, nexp_logits) {
-                    unsafe { std::ptr::copy_nonoverlapping(p, logits_buf.as_mut_ptr(), nexp_logits) };
-                    dl_ok = true;
+            let tdl = std::time::Instant::now();
+            if !ws.pin.is_null() && nexp_logits <= ws.pin_floats {
+                // the chain wrote the logits into pinned host memory directly
+                let p = ws.pin as *const f32;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(p, logits_buf.as_mut_ptr(), nexp_logits);
                 }
-            }
-            if !dl_ok && !cu.download(&ws.proj2, &mut logits_buf) {
+            } else if !cu.download(&ws.proj2, &mut logits_buf) {
                 anyhow::bail!("logits download l{l}");
             }
             if devdbg && l == 0 { eprintln!("[devdbg] l0 logits downloaded"); }
+            if timing {
+                t_dload += tdl.elapsed().as_secs_f32() * 1000.0;
+            }
             let gate_logit = logits_buf[cfg.n_expert];
             let router: Vec<f32> = logits_buf[..cfg.n_expert].to_vec();
 
@@ -3856,13 +3870,15 @@ impl Q4Exp {
             let htod = WRK_HTOD_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
             let conv = WRK_CONV_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
             eprintln!(
-                "[q4dev] fwd {:.1} sync {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} wrk(st {:.1} ht {:.1} cv {:.1}) ms",
+                "[q4dev] fwd {:.1} sync {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1}) ms",
                 t_fwd.elapsed().as_secs_f32() * 1000.0,
                 t_sync,
                 t_rslv,
                 ens,
                 spin,
                 t_qsa,
+                t_launch,
+                t_dload,
                 stage,
                 htod,
                 conv
