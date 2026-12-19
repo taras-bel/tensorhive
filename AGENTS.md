@@ -33,6 +33,14 @@
 - topk=1 (TENSORHIVE_TOPK_DECODE=1) halves bytes; измеренный выигрыш ~40% не 2x —
   есть фиксированный per-layer overhead floor ~10-18ms/слой (декомпозиция не завершена)
 
+## Expert-upload потолок (qwen4exp, измерено 2026-12-19, submitbench/rb)
+- positioned reads 700KB pieces: ~3.1GB/s/поток cache-cold, aggregate плато ~9GB/s
+  (10 workers насыщают), cache-warm до 21-28GB/s — cache-state lottery доминирует
+- per-miss service time ~500-700us read-bound, queue 100-300us — spin floor structural
+- cudaMemcpyAsync submit ~19us host-cost/op; copy engine полностью сериален (x8 scaling
+  на 10 streams); cudaMemcpyBatchAsync invalid argument на этом стеке — мёртв
+- Все атаки на spin мертвы: prewarm/piece-parallel/parallel-reads/direct-DMA — см. WORKLOG
+
 ## CUDA/WDDM платформенные ограничения (измерено 2026-12-19)
 - **cudaHostRegister НЕ работает на file-backed mmap** — rc=2 (out of memory) при любом
   размере 1-256MB и обоих флагах (default/portable); anonymous VirtualAlloc регистрируется

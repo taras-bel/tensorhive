@@ -444,6 +444,66 @@ pub struct ExpVram {
     pool: std::collections::HashMap<usize, Vec<*mut std::ffi::c_void>>,
 }
 
+/// Parallel staged-read pool: the per-miss latency budget is dominated by
+/// the serial file reads (~60-80us of the ~120us), and the piece-parallel
+/// experiment proved that spreading the DMA submits across workers costs
+/// more in serialization rounds than parallel reads gain. This pool keeps
+/// the expert-granular DMA batching exactly as it is — one worker, three
+/// back-to-back submits, one drain — but the three piece reads fan out to
+/// helper threads so the read stage costs the largest piece instead of the
+/// sum. Reads are page-cache memcpys: they parallelize across cores trivially.
+struct ReadTask {
+    fpos: (i32, u64),
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    bit: u8,
+    done: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+unsafe impl Send for ReadTask {}
+
+struct ReadPool {
+    tx: std::sync::mpsc::Sender<ReadTask>,
+}
+
+impl ReadPool {
+    fn spawn(shard_files: Vec<std::sync::Arc<std::fs::File>>) -> std::sync::Arc<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<ReadTask>();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let nreaders: usize = std::env::var("TENSORHIVE_Q4_READERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6);
+        for _ in 0..nreaders {
+            let rx = rx.clone();
+            let files = shard_files.clone();
+            std::thread::spawn(move || {
+                while let Ok(t) = rx.lock().unwrap().recv() {
+                    unsafe {
+                        let mut ok = false;
+                        if t.fpos.0 >= 0 {
+                            if let Some(f) = files.get(t.fpos.0 as usize) {
+                                use std::os::windows::fs::FileExt;
+                                let dstd = std::slice::from_raw_parts_mut(t.dst, t.len);
+                                ok = f.seek_read(dstd, t.fpos.1).is_ok();
+                            }
+                        }
+                        if !ok {
+                            std::ptr::copy_nonoverlapping(t.src, t.dst, t.len);
+                        }
+                        t.done.fetch_or(1 << t.bit, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            });
+        }
+        std::sync::Arc::new(Self { tx })
+    }
+
+    fn post(&self, t: ReadTask) -> bool {
+        self.tx.send(t).is_ok()
+    }
+}
+
 struct UploadJob {
     gate: *const u8,
     gate_len: usize,
@@ -462,6 +522,7 @@ struct UploadJob {
     dst_d: *mut std::ffi::c_void,
     cu: Arc<crate::cuda::Cuda>,
     flag: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    enq: std::time::Instant,
 }
 
 /// Length a piece occupies in VRAM after the upload-time conversion.
@@ -478,6 +539,8 @@ pub static WRK_CONV_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static WRK_STAGE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static WRK_HTOD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static WRK_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WRK_QUEUE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WRK_SVC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Upload one piece, converting to Q8_0 first when the dtype needs it.
 /// Staged through the worker's pinned slot when the piece fits.
@@ -554,6 +617,7 @@ unsafe fn upload_expert_pipelined(
     slot_len: usize,
     copystream: *mut std::ffi::c_void,
     shard_files: &[std::sync::Arc<std::fs::File>],
+    pool: &ReadPool,
 ) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let cu = &j.cu;
@@ -574,25 +638,60 @@ unsafe fn upload_expert_pipelined(
     let total: usize = pieces.iter().map(|p| p.1).sum();
     if conv_free && !slot.is_null() && total <= slot_len && !copystream.is_null() {
         if let Some(memcpy_async) = cu.memcpy_async_fn() {
+            // Parallel-read fanout: post all three piece reads to the helper
+            // pool, then issue each piece's DMA as soon as its read lands.
+            // The submits stay back-to-back on this worker's own copy stream,
+            // preserving the driver batching that piece-granular jobs lost.
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
             let mut off = 0usize;
-            let mut ok = true;
-            for (src, src_len, _spec, dst, fpos) in pieces {
-                let ts = std::time::Instant::now();
+            // measured NEUTRAL end-to-end (spin 11.52 vs 11.76 interleaved):
+            // the ~9GB/s aggregate read ceiling is already saturated by the
+            // upload workers, so intra-worker read parallelism adds nothing.
+            // Kept opt-in for low-contention regimes.
+            static NOPAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let nopar = *NOPAR.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_PARREAD").is_none());
+            let mut posted = [false; 3];
+            for (bit, (src, src_len, _spec, _dst, fpos)) in pieces.iter().enumerate() {
                 let region = slot.add(off);
-                let mut direct = false;
-                if fpos.0 >= 0 {
-                    if let Some(f) = shard_files.get(fpos.0 as usize) {
-                        use std::os::windows::fs::FileExt;
-                        let dstd = std::slice::from_raw_parts_mut(region, src_len);
-                        if f.seek_read(dstd, fpos.1).is_ok() {
-                            direct = true;
+                posted[bit] = !nopar && pool.post(ReadTask {
+                    fpos: *fpos,
+                    src: *src,
+                    dst: region,
+                    len: *src_len,
+                    bit: bit as u8,
+                    done: done.clone(),
+                });
+                off += src_len;
+            }
+            let ts = std::time::Instant::now();
+            let mut ok = true;
+            let mut off = 0usize;
+            for (bit, (src, src_len, _spec, dst, fpos)) in pieces.into_iter().enumerate() {
+                let region = slot.add(off);
+                if !posted[bit] {
+                    // pool congested or absent: inline serial read, same behavior
+                    let mut direct = false;
+                    if fpos.0 >= 0 {
+                        if let Some(f) = shard_files.get(fpos.0 as usize) {
+                            use std::os::windows::fs::FileExt;
+                            let dstd = std::slice::from_raw_parts_mut(region, src_len);
+                            if f.seek_read(dstd, fpos.1).is_ok() {
+                                direct = true;
+                            }
                         }
                     }
+                    if !direct {
+                        std::ptr::copy_nonoverlapping(src, region, src_len);
+                    }
+                } else {
+                    // wait for this piece's read to land; pieces complete
+                    // roughly together, so the per-piece wait is usually
+                    // already satisfied past the first
+                    let mask = 1u8 << bit;
+                    while done.load(std::sync::atomic::Ordering::Acquire) & mask == 0 {
+                        std::hint::spin_loop();
+                    }
                 }
-                if !direct {
-                    std::ptr::copy_nonoverlapping(src, region, src_len);
-                }
-                WRK_STAGE_NS.fetch_add(ts.elapsed().as_nanos() as u64, Relaxed);
                 let th = std::time::Instant::now();
                 let rc = memcpy_async(
                     dst,
@@ -608,6 +707,7 @@ unsafe fn upload_expert_pipelined(
                 }
                 off += src_len;
             }
+            WRK_STAGE_NS.fetch_add(ts.elapsed().as_nanos() as u64, Relaxed);
             if ok {
                 let th = std::time::Instant::now();
                 let drained = cu.sync_stream(copystream);
@@ -659,9 +759,11 @@ impl ExpVram {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(10);
+        let read_pool = ReadPool::spawn(shard_files.clone());
         for _ in 0..nworkers {
             let rx = rx.clone();
             let shard_files_w = shard_files.clone();
+            let pool_w = read_pool.clone();
             std::thread::spawn(move || {
                 // Per-worker pinned staging slot: pageable uploads run through
                 // the driver bounce buffer at ~1.8 GB/s, while a host memcpy
@@ -675,6 +777,8 @@ impl ExpVram {
                 let mut copystream: *mut std::ffi::c_void = std::ptr::null_mut();
                 while let Ok(j) = rx.lock().unwrap().recv() {
                 unsafe {
+                    WRK_QUEUE_NS.fetch_add(j.enq.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let svc0 = std::time::Instant::now();
                     if slot.is_null() {
                         slot = j.cu.pinned_alloc(4 << 20);
                         slot_len = if slot.is_null() { 0 } else { 4 << 20 };
@@ -682,7 +786,8 @@ impl ExpVram {
                     }
                     let base = slot as *mut u8;
                     WRK_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let ok = upload_expert_pipelined(&j, base, slot_len, copystream, &shard_files_w);
+                    let ok = upload_expert_pipelined(&j, base, slot_len, copystream, &shard_files_w, &pool_w);
+                    WRK_SVC_NS.fetch_add(svc0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     j.flag.store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
                 }
             }
@@ -893,6 +998,7 @@ impl ExpVram {
             dst_d: d,
             cu: self.cu.clone(),
             flag: flag.clone(),
+            enq: std::time::Instant::now(),
         };
         if self.tx.send(job).is_err() {
             self.pool_free(g, glen);
@@ -4925,6 +5031,9 @@ impl Q4Exp {
             let stage = WRK_STAGE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
             let htod = WRK_HTOD_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
             let conv = WRK_CONV_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
+            let wq = WRK_QUEUE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
+            let wsv = WRK_SVC_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
+            let wjobs = WRK_JOBS.swap(0, std::sync::atomic::Ordering::Relaxed).max(1) as f32;
             let gpu_ms = if !ev_a.is_null() && !ev_b.is_null() {
                 cu.evt_ms(ev_a, ev_b)
             } else {
@@ -4949,7 +5058,7 @@ impl Q4Exp {
                 eprintln!("[lspan] {}", line);
             }
             eprintln!(
-                "[q4dev] tot {:.1} prol {:.1} fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1}) spec {:.0}%x{:.2} ms",
+                "[q4dev] tot {:.1} prol {:.1} fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1} q{:.0} s{:.0}) spec {:.0}%x{:.2} ms",
                 t_total.elapsed().as_secs_f32() * 1000.0,
                 t_prolog,
                 t_fwd.elapsed().as_secs_f32() * 1000.0,
@@ -4966,6 +5075,8 @@ impl Q4Exp {
                 stage,
                 htod,
                 conv,
+                wq * 1000.0 / wjobs,
+                wsv * 1000.0 / wjobs,
                 100.0 * SPEC_HIT.swap(0, std::sync::atomic::Ordering::Relaxed) as f32
                     / SPEC_TOT.swap(0, std::sync::atomic::Ordering::Relaxed).max(1) as f32,
                 SPEC_EXACT.swap(0, std::sync::atomic::Ordering::Relaxed) as f32
