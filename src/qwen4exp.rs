@@ -3099,6 +3099,148 @@ impl Q4Exp {
     }
 
     /// The output mixer: separate down/up, no inject.
+    /// Device-resident head chain: the grouped norm, both hc projections,
+    /// the gate mix and the vocab projection run back-to-back on the compute
+    /// stream behind the last layer with no intermediate syncs. The host only
+    /// syncs once for the logits download. Exact same math as the host path
+    /// up to float rounding in the transcendentals; None falls back.
+    fn head_chain_gpu(&self, ws: &HcWorkspace, cu: &crate::cuda::Cuda) -> Option<Vec<f32>> {
+        if std::env::var_os("TENSORHIVE_Q4_NOGPUHEAD").is_some() {
+            return None;
+        }
+        let cfg = &self.cfg;
+        let hc = cfg.hc;
+        let n_embd = cfg.n_embd;
+        let hclr = cfg.hc_lr;
+        let inv = 1.0 / hc as f32;
+
+        // head gamma, uploaded once (leak-once cache; process-lifetime)
+        static HEADGAMMA: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut gp = HEADGAMMA.load(std::sync::atomic::Ordering::Relaxed);
+        if gp == 0 {
+            let gbytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(self.hc_head_norm.as_ptr() as *const u8, self.hc_head_norm.len() * 4)
+            };
+            let p = cu.alloc_raw(gbytes.len())?;
+            if !cu.upload_bytes_raw(p, gbytes) {
+                return None;
+            }
+            match HEADGAMMA.compare_exchange(0, p as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
+                Ok(_) => gp = p as usize,
+                Err(v) => gp = v,
+            }
+        }
+
+        // logits device buffer, allocated once
+        static LOGITDEV: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let vocab = cfg.vocab;
+        let mut lp = LOGITDEV.load(std::sync::atomic::Ordering::Relaxed);
+        if lp == 0 {
+            let p = cu.alloc_raw(vocab * 4)?;
+            match LOGITDEV.compare_exchange(0, p as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
+                Ok(_) => lp = p as usize,
+                Err(v) => lp = v,
+            }
+        }
+
+        // 1. grouped rmsnorm with the head gamma
+        {
+            let mut a_res = ws.res.ptr();
+            let mut a_g = gp as *mut std::ffi::c_void;
+            let mut a_xn = ws.xn.ptr();
+            let mut a_e = n_embd as i32;
+            let mut a_eps = cfg.eps;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_res),
+                crate::cuda::Cuda::arg_ptr(&mut a_g),
+                crate::cuda::Cuda::arg_ptr(&mut a_xn),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_f32(&mut a_eps),
+            ];
+            if !cu.launch("hc_norm", hc as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        // 2. down projection rows hc_lr cols hc*embd
+        let dt = self.w.t("output_hc_down.weight").ok()?;
+        let db = self.w.g.tensor_bytes(dt).ok()?;
+        let d_cols = dt.dims[0] as usize;
+        let d_rows: usize = dt.dims[1..].iter().product::<u64>() as usize;
+        let dwptr = cu.quant_weight_ptr("output_hc_down.weight", d_rows, d_cols, dt.dtype, db)?;
+        if !cu.gemv_dev_raw_float(dwptr, d_rows, d_cols, dt.dtype, &ws.xn, &ws.lo_inj) {
+            return None;
+        }
+        // 3. lo = silu(lo_inj * inv)
+        {
+            let mut a_li = ws.lo_inj.ptr();
+            let mut a_lo = ws.lo.ptr();
+            let mut a_n = hclr as i32;
+            let mut a_inv = inv;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_li),
+                crate::cuda::Cuda::arg_ptr(&mut a_lo),
+                crate::cuda::Cuda::arg_i32(&mut a_n),
+                crate::cuda::Cuda::arg_f32(&mut a_inv),
+            ];
+            if !cu.launch("hc_lo", ((hclr + 255) / 256) as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        // 4. up projection rows hc*embd cols hc_lr
+        let ut = self.w.t("output_hc_up.weight").ok()?;
+        let ub = self.w.g.tensor_bytes(ut).ok()?;
+        let u_cols = ut.dims[0] as usize;
+        let u_rows: usize = ut.dims[1..].iter().product::<u64>() as usize;
+        let uwptr = cu.quant_weight_ptr("output_hc_up.weight", u_rows, u_cols, ut.dtype, ub)?;
+        if !cu.gemv_dev_raw_float(uwptr, u_rows, u_cols, ut.dtype, &ws.lo, &ws.gate) {
+            return None;
+        }
+        // 5. gate mix into mixed
+        {
+            let mut a_xn = ws.xn.ptr();
+            let mut a_g = ws.gate.ptr();
+            let mut a_m = ws.mixed.ptr();
+            let mut a_e = n_embd as i32;
+            let mut a_hc = hc as i32;
+            let mut a_inv = inv;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_xn),
+                crate::cuda::Cuda::arg_ptr(&mut a_g),
+                crate::cuda::Cuda::arg_ptr(&mut a_m),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_i32(&mut a_hc),
+                crate::cuda::Cuda::arg_f32(&mut a_inv),
+            ];
+            if !cu.launch("hc_gatemix", ((n_embd + 255) / 256) as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        // 6. vocab projection device-to-device
+        let ht = self.w.t("output.weight").ok()?;
+        let hb = self.w.g.tensor_bytes(ht).ok()?;
+        let h_cols = ht.dims[0] as usize;
+        let h_rows: usize = ht.dims[1..].iter().product::<u64>() as usize;
+        let hwptr = cu.quant_weight_ptr("output.weight", h_rows, h_cols, ht.dtype, hb)?;
+        if h_cols != n_embd {
+            return None;
+        }
+        if !cu.gemv_dev_raw_float_ptr(hwptr, h_rows, h_cols, ht.dtype, ws.mixed.ptr(), lp as *mut std::ffi::c_void) {
+            return None;
+        }
+        // single sync + logits download
+        if !cu.sync_dev() {
+            return None;
+        }
+        let mut logits = vec![0f32; vocab];
+        let lbytes: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(logits.as_mut_ptr() as *mut u8, vocab * 4)
+        };
+        if !cu.download_ptr(lp as *mut std::ffi::c_void, lbytes) {
+            return None;
+        }
+        Some(logits)
+    }
+
     fn hc_mix_head(&self, res_flat: &[f32]) -> Result<Vec<f32>> {
         let hc = self.cfg.hc;
         let n_embd = self.cfg.n_embd;
@@ -5063,21 +5205,32 @@ impl Q4Exp {
         if timing && !ev_b.is_null() {
             cu.evt_mark(ev_b);
         }
-        // head: download the streams once, mix on host, output projection
+        // head: the device chain pipelines behind the last layer in-stream
+        // with no intermediate sync; the host path keeps the old structure.
         let te0 = std::time::Instant::now();
-        if !cu.sync_dev() {
-            anyhow::bail!("final sync");
+        let mut gpu_logits = None;
+        if let Some(ws) = self.hcws.as_ref() {
+            gpu_logits = self.head_chain_gpu(ws, cu);
         }
-        let te1 = std::time::Instant::now();
-        let mut res_final = vec![0f32; n_embd * hc];
-        if !cu.download(&ws.res, &mut res_final) {
-            anyhow::bail!("final res download");
-        }
-        let te2 = std::time::Instant::now();
-        let mixed = self.hc_mix_head(&res_final)?;
-        let te3 = std::time::Instant::now();
-        let logits = self.w.matvec("output.weight", &mixed)?;
-        let te4 = std::time::Instant::now();
+        let (logits, te1, te2, te3, te4) = if let Some(lg) = gpu_logits {
+            let t = std::time::Instant::now();
+            (lg, t, t, t, t)
+        } else {
+            if !cu.sync_dev() {
+                anyhow::bail!("final sync");
+            }
+            let te1 = std::time::Instant::now();
+            let mut res_final = vec![0f32; n_embd * hc];
+            if !cu.download(&ws.res, &mut res_final) {
+                anyhow::bail!("final res download");
+            }
+            let te2 = std::time::Instant::now();
+            let mixed = self.hc_mix_head(&res_final)?;
+            let te3 = std::time::Instant::now();
+            let logits = self.w.matvec("output.weight", &mixed)?;
+            let te4 = std::time::Instant::now();
+            (logits, te1, te2, te3, te4)
+        };
         if timing && pos % 16 == 0 {
             eprintln!(
                 "[tend] sync {}us dl {}us mix {}us headmv {}us",
