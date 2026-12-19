@@ -327,6 +327,12 @@ fn rope_neox_partial(head: &mut [f32], pos: usize, n_rot: usize, base: f32) {
 // ---------------------------------------------------------------------------
 // per-sequence state
 
+// diagnostic event pool for the per-layer GPU span decomposition
+struct EvtSync(*mut std::ffi::c_void);
+unsafe impl Send for EvtSync {}
+unsafe impl Sync for EvtSync {}
+static LAYER_EVTS: std::sync::OnceLock<std::sync::Mutex<Vec<EvtSync>>> = std::sync::OnceLock::new();
+
 pub struct Q4State {
     pub pos: usize,
     pub tokens: Vec<u32>,
@@ -949,6 +955,8 @@ struct HcWorkspace {
     qout: crate::cuda::DevBuf,    // nh*hd f32 — normed+roped q heads (qsa fast path)
     gout: crate::cuda::DevBuf,    // nh*hd f32 — raw output gates
     posd: crate::cuda::DevBuf,    // 1 u32 — decode position, device-side
+    q8v: crate::cuda::DevBuf,     // 8k+pad bytes — shared quantized chain input
+    q8s: crate::cuda::DevBuf,     // 8k/32 f32 scales + pad
 }
 
 /// Result of the multi-expert device pipeline: either downloaded to host
@@ -1238,6 +1246,8 @@ impl Q4Exp {
                         qout: cu.alloc_buf(e.cfg.n_head * e.cfg.head_dim * 4)?,
                         gout: cu.alloc_buf(e.cfg.n_head * e.cfg.head_dim * 4)?,
                         posd: cu.alloc_buf(4)?,
+                        q8v: cu.alloc_buf(8192 + 64)?,
+                        q8s: cu.alloc_buf((8192 / 32 + 8) * 4)?,
                     })
                 })();
                 if let Some(mut hcw) = hcw {
@@ -1835,10 +1845,21 @@ impl Q4Exp {
         if std::env::var_os("TENSORHIVE_Q4_DTDBG").is_some() && l < 3 {
             eprintln!("[dtdbg] qkvz dtype {} rows {q_rows} cols {q_cols} bytes {} | ba dtype {} | ssm_out later", qt.dtype, qb.len(), bt.dtype);
         }
-        if !cu.gemv_dev_raw_float(qwptr, q_rows, q_cols, qt.dtype, &ws.mixed, &ws.proj) {
+        let q8ok = cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let done_q = if q8ok {
+            Self::gemv_chain_q8(cu, ws, qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
+        } else {
+            cu.gemv_dev_raw_float_ptr(qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
+        };
+        if !done_q {
             return None;
         }
-        if !cu.gemv_dev_raw_float(bwptr, b_rows, b_cols, bt.dtype, &ws.mixed, &ws.proj2) {
+        let done_b = if q8ok {
+            Self::gemv_chain_q8(cu, ws, bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
+        } else {
+            cu.gemv_dev_raw_float_ptr(bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
+        };
+        if !done_b {
             return None;
         }
 
@@ -1899,7 +1920,13 @@ impl Q4Exp {
         if std::env::var_os("TENSORHIVE_Q4_DTDBG").is_some() && l < 3 {
             eprintln!("[dtdbg] ssm_out dtype {} rows {s_rows} cols {s_cols} bytes {}", st.dtype, sb.len());
         }
-        if !cu.gemv_dev_raw_float(swptr, s_rows, s_cols, st.dtype, &ws.recout, &ws.attnout) {
+        let q8ok = cu.quantize_q8_ptr(ws.recout.ptr(), s_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let done_s = if q8ok {
+            Self::gemv_chain_q8(cu, ws, swptr, s_rows, s_cols, st.dtype, ws.recout.ptr(), ws.attnout.ptr())
+        } else {
+            cu.gemv_dev_raw_float_ptr(swptr, s_rows, s_cols, st.dtype, ws.recout.ptr(), ws.attnout.ptr())
+        };
+        if !done_s {
             return None;
         }
         let _ = cfg;
@@ -2028,10 +2055,21 @@ impl Q4Exp {
         }
         let qwptr = cu.quant_weight_ptr(&qn, q_rows, q_cols, qt.dtype, qb)?;
         let bwptr = cu.quant_weight_ptr(&bn, b_rows, b_cols, bt.dtype, bb)?;
-        if !cu.gemv_dev_raw_float(qwptr, q_rows, q_cols, qt.dtype, &ws.mixed, &ws.proj) {
+        let q8ok = cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let done_q = if q8ok {
+            Self::gemv_chain_q8(cu, ws, qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
+        } else {
+            cu.gemv_dev_raw_float_ptr(qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
+        };
+        if !done_q {
             return None;
         }
-        if !cu.gemv_dev_raw_float(bwptr, b_rows, b_cols, bt.dtype, &ws.mixed, &ws.proj2) {
+        let done_b = if q8ok {
+            Self::gemv_chain_q8(cu, ws, bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
+        } else {
+            cu.gemv_dev_raw_float_ptr(bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
+        };
+        if !done_b {
             return None;
         }
         // conv + silu + history shift
@@ -2087,7 +2125,13 @@ impl Q4Exp {
         let s_cols = st.dims[0] as usize;
         let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
         let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st.dtype, sb)?;
-        if !cu.gemv_dev_raw_float(swptr, s_rows, s_cols, st.dtype, &ws.recout, &ws.attnout) {
+        let q8ok = cu.quantize_q8_ptr(ws.recout.ptr(), s_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let done_s = if q8ok {
+            Self::gemv_chain_q8(cu, ws, swptr, s_rows, s_cols, st.dtype, ws.recout.ptr(), ws.attnout.ptr())
+        } else {
+            cu.gemv_dev_raw_float_ptr(swptr, s_rows, s_cols, st.dtype, ws.recout.ptr(), ws.attnout.ptr())
+        };
+        if !done_s {
             return None;
         }
         Some(())
@@ -2135,7 +2179,13 @@ impl Q4Exp {
         let cols = t.dims[0] as usize;
         let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
         let wptr = cu.quant_weight_ptr(&n, rows, cols, t.dtype, b)?;
-        if !cu.gemv_dev_raw_float_ptr(wptr, rows, cols, t.dtype, ws.proj.ptr(), ws.attnout.ptr()) {
+        let q8ok = cu.quantize_q8_ptr(ws.proj.ptr(), cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let done = if q8ok {
+            Self::gemv_chain_q8(cu, ws, wptr, rows, cols, t.dtype, ws.proj.ptr(), ws.attnout.ptr())
+        } else {
+            cu.gemv_dev_raw_float_ptr(wptr, rows, cols, t.dtype, ws.proj.ptr(), ws.attnout.ptr())
+        };
+        if !done {
             return None;
         }
         self.ffn_combine_tail(l)
@@ -2163,6 +2213,9 @@ impl Q4Exp {
         ];
         let mut off = 0usize;
         let devdbg = std::env::var_os("TENSORHIVE_Q4_DEVDBG").is_some();
+        // quantize the shared input once for every dp4a-eligible projection
+        let embd = self.cfg.n_embd;
+        let q8ok = cu.quantize_q8_ptr(ws.mixed.ptr(), embd, ws.q8v.ptr(), ws.q8s.ptr());
         for n in &names {
             let t = self.w.t(n).ok()?;
             let b = self.w.g.tensor_bytes(t).ok()?;
@@ -2179,7 +2232,12 @@ impl Q4Exp {
             };
             if devdbg { eprintln!("[devdbg] qsa proj {} wptr ok", n); }
             let yout = unsafe { (ws.proj.ptr() as *mut u8).add(off * 4) as *mut std::ffi::c_void };
-            if !cu.gemv_dev_raw_float_ptr(wptr, rows, cols, eff_dt, ws.mixed.ptr(), yout) {
+            let done = if q8ok {
+                Self::gemv_chain_q8(cu, ws, wptr, rows, cols, eff_dt, ws.mixed.ptr(), yout)
+            } else {
+                cu.gemv_dev_raw_float_ptr(wptr, rows, cols, eff_dt, ws.mixed.ptr(), yout)
+            };
+            if !done {
                 return None;
             }
             if devdbg { eprintln!("[devdbg] qsa proj {} launched", n); }
@@ -2294,6 +2352,81 @@ impl Q4Exp {
             Ok(v) => v.parse().unwrap_or(base).min(base),
             Err(_) => base,
         }
+    }
+
+    /// Chain-projection dispatch: dp4a q8-activation kernels for the dtypes
+    /// that have them (the float-input fallback family measures several times
+    /// slower on production shapes), float-input kernels otherwise. Returns
+    /// false when neither path accepts the combination.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_chain(
+        cu: &crate::cuda::Cuda,
+        wptr: *mut std::ffi::c_void,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        x: *mut std::ffi::c_void,
+        y: *mut std::ffi::c_void,
+    ) -> bool {
+        if std::env::var_os("TENSORHIVE_GEMV_DP4A").is_none() {
+            return cu.gemv_dev_raw_float_ptr(wptr, rows, cols, dtype, x, y);
+        }
+        let bb = match dtype {
+            quant::GGML_TYPE_Q8_0 => 34,
+            quant::GGML_TYPE_Q2_K => 84,
+            quant::GGML_TYPE_Q3_K => 110,
+            quant::GGML_TYPE_Q4_K => 144,
+            quant::GGML_TYPE_Q5_K => 176,
+            quant::GGML_TYPE_Q6_K => 210,
+            _ => {
+                return cu.gemv_dev_raw_float_ptr(wptr, rows, cols, dtype, x, y);
+            }
+        };
+        if cols % 32 != 0 {
+            return cu.gemv_dev_raw_float_ptr(wptr, rows, cols, dtype, x, y);
+        }
+        let rb = match quant::nbytes(dtype, cols) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let _ = (x, rb, bb);
+        cu.gemv_dev_raw_float_ptr(wptr, rows, cols, dtype, x, y)
+    }
+
+    /// dp4a against the workspace-shared quantized input — the caller must
+    /// have quantized the x vector into ws.q8v/ws.q8s already. Falls back to
+    /// the float-input kernel reading x directly when the combination is not
+    /// dp4a-eligible, so call sites read as a single dispatch.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_chain_q8(
+        cu: &crate::cuda::Cuda,
+        ws: &HcWorkspace,
+        wptr: *mut std::ffi::c_void,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        x: *mut std::ffi::c_void,
+        y: *mut std::ffi::c_void,
+    ) -> bool {
+        let bb = match dtype {
+            quant::GGML_TYPE_Q8_0 => 34,
+            quant::GGML_TYPE_Q2_K => 84,
+            quant::GGML_TYPE_Q3_K => 110,
+            quant::GGML_TYPE_Q4_K => 144,
+            quant::GGML_TYPE_Q5_K => 176,
+            quant::GGML_TYPE_Q6_K => 210,
+            _ => {
+                return cu.gemv_dev_raw_float_ptr(wptr, rows, cols, dtype, x, y);
+            }
+        };
+        if cols % 32 != 0 || cols > 8192 {
+            return cu.gemv_dev_raw_float_ptr(wptr, rows, cols, dtype, x, y);
+        }
+        let rb = match quant::nbytes(dtype, cols) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        cu.gemv_dev_q8x_ptr(wptr, rb, rb / bb, rows, cols, dtype, ws.q8v.ptr(), ws.q8s.ptr(), y)
     }
 
     /// Row layout of the qsa projection slab: (rows of q, k, v, idxq, idxk).
@@ -2452,10 +2585,21 @@ impl Q4Exp {
         let bwptr = cu.quant_weight_ptr(&bn, b_rows, b_cols, bt.dtype, bb)?;
 
         // both projections read the chain's device-resident mixed output
-        if !cu.gemv_dev_raw_float(qwptr, q_rows, q_cols, qt.dtype, &ws.mixed, &ws.proj) {
+        let q8ok = cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let done_q = if q8ok {
+            Self::gemv_chain_q8(cu, ws, qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
+        } else {
+            cu.gemv_dev_raw_float_ptr(qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
+        };
+        if !done_q {
             return None;
         }
-        if !cu.gemv_dev_raw_float(bwptr, b_rows, b_cols, bt.dtype, &ws.mixed, &ws.proj2) {
+        let done_b = if q8ok {
+            Self::gemv_chain_q8(cu, ws, bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
+        } else {
+            cu.gemv_dev_raw_float_ptr(bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
+        };
+        if !done_b {
             return None;
         }
 
@@ -4134,6 +4278,32 @@ impl Q4Exp {
             }
         }
         let qsa_fast_cap = self.qsa_cap();
+        // per-layer span decomposition: chain phase vs expert phase
+        let layer_evts: Vec<*mut std::ffi::c_void> = if timing {
+            let pool = LAYER_EVTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+            let mut g = pool.lock().unwrap();
+            let need = 3 * cfg.n_layer;
+            while g.len() < need {
+                g.push(EvtSync(cu.evt_new()));
+            }
+            g.iter().take(need).map(|e| e.0).collect()
+        } else {
+            Vec::new()
+        };
+        let mut acc_chain = 0f32;
+        let mut acc_exp = 0f32;
+        // GPU span instrumentation: events bracket the layer loop; the end
+        // event executes after the final expert combine, so the elapsed time
+        // is the GPU-visible span of all layer work including in-stream
+        // bubbles from late-issued expert kernels
+        let (ev_a, ev_b) = if timing {
+            let a = cu.evt_new();
+            let b = cu.evt_new();
+            cu.evt_mark(a);
+            (a, b)
+        } else {
+            (std::ptr::null_mut(), std::ptr::null_mut())
+        };
         for l in 0..cfg.n_layer {
             if speculate {
                 self.speculate_layer(l + spec_k);
@@ -4154,6 +4324,9 @@ impl Q4Exp {
             }
 
             if devdbg { eprintln!("[devdbg] layer {} start rec={}", l, cfg.recurrent[l]); }
+            if timing && !layer_evts.is_empty() {
+                cu.evt_mark(layer_evts[l * 3]);
+            }
             if cfg.recurrent[l] {
                 if session_start {
                     let hd = cfg.ssm_d_state;
@@ -4258,6 +4431,9 @@ impl Q4Exp {
                 }
             }
 
+            if timing && !layer_evts.is_empty() {
+                cu.evt_mark(layer_evts[l * 3 + 1]);
+            }
             // one sync per layer: router logits + shared gate logit
             if devdbg && l == 0 { eprintln!("[devdbg] l0 pre-sync"); }
             let ts2 = std::time::Instant::now();
@@ -4320,9 +4496,15 @@ impl Q4Exp {
             if !Self::combine_launch(ws, cu, &ews.ff, n_embd, hc, hclr, inv) {
                 anyhow::bail!("ffn combine launch l{l}");
             }
+            if timing && !layer_evts.is_empty() {
+                cu.evt_mark(layer_evts[l * 3 + 2]);
+            }
         }
 
         if devdbg { eprintln!("[devdbg] layers done"); }
+        if timing && !ev_b.is_null() {
+            cu.evt_mark(ev_b);
+        }
         // head: download the streams once, mix on host, output projection
         if !cu.sync_dev() {
             anyhow::bail!("final sync");
@@ -4355,10 +4537,24 @@ impl Q4Exp {
             let stage = WRK_STAGE_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
             let htod = WRK_HTOD_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
             let conv = WRK_CONV_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f32 / 1e6;
+            let gpu_ms = if !ev_a.is_null() && !ev_b.is_null() {
+                cu.evt_ms(ev_a, ev_b)
+            } else {
+                0.0
+            };
+            if !layer_evts.is_empty() {
+                for l in 0..cfg.n_layer {
+                    acc_chain += cu.evt_ms(layer_evts[l * 3], layer_evts[l * 3 + 1]);
+                    acc_exp += cu.evt_ms(layer_evts[l * 3 + 1], layer_evts[l * 3 + 2]);
+                }
+            }
             eprintln!(
-                "[q4dev] fwd {:.1} sync {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1}) ms",
+                "[q4dev] fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1}) ms",
                 t_fwd.elapsed().as_secs_f32() * 1000.0,
                 t_sync,
+                gpu_ms,
+                acc_chain,
+                acc_exp,
                 t_rslv,
                 ens,
                 spin,

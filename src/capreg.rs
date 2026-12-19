@@ -174,6 +174,7 @@ static ENTRIES: &[CapEntry] = &[
     e(Matvec, Q5K, Decode1, CudaCustom, CpuReference, "gemv_q5_k", false, "float-input fallback superseded by dp4a v2"),
     e(Matvec, Q6K, Decode1, CudaCustom, CpuReference, "gemv_q6_k", false, "float-input fallback superseded by dp4a v2"),
     e(Matvec, Q8_0, Decode1, CudaCustom, CpuReference, "gemv_q8_0", false, "float-input fallback for q8_0"),
+    e(Matvec, Q8_0, Decode1, CudaCustom, DeviceVerified, "gemv_q8_0_v2", false, "warp-per-row float-input; v2bench-validated 1036-1286 GB/s on chain shapes, 2x splitk"),
     // legacy v1 gemv row kernels (kept loadable, superseded by v2)
     e(Matvec, Q4K, Decode1, CudaDp4a, Accelerated, "gemv_q4_k_q8", false, "v1 superseded by v2; retained for fallback"),
     e(Matvec, Q6K, Decode1, CudaDp4a, Accelerated, "gemv_q6_k_q8", false, "v1 superseded by v2; retained for fallback"),

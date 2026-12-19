@@ -821,6 +821,7 @@ impl Cuda {
                             "dequant_q6_k_to_q8",
                             "dequant_q8_0_to_q8",
                             "gemm_q8_batch",
+                            "gemv_q8_0_v2",
                             "gemv_q8_0_q8",
                             "gemv_q4_k_q8",
                             "gemv_q6_k_q8",
@@ -2973,6 +2974,238 @@ impl Cuda {
         }
     }
 
+    /// Quantize a device float vector into caller-owned q8 storage, once per
+    /// chain. Uses the batch kernel with batch=1; the sum output the kernel
+    /// writes is needed only by kernels that apply zero-point corrections —
+    /// the dp4a gemv family here does not, so the sums go into a scratch.
+    pub fn quantize_q8_ptr(
+        &self,
+        x: *mut c_void,
+        cols: usize,
+        q8: *mut c_void,
+        q8d: *mut c_void,
+    ) -> bool {
+        let qf = match self.kernels.get("quantize_q8") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if !self.ensure_scratch(&mut s, cols, 1) {
+            return false;
+        }
+        let mut a_x = x;
+        let mut a_q = q8;
+        let mut a_d = q8d;
+        let mut a_s = s.q8s;
+        let mut a_n = cols as i32;
+        let mut qargs = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_d),
+            Self::arg_ptr(&mut a_s),
+            Self::arg_i32(&mut a_n),
+        ];
+        let qwarps = (cols / 32) as u32;
+        let qgrid = ((qwarps + 3) / 4).max(1);
+        drop(s);
+        unsafe {
+            cu_launch(
+                qf, qgrid, 1, 1, 128, 1, 1, 0,
+                self.stream, qargs.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+    /// dp4a gemv against pre-quantized activations — no quantize launch, the
+    /// caller owns the q8 layout and shares it across all gemvs in a chain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_dev_q8x_ptr(
+        &self,
+        wptr: *mut c_void,
+        row_bytes: usize,
+        nblocks: usize,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        q8: *mut c_void,
+        q8d: *mut c_void,
+        y: *mut c_void,
+    ) -> bool {
+        let (kname, _bb) = match kernel_name_q8(dtype) {
+            Some(v) => v,
+            None => return false,
+        };
+        let func = match self.kernels.get(kname) {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let v2name = match dtype {
+            t if t == quant::GGML_TYPE_Q4_K && row_bytes % 16 == 0 && cols % 256 == 0 => {
+                Some("gemv_q4_k_q8v2")
+            }
+            t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => Some("gemv_q6_k_q8v2"),
+            t if t == quant::GGML_TYPE_Q2_K && cols % 256 == 0 => Some("gemv_q2_k_q8v2"),
+            t if t == quant::GGML_TYPE_Q3_K && cols % 256 == 0 => Some("gemv_q3_k_q8v2"),
+            t if t == quant::GGML_TYPE_Q5_K && cols % 256 == 0 => Some("gemv_q5_k_q8v2"),
+            _ => None,
+        };
+        let v2func = v2name.and_then(|n| self.kernels.get(n)).copied();
+        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let (launch_func, grid, block) = if std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() {
+            if let Some(f) = v2func {
+                (f, ((rows + 3) / 4).max(1) as u32, 128)
+            } else {
+                (func, rows.max(1) as u32, warps * 32)
+            }
+        } else {
+            (func, rows.max(1) as u32, warps * 32)
+        };
+        let mut a_w = wptr;
+        let mut a_q8 = q8;
+        let mut a_q8d = q8d;
+        let mut a_y = y;
+        let mut a_rows = rows as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rows),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+        ];
+        unsafe {
+            cu_launch(
+                launch_func, grid, 1, 1, block, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+    /// Raw-pointer variant of gemv_dev_dp4a_raw for chain orchestration:
+    /// quantizes the float x on device into the shared scratch, then runs the
+    /// dp4a kernel family. Single-stream ordering makes the shared scratch
+    /// safe across consecutive pairs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_dev_dp4a_ptr(
+        &self,
+        wptr: *mut c_void,
+        row_bytes: usize,
+        nblocks: usize,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        x: *mut c_void,
+        y: *mut c_void,
+    ) -> bool {
+        let (kname, _block_bytes) = match kernel_name_q8(dtype) {
+            Some(v) => v,
+            None => return false,
+        };
+        let func = match self.kernels.get(kname) {
+            Some(f) => *f,
+            None => return false,
+        };
+        let qf = match self.kernels.get("quantize_q8") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if !self.ensure_scratch(&mut s, cols, rows) {
+            return false;
+        }
+        let mut a_x = x;
+        let mut a_q = s.q8;
+        let mut a_d = s.q8d;
+        let mut a_s = s.q8s;
+        let mut a_n = cols as i32;
+        let mut qargs = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_d),
+            Self::arg_ptr(&mut a_s),
+            Self::arg_i32(&mut a_n),
+        ];
+        let qwarps = (cols / 32) as u32;
+        let qgrid = ((qwarps + 3) / 4).max(1);
+        unsafe {
+            if cu_launch(
+                qf, qgrid, 1, 1, 128, 1, 1, 0,
+                self.stream, qargs.as_mut_ptr(), std::ptr::null_mut(),
+            ) != 0 {
+                return false;
+            }
+        }
+        let v2name = match dtype {
+            t if t == quant::GGML_TYPE_Q4_K && row_bytes % 16 == 0 && cols % 256 == 0 => {
+                Some("gemv_q4_k_q8v2")
+            }
+            t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => Some("gemv_q6_k_q8v2"),
+            t if t == quant::GGML_TYPE_Q2_K && cols % 256 == 0 => Some("gemv_q2_k_q8v2"),
+            t if t == quant::GGML_TYPE_Q3_K && cols % 256 == 0 => Some("gemv_q3_k_q8v2"),
+            t if t == quant::GGML_TYPE_Q5_K && cols % 256 == 0 => Some("gemv_q5_k_q8v2"),
+            _ => None,
+        };
+        let v2func = v2name.and_then(|n| self.kernels.get(n)).copied();
+        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let (launch_func, grid, block) = if std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() {
+            if let Some(f) = v2func {
+                (f, ((rows + 3) / 4).max(1) as u32, 128)
+            } else {
+                (func, rows.max(1) as u32, warps * 32)
+            }
+        } else {
+            (func, rows.max(1) as u32, warps * 32)
+        };
+        let mut a_w = wptr;
+        let mut a_q8 = s.q8;
+        let mut a_q8d = s.q8d;
+        let mut a_y = y;
+        let mut a_rows = rows as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rows),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+        ];
+        drop(s);
+        unsafe {
+            cu_launch(
+                launch_func, grid, 1, 1, block, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
     /// Multi-expert integer GEMV: one launch covers `nmat` weight matrices
     /// whose device pointers sit in a device-side table. All matrices share
     /// the dtype/geometry; the activation is either shared (strides 0) or
@@ -3494,6 +3727,18 @@ pub fn gemv_batch_dp4a_raw(
 
     /// Raw-pointer float-input GEMV for quant types that have no q8 kernel.
     /// The activation stays in f32; the kernel dequantizes weights inline.
+    /// q8_0 warp-per-row v2 dispatch: v2bench measured 1036-1286 GB/s vs
+    /// 480-680 splitk on the qwen4exp chain shapes, but loses below ~1024
+    /// rows because the rows/4 grid starves the SMs. TENSORHIVE_NO_Q8V2
+    /// forces the splitk path for A/B.
+    fn q8v2_eligible(&self, dtype: u32, rows: usize, cols: usize) -> bool {
+        dtype == quant::GGML_TYPE_Q8_0
+            && rows >= 1024
+            && cols % 32 == 0
+            && std::env::var_os("TENSORHIVE_NO_Q8V2").is_none()
+            && self.kernels.contains_key("gemv_q8_0_v2")
+    }
+
     pub fn gemv_dev_raw_float(
         &self,
         wptr: *mut c_void,
@@ -3503,10 +3748,13 @@ pub fn gemv_batch_dp4a_raw(
         x: &DevBuf,
         y: &DevBuf,
     ) -> bool {
-        let (kname, block_bytes) = match kernel_name(dtype) {
+        let (mut kname, block_bytes) = match kernel_name(dtype) {
             Some(v) => v,
             None => return false,
         };
+        if self.q8v2_eligible(dtype, rows, cols) {
+            kname = "gemv_q8_0_v2";
+        }
         let func = match self.kernels.get(kname) {
             Some(f) => *f,
             None => return false,
@@ -3562,10 +3810,13 @@ pub fn gemv_batch_dp4a_raw(
         x: *mut c_void,
         y: *mut c_void,
     ) -> bool {
-        let (kname, block_bytes) = match kernel_name(dtype) {
+        let (mut kname, block_bytes) = match kernel_name(dtype) {
             Some(v) => v,
             None => return false,
         };
+        if self.q8v2_eligible(dtype, rows, cols) {
+            kname = "gemv_q8_0_v2";
+        }
         let func = match self.kernels.get(kname) {
             Some(f) => *f,
             None => return false,
@@ -5505,10 +5756,13 @@ pub fn gemv_batch_dp4a_raw(
         x: &DevBuf,
         y: &DevBuf,
     ) -> bool {
-        let (kname, block_bytes) = match kernel_name(dtype) {
+        let (mut kname, block_bytes) = match kernel_name(dtype) {
             Some(v) => v,
             None => return false,
         };
+        if self.q8v2_eligible(dtype, rows, cols) {
+            kname = "gemv_q8_0_v2";
+        }
         let func = match self.kernels.get(kname) {
             Some(f) => *f,
             None => return false,

@@ -90,6 +90,40 @@ fn silu(v: f32) -> f32 {
     v / (1.0 + (-v).exp())
 }
 
+/// Routed count and router mass per (layer, expert) from the batch router.
+pub fn route_stats(
+    l: usize,
+    probs: &[f32],
+    order: &[usize],
+    path: &str,
+) -> anyhow::Result<()> {
+    const STRIDE: usize = 1024;
+    let e = probs.len();
+    anyhow::ensure!(e <= STRIDE, "expert table too large");
+    static ACC: OnceLock<Mutex<Vec<[f64; 2]>>> = OnceLock::new();
+    static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let acc = ACC.get_or_init(|| Mutex::new(vec![[0.0; 2]; 4096 * STRIDE]));
+    LAST.fetch_max(l, std::sync::atomic::Ordering::Relaxed);
+    let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut a = acc.lock().unwrap();
+        for &i in order {
+            a[l * STRIDE + i][0] += 1.0;
+            a[l * STRIDE + i][1] += probs[i] as f64;
+        }
+    }
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let a = acc.lock().unwrap();
+    for l in 0..=last {
+        for i in 0..e {
+            let r = &a[l * STRIDE + i];
+            writeln!(f, "{l} {i} {} {:.6}", r[0] as u64, r[1])?;
+        }
+    }
+    Ok(())
+}
+
 /// ||E_e(x)||^2 for every expert e of layer l (unweighted by the router).
 pub fn expert_energy(
     model: &crate::model::Model,

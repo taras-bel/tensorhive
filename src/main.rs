@@ -1021,19 +1021,28 @@ fn generate_qwen4exp(
         .map(|s| s.clone().into_bytes())
         .collect();
     let mut out_bytes: Vec<u8> = Vec::new();
+    let loopdbg = std::env::var_os("TENSORHIVE_Q4_LOOPDBG").is_some();
+    let mut acc_sample = 0f32;
+    let mut acc_print = 0f32;
+    let mut acc_fwd = 0f32;
+    let mut acc_n = 0u32;
     for _ in 0..params.max_tokens {
         let t_step = std::time::Instant::now();
+        let t0 = std::time::Instant::now();
         let next = if params.temperature <= 0.0 {
             tensorhive::sample::greedy(&logits, &params, &recent)
         } else {
             sampler.sample(&logits, &params, &recent)
         };
+        let ms_sample = t0.elapsed().as_secs_f32() * 1000.0;
         if tok.is_stop(next) {
             break;
         }
+        let t0 = std::time::Instant::now();
         let piece = tok.decode_bytes(&[next]);
         out_bytes.extend_from_slice(&piece);
         emit_utf8(&mut pending, &piece);
+        let ms_print = t0.elapsed().as_secs_f32() * 1000.0;
         // stop-sequence check on the rolling output
         if stop_bytes.iter().any(|s| {
             !s.is_empty() && out_bytes.len() >= s.len() && out_bytes.ends_with(s)
@@ -1045,7 +1054,18 @@ fn generate_qwen4exp(
         if generated >= params.max_tokens {
             break;
         }
+        let t0 = std::time::Instant::now();
         logits = eng.forward(&mut st, next)?;
+        let ms_fwd = t0.elapsed().as_secs_f32() * 1000.0;
+        if loopdbg {
+            acc_sample += ms_sample;
+            acc_print += ms_print;
+            acc_fwd += ms_fwd;
+            acc_n += 1;
+            if acc_n % 32 == 0 {
+                eprintln!("[loopdbg] sample {:.2} print {:.2} callfwd {:.2} ms/tok", acc_sample / acc_n as f32, acc_print / acc_n as f32, acc_fwd / acc_n as f32);
+            }
+        }
         let ms = t_step.elapsed().as_secs_f32() * 1000.0;
         decode_ms += ms;
         token_ms.push(ms);

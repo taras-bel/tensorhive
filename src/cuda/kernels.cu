@@ -145,6 +145,47 @@ extern "C" __global__ void gemv_q8_0(const unsigned char *__restrict__ w,
     ROW_SPLITK_DONE
 }
 
+// Q8_0 warp-per-row v2 (float input). Measured on RTX 5090 (v2bench.cu,
+// production qwen4exp chain shapes, in-graph): qkv_gate r12288c2048 654->
+// 1286 GB/s (40.9->20.8us), attn_q 641->1199, ssm_out 481->1036, hc_up
+// 271->679. Loses for small rows (<1024) because the rows/4 grid starves
+// the SMs - host dispatches by row count. Lane map: lane_g = lane>>3 picks
+// one of 4 blocks per pass, lane_b = (lane&7)*4 the byte offset inside the
+// block; each lane covers 4 consecutive int8 values loaded as two u16s
+// (blk+2 is only 2-aligned) and fused with a float4 activation load.
+extern "C" __global__ void gemv_q8_0_v2(const unsigned char *__restrict__ w,
+                                        const float *__restrict__ x,
+                                        float *__restrict__ y, int rows, int cols,
+                                        int row_bytes, int nblocks) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    const int lane_g = lane >> 3;
+    const int lane_b = (lane & 7) * 4;
+    float acc = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + lane_g;
+        if (b < nblocks) {
+            const unsigned char *blk = rp + (long)b * 34;
+            const float d = h2f(blk);
+            const signed char *wq = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+            unsigned short lo; memcpy(&lo, wq, 2);
+            unsigned short hi; memcpy(&hi, wq + 2, 2);
+            int packed = (int)lo | ((int)hi << 16);
+            const float4 xv = *reinterpret_cast<const float4 *>(x + (long)b * 32 + lane_b);
+            float part = 0.0f;
+            part += (float)(signed char)(packed & 0xff) * xv.x;
+            part += (float)(signed char)((packed >> 8) & 0xff) * xv.y;
+            part += (float)(signed char)((packed >> 16) & 0xff) * xv.z;
+            part += (float)(signed char)((packed >> 24) & 0xff) * xv.w;
+            acc += d * part;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = acc;
+}
+
 // Q8_K: 256 int8 values, lane l handles positions l, 32+l, ..., 224+l.
 extern "C" __global__ void gemv_q8_k(const unsigned char *__restrict__ w,
                                      const float *__restrict__ x,
