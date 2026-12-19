@@ -33,6 +33,16 @@
 - topk=1 (TENSORHIVE_TOPK_DECODE=1) halves bytes; измеренный выигрыш ~40% не 2x —
   есть фиксированный per-layer overhead floor ~10-18ms/слой (декомпозиция не завершена)
 
+## CUDA/WDDM платформенные ограничения (измерено 2026-12-19)
+- **cudaHostRegister НЕ работает на file-backed mmap** — rc=2 (out of memory) при любом
+  размере 1-256MB и обоих флагах (default/portable); anonymous VirtualAlloc регистрируется
+  нормально. Direct-DMA из mmap мёртв как класс — staged read в pinned slot неизбежен.
+- Registered anon memory DMA = pinned скорость (49.9 vs 49.5 GB/s, copy engine gen5);
+  unregistered pageable — 9.5 GB/s bounce-buffer. Регистрация дешёвая: 2GB за 5.4ms.
+- cudaMalloc/Free пара 300-800us на WDDM — пулы обязательны для churn-нагрузок.
+- Пустой kernel launch 12.6us stream-serial immediate; CUDA graphs: ~10us фикс +
+  marginal per-node зависящий от grid: 1.26us (grid 32) → 3.2 (512) → 15-20us (2048).
+
 ## Методологические ловушки
 - llama-bench pp-числа НЕВОСПРОИЗВОДИМЫ честным AVX2 compute — использовать llama-cli
 - Windows cargo: mtime source-файлов после python-write может не обновляться —
