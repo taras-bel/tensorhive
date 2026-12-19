@@ -402,6 +402,14 @@ struct ExpEnt {
 /// Real-routing popularity counters: (layer, expert) visit counts, indexed
 /// layer-major. Written only where the router output is authoritative (never
 /// by speculative prefetches), dumpable for offline skew analysis.
+// per-layer pinned staging slots for the expert indirection table: the
+// resolution writes the table here with a plain memcpy and the captured
+// expert graph copies it to the device buffer with its first node
+// (tab_copy), so no memcpy submission ever happens in the resolution
+// window. Reuse safety: the host syncs every layer, the GPU cannot lag a
+// full token behind, so a slot is never rewritten while still being read.
+pub static PIN_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub static SPEC_TOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SPEC_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SPEC_EXACT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2719,6 +2727,7 @@ impl Q4Exp {
     #[allow(clippy::too_many_arguments)]
     fn expert_chain_kernels(
         &self,
+        tab_src: *const std::ffi::c_void,
         gm: (u32, usize, usize),
         um: (u32, usize, usize),
         dm: (u32, usize, usize),
@@ -2741,6 +2750,22 @@ impl Q4Exp {
         let gu = ws.gu.ptr();
         let routed = nexp - 1;
 
+        // retire the indirection table copy inside the graph: the first
+        // node pulls the pinned host slot into the device table, so the
+        // resolution never pays a separate memcpy submission
+        if !tab_src.is_null() {
+            let mut a_src = tab_src as *mut std::ffi::c_void;
+            let mut a_dst = ws.table.ptr();
+            let mut a_n: i32 = 252;
+            let mut targs = [
+                crate::cuda::Cuda::arg_ptr(&mut a_src),
+                crate::cuda::Cuda::arg_ptr(&mut a_dst),
+                crate::cuda::Cuda::arg_i32(&mut a_n),
+            ];
+            if !cu.launch("tab_copy", 1, 256, 0, &mut targs) {
+                return None;
+            }
+        }
         // quantize the shared input once; phase A reads it with stride 0
         let xsrc: &crate::cuda::DevBuf = if x_mixed {
             let hcws = self.hcws.as_ref()?;
@@ -4263,9 +4288,28 @@ impl Q4Exp {
             tb[144 + e * 8..144 + e * 8 + 8].copy_from_slice(&(d as u64).to_le_bytes());
             tb[216 + e * 4..216 + e * 4 + 4].copy_from_slice(&wgts[e].to_le_bytes());
         }
-        if !cu.upload_bytes_raw(ws.table.ptr(), &tb[..252]) {
-            return Ok(None);
+        // async table upload from a per-layer pinned slot: the synchronous
+        // memcpy cost a full WDDM round-trip stall (~15-30us) inside the
+        // resolution window where the GPU stands idle. The slot is rewritten
+        // only next token for the same layer; the host syncs every layer, so
+        // the GPU can never lag a full token behind -- the copy always
+        // retires before the slot is rewritten.
+        let mut pt = PIN_TAB.load(std::sync::atomic::Ordering::Relaxed);
+        if pt == 0 {
+            let p = cu.pinned_alloc(64 * 256);
+            if p.is_null() {
+                return Ok(None);
+            }
+            match PIN_TAB.compare_exchange(0, p as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
+                Ok(_) => pt = p as usize,
+                Err(cur) => { cu.pinned_free(p); pt = cur; }
+            }
         }
+        let slot = (pt + (l % 64) * 256) as *mut u8;
+        unsafe {
+            std::ptr::copy_nonoverlapping(tb.as_ptr(), slot, 252);
+        }
+        let tab_src = slot as *const std::ffi::c_void;
         if let Some(xh) = x {
             if !cu.upload(&ws.norm, xh) {
                 return Ok(None);
@@ -4284,12 +4328,14 @@ impl Q4Exp {
             // with whatever table content this token's resolution produced
             self.run_maybe_graphed(&self.expert_graphs, l, &cu, |eng| {
                 eng.expert_chain_kernels(
+                    tab_src,
                     mats.0, mats.1, mats.2, mats.3, mats.4, mats.5,
                     nexp, ff, embd, x_mixed,
                 )
             })
         } else {
             self.expert_chain_kernels(
+                tab_src,
                 mats.0, mats.1, mats.2, mats.3, mats.4, mats.5,
                 nexp, ff, embd, x_mixed,
             )
@@ -4929,6 +4975,8 @@ impl Q4Exp {
             if timing {
                 t_sync += ts2.elapsed().as_secs_f32() * 1000.0;
             }
+            let turndbg = std::env::var_os("TENSORHIVE_Q4_TURNDBG").is_some();
+            let t_syncend = std::time::Instant::now();
             let tdl = std::time::Instant::now();
             if !ws.pin.is_null() && nexp_logits <= ws.pin_floats {
                 // the chain wrote the logits into pinned host memory directly
@@ -4978,8 +5026,14 @@ impl Q4Exp {
                 }
             }
 
+            let t_presele = std::time::Instant::now();
             let tr = std::time::Instant::now();
             let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm)?;
+            if turndbg && pos == 40 && l % 10 == 0 {
+                eprintln!("[turn] l{l}: syncend->sele {:.0}us moe {:.0}us",
+                    t_presele.duration_since(t_syncend).as_secs_f32() * 1e6,
+                    tr.elapsed().as_secs_f32() * 1e6);
+            }
             if timing {
                 t_rslv += tr.elapsed().as_secs_f32() * 1000.0;
             }

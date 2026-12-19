@@ -843,6 +843,7 @@ impl Cuda {
                             "gdn_rec",
                             "gdn_rec2",
                             "gdn_rec3",
+                            "tab_copy",
                             "dev_zero",
                             "hc_combine_dev",
                             "qsa_prep",
@@ -2581,7 +2582,10 @@ impl Cuda {
             return None;
         }
         let mut out = None;
-        if let Some((kname, block_bytes)) = kernel_name(dtype) {
+        if let Some((mut kname, block_bytes)) = kernel_name(dtype) {
+            if self.q8v2_eligible(dtype, rows, cols) {
+                kname = "gemv_q8_0_v2";
+            }
             if self.ptx_ready {
                 out = self.matvec_quant(
                     name, rows, cols, dtype, bytes, x, kname, block_bytes, start, count,

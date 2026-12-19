@@ -3606,6 +3606,19 @@ extern "C" __global__ void gdn_rec3(const float *__restrict__ convout,
     }
 }
 
+// copies the small expert indirection table from a pinned host slot into
+// the device buffer, as the first node of the captured expert graph: the
+// host writes the pinned slot with a plain memcpy and the copy retires
+// inside the graph, so no separate memcpy submission (measured 27us of
+// host time on WDDM) ever happens in the resolution window.
+extern "C" __global__ void tab_copy(const unsigned char *__restrict__ src,
+                                    unsigned char *__restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = src[i];
+    }
+}
+
 // generic device buffer zeroing (state reset between sessions)
 extern "C" __global__ void dev_zero(float *__restrict__ p, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
