@@ -400,6 +400,7 @@ fn gate_t_dbg(l: usize) -> String {
 
 pub struct ExpVram {
     cu: Arc<crate::cuda::Cuda>,
+    shard_files: Vec<std::sync::Arc<std::fs::File>>,
     map: std::collections::HashMap<(usize, usize), ExpEnt>,
     pending: std::collections::HashMap<(usize, usize), std::sync::Arc<std::sync::atomic::AtomicU8>>,
     lru: std::collections::VecDeque<(usize, usize)>,
@@ -417,6 +418,9 @@ struct UploadJob {
     up_len: usize,
     down: *const u8,
     down_len: usize,
+    // per-piece (shard, absolute file offset); shard < 0 means "no direct
+    // read — fall back to the mmap memcpy path"
+    fpos: [(i32, u64); 3],
     // per-piece (dtype, cols): pieces whose dtype lacks a device kernel are
     // requantized to Q8_0 inside the worker before the upload
     spec: [(u32, usize); 3],
@@ -453,6 +457,8 @@ unsafe fn upload_piece(
     dst: *mut std::ffi::c_void,
     slot: *mut u8,
     slot_len: usize,
+    fpos: (i32, u64),
+    shard_files: &[std::sync::Arc<std::fs::File>],
 ) -> bool {
     let bytes = std::slice::from_raw_parts(src, src_len);
     let owned;
@@ -471,7 +477,22 @@ unsafe fn upload_piece(
     };
     if !slot.is_null() && eff_len <= slot_len {
         let ts = std::time::Instant::now();
-        std::ptr::copy_nonoverlapping(eff, slot, eff_len);
+        // Direct positioned read: sequential big-chunk file reads run at
+        // several times the demand-paged mmap fault rate on cold pages, and
+        // land warm bytes at memcpy speed — strictly better than the copy.
+        let mut direct = false;
+        if fpos.0 >= 0 && dtype != quant::GGML_TYPE_IQ4_XS {
+            if let Some(f) = shard_files.get(fpos.0 as usize) {
+                use std::os::windows::fs::FileExt;
+                let dst = std::slice::from_raw_parts_mut(slot, eff_len);
+                if f.seek_read(dst, fpos.1).is_ok() {
+                    direct = true;
+                }
+            }
+        }
+        if !direct {
+            std::ptr::copy_nonoverlapping(eff, slot, eff_len);
+        }
         WRK_STAGE_NS.fetch_add(ts.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let staged = std::slice::from_raw_parts(slot, eff_len);
         let th = std::time::Instant::now();
@@ -491,7 +512,11 @@ unsafe impl Send for UploadJob {}
 unsafe impl Send for ExpVram {}
 
 impl ExpVram {
-    fn new(cu: Arc<crate::cuda::Cuda>) -> Self {
+    fn new(cu: Arc<crate::cuda::Cuda>, shard_paths: Vec<std::path::PathBuf>) -> Self {
+        let shard_files: Vec<std::sync::Arc<std::fs::File>> = shard_paths
+            .iter()
+            .filter_map(|p| std::fs::File::open(p).ok().map(std::sync::Arc::new))
+            .collect();
         // Default: share the physical VRAM with the dense tensor cache, whose
         // footprint is exactly known for this architecture (~2.8 GB). The
         // unmanaged expert allocations must leave room for it plus the CUDA
@@ -512,8 +537,9 @@ impl ExpVram {
         // several workers: pageable staged copies serialize poorly per thread,
         // and concurrent copies overlap through independent driver staging
         let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-        for _ in 0..4 {
+        for _ in 0..6 {
             let rx = rx.clone();
+            let shard_files_w = shard_files.clone();
             std::thread::spawn(move || {
                 // Per-worker pinned staging slot: pageable uploads run through
                 // the driver bounce buffer at ~1.8 GB/s, while a host memcpy
@@ -530,9 +556,9 @@ impl ExpVram {
                     }
                     let base = slot as *mut u8;
                     WRK_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let ok = upload_piece(&j.cu, j.gate, j.gate_len, j.spec[0].0, j.spec[0].1, j.dst_g, base, slot_len)
-                        && upload_piece(&j.cu, j.up, j.up_len, j.spec[1].0, j.spec[1].1, j.dst_u, base, slot_len)
-                        && upload_piece(&j.cu, j.down, j.down_len, j.spec[2].0, j.spec[2].1, j.dst_d, base, slot_len);
+                    let ok = upload_piece(&j.cu, j.gate, j.gate_len, j.spec[0].0, j.spec[0].1, j.dst_g, base, slot_len, j.fpos[0], &shard_files_w)
+                        && upload_piece(&j.cu, j.up, j.up_len, j.spec[1].0, j.spec[1].1, j.dst_u, base, slot_len, j.fpos[1], &shard_files_w)
+                        && upload_piece(&j.cu, j.down, j.down_len, j.spec[2].0, j.spec[2].1, j.dst_d, base, slot_len, j.fpos[2], &shard_files_w);
                     j.flag.store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
                 }
             }
@@ -540,6 +566,7 @@ impl ExpVram {
         }
         ExpVram {
             cu,
+            shard_files,
             map: std::collections::HashMap::new(),
             pending: std::collections::HashMap::new(),
             lru: std::collections::VecDeque::new(),
@@ -585,6 +612,7 @@ impl ExpVram {
         up: &[u8],
         down: &[u8],
         spec: [(u32, usize); 3],
+        fpos: [(i32, u64); 3],
     ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, Option<std::sync::Arc<std::sync::atomic::AtomicU8>>)> {
         if let Some(ent) = self.map.get(&key) {
             self.hits += 1;
@@ -638,6 +666,7 @@ impl ExpVram {
             up_len: up.len(),
             down: down.as_ptr(),
             down_len: down.len(),
+            fpos,
             spec,
             dst_g: g,
             dst_u: u,
@@ -966,7 +995,12 @@ impl Q4Exp {
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(13000);
                     eprintln!("[qwen4exp] VRAM expert cache budget {mb} MB");
-                    e.expv = Some(std::sync::Mutex::new(ExpVram::new(cu.clone())));
+                    let paths: Vec<std::path::PathBuf> = (0..64)
+                        .map(|i| e.w.g.shard_path(i))
+                        .take_while(|p| p.is_some())
+                        .map(|p| p.unwrap().to_path_buf())
+                        .collect();
+                    e.expv = Some(std::sync::Mutex::new(ExpVram::new(cu.clone(), paths)));
                     e.expws = Some(ws);
 
                     // hc-chain workspace + per-layer norm gamma uploads
@@ -2790,6 +2824,14 @@ impl Q4Exp {
     /// round trip), and the weighted reduction stays in ws.ff on the device —
     /// the caller chains the residual combine kernel right behind it. The
     /// shared-expert gate logit arrives precomputed from the chain.
+    /// File position of a piece `off` bytes into tensor `t`: (shard, absolute
+    /// offset), or (-1, 0) when unknown — the upload worker then falls back
+    /// to the mmap memcpy path.
+    fn piece_fpos(&self, t: &TensorInfo, off: usize) -> (i32, u64) {
+        let (shard, base) = self.w.g.tensor_file_pos(t);
+        (shard as i32, base + off as u64)
+    }
+
     /// Speculative expert prefetch: queue uploads for the experts the
     /// PREVIOUS token used at layer `l`, so the copies overlap the chain
     /// execution and sync waits of the layers in between. Purely a latency
@@ -2848,7 +2890,12 @@ impl Q4Exp {
             let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
             let ub = &ufull[e * g_rows * urb_src..(e + 1) * g_rows * urb_src];
             let db = &dfull[e * d_rows * drb_src..(e + 1) * d_rows * drb_src];
-            let _ = ev.ensure((l, e), gb, ub, db, spec);
+            let fpos = [
+                self.piece_fpos(gate_t, e * g_rows * grb_src),
+                self.piece_fpos(up_t, e * g_rows * urb_src),
+                self.piece_fpos(down_t, e * d_rows * drb_src),
+            ];
+            let _ = ev.ensure((l, e), gb, ub, db, spec, fpos);
         }
         // the shared expert is used at every token — keeping it hot is free
         if let (Ok(sg_t), Ok(su_t), Ok(sd_t)) = (
@@ -2866,7 +2913,12 @@ impl Q4Exp {
                     (su_t.dtype, embd),
                     (sd_t.dtype, ff),
                 ];
-                let _ = ev.ensure((l, usize::MAX), sgfull, sufull, sdfull, sspec);
+                let sfpos = [
+                    self.piece_fpos(sg_t, 0),
+                    self.piece_fpos(su_t, 0),
+                    self.piece_fpos(sd_t, 0),
+                ];
+                let _ = ev.ensure((l, usize::MAX), sgfull, sufull, sdfull, sspec, sfpos);
             }
         }
     }
@@ -3019,8 +3071,13 @@ impl Q4Exp {
                 (up_t.dtype, embd),
                 (down_t.dtype, ff),
             ];
+            let fpos = [
+                self.piece_fpos(gate_t, e * g_rows * grb_src),
+                self.piece_fpos(up_t, e * g_rows * urb_src),
+                self.piece_fpos(down_t, e * d_rows * drb_src),
+            ];
             let te = std::time::Instant::now();
-            let r = ev.ensure((l, e), gb, ub, db, spec);
+            let r = ev.ensure((l, e), gb, ub, db, spec, fpos);
             t_ens += te.elapsed();
             match r {
                 Some((g, u, d, flag)) => {
@@ -3040,7 +3097,12 @@ impl Q4Exp {
         ];
         {
             let te = std::time::Instant::now();
-            let r = ev.ensure((l, usize::MAX), sgfull, sufull, sdfull, sspec);
+            let sfpos = [
+                self.piece_fpos(sg_t, 0),
+                self.piece_fpos(su_t, 0),
+                self.piece_fpos(sd_t, 0),
+            ];
+            let r = ev.ensure((l, usize::MAX), sgfull, sufull, sdfull, sspec, sfpos);
             t_ens += te.elapsed();
             match r {
                 Some((g, u, d, flag)) => {
@@ -3333,7 +3395,21 @@ impl Q4Exp {
                 (j.um.dtype_raw, j.um.cols),
                 (j.dm.dtype_raw, j.dm.cols),
             ];
-            match ev.ensure(j.key, gb, ub, db, cspec) {
+            let fpos = if j.key.1 == usize::MAX {
+                [
+                    self.piece_fpos(sg_t, 0),
+                    self.piece_fpos(su_t, 0),
+                    self.piece_fpos(sd_t, 0),
+                ]
+            } else {
+                let e = j.key.1;
+                [
+                    self.piece_fpos(gate_t, e * gm.rows * gm.rb_src),
+                    self.piece_fpos(up_t, e * um.rows * um.rb_src),
+                    self.piece_fpos(down_t, e * dm.rows * dm.rb_src),
+                ]
+            };
+            match ev.ensure(j.key, gb, ub, db, cspec, fpos) {
                 Some(r) => resolved.push((j, r)),
                 None => return Ok(None),
             }

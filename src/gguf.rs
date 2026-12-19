@@ -404,6 +404,12 @@ impl Gguf {
         self.maps.get(shard).map(|m| &m[..])
     }
 
+    /// Absolute file position of a tensor's first payload byte:
+    /// (shard index, offset within that shard's file).
+    pub fn tensor_file_pos(&self, t: &TensorInfo) -> (usize, u64) {
+        (t.shard, self.data_starts[t.shard] as u64 + t.offset)
+    }
+
     /// Path of a shard file for direct positioned reads.
     pub fn shard_path(&self, shard: usize) -> Option<&std::path::Path> {
         self.shard_files.get(shard).map(|p| p.as_path())
