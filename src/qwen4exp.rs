@@ -2705,6 +2705,24 @@ impl Q4Exp {
         let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
         static SKIPQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let skipq = *SKIPQ.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPQKVZ").is_some());
+        static SKIPQKVZ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skipqkvz = *SKIPQKVZ.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPQKVZ").is_some());
+        let merged_qb = !skipq && !skipqkvz && q8ok
+            && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
+            && qt.dtype == quant::GGML_TYPE_Q8_0
+            && bt.dtype == quant::GGML_TYPE_Q8_0
+            && q_cols == b_cols
+            && q_cols % 32 == 0
+            && q_cols <= 8192
+            && match quant::nbytes(quant::GGML_TYPE_Q8_0, q_cols) {
+                Ok(rb) => cu.gemv2_q8_0_q8_ptr(
+                    qwptr, bwptr, ws.q8v.ptr(), ws.q8s.ptr(),
+                    ws.proj.ptr(), ws.proj2.ptr(),
+                    q_rows, b_rows, q_cols, rb, rb / 34,
+                ),
+                Err(_) => false,
+            };
+        if !merged_qb {
         let done_q = if skipq {
             true
         } else if q8ok {
@@ -2715,8 +2733,6 @@ impl Q4Exp {
         if !done_q {
             return None;
         }
-        static SKIPQKVZ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skipqkvz = *SKIPQKVZ.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPQKVZ").is_some());
         let done_b = if skipqkvz { true } else if q8ok {
             Self::gemv_chain_q8(cu, ws, bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
         } else {
@@ -2724,6 +2740,7 @@ impl Q4Exp {
         };
         if !done_b {
             return None;
+        }
         }
 
         // conv + silu + history shift
@@ -2886,11 +2903,9 @@ impl Q4Exp {
             unsafe { (ws.pin as *mut u8).add(Self::logit_slot_byte_off(ws.pin_floats, l)) as *mut std::ffi::c_void }
         };
         let rwptr = cu.quant_weight_ptr(&rn, r_rows, r_cols, rt.dtype, rb)?;
-        if !cu.gemv_dev_raw_float_ptr(rwptr, r_rows, r_cols, rt.dtype, ws.mixed.ptr(), lout) {
-            return None;
-        }
         // shared-expert gate logit: 1-row gemv, scalar output read with
-        // the router logits (layout: [logits][gate])
+        // the router logits (layout: [logits][gate]). Shapes probed up-front:
+        // the merged launch needs both weight pointers before either path.
         let gn = format!("blk.{l}.ffn_gate_inp_shexp.weight");
         let gt = self.w.t(&gn).ok()?;
         let gb = self.w.g.tensor_bytes(gt).ok()?;
@@ -2900,8 +2915,21 @@ impl Q4Exp {
             return None;
         }
         let gwptr = cu.quant_weight_ptr(&gn, g_rows, g_cols, gt.dtype, gb)?;
-        {
-            let yout = unsafe { (lout as *mut u8).add(r_rows * 4) as *mut std::ffi::c_void };
+        let yout = unsafe { (lout as *mut u8).add(r_rows * 4) as *mut std::ffi::c_void };
+        // dense fusion: router logits + shared gate are independent gemvs of
+        // the same float input writing adjacent slots — one launch when both f32.
+        let merged_r = std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
+            && rt.dtype == quant::GGML_TYPE_F32
+            && gt.dtype == quant::GGML_TYPE_F32
+            && r_cols == g_cols
+            && cu.gemv2_f32_ptr(
+                rwptr, gwptr, ws.mixed.ptr(), lout, yout,
+                r_rows, g_rows, r_cols, r_cols * 4,
+            );
+        if !merged_r {
+            if !cu.gemv_dev_raw_float_ptr(rwptr, r_rows, r_cols, rt.dtype, ws.mixed.ptr(), lout) {
+                return None;
+            }
             if !cu.gemv_dev_raw_float_ptr(gwptr, g_rows, g_cols, gt.dtype, ws.mixed.ptr(), yout) {
                 return None;
             }
@@ -2938,21 +2966,40 @@ impl Q4Exp {
         let qwptr = cu.quant_weight_ptr(&qn, q_rows, q_cols, qt.dtype, qb)?;
         let bwptr = cu.quant_weight_ptr(&bn, b_rows, b_cols, bt.dtype, bb)?;
         let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
-        let done_q = if q8ok {
-            Self::gemv_chain_q8(cu, ws, qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
-        } else {
-            cu.gemv_dev_raw_float_ptr(qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
-        };
-        if !done_q {
-            return None;
-        }
-        let done_b = if q8ok {
-            Self::gemv_chain_q8(cu, ws, bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
-        } else {
-            cu.gemv_dev_raw_float_ptr(bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
-        };
-        if !done_b {
-            return None;
+        // dense fusion: qkv_gate and beta_alpha are independent projections of
+        // the same q8 input — one launch when both are q8_0 with equal cols.
+        let merged_qb = q8ok
+            && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
+            && qt.dtype == quant::GGML_TYPE_Q8_0
+            && bt.dtype == quant::GGML_TYPE_Q8_0
+            && q_cols == b_cols
+            && q_cols % 32 == 0
+            && q_cols <= 8192
+            && match quant::nbytes(quant::GGML_TYPE_Q8_0, q_cols) {
+                Ok(rb) => cu.gemv2_q8_0_q8_ptr(
+                    qwptr, bwptr, ws.q8v.ptr(), ws.q8s.ptr(),
+                    ws.proj.ptr(), ws.proj2.ptr(),
+                    q_rows, b_rows, q_cols, rb, rb / 34,
+                ),
+                Err(_) => false,
+            };
+        if !merged_qb {
+            let done_q = if q8ok {
+                Self::gemv_chain_q8(cu, ws, qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
+            } else {
+                cu.gemv_dev_raw_float_ptr(qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
+            };
+            if !done_q {
+                return None;
+            }
+            let done_b = if q8ok {
+                Self::gemv_chain_q8(cu, ws, bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
+            } else {
+                cu.gemv_dev_raw_float_ptr(bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
+            };
+            if !done_b {
+                return None;
+            }
         }
         // conv + silu + history shift
         {
@@ -4300,21 +4347,40 @@ impl Q4Exp {
 
         // both projections read the chain's device-resident mixed output
         let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
-        let done_q = if q8ok {
-            Self::gemv_chain_q8(cu, ws, qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
-        } else {
-            cu.gemv_dev_raw_float_ptr(qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
-        };
-        if !done_q {
-            return None;
-        }
-        let done_b = if q8ok {
-            Self::gemv_chain_q8(cu, ws, bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
-        } else {
-            cu.gemv_dev_raw_float_ptr(bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
-        };
-        if !done_b {
-            return None;
+        // dense fusion: qkv_gate and beta_alpha are independent projections of
+        // the same q8 input — one launch when both are q8_0 with equal cols.
+        let merged_qb = q8ok
+            && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
+            && qt.dtype == quant::GGML_TYPE_Q8_0
+            && bt.dtype == quant::GGML_TYPE_Q8_0
+            && q_cols == b_cols
+            && q_cols % 32 == 0
+            && q_cols <= 8192
+            && match quant::nbytes(quant::GGML_TYPE_Q8_0, q_cols) {
+                Ok(rb) => cu.gemv2_q8_0_q8_ptr(
+                    qwptr, bwptr, ws.q8v.ptr(), ws.q8s.ptr(),
+                    ws.proj.ptr(), ws.proj2.ptr(),
+                    q_rows, b_rows, q_cols, rb, rb / 34,
+                ),
+                Err(_) => false,
+            };
+        if !merged_qb {
+            let done_q = if q8ok {
+                Self::gemv_chain_q8(cu, ws, qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
+            } else {
+                cu.gemv_dev_raw_float_ptr(qwptr, q_rows, q_cols, qt.dtype, ws.mixed.ptr(), ws.proj.ptr())
+            };
+            if !done_q {
+                return None;
+            }
+            let done_b = if q8ok {
+                Self::gemv_chain_q8(cu, ws, bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
+            } else {
+                cu.gemv_dev_raw_float_ptr(bwptr, b_rows, b_cols, bt.dtype, ws.mixed.ptr(), ws.proj2.ptr())
+            };
+            if !done_b {
+                return None;
+            }
         }
 
         if !cu.sync_dev() {

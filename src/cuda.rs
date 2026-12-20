@@ -856,6 +856,8 @@ impl Cuda {
                             "exp_downcomb_q5k",
                             "exp_downcomb_q6k",
                             "exp_phasea_q4k",
+                            "gemv2_q8_0_q8",
+                            "gemv2_f32",
                             "silu_mul_multi",
                             "waxpy_reduce",
                             "hc_norm",
@@ -3129,6 +3131,117 @@ impl Cuda {
         unsafe {
             cu_launch(
                 launch_func, grid, 1, 1, block, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+
+    /// Merged two-matrix gemv against one q8-quantized input (dense chain
+    /// fusion): rows [0, rows1) of the grid project w1 into y1, the next
+    /// rows2 rows project w2 into y2. q8_0 weights only — the caller checks
+    /// dtypes. Bitwise per-row identical to back-to-back gemv_q8_0_q8 calls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv2_q8_0_q8_ptr(
+        &self,
+        w1: *mut c_void,
+        w2: *mut c_void,
+        q8: *mut c_void,
+        q8d: *mut c_void,
+        y1: *mut c_void,
+        y2: *mut c_void,
+        rows1: usize,
+        rows2: usize,
+        cols: usize,
+        row_bytes: usize,
+        nblocks: usize,
+    ) -> bool {
+        let func = match self.kernels.get("gemv2_q8_0_q8") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut a_w1 = w1;
+        let mut a_w2 = w2;
+        let mut a_q8 = q8;
+        let mut a_q8d = q8d;
+        let mut a_y1 = y1;
+        let mut a_y2 = y2;
+        let mut a_rows1 = rows1 as i32;
+        let mut a_rows2 = rows2 as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_w1),
+            Self::arg_ptr(&mut a_w2),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_y1),
+            Self::arg_ptr(&mut a_y2),
+            Self::arg_i32(&mut a_rows1),
+            Self::arg_i32(&mut a_rows2),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+        ];
+        unsafe {
+            cu_launch(
+                func, (rows1 + rows2).max(1) as u32, 1, 1, 128, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+    /// Merged two-matrix f32 gemv against one float input (router + shared-expert
+    /// gate fusion). Bitwise per-row identical to back-to-back gemv_f32 calls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv2_f32_ptr(
+        &self,
+        w1: *mut c_void,
+        w2: *mut c_void,
+        x: *mut c_void,
+        y1: *mut c_void,
+        y2: *mut c_void,
+        rows1: usize,
+        rows2: usize,
+        cols: usize,
+        row_bytes: usize,
+    ) -> bool {
+        let func = match self.kernels.get("gemv2_f32") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut a_w1 = w1;
+        let mut a_w2 = w2;
+        let mut a_x = x;
+        let mut a_y1 = y1;
+        let mut a_y2 = y2;
+        let mut a_rows1 = rows1 as i32;
+        let mut a_rows2 = rows2 as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_w1),
+            Self::arg_ptr(&mut a_w2),
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_y1),
+            Self::arg_ptr(&mut a_y2),
+            Self::arg_i32(&mut a_rows1),
+            Self::arg_i32(&mut a_rows2),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+        ];
+        unsafe {
+            cu_launch(
+                func, (rows1 + rows2).max(1) as u32, 1, 1, 128, 1, 1, 0,
                 self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
             ) == 0
         }

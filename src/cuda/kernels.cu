@@ -1465,6 +1465,85 @@ extern "C" __global__ void gemv_q8_0_q8(const unsigned char *__restrict__ w,
 }
 
 // ---------------------------------------------------------------------------
+// Merged independent-projection gemvs (dense chain fusion). Both matrices are
+// read against the SAME quantized/float input in one launch: rows [0, rows1)
+// project matrix 1 into y1, rows [rows1, rows1+rows2) project matrix 2 into
+// y2. Lane math verbatim-replicated from gemv_q8_0_q8 / gemv_f32 so per-row
+// numerics are bit-identical to the split launches; the only added logic is
+// the row-range branch selecting weight base and output pointer.
+extern "C" __global__ void gemv2_q8_0_q8(const unsigned char *__restrict__ w1,
+                                         const unsigned char *__restrict__ w2,
+                                         const signed char *__restrict__ q8,
+                                         const float *__restrict__ q8d,
+                                         float *__restrict__ y1, float *__restrict__ y2,
+                                         int rows1, int rows2, int cols,
+                                         int row_bytes, int nblocks) {
+    __shared__ float sk_red[32];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    const unsigned char *w;
+    float *y;
+    long rrow;
+    if (row < rows1) {
+        w = w1; y = y1; rrow = row;
+    } else {
+        rrow = row - rows1;
+        if (rrow >= rows2) return;
+        w = w2; y = y2;
+    }
+    const unsigned char *rp = w + rrow * (long)row_bytes;
+    float acc = 0.0f;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_g = lane >> 3;
+    const int first = (nblocks * warp) / nwarps;
+    const int last = (nblocks * (warp + 1)) / nwarps;
+    for (int b = first + lane_g; b < last; b += 4) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+        const signed char *q4 = q8 + (long)b * 32 + lane_b;
+        const int ip = __dp4a(load_i32_2(w4), load_q8_i32(q4), 0);
+        acc += d * q8d[b] * (float)ip;
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) sk_red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        for (int i = 0; i < nwarps; ++i) total += sk_red[i];
+        y[rrow] = total;
+    }
+}
+
+extern "C" __global__ void gemv2_f32(const unsigned char *__restrict__ w1,
+                                     const unsigned char *__restrict__ w2,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y1, float *__restrict__ y2,
+                                     int rows1, int rows2, int cols,
+                                     int row_bytes) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + warp;
+    const unsigned char *w;
+    float *y;
+    long rrow;
+    if (row < rows1) {
+        w = w1; y = y1; rrow = row;
+    } else {
+        rrow = row - rows1;
+        if (rrow >= rows2) return;
+        w = w2; y = y2;
+    }
+    const float *rowp = reinterpret_cast<const float *>(w + rrow * (long)row_bytes);
+    float acc = 0.0f;
+    for (int i = lane; i < cols; i += 32) acc += rowp[i] * x[i];
+    acc = warp_reduce(acc);
+    if (lane == 0) y[rrow] = acc;
+}
+
+// ---------------------------------------------------------------------------
 // Vectorized warp-per-row variants. Measured on RTX 5090 Laptop vs the split-k
 // kernels above: 836 vs 620 GB/s on HBM-scale Q4_K shapes, i.e. they saturate
 // the memory bus. Key differences: one warp owns a whole row (no shared-mem

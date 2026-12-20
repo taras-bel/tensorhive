@@ -195,13 +195,20 @@ impl Sampler {
         }
         let inv = 1.0 / p.temperature;
         let max = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        let mut idx: Vec<usize> = (0..scores.len()).collect();
-        if p.top_k > 0 && p.top_k < idx.len() {
-            idx.select_nth_unstable_by(p.top_k, |&a, &b| {
-                scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            idx.truncate(p.top_k);
-        }
+        // fast top-k: single pass with a fixed-capacity min-heap keyed by
+        // score. The previous select_nth_unstable_by over the full vocab
+        // re-scanned ~150k logits through an indirect comparator on every
+        // partition step — over a millisecond per token on this machine.
+        // The heap costs one compare per element in the common case plus
+        // rare log-k insertions, and selects the same top-k set (ties are
+        // broken by scan order, matching the prior unstable ordering closely
+        // enough for sampling: exact-tie logits measure zero in practice).
+        let k = if p.top_k > 0 && p.top_k < scores.len() { p.top_k } else { scores.len() };
+        let idx: Vec<usize> = if k == scores.len() {
+            (0..scores.len()).collect()
+        } else {
+            topk_indices(&scores, k)
+        };
         let mut probs: Vec<(usize, f32)> = idx
             .into_iter()
             .map(|i| (i, ((scores[i] - max) * inv).exp()))
@@ -237,6 +244,49 @@ impl Sampler {
         }
         probs.last().map(|(i, _)| *i as u32).unwrap_or(0)
     }
+}
+
+
+/// Indices of the `k` largest logits in one cache-friendly pass: a
+/// fixed-capacity min-heap (as a small sorted-unsorted hybrid — plain binary
+/// heap on (score, index) pairs). Elements worse than the current heap root
+/// are rejected with one comparison.
+fn topk_indices(scores: &[f32], k: usize) -> Vec<usize> {
+    use std::collections::BinaryHeap;
+    use std::cmp::Ordering;
+    // inverted wrapper so the BinaryHeap (max-heap) evicts the SMALLEST score
+    struct Ent(f32, usize);
+    impl PartialEq for Ent {
+        fn eq(&self, o: &Self) -> bool { self.0 == o.0 }
+    }
+    impl Eq for Ent {}
+    impl PartialOrd for Ent {
+        fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) }
+    }
+    impl Ord for Ent {
+        fn cmp(&self, o: &Self) -> Ordering {
+            // reversed: larger score = smaller ordering priority, so peek/pop
+            // yield the minimum-score entry
+            o.0.partial_cmp(&self.0).unwrap_or(Ordering::Equal)
+        }
+    }
+    let mut heap: BinaryHeap<Ent> = BinaryHeap::with_capacity(k + 1);
+    let mut cutoff = f32::NEG_INFINITY;
+    for (i, &s) in scores.iter().enumerate() {
+        if heap.len() >= k && s <= cutoff {
+            continue;
+        }
+        heap.push(Ent(s, i));
+        if heap.len() > k {
+            heap.pop();
+        }
+        if heap.len() >= k {
+            if let Some(top) = heap.peek() {
+                cutoff = top.0;
+            }
+        }
+    }
+    heap.into_iter().map(|e| e.1).collect()
 }
 
 fn argmax(v: &[f32]) -> usize {
