@@ -181,3 +181,79 @@ REMAINING for I2 (windowed dense chain), in dependency order:
 4. I3: conv_win+histupd+rec_multi integration behind the same interface.
 5. TENSORHIVE_Q4_WINDBG per-position download compare on first window —
    the parity harness after every increment.
+
+## INTEGRATION MAP (session Dec 20 cont.) — forward_dev layer-loop anatomy
+
+Critical structural facts read from forward_dev (qwen4exp.rs:6771+) that shape
+the windowed port — the layer loop is NOT pure-device:
+
+1. EMBEDDING PROLOG (per token): res streams re-anchored — all hc streams
+   initialized to the same embedding row, uploaded host->device (32KB/token).
+   Cross-token recurrence lives in GDN state / KV, NOT in a persistent
+   residual. WINDOWED: build res_host [npos][hc*embd] on host, single upload,
+   positions independent — trivial, no kernel needed.
+
+2. GDN LAYERS: gdn_merged_tail(l) — pure device chain (hc machinery +
+   qkv_gate + conv + rec3 + ssm_out + combine), launch-once-never-syncs.
+   THIS is the windowed target: all atoms validated bitwise
+   (norm_win/downlo_win/upmix_win/gemv_multi_w/conv_win+histupd/rec_multi).
+   Positions within a window are independent everywhere except rec state
+   chaining — handled inside rec_multi/conv_win already.
+
+3. QSA LAYERS — HOST-SYNC ROUNDTRIP per token: qsa_attn_tail launches, then
+   EITHER fast device path (pos+1 <= qsa_cap) OR slab download + qsa_core ON
+   HOST + upload + outproj_combine. Sparse indexer selection is per-position.
+   WINDOWED v1: keep per-position sequential fallback — no regression, no
+   win. Batching QSA is approximate anyway (cross-position attention) and
+   deferred permanently for prefill-correctness-sensitive use; document as
+   known divergence risk if ever attempted.
+
+4. MoE — HOST-RESOLVED per token: router logits gemv on device, DOWNLOAD
+   proj2 logits [nexp+1], host softmax/top-k/renorm, then moe_gpu_multi_devin
+   with per-token expert order. Positions ARE independent here (routing is a
+   per-position function) — windowed path: batch the router gemv
+   (gemv_multi positions-loop v1 since router weights are F32 — outside
+   gemv_multi_w coverage), download [npos][nexp+1] in ONE transfer, host
+   top-k per position, then per-position moe calls in v1.
+   **A6 union batching is the actual prefill prize**: distinct-expert union
+   across the window streams once instead of per-position — prefill is
+   expert-traffic-bound (8.2 tok/s) and this is the dominant term, bigger
+   than the dense-chain amortization. Spec deferred to next session.
+
+5. RESIDUAL/COMBINE: combine_launch per layer — elementwise over the res
+   streams; windowed-batchable as flat elementwise over [npos][stride]
+   contiguous slabs WITHOUT new kernels when stride == natural size (no
+   padding) — design workspace strides exact.
+
+INVENTORY GAPS to close before writing forward_dev_win internals (read
+gdn_merged_tail + combine_launch + moe_gpu_multi_devin signatures):
+- exact res-update sequence inside gdn_merged_tail (which kernels write res)
+- combine_launch semantics (ffn vs attn variants, gamma selection ws.gammas)
+- proj/proj2 workspace roles in router vs qsa paths (aliasing? proj2 is
+  router logits out, proj is qsa slab — windowed needs per-position slabs)
+- pos-dependent device state: pos_set publishes pos per token — windowed
+  needs per-position pos values: either npos sequential pos_set+kernel pairs
+  where pos matters (rope inside qsa — fallback path anyway), or a pos_arr
+  device buffer indexed by position (kernels reading pos must be checked:
+  gdn rec/conv are pos-independent! qkv/ssm gemvs too — pos only enters via
+  rope/attention which are fallback in v1)
+
+WORKSPACE v2 (refined): one cudaMalloc slab pool, position-major:
+  res_w   [npos][hc*2048]  stride hc*2048 (exact — flat elementwise combinable)
+  xn_w    [npos][hc*2048]
+  lo_w    [npos][rows_d]   rows_d = hclr + inject rows (absolute-row indexing)
+  lo_inj_w[npos][rows_d]
+  mixed_w [npos][2048]
+  q8v/q8s per-position quantize staging (quantize_q8_batch layout as-is)
+  proj_w  [npos][12288]    qkv_gate out (GDN) / qsa slab (QSA fallback)
+  proj2_w [npos][260]      router logits, single download per layer
+  convout_w/recout_w/attnout as in v1 spec
+  Total well under 2MB at npos 8 — one allocation, offsets fixed.
+
+NEXT SESSION EXECUTION ORDER (mechanical):
+  step 1: close the inventory gaps above (1-2 hours of reading, no code)
+  step 2: workspace struct + alloc/free + WINDBG compare harness skeleton
+  step 3: forward_dev_win GDN-layers-windowed / QSA+MoE per-position fallback,
+          single-position-at-a-time embedding upload loop
+  step 4: WINDBG parity on first window, then end-to-end ids A/B
+  step 5: measure prefill wall, then decide A6 MoE union batching spec
