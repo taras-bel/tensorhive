@@ -1467,6 +1467,66 @@ fn cpu_miss_execute(job: &CpuMissJob) {
     cnt.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+// ---- Host-path CPU pool (strata trichotomy single-hit lane) ----
+// Demand misses are computed on otherwise-idle CPU cores while their
+// background DMA admission warms the cache for future tokens: the upload
+// leaves the critical path entirely, yet greedy output stays exact because
+// the host merges the CPU-computed weighted outputs into the device
+// reduction before the residual consumes it.
+static CPU_POOLQ: std::sync::OnceLock<
+    std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<CpuMissJob>>, std::sync::Condvar)>,
+> = std::sync::OnceLock::new();
+
+fn cpu_pool() -> std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<CpuMissJob>>, std::sync::Condvar)> {
+    CPU_POOLQ
+        .get_or_init(|| {
+            let q = std::sync::Arc::new((
+                std::sync::Mutex::new(std::collections::VecDeque::new()),
+                std::sync::Condvar::new(),
+            ));
+            let nw: usize = std::env::var("TENSORHIVE_Q4_CPUMISS_N")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(8);
+            for _ in 0..nw {
+                let qc = q.clone();
+                std::thread::spawn(move || cpu_miss_worker(qc));
+            }
+            q
+        })
+        .clone()
+}
+
+// per-layer cpu-merge scratch, double-buffered by layer parity. Layout:
+//   [0, 8*embd*4)          per-expert weighted output slots
+//   [8*embd*4, 9*embd*4)   expert input vector (xin, D2H target)
+//   [9*embd*4, +64)        completion counter cacheline
+// Plain memory: the host sums the slots and uploads once per layer.
+// Returns (slot_base, xin_ptr, cnt_ptr). The caller zeroes the counter
+// before dispatching a layer's jobs; the full drain at merge time makes
+// parity reuse safe.
+fn cpu_merge_scratch(l: usize, embd: usize) -> Option<(usize, usize, usize)> {
+    const SLOTS: usize = 8;
+    static SCRATCH: std::sync::OnceLock<std::sync::Mutex<Vec<usize>>> = std::sync::OnceLock::new();
+    let store = SCRATCH.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut g = store.lock().unwrap();
+    let idx = l % 2;
+    while g.len() <= idx {
+        g.push(0);
+    }
+    if g[idx] == 0 {
+        let need = 9 * embd * 4 + 64;
+        let layout = std::alloc::Layout::from_size_align(need + 64, 64).ok()?;
+        let base = unsafe { std::alloc::alloc(layout) } as usize;
+        if base == 0 {
+            return None;
+        }
+        g[idx] = base;
+    }
+    let base = g[idx];
+    Some((base, base + SLOTS * embd * 4, base + 9 * embd * 4))
+}
+
 fn cpu_miss_worker(
     q: std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<CpuMissJob>>, std::sync::Condvar)>,
 ) {
@@ -5469,6 +5529,8 @@ impl Q4Exp {
         let mut pending_flags: Vec<std::sync::Arc<std::sync::atomic::AtomicU8>> = Vec::new();
         let mut pending_keys: Vec<(usize, usize)> = Vec::new();
         let mut t_ens = std::time::Duration::ZERO;
+        #[allow(clippy::type_complexity)]
+        let mut cpu_cands: Vec<(usize, usize, f32, usize, usize, usize, [(i32, u64); 3], std::sync::Arc<std::sync::atomic::AtomicU8>)> = Vec::new();
         for &e in order.iter() {
             let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
             let ub = &ufull[e * g_rows * urb_src..(e + 1) * g_rows * urb_src];
@@ -5489,15 +5551,113 @@ impl Q4Exp {
             match r {
                 Some((g, u, d, flag)) => {
                     if let Some(f) = flag {
-                        pending_flags.push(f);
-                        pending_keys.push((l, e));
+                        // Upload in flight: candidate for the cpu bridge --
+                        // computed on the host pool this token while the dma
+                        // warms the cache off the critical path. Final
+                        // decision after the dispatch below proves viable.
+                        cpu_cands.push((ptrs.len(), e, router[e] / renorm, gb.as_ptr() as usize, ub.as_ptr() as usize, db.as_ptr() as usize, fpos, f));
+                        ptrs.push((g, u, d));
+                        wgts.push(router[e] / renorm);
+                    } else {
+                        ptrs.push((g, u, d));
+                        wgts.push(router[e] / renorm);
                     }
-                    ptrs.push((g, u, d));
-                    wgts.push(router[e] / renorm);
                 }
                 None => return Ok(None),
             }
         }
+        // ---- CPU bridge dispatch (strata trichotomy single-hit lane) ----
+        // Every candidate's dma admission continues in the background, but
+        // the token's correctness no longer waits for it: the cpu pool
+        // computes the same weighted expert outputs from the host slabs and
+        // the merge folds them into the device reduction. Dispatch must
+        // complete before the table build so failed candidates fall back to
+        // the ordinary spin path with their entries intact.
+        let mut cpu_dispatched: Vec<usize> = Vec::new(); // positions inside ptrs
+        let mut cpu_cnt_ptr = 0usize;
+        let mut cpu_slot_base = 0usize;
+        let ncpu = cpu_cands.len().min(8);
+        if !cpu_cands.is_empty() && std::env::var_os("TENSORHIVE_Q4_CPUMISS").is_some() && std::env::var_os("TENSORHIVE_Q4_NOCPUMISS").is_none() {
+            if let Some((slotb, xinp, cntp)) = cpu_merge_scratch(l, embd) {
+                // expert input vector: device-resident in the mixed pipeline,
+                // host-available otherwise. One small download per layer.
+                let xin_ok = if devin.is_some() {
+                    if let Some(hcws) = &self.hcws {
+                        let dst = unsafe { std::slice::from_raw_parts_mut(xinp as *mut u8, embd * 4) };
+                        cu.download_ptr(hcws.mixed.ptr(), dst)
+                    } else {
+                        false
+                    }
+                } else if let Some(xh) = x {
+                    unsafe { std::ptr::copy_nonoverlapping(xh.as_ptr(), xinp as *mut f32, embd) };
+                    true
+                } else {
+                    false
+                };
+                if xin_ok {
+                    unsafe { std::ptr::write_volatile(cntp as *mut u32, 0) };
+                    let q = cpu_pool();
+                    for (i, c) in cpu_cands.iter().enumerate().take(8) {
+                        let (pos, _e, w, gb, ub, db, fpos) = (c.0, c.1, c.2, c.3, c.4, c.5, c.6);
+                        // host slab preferred, mmap fallback: identical bytes either way
+                        let gp = if fpos[0].0 == 0 {
+                            arena_translate(fpos[0].1, g_rows * grb_src).map(|(p, _)| p).unwrap_or(gb)
+                        } else { gb };
+                        let up_ = if fpos[1].0 == 0 {
+                            arena_translate(fpos[1].1, g_rows * urb_src).map(|(p, _)| p).unwrap_or(ub)
+                        } else { ub };
+                        let dp = if fpos[2].0 == 0 {
+                            arena_translate(fpos[2].1, d_rows * drb_src).map(|(p, _)| p).unwrap_or(db)
+                        } else { db };
+                        let job = CpuMissJob {
+                            layer: l,
+                            expert: 0, // bases are already expert-offset slices
+                            weight: w,
+                            g: (gp, g_rows * grb_src, gate_t.dtype, grb_src),
+                            u: (up_, g_rows * urb_src, up_t.dtype, urb_src),
+                            d: (dp, d_rows * drb_src, down_t.dtype, drb_src),
+                            rows_gu: g_rows,
+                            rows_d: d_rows,
+                            xin: xinp,
+                            out: slotb + i * embd * 4,
+                            cnt: cntp,
+                            embd,
+                        };
+                        {
+                            let (mx, cv) = &*q;
+                            mx.lock().unwrap().push_back(job);
+                            cv.notify_one();
+                        }
+                        cpu_dispatched.push(pos);
+                    }
+                    if cpu_dispatched.len() == cpu_cands.len().min(8) && !cpu_dispatched.is_empty() {
+                        cpu_cnt_ptr = cntp;
+                        cpu_slot_base = slotb;
+                    }
+                }
+            }
+        }
+        // bridge outcome: dispatched experts leave the device table entirely
+        // (null entries zero-fill in the gemvs); the rest rejoin the spin path
+        let mut cpu_active = 0usize;
+        if !cpu_dispatched.is_empty() && cpu_cnt_ptr != 0 {
+            for c in cpu_cands.iter().take(ncpu) {
+                let pos = c.0;
+                ptrs[pos] = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+                wgts[pos] = 0.0;
+                cpu_active += 1;
+            }
+            for c in cpu_cands.iter().skip(ncpu) {
+                pending_flags.push(c.7.clone());
+                pending_keys.push((l, c.1));
+            }
+        } else {
+            for c in cpu_cands.iter() {
+                pending_flags.push(c.7.clone());
+                pending_keys.push((l, c.1));
+            }
+        }
+
         let sspec = [
             (sg_t.dtype, embd),
             (su_t.dtype, embd),
@@ -5712,6 +5872,30 @@ impl Q4Exp {
         };
         if !chain_ok {
             return Ok(None);
+        }
+        // ---- CPU bridge merge: fold the host-computed weighted expert
+        // outputs into the device reduction. The wait below is almost always
+        // already satisfied: the pool started at dispatch time and the whole
+        // table build + chain submission happened in between. Ordering is
+        // stream-safe: the memcpy and the add chain behind waxpy_reduce, and
+        // gu is dead scratch after the reduce so it doubles as the upload
+        // target -- no extra device allocation.
+        if cpu_active > 0 && cpu_cnt_ptr != 0 {
+            let cnt = cpu_cnt_ptr as *const u32;
+            while unsafe { std::ptr::read_volatile(cnt) } < cpu_active as u32 {
+                std::hint::spin_loop();
+            }
+            let s0 = cpu_slot_base as *mut f32;
+            for i in 1..cpu_active {
+                let si = (cpu_slot_base + i * embd * 4) as *const f32;
+                for j in 0..embd {
+                    unsafe { *s0.add(j) += *si.add(j) };
+                }
+            }
+            let src = unsafe { std::slice::from_raw_parts(cpu_slot_base as *const u8, embd * 4) };
+            if cu.memcpy_async_htod(ws.gu.ptr(), src.as_ptr() as *const std::ffi::c_void, embd * 4, std::ptr::null_mut()) {
+                cu.add_dev(&ws.ff, &ws.gu, embd);
+            }
         }
         MOE_ISSUE_NS.fetch_add(t_chain.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 
