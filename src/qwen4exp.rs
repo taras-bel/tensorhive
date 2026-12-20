@@ -829,6 +829,11 @@ impl ExpVram {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(dynamic)
             << 20;
+        eprintln!(
+            "[qwen4exp] VRAM expert cache budget {} MB (dynamic{})",
+            budget >> 20,
+            if std::env::var_os("TENSORHIVE_Q4_EXPCACHE_MB").is_some() { ", env override" } else { "" }
+        );
         let (tx, rx) = std::sync::mpsc::channel::<UploadJob>();
         let (tx_spec, rx_spec) = std::sync::mpsc::channel::<UploadJob>();
         // several workers: pageable staged copies serialize poorly per thread,
@@ -1827,11 +1832,6 @@ impl Q4Exp {
                     })
                 })();
                 if let Some(ws) = ws {
-                    let mb = std::env::var("TENSORHIVE_Q4_EXPCACHE_MB")
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(13000);
-                    eprintln!("[qwen4exp] VRAM expert cache budget {mb} MB");
                     let paths: Vec<std::path::PathBuf> = (0..64)
                         .map(|i| e.w.g.shard_path(i))
                         .take_while(|p| p.is_some())
@@ -5398,10 +5398,13 @@ impl Q4Exp {
         }
         // history: trickle prewarm measured neutral because it could never
         // reach the tail within one generation; the upfront burst is what works.
+        // drain cap: default unbounded (the loop stops at the end of the
+        // popularity order, whose length is budget-derived by construction);
+        // env override for A/B archaeology
         let per_token: usize = std::env::var("TENSORHIVE_Q4_PREWARM")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(5120);
+            .unwrap_or(usize::MAX);
         // default ON as an upfront burst: the first tick drains the entire
         // popularity order, so first-touch misses inside the head never
         // serialize into spin at all. Measured interleaved A/B: decode 57.5
@@ -5431,10 +5434,57 @@ impl Q4Exp {
                     return;
                 }
                 pw.built = true;
+                // budget-derived default: an empty VRAM slot is strictly
+                // wasted — a prewarmed expert there costs nothing and saves
+                // a demand-miss spin if ever routed. Fill target ~80% of the
+                // cache budget so demand admissions of the tail keep room
+                // without evicting the hot head. Measured: top-128 (~half
+                // the budget) left decode at 47-57 tok/s while top-200-fill
+                // sustained 61-69 (ids byte-identical).
+                let dyn_cap: usize = (|| {
+                    let budget = self
+                        .expv
+                        .as_ref()
+                        .and_then(|ev| ev.lock().ok().map(|e| e.budget))
+                        .unwrap_or(0);
+                    if budget == 0 {
+                        return 128;
+                    }
+                    let mut total = 0usize;
+                    let mut nl = 0usize;
+                    for l in 0..cfg.n_layer {
+                        let mut b = 0usize;
+                        for kind in [
+                            "ffn_gate_exps.weight",
+                            "ffn_up_exps.weight",
+                            "ffn_down_exps.weight",
+                        ] {
+                            let name = format!("blk.{l}.{kind}");
+                            if let Some(t) = self.w.g.tensor(&name) {
+                                if let Ok(nb) = self.w.g.tensor_nbytes(t) {
+                                    b += nb as usize;
+                                }
+                            }
+                        }
+                        if b > 0 {
+                            total += b / cfg.n_expert.max(1);
+                            nl += 1;
+                        }
+                    }
+                    if nl == 0 {
+                        return 128;
+                    }
+                    let per_expert = total / nl;
+                    if per_expert == 0 {
+                        return 128;
+                    }
+                    let fit = (budget as f64 * 0.80) as usize / per_expert;
+                    (fit / cfg.n_layer.max(1)).clamp(32, 256)
+                })();
                 let cap: usize = std::env::var("TENSORHIVE_Q4_PREWARM_TOP")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(128);
+                    .unwrap_or(dyn_cap);
                 let mut per_layer: Vec<Vec<usize>> = Vec::with_capacity(cfg.n_layer);
                 for l in 0..cfg.n_layer {
                     let mut v: Vec<(u32, usize)> = (0..cfg.n_expert)
