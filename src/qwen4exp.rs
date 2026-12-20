@@ -3704,7 +3704,13 @@ impl Q4Exp {
         let nopa = *NOPA.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOPHASEA").is_some());
         static EXPNULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let expnull = *EXPNULL.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_EXPNULL").is_some());
-        let phasea_fused = expnull
+        static SKIPA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skipa = expnull || *SKIPA.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPA").is_some());
+        static SKIPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skips = expnull || *SKIPS.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPSILU").is_some());
+        static SKIPD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skipd = expnull || *SKIPD.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPDOWN").is_some());
+        let phasea_fused = skipa
             || (!nopa
             && gm.0 == um.0
             && gm.0 == quant::GGML_TYPE_Q4_K
@@ -3739,7 +3745,7 @@ impl Q4Exp {
         // fused silu(g)*u + q8 quantization: one node, and the float
         // intermediate never leaves registers — bitwise the same values as
         // the silu-then-quantize pair it replaces
-        if !expnull && !cu.silu_quant_multi_dev(&ws.gu, q8a_vals, q8a_sc, ff, nexp) {
+        if !skips && !cu.silu_quant_multi_dev(&ws.gu, q8a_vals, q8a_sc, ff, nexp) {
             eprintln!("[chain] devres-chain fail #6");
             return None;
         }
@@ -3752,7 +3758,7 @@ impl Q4Exp {
         let nodc = *NODC.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NODOWNCOMB").is_some());
         let tb_down = unsafe { tp.add(144) };
         let tw = unsafe { tp.add(216) };
-        let fused = expnull
+        let fused = skipd
             || (!nodc
             && cu.exp_downcomb_dev(dm.0, tb_down, tw, q8a_vals, q8a_sc, ws.ff.ptr(), embd, ff, dm.1, dm.2, nexp, ff, ff / 32));
         if !fused {
@@ -7244,8 +7250,17 @@ impl Q4Exp {
                 let nexp = 9usize;
                 let ff_d = cfg.ff_exp;
                 let embd_d = cfg.n_embd;
+                // graph the devres chain per layer: without this the whole
+                // resolution+gemv sequence launched imperatively every layer
+                // every token — the dispatch overhead (~8-10 kernels x 7-12us)
+                // was the measured devres slowness, not the device machinery.
+                // Baked pointers are all layer-static (tabs/pinring/mirror
+                // slots, parity logit slot); pos is diagnostics-only.
+                let ekey = (l % 64) * 4;
                 let ran = match mats {
-                    Some(m) => self.expert_chain_devres(l, pos, m.0, m.1, m.2, m.3, m.4, m.5, nexp, ff_d, embd_d).is_some(),
+                    Some(m) => self.run_maybe_graphed(&self.expert_graphs, ekey, cu, |eng| {
+                        eng.expert_chain_devres(l, pos, m.0, m.1, m.2, m.3, m.4, m.5, nexp, ff_d, embd_d)
+                    }),
                     None => false,
                 };
                 if !ran {
