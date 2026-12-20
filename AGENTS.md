@@ -407,3 +407,17 @@
 - hit-rate в коротких тестах working-set-limited, не capacity — мерить на 64+ токенах.
 - Улучшения в порядке приоритета: CUDA graphs per-layer chains > batch prefill GEMM >
   quantize hoisting > cudaHostRegister экспертов.
+
+## qwen4exp сессия auto-prewarm (2026-07, commits f601d15..023575d)
+- **Auto-prewarm scale-to-fill = главный выигрыш проекта: decode 64.2-64.9 tok/s
+  sustained** (baseline 45-49; strata parity 79.65 — gap 1.63x → 1.23x)
+- Механика: dynamic budget был ~19.5GB но prewarm top-128=5120 заполнял лишь
+  ~10GB — пустая VRAM; routing tail за top-128 тяжелее заявленных 1.5%.
+  dyn_cap = 0.8*budget/per_expert_bytes/n_layer clamp(32,256), drain unbounded
+- hit-rate счётчик мёртв как метрика — загрязнён prewarm admissions (misses
+  в статистике это в основном first-touch prewarm, не demand)
+- Spin полностью убит (0.0ms), GPU busy 85-90% — starvation решена;
+  bottleneck теперь kernel time, node-floor dominated (9-12us/узел serial)
+- Q06/WV/devres/cache-политики больше не perf-релевантны — не воскрешать
+- Следующая задача: expert chain fusion (phaseA+silu, phaseB+combine),
+  спецификация в WORKLOG.md — ожидание 1.6-2.4ms/token к parity
