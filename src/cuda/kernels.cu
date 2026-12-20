@@ -4050,6 +4050,111 @@ extern "C" __global__ void hc_combine_dev(float *__restrict__ res,
 }
 
 // ---------------------------------------------------------------------------
+// Q09 fused hyper-connection kernels (qwen4exp). Both replicate the exact
+// fp-operation order of the kernels they replace, so decode output is bitwise
+// identical while two graph nodes per chain disappear.
+//
+// hc_downlo = gemv_q8_0 (splitk v1, the kernel rows<1024 shapes dispatch to)
+// with the hc_lo silu epilogue folded into thread 0's final write. Rows below
+// hclr land in lo[] as silu(total*inv); the inject rows pass through raw into
+// the same lo_inj tail positions hc_combine_dev reads. grid = rows blocks of
+// 128 threads — the same launch shape the unfused gemv used.
+extern "C" __global__ void hc_downlo(const unsigned char *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ lo,
+                                     float *__restrict__ lo_inj,
+                                     int rows, int cols,
+                                     int row_bytes, int nblocks,
+                                     int hclr, float inv) {
+    __shared__ float sk_red[32];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    float acc = 0.0f;
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char q = reinterpret_cast<const signed char *>(blk + 2)[lane];
+        acc += d * (float)q * x[b * 32 + lane];
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) sk_red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        for (int i = 0; i < nwarps; ++i) total += sk_red[i];
+        if (row < hclr) {
+            const float v = total * inv;
+            lo[row] = v / (1.0f + expf(-v));
+        } else {
+            lo_inj[row] = total;
+        }
+    }
+}
+
+// hc_upmix = gemv_q8_0_v2_rb2 (the kernel the up projection dispatches to)
+// with hc_gatemix folded in. A warp owns one output position d and computes
+// the hc row dots s*E+d for s in 0..hc-1 — each row bitwise identical to the
+// rb2 per-row accumulation (same lane split, same tile order, same butterfly),
+// then applies the sigmoid-weighted stream sum in the gatemix's exact serial
+// order. gate[] is never materialized: its only reader was the mix. One warp
+// per output d, blockDim 128 (4 warps/block).
+extern "C" __global__ void hc_upmix(const unsigned char *__restrict__ w,
+                                    const float *__restrict__ x,
+                                    const float *__restrict__ xn,
+                                    float *__restrict__ mixed,
+                                    int rows, int cols,
+                                    int row_bytes, int nblocks,
+                                    int E, int hc, float inv) {
+    const int lane = threadIdx.x & 31;
+    const int d = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (d >= E) return;
+    const int lane_g = lane >> 3;
+    const int lane_b = (lane & 7) * 4;
+    float accg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + lane_g;
+        if (b < nblocks) {
+            const float4 xv = *reinterpret_cast<const float4 *>(x + (long)b * 32 + lane_b);
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (s >= hc) break;
+                const long row = (long)s * E + d;
+                const unsigned char *blk = w + row * (long)row_bytes + (long)b * 34;
+                const float dw = h2f(blk);
+                const signed char *wq = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+                unsigned short lo; memcpy(&lo, wq, 2);
+                unsigned short hi; memcpy(&hi, wq + 2, 2);
+                int packed = (int)lo | ((int)hi << 16);
+                float part = 0.0f;
+                part += (float)(signed char)(packed & 0xff) * xv.x;
+                part += (float)(signed char)((packed >> 8) & 0xff) * xv.y;
+                part += (float)(signed char)((packed >> 16) & 0xff) * xv.z;
+                part += (float)(signed char)((packed >> 24) & 0xff) * xv.w;
+                accg[s] += dw * part;
+            }
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        for (int o = 16; o > 0; o >>= 1) accg[s] += __shfl_xor_sync(0xffffffffu, accg[s], o);
+    }
+    if (lane == 0) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (s >= hc) break;
+            const float g = accg[s];
+            acc += xn[s * E + d] / (1.0f + expf(-g));
+        }
+        mixed[d] = acc * inv;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // QSA dense-regime decode attention (qwen4exp): exact for pos+1 <= idx_top_k
 // because the indexer selection then covers every position. The sparse
 // selection path stays on the host beyond that horizon.

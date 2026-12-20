@@ -2323,6 +2323,85 @@ impl Q4Exp {
                 return None;
             }
         }
+        // Q09 fused path: down+silu and up+mix each collapse into a single
+        // kernel — five chain nodes become three. The fusion is bitwise-exact
+        // ONLY for the configuration it replicates: q8_0 weights, default
+        // gemv env knobs (the up projection must dispatch to v2_rb2 numerics,
+        // the down one to splitk-v1). Any non-default knob falls back to the
+        // unfused sequence, which honors them.
+        static HCFUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fused_ok = *HCFUSE.get_or_init(|| {
+            std::env::var_os("TENSORHIVE_Q4_NOHCFUSE").is_none()
+                && std::env::var_os("TENSORHIVE_GEMV_WARPS").is_none()
+                && std::env::var_os("TENSORHIVE_NO_Q8V2").is_none()
+                && std::env::var_os("TENSORHIVE_Q4_NORB2").is_none()
+        }) && dt.dtype == crate::quant::GGML_TYPE_Q8_0
+            && ut.dtype == crate::quant::GGML_TYPE_Q8_0
+            && d_cols % 32 == 0
+            && u_cols % 32 == 0
+            && hc == 4;
+        if fused_ok {
+            // 2+3. down+inject projection with the silu epilogue fused: rows
+            // below hc_lr land in lo[] silu'd, inject rows raw in the tail
+            let rb_d = crate::quant::nbytes(dt.dtype, d_cols).ok()?;
+            let mut a_w = dwptr;
+            let mut a_x = ws.xn.ptr();
+            let mut a_lo = ws.lo.ptr();
+            let mut a_li = ws.lo_inj.ptr();
+            let mut a_rows = d_rows as i32;
+            let mut a_cols = d_cols as i32;
+            let mut a_rb = rb_d as i32;
+            let mut a_nb = (rb_d / 34) as i32;
+            let mut a_hclr = hclr as i32;
+            let mut a_inv = inv;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_w),
+                crate::cuda::Cuda::arg_ptr(&mut a_x),
+                crate::cuda::Cuda::arg_ptr(&mut a_lo),
+                crate::cuda::Cuda::arg_ptr(&mut a_li),
+                crate::cuda::Cuda::arg_i32(&mut a_rows),
+                crate::cuda::Cuda::arg_i32(&mut a_cols),
+                crate::cuda::Cuda::arg_i32(&mut a_rb),
+                crate::cuda::Cuda::arg_i32(&mut a_nb),
+                crate::cuda::Cuda::arg_i32(&mut a_hclr),
+                crate::cuda::Cuda::arg_f32(&mut a_inv),
+            ];
+            if !cu.launch("hc_downlo", d_rows as u32, 128, 0, &mut args) {
+                return None;
+            }
+            // 4+5. up projection with the stream mix fused: warp per output
+            // position, gate never materialized
+            let rb_u = crate::quant::nbytes(ut.dtype, u_cols).ok()?;
+            let mut a_w = uwptr;
+            let mut a_x = ws.lo.ptr();
+            let mut a_xn = ws.xn.ptr();
+            let mut a_m = ws.mixed.ptr();
+            let mut a_rows = u_rows as i32;
+            let mut a_cols = u_cols as i32;
+            let mut a_rb = rb_u as i32;
+            let mut a_nb = (rb_u / 34) as i32;
+            let mut a_e = n_embd as i32;
+            let mut a_hc = hc as i32;
+            let mut a_inv = inv;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_w),
+                crate::cuda::Cuda::arg_ptr(&mut a_x),
+                crate::cuda::Cuda::arg_ptr(&mut a_xn),
+                crate::cuda::Cuda::arg_ptr(&mut a_m),
+                crate::cuda::Cuda::arg_i32(&mut a_rows),
+                crate::cuda::Cuda::arg_i32(&mut a_cols),
+                crate::cuda::Cuda::arg_i32(&mut a_rb),
+                crate::cuda::Cuda::arg_i32(&mut a_nb),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_i32(&mut a_hc),
+                crate::cuda::Cuda::arg_f32(&mut a_inv),
+            ];
+            let grid = ((n_embd + 3) / 4) as u32;
+            if !cu.launch("hc_upmix", grid, 128, 0, &mut args) {
+                return None;
+            }
+            return Some(());
+        }
         // 2. down+inject projection: rows (hc_lr+hc), cols hc*embd
         if !cu.gemv_dev_raw_float(dwptr, d_rows, d_cols, dt.dtype, &ws.xn, &ws.lo_inj) {
             return None;

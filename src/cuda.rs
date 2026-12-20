@@ -857,6 +857,8 @@ impl Cuda {
                             "waxpy_reduce",
                             "hc_norm",
                             "hc_lo",
+                            "hc_downlo",
+                            "hc_upmix",
                             "hc_gatemix",
                             "gdn_conv",
                             "gdn_rec",
