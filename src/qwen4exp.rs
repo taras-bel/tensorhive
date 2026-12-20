@@ -3702,10 +3702,13 @@ impl Q4Exp {
         // chain). Fallback: mixed dtypes, non-q4k routed, or opt-out env.
         static NOPA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let nopa = *NOPA.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOPHASEA").is_some());
-        let phasea_fused = !nopa
+        static EXPNULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let expnull = *EXPNULL.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_EXPNULL").is_some());
+        let phasea_fused = expnull
+            || (!nopa
             && gm.0 == um.0
             && gm.0 == quant::GGML_TYPE_Q4_K
-            && cu.exp_phasea_dev(gm.0, tp, ff, embd, gm.1, gm.2, 2 * nexp, q8x_vals, q8x_sc, gu, 0, 0, ff);
+            && cu.exp_phasea_dev(gm.0, tp, ff, embd, gm.1, gm.2, 2 * nexp, q8x_vals, q8x_sc, gu, 0, 0, ff));
         if !phasea_fused {
             if gm.0 == um.0 {
                 if !cu.gemv_multi_raw(gm.0, tp, ff, embd, gm.1, gm.2, 2 * routed, q8x_vals, q8x_sc, gu, 0, 0, ff) {
@@ -3736,7 +3739,7 @@ impl Q4Exp {
         // fused silu(g)*u + q8 quantization: one node, and the float
         // intermediate never leaves registers — bitwise the same values as
         // the silu-then-quantize pair it replaces
-        if !cu.silu_quant_multi_dev(&ws.gu, q8a_vals, q8a_sc, ff, nexp) {
+        if !expnull && !cu.silu_quant_multi_dev(&ws.gu, q8a_vals, q8a_sc, ff, nexp) {
             eprintln!("[chain] devres-chain fail #6");
             return None;
         }
@@ -3749,8 +3752,9 @@ impl Q4Exp {
         let nodc = *NODC.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NODOWNCOMB").is_some());
         let tb_down = unsafe { tp.add(144) };
         let tw = unsafe { tp.add(216) };
-        let fused = !nodc
-            && cu.exp_downcomb_dev(dm.0, tb_down, tw, q8a_vals, q8a_sc, ws.ff.ptr(), embd, ff, dm.1, dm.2, nexp, ff, ff / 32);
+        let fused = expnull
+            || (!nodc
+            && cu.exp_downcomb_dev(dm.0, tb_down, tw, q8a_vals, q8a_sc, ws.ff.ptr(), embd, ff, dm.1, dm.2, nexp, ff, ff / 32));
         if !fused {
             // phase B split: dtype boundary — routed down one launch over the
             // contiguous span, shared down a second launch with its own q8_0
