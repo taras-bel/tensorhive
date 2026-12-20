@@ -449,6 +449,13 @@ pub struct ExpVram {
     /// speculative/prewarm uploads: workers service the demand channel first,
     /// so prefetch traffic can never delay a miss on the critical path
     tx_spec: std::sync::mpsc::Sender<UploadJob>,
+    /// device-side upload completion semaphores: one u32 per (layer, expert)
+    /// slot, monotonic sequence numbers written by the copy stream after the
+    /// DMA lands; the compute stream waits on them in-stream (GEQ) so the
+    /// host never spins. Initialized to 1; sequence numbers start at 2.
+    flagbuf: u64,
+    seq_ctr: u32,
+    pending_seq: std::collections::HashMap<(usize, usize), u32>,
     /// Evicted blocks whose freeing is deferred until the GPU provably stops
     /// reading them: the event recorded on the compute stream at eviction
     /// time completes only after every kernel enqueued so far — including all
@@ -521,6 +528,8 @@ impl ReadPool {
 }
 
 struct UploadJob {
+    flag_addr: u64,
+    seq: u32,
     gate: *const u8,
     gate_len: usize,
     up: *const u8,
@@ -839,6 +848,13 @@ impl ExpVram {
                     let base = slot as *mut u8;
                     WRK_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let ok = upload_expert_pipelined(&j, base, slot_len, copystream, &shard_files_w, &pool_w);
+                    if ok && j.flag_addr != 0 && !copystream.is_null() {
+                        // device-side completion semaphore: the compute stream
+                        // waits on this in-stream, so the resolution never
+                        // spins on the host. In-order after the DMA copies on
+                        // the same stream — ordering is exact.
+                        let _ = j.cu.stream_write_value32(copystream, j.flag_addr, j.seq);
+                    }
                     WRK_SVC_NS.fetch_add(svc0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     if std::env::var_os("TENSORHIVE_Q4_DEVRES_DBG").is_some() {
                         eprintln!("[worker] job svc={:.2}ms queue={:.2}ms ok={ok}",
@@ -850,9 +866,31 @@ impl ExpVram {
             }
             });
         }
+        // device-side completion semaphores for the no-spin resolution path
+        let flagbuf = {
+            let nslot = 64 * 257usize;
+            match cu.alloc_raw(nslot * 4) {
+                Some(p) => {
+                    let ones = vec![1u32; nslot];
+                    let bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(ones.as_ptr() as *const u8, nslot * 4)
+                    };
+                    if cu.upload_bytes_raw(p, bytes) {
+                        p as u64
+                    } else {
+                        0
+                    }
+                    // deliberately never freed — process-lifetime cache infra
+                }
+                None => 0,
+            }
+        };
         ExpVram {
             cu,
             shard_files,
+            flagbuf,
+            seq_ctr: 2,
+            pending_seq: std::collections::HashMap::new(),
             map: std::collections::HashMap::new(),
             pending: std::collections::HashMap::new(),
             lru: std::collections::VecDeque::new(),
@@ -978,6 +1016,7 @@ impl ExpVram {
             if let Some(f) = &flag {
                 if f.load(std::sync::atomic::Ordering::Acquire) != 0 {
                     self.pending.remove(&key);
+                    self.pending_seq.remove(&key);
                     return Some((ent.gate, ent.up, ent.down, None));
                 }
             }
@@ -1044,7 +1083,17 @@ impl ExpVram {
             }
         };
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let seq = self.seq_ctr;
+        self.seq_ctr = self.seq_ctr.wrapping_add(1).max(2);
+        let eslot = if key.1 == usize::MAX { 256 } else { key.1.min(255) };
+        let flag_addr = if self.flagbuf == 0 {
+            0
+        } else {
+            self.flagbuf + ((key.0.min(63) * 257 + eslot) * 4) as u64
+        };
         let job = UploadJob {
+            flag_addr,
+            seq,
             gate: gate.as_ptr(),
             gate_len: gate.len(),
             up: up.as_ptr(),
@@ -1069,6 +1118,7 @@ impl ExpVram {
         }
         self.map.insert(key, ExpEnt { gate: g, up: u, down: d, glen, ulen, dlen, bytes, hot: true });
         self.pending.insert(key, flag.clone());
+        self.pending_seq.insert(key, seq);
         self.lru.push_back(key);
         self.used += bytes;
         Some((g, u, d, Some(flag)))
@@ -5237,6 +5287,7 @@ impl Q4Exp {
         // overlap them; pass 2 then spins once. Serial discovery cost the
         // sum of per-miss latencies instead of the slowest single upload.
         let mut pending_flags: Vec<std::sync::Arc<std::sync::atomic::AtomicU8>> = Vec::new();
+        let mut pending_keys: Vec<(usize, usize)> = Vec::new();
         let mut t_ens = std::time::Duration::ZERO;
         for &e in order.iter() {
             let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
@@ -5259,6 +5310,7 @@ impl Q4Exp {
                 Some((g, u, d, flag)) => {
                     if let Some(f) = flag {
                         pending_flags.push(f);
+                        pending_keys.push((l, e));
                     }
                     ptrs.push((g, u, d));
                     wgts.push(router[e] / renorm);
@@ -5284,6 +5336,7 @@ impl Q4Exp {
                 Some((g, u, d, flag)) => {
                     if let Some(f) = flag {
                         pending_flags.push(f);
+                        pending_keys.push((l, usize::MAX));
                     }
                     ptrs.push((g, u, d));
                     wgts.push(shared_w);
@@ -5291,15 +5344,42 @@ impl Q4Exp {
                 None => return Ok(None),
             }
         }
+        let flagbuf = ev.flagbuf;
+        let waits: Vec<(u64, u32)> = pending_keys
+            .iter()
+            .filter_map(|k| {
+                let eslot = if k.1 == usize::MAX { 256 } else { k.1.min(255) };
+                ev.pending_seq.get(k).map(|s| {
+                    (flagbuf + ((k.0.min(63) * 257 + eslot) * 4) as u64, *s)
+                })
+            })
+            .collect();
         drop(ev);
         MOE_ENSURE_NS.fetch_add(t_ens.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let t_spin = std::time::Instant::now();
-        for f in &pending_flags {
-            loop {
-                match f.load(std::sync::atomic::Ordering::Acquire) {
-                    0 => std::hint::spin_loop(),
-                    1 => break,
-                    _ => return Ok(None),
+        // OPT-IN: measured correct-output regression — the device-side wait
+        // eliminates the host spin (0.1ms vs 1-7ms) but corrupts routing
+        // output somewhere downstream; root cause open (see WORKLOG). The
+        // host-spin path stays the default until fixed.
+        let use_wv = !waits.is_empty()
+            && flagbuf != 0
+            && cu.memops_supported()
+            && std::env::var_os("TENSORHIVE_Q4_WV").is_some();
+        if use_wv {
+            // device-side wait: the compute stream itself idles until each
+            // upload's completion sequence lands — the host races ahead to
+            // the table build and the next layer instead of burning here
+            for (addr, seq) in &waits {
+                let _ = cu.stream_wait_value32_geq(*addr, *seq);
+            }
+        } else {
+            for f in &pending_flags {
+                loop {
+                    match f.load(std::sync::atomic::Ordering::Acquire) {
+                        0 => std::hint::spin_loop(),
+                        1 => break,
+                        _ => return Ok(None),
+                    }
                 }
             }
         }
