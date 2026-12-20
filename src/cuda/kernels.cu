@@ -1021,6 +1021,263 @@ extern "C" __global__ void gemv_multi_q8_0(const unsigned char *const *__restric
 }
 
 
+// ---------------------------------------------------------------------------
+// Fused phase-B down projection + weighted combine: one warp per output row,
+// looping over the experts. The per-row dot replicates the lane math of
+// gemv_multi_<dtype> bit-for-bit (same dp4a sequence, same float expression
+// order, same warp_reduce tree) and lane 0 then accumulates w[e]*rowval in
+// ascending expert order exactly as waxpy_reduce does over the materialized
+// outputs. The intermediate per-expert down rows never touch memory — they
+// were write-only scratch that nothing downstream consumes (merge_cpu folds
+// host contributions into ff directly). Null table entries are cpu-miss
+// slots: the multiply-add executes against rowval 0.0f, bitwise the same as
+// the zero-fill + reduce sequence it replaces. Mats [0..nexp-2] use the
+// kernel variant's dtype, mat nexp-1 is the shared expert in q8_0.
+
+// shared-expert row dot in q8_0 — verbatim lane math of gemv_multi_q8_0
+// (lanes stride blocks by 32), but for a single explicit row pointer.
+__device__ __forceinline__ float rowdot_q8_0(const unsigned char *rp,
+                                             const signed char *q8m,
+                                             const float *q8dm, int cols, int lane) {
+    float acc = 0.0f;
+    const int nblocks = cols / 32;
+    for (int b = lane; b < nblocks; b += 32) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2);
+        const signed char *q4 = q8m + (long)b * 32;
+        int ip = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            ip = __dp4a(load_i32_2(w4 + i * 4), load_q8_i32(q4 + i * 4), ip);
+        }
+        acc += d * q8dm[b] * (float)ip;
+    }
+    return warp_reduce(acc);
+}
+
+// fused phase-A: one launch covers all 16 routed gate/up mats (q4k,
+// interleaved) plus the 2 shared expert mats (q8_0) — the per-mat dtype
+// branch is warp-uniform. Row math verbatim per dtype, output positions
+// byte-identical to the split launches it replaces. Removes one dependent
+// boundary from the serial chain — measured 7-11us per boundary.
+extern "C" __global__ void exp_phasea_q4k(const unsigned char *const *__restrict__ wtable,
+                                          const signed char *__restrict__ q8,
+                                          const float *__restrict__ q8d,
+                                          float *__restrict__ y, int rows_per, int cols,
+                                          int row_bytes, int nblocks,
+                                          int act_stride_q8, int act_stride_d, int out_mat_stride) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int mat = (int)(row / rows_per);
+    const long lrow = row % rows_per;
+    const unsigned char *w = wtable[mat];
+    if (w == 0) {
+        if (lane == 0) y[(long)mat * out_mat_stride + lrow] = 0.0f;
+        return;
+    }
+    const signed char *q8m = q8 + (long)mat * act_stride_q8;
+    const float *q8dm = q8d + (long)mat * act_stride_d;
+    if (mat >= 16) {
+        // shared expert q8_0 — verbatim gemv_multi_q8_0 lane math
+        const int rb8 = cols / 32 * 34;
+        const unsigned char *rp = w + lrow * (long)rb8;
+        float acc = 0.0f;
+        const int nb8 = cols / 32;
+        for (int b = lane; b < nb8; b += 32) {
+            const unsigned char *blk = rp + (long)b * 34;
+            const float d = h2f(blk);
+            const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2);
+            const signed char *q4 = q8m + (long)b * 32;
+            int ip = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                ip = __dp4a(load_i32_2(w4 + i * 4), load_q8_i32(q4 + i * 4), ip);
+            }
+            acc += d * q8dm[b] * (float)ip;
+        }
+        acc = warp_reduce(acc);
+        if (lane == 0) y[(long)mat * out_mat_stride + lrow] = acc;
+        return;
+    }
+    // routed q4k — verbatim gemv_multi_q4k lane math
+    const unsigned char *rp = w + lrow * (long)row_bytes;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    const int u = lr >> 1;
+    const int h = lr & 1;
+    float acc = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + sub;
+        if (b < nblocks) {
+            const unsigned char *blk = rp + (long)b * 144;
+            const float d = h2f(blk);
+            const float mn = h2f(blk + 2);
+            const unsigned char *scales = blk + 4;
+            const int4 wv4 = __ldcs(reinterpret_cast<const int4 *>(blk + 16 + u * 32 + h * 16));
+            const long abase = (long)b * 256;
+            const int4 qa = *reinterpret_cast<const int4 *>(q8m + abase + 2 * u * 32 + h * 16);
+            const int4 qb = *reinterpret_cast<const int4 *>(q8m + abase + (2 * u + 1) * 32 + h * 16);
+            int sca, mna, scb, mnb;
+            scale_min_k4(2 * u, scales, sca, mna);
+            scale_min_k4(2 * u + 1, scales, scb, mnb);
+            const float da_a = q8dm[b * 8 + 2 * u];
+            const float da_b = q8dm[b * 8 + 2 * u + 1];
+            const int *ww = reinterpret_cast<const int *>(&wv4);
+            const int *aw = reinterpret_cast<const int *>(&qa);
+            const int *bw = reinterpret_cast<const int *>(&qb);
+            int ipa = 0, ipb = 0, qsa = 0, qsb = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int wlo = ww[i] & 0x0F0F0F0F;
+                const int whi = (ww[i] >> 4) & 0x0F0F0F0F;
+                ipa = __dp4a(wlo, aw[i], ipa);
+                ipb = __dp4a(whi, bw[i], ipb);
+                qsa = __dp4a(0x01010101, aw[i], qsa);
+                qsb = __dp4a(0x01010101, bw[i], qsb);
+            }
+            acc += (d * (float)sca * da_a) * (float)ipa - (mn * (float)mna * da_a) * (float)qsa
+                 + (d * (float)scb * da_b) * (float)ipb - (mn * (float)mnb * da_b) * (float)qsb;
+        }
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) y[(long)mat * out_mat_stride + lrow] = acc;
+}
+
+extern "C" __global__ void exp_downcomb_q5k(const unsigned char *const *__restrict__ wtable,
+                                            const signed char *__restrict__ q8,
+                                            const float *__restrict__ q8d,
+                                            const float *__restrict__ we,
+                                            float *__restrict__ out, int embd, int cols,
+                                            int row_bytes, int nblocks,
+                                            int act_stride_q8, int act_stride_d, int nexp) {
+    const int lane = threadIdx.x & 31;
+    const long i = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (i >= embd) return;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    const int u = lr >> 1;
+    const int h = lr & 1;
+    float outacc = 0.0f;
+    for (int e = 0; e < nexp; ++e) {
+        const unsigned char *w = wtable[e];
+        float rowval = 0.0f;
+        if (w != 0) {
+            const signed char *q8m = q8 + (long)e * act_stride_q8;
+            const float *q8dm = q8d + (long)e * act_stride_d;
+            if (e == nexp - 1) {
+                rowval = rowdot_q8_0(w + i * (long)(cols / 32 * 34), q8m, q8dm, cols, lane);
+            } else {
+                const unsigned char *rp = w + i * (long)row_bytes;
+                float acc = 0.0f;
+                // verbatim gemv_multi_q5k lane math
+                for (int tile = 0; tile * 4 < nblocks; ++tile) {
+                    const int b = tile * 4 + sub;
+                    if (b < nblocks) {
+                        const unsigned char *blk = rp + (long)b * 176;
+                        const float d = h2f(blk);
+                        const float mn = h2f(blk + 2);
+                        const unsigned char *scales = blk + 4;
+                        const int4 wv4 = __ldcs(reinterpret_cast<const int4 *>(blk + 48 + u * 32 + h * 16));
+                        const int4 qhv4 = *reinterpret_cast<const int4 *>(blk + 16 + h * 16);
+                        const long abase = (long)b * 256;
+                        int sca, mna, scb, mnb;
+                        scale_min_k4(2 * u, scales, sca, mna);
+                        scale_min_k4(2 * u + 1, scales, scb, mnb);
+                        const int *ww = reinterpret_cast<const int *>(&wv4);
+                        const int *hh = reinterpret_cast<const int *>(&qhv4);
+#pragma unroll
+                        for (int ii = 0; ii < 4; ++ii) {
+                            const int t = h * 16 + ii * 4;
+                            const int pa = 2 * u * 32 + t;
+                            const int pb = (2 * u + 1) * 32 + t;
+                            const int hia = ((hh[ii] >> (2 * u)) & 0x01010101) << 4;
+                            const int hib = ((hh[ii] >> (2 * u + 1)) & 0x01010101) << 4;
+                            const int wlo = (ww[ii] & 0x0F0F0F0F) + hia;
+                            const int whi = ((ww[ii] >> 4) & 0x0F0F0F0F) + hib;
+                            const int xa = load_q8_i32(q8m + abase + pa);
+                            const int xb2 = load_q8_i32(q8m + abase + pb);
+                            const int ipa = __dp4a(wlo, xa, 0);
+                            const int ipb = __dp4a(whi, xb2, 0);
+                            const int qsa = __dp4a(0x01010101, xa, 0);
+                            const int qsb = __dp4a(0x01010101, xb2, 0);
+                            const float da_a = q8dm[b * 8 + (pa >> 5)];
+                            const float da_b = q8dm[b * 8 + (pb >> 5)];
+                            acc += (d * (float)sca * da_a) * (float)ipa - (mn * (float)mna * da_a) * (float)qsa
+                                 + (d * (float)scb * da_b) * (float)ipb - (mn * (float)mnb * da_b) * (float)qsb;
+                        }
+                    }
+                }
+                rowval = warp_reduce(acc);
+            }
+        }
+        if (lane == 0) outacc += we[e] * rowval;
+    }
+    if (lane == 0) out[i] = outacc;
+}
+
+extern "C" __global__ void exp_downcomb_q6k(const unsigned char *const *__restrict__ wtable,
+                                            const signed char *__restrict__ q8,
+                                            const float *__restrict__ q8d,
+                                            const float *__restrict__ we,
+                                            float *__restrict__ out, int embd, int cols,
+                                            int row_bytes, int nblocks,
+                                            int act_stride_q8, int act_stride_d, int nexp) {
+    const int lane = threadIdx.x & 31;
+    const long i = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (i >= embd) return;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_s = lane >> 3;
+    float outacc = 0.0f;
+    for (int e = 0; e < nexp; ++e) {
+        const unsigned char *w = wtable[e];
+        float rowval = 0.0f;
+        if (w != 0) {
+            const signed char *q8m = q8 + (long)e * act_stride_q8;
+            const float *q8dm = q8d + (long)e * act_stride_d;
+            if (e == nexp - 1) {
+                rowval = rowdot_q8_0(w + i * (long)(cols / 32 * 34), q8m, q8dm, cols, lane);
+            } else {
+                const unsigned char *rp = w + i * (long)row_bytes;
+                float acc = 0.0f;
+                // verbatim gemv_multi_q6k lane math
+                for (int b = 0; b < nblocks; ++b) {
+                    const unsigned char *blk = rp + (long)b * 210;
+                    const float d = h2f(blk + 208);
+                    const unsigned char *ql = blk;
+                    const signed char *sc = reinterpret_cast<const signed char *>(blk + 192);
+#pragma unroll
+                    for (int n = 0; n < 256; n += 128) {
+                        const unsigned char *ql0 = ql + n / 2 + lane_b;
+                        const unsigned char *ql1 = ql0 + 32;
+                        const unsigned char *qh0 = blk + 128 + n / 4 + lane_b;
+                        const int ql0v = load_i32_2(reinterpret_cast<const signed char *>(ql0));
+                        const int ql1v = load_i32_2(reinterpret_cast<const signed char *>(ql1));
+                        const int qhv = load_i32_2(reinterpret_cast<const signed char *>(qh0));
+                        const int w0 = (ql0v & 0x0F0F0F0F) | ((qhv & 0x03030303) << 4);
+                        const int w1 = (ql1v & 0x0F0F0F0F) | (((qhv >> 2) & 0x03030303) << 4);
+                        const int w2 = ((ql0v >> 4) & 0x0F0F0F0F) | (((qhv >> 4) & 0x03030303) << 4);
+                        const int w3 = ((ql1v >> 4) & 0x0F0F0F0F) | (((qhv >> 6) & 0x03030303) << 4);
+                        const int g = lane_s;
+                        const int wg = (g == 0) ? w0 : (g == 1) ? w1 : (g == 2) ? w2 : w3;
+                        const signed char *q4 = q8m + (long)b * 256 + n + g * 32 + lane_b;
+                        const int qv = load_q8_i32(q4);
+                        const int ip = __dp4a(wg, qv, 0);
+                        const int qsum = __dp4a(0x01010101, qv, 0);
+                        const int sc_idx = n / 16 + 2 * g + (lane_b >= 16 ? 1 : 0);
+                        acc += d * q8dm[b * 8 + (n + g * 32) / 32] * (float)sc[sc_idx] *
+                               (float)(ip - 32 * qsum);
+                    }
+                }
+                rowval = warp_reduce(acc);
+            }
+        }
+        if (lane == 0) outacc += we[e] * rowval;
+    }
+    if (lane == 0) out[i] = outacc;
+}
+
+
 // silu(g)*u over interleaved [gate|up] blocks: expert e occupies rows
 // [e*2*ff, e*2*ff+2*ff) of gu, gate first; output one contiguous ff block
 // per expert so the down-projection sees strided per-expert activations.

@@ -3427,30 +3427,41 @@ impl Q4Exp {
         // 16 mats, output rows land byte-identical to the split sequence.
         // Mixed gate/up dtype layers (exactly one) fall back to contiguous
         // spans inside the same region: gates [0..64), ups [64..128).
-        if gm.0 == um.0 {
-            if !cu.gemv_multi_raw(gm.0, tp, ff, embd, gm.1, gm.2, 2 * routed, q8x_vals, q8x_sc, gu, 0, 0, ff) {
-                eprintln!("[chain] devres-chain fail #2");
+        // phase A fused: one launch covers routed gate/up + shared pair —
+        // removes one dependent boundary (measured 7-11us each in the serial
+        // chain). Fallback: mixed dtypes, non-q4k routed, or opt-out env.
+        static NOPA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let nopa = *NOPA.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOPHASEA").is_some());
+        let phasea_fused = !nopa
+            && gm.0 == um.0
+            && gm.0 == quant::GGML_TYPE_Q4_K
+            && cu.exp_phasea_dev(gm.0, tp, ff, embd, gm.1, gm.2, 2 * nexp, q8x_vals, q8x_sc, gu, 0, 0, ff);
+        if !phasea_fused {
+            if gm.0 == um.0 {
+                if !cu.gemv_multi_raw(gm.0, tp, ff, embd, gm.1, gm.2, 2 * routed, q8x_vals, q8x_sc, gu, 0, 0, ff) {
+                    eprintln!("[chain] devres-chain fail #2");
+                    return None;
+                }
+            } else {
+                if !cu.gemv_multi_raw(gm.0, tp, ff, embd, gm.1, gm.2, routed, q8x_vals, q8x_sc, gu, 0, 0, 2 * ff) {
+                    eprintln!("[chain] devres-chain fail #2g");
+                    return None;
+                }
+                let up_tab = unsafe { tp.add(64) };
+                let up_y = unsafe { (gu as *mut f32).add(ff) } as *mut std::ffi::c_void;
+                if !cu.gemv_multi_raw(um.0, up_tab, ff, embd, um.1, um.2, routed, q8x_vals, q8x_sc, up_y, 0, 0, 2 * ff) {
+                    eprintln!("[chain] devres-chain fail #2u");
+                    return None;
+                }
+            }
+            // phase A shared: both halves q8_0 — one launch over the interleaved
+            // pair at [128..144); base offset places rows at positions 16ff/17ff
+            let sh_tab = unsafe { tp.add(128) };
+            let sh_y = unsafe { (gu as *mut f32).add(2 * routed * ff) } as *mut std::ffi::c_void;
+            if !cu.gemv_multi_raw(sgm.0, sh_tab, ff, embd, sgm.1, sgm.2, 2, q8x_vals, q8x_sc, sh_y, 0, 0, ff) {
+                eprintln!("[chain] devres-chain fail #3");
                 return None;
             }
-        } else {
-            if !cu.gemv_multi_raw(gm.0, tp, ff, embd, gm.1, gm.2, routed, q8x_vals, q8x_sc, gu, 0, 0, 2 * ff) {
-                eprintln!("[chain] devres-chain fail #2g");
-                return None;
-            }
-            let up_tab = unsafe { tp.add(64) };
-            let up_y = unsafe { (gu as *mut f32).add(ff) } as *mut std::ffi::c_void;
-            if !cu.gemv_multi_raw(um.0, up_tab, ff, embd, um.1, um.2, routed, q8x_vals, q8x_sc, up_y, 0, 0, 2 * ff) {
-                eprintln!("[chain] devres-chain fail #2u");
-                return None;
-            }
-        }
-        // phase A shared: both halves q8_0 — one launch over the interleaved
-        // pair at [128..144); base offset places rows at positions 16ff/17ff
-        let sh_tab = unsafe { tp.add(128) };
-        let sh_y = unsafe { (gu as *mut f32).add(2 * routed * ff) } as *mut std::ffi::c_void;
-        if !cu.gemv_multi_raw(sgm.0, sh_tab, ff, embd, sgm.1, sgm.2, 2, q8x_vals, q8x_sc, sh_y, 0, 0, ff) {
-            eprintln!("[chain] devres-chain fail #3");
-            return None;
         }
         // fused silu(g)*u + q8 quantization: one node, and the float
         // intermediate never leaves registers — bitwise the same values as
@@ -3459,28 +3470,39 @@ impl Q4Exp {
             eprintln!("[chain] devres-chain fail #6");
             return None;
         }
-        // phase B: dtype boundary again — routed down one launch over the
-        // contiguous span, shared down a second launch with its own q8_0
-        // dtype. Entries contiguous at [144..216) exactly as the split
-        // design always had them.
+        // phase B fused: one launch replaces routed down + shared down +
+        // waxpy reduce — the per-expert down rows never materialize. The
+        // lane math is verbatim and lane 0 accumulates w[e]*rowval in
+        // ascending expert order, byte-identical to the split sequence.
+        // Fallback: unsupported dtype or opt-out env.
+        static NODC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let nodc = *NODC.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NODOWNCOMB").is_some());
         let tb_down = unsafe { tp.add(144) };
-        if !cu.gemv_multi_raw(dm.0, tb_down, embd, ff, dm.1, dm.2, routed, q8a_vals, q8a_sc, gu, ff, ff / 32, embd) {
-            eprintln!("[chain] devres-chain fail #8");
-            return None;
-        }
-        let sh_b_tab = unsafe { tp.add(144 + routed * 8) };
-        let sh_q8 = unsafe { q8a_vals.add(routed * ff) };
-        let sh_q8d = unsafe { q8a_sc.add(routed * (ff / 32) * 4) };
-        let sh_b_y = unsafe { (gu as *mut f32).add(routed * embd) } as *mut std::ffi::c_void;
-        if !cu.gemv_multi_raw(sdm.0, sh_b_tab, embd, ff, sdm.1, sdm.2, 1, sh_q8, sh_q8d, sh_b_y, 0, 0, embd) {
-            eprintln!("[chain] devres-chain fail #9");
-            return None;
-        }
-        // weighted reduction straight into the output buffer
         let tw = unsafe { tp.add(216) };
-        if !cu.waxpy_reduce_dev(&ws.gu, tw, &ws.ff, embd, nexp) {
-            eprintln!("[chain] devres-chain fail #10");
-            return None;
+        let fused = !nodc
+            && cu.exp_downcomb_dev(dm.0, tb_down, tw, q8a_vals, q8a_sc, ws.ff.ptr(), embd, ff, dm.1, dm.2, nexp, ff, ff / 32);
+        if !fused {
+            // phase B split: dtype boundary — routed down one launch over the
+            // contiguous span, shared down a second launch with its own q8_0
+            // dtype. Entries contiguous at [144..216) exactly as the split
+            // design always had them.
+            if !cu.gemv_multi_raw(dm.0, tb_down, embd, ff, dm.1, dm.2, routed, q8a_vals, q8a_sc, gu, ff, ff / 32, embd) {
+                eprintln!("[chain] devres-chain fail #8");
+                return None;
+            }
+            let sh_b_tab = unsafe { tp.add(144 + routed * 8) };
+            let sh_q8 = unsafe { q8a_vals.add(routed * ff) };
+            let sh_q8d = unsafe { q8a_sc.add(routed * (ff / 32) * 4) };
+            let sh_b_y = unsafe { (gu as *mut f32).add(routed * embd) } as *mut std::ffi::c_void;
+            if !cu.gemv_multi_raw(sdm.0, sh_b_tab, embd, ff, sdm.1, sdm.2, 1, sh_q8, sh_q8d, sh_b_y, 0, 0, embd) {
+                eprintln!("[chain] devres-chain fail #9");
+                return None;
+            }
+            // weighted reduction straight into the output buffer
+            if !cu.waxpy_reduce_dev(&ws.gu, tw, &ws.ff, embd, nexp) {
+                eprintln!("[chain] devres-chain fail #10");
+                return None;
+            }
         }
         if std::env::var_os("TENSORHIVE_Q4_FFDBG").is_some() {
             cu.flush_stream();

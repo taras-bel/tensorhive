@@ -853,6 +853,9 @@ impl Cuda {
                             "gemv_multi_q8_0",
                             "gemv_multi_q5k",
                             "gemv_multi_q6k",
+                            "exp_downcomb_q5k",
+                            "exp_downcomb_q6k",
+                            "exp_phasea_q4k",
                             "silu_mul_multi",
                             "waxpy_reduce",
                             "hc_norm",
@@ -3312,6 +3315,123 @@ impl Cuda {
         } else {
             ((rows_total + wpb - 1) / wpb).max(1) as u32
         };
+        self.launch(kname, grid, blk as u32, 0, &mut args)
+    }
+
+    /// fused phase-A: one launch for all routed gate/up mats plus the shared
+    /// pair — removes one dependent boundary from the serial expert chain
+    /// (measured 7-11us per boundary). Hardcoded shared boundary at mat 16
+    /// (8 routed experts x gate/up interleaved). Returns false for non-q4k
+    /// routed dtypes so the caller falls back to the split launches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exp_phasea_dev(
+        &self,
+        dtype: u32,
+        table: *mut c_void,
+        rows_per: usize,
+        cols: usize,
+        row_bytes: usize,
+        nblocks: usize,
+        nmat: usize,
+        q8: *mut c_void,
+        q8d: *mut c_void,
+        y: *mut c_void,
+        act_stride_q8: usize,
+        act_stride_d: usize,
+        out_mat_stride: usize,
+    ) -> bool {
+        let kname = match dtype {
+            t if t == quant::GGML_TYPE_Q4_K && row_bytes % 16 == 0 && cols % 256 == 0 => "exp_phasea_q4k",
+            _ => return false,
+        };
+        let mut a_t = table;
+        let mut a_q8 = q8;
+        let mut a_q8d = q8d;
+        let mut a_y = y;
+        let mut a_rp = rows_per as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let mut a_sq8 = act_stride_q8 as i32;
+        let mut a_sd = act_stride_d as i32;
+        let mut a_oms = out_mat_stride as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_t),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rp),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+            Self::arg_i32(&mut a_sq8),
+            Self::arg_i32(&mut a_sd),
+            Self::arg_i32(&mut a_oms),
+        ];
+        let rows_total = nmat * rows_per;
+        let blk: usize = std::env::var("TENSORHIVE_Q4_GMBLK").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+        let wpb = blk / 32;
+        let grid = ((rows_total + wpb - 1) / wpb).max(1) as u32;
+        self.launch(kname, grid, blk as u32, 0, &mut args)
+    }
+
+    /// fused phase-B down gemv + weighted combine: one launch replaces the
+    /// routed down, shared down and waxpy_reduce nodes. Bitwise identical to
+    /// the sequence it replaces — the per-row lane math is verbatim and the
+    /// weighted accumulation runs in ascending expert order in lane 0.
+    /// Returns false for unsupported dtypes so the caller falls back to the
+    /// split sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn exp_downcomb_dev(
+        &self,
+        dtype: u32,
+        table_down: *mut c_void,
+        weights: *mut c_void,
+        q8: *mut c_void,
+        q8d: *mut c_void,
+        out: *mut c_void,
+        embd: usize,
+        cols: usize,
+        row_bytes: usize,
+        nblocks: usize,
+        nexp: usize,
+        act_stride_q8: usize,
+        act_stride_d: usize,
+    ) -> bool {
+        let kname = match dtype {
+            t if t == quant::GGML_TYPE_Q5_K && row_bytes % 16 == 0 && cols % 256 == 0 => "exp_downcomb_q5k",
+            t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => "exp_downcomb_q6k",
+            _ => return false,
+        };
+        let mut a_t = table_down;
+        let mut a_q8 = q8;
+        let mut a_q8d = q8d;
+        let mut a_we = weights;
+        let mut a_out = out;
+        let mut a_embd = embd as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let mut a_sq8 = act_stride_q8 as i32;
+        let mut a_sd = act_stride_d as i32;
+        let mut a_ne = nexp as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_t),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_we),
+            Self::arg_ptr(&mut a_out),
+            Self::arg_i32(&mut a_embd),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+            Self::arg_i32(&mut a_sq8),
+            Self::arg_i32(&mut a_sd),
+            Self::arg_i32(&mut a_ne),
+        ];
+        let blk: usize = std::env::var("TENSORHIVE_Q4_GMBLK").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+        let wpb = blk / 32;
+        let grid = ((embd + wpb - 1) / wpb).max(1) as u32;
         self.launch(kname, grid, blk as u32, 0, &mut args)
     }
 
