@@ -257,3 +257,35 @@ NEXT SESSION EXECUTION ORDER (mechanical):
           single-position-at-a-time embedding upload loop
   step 4: WINDBG parity on first window, then end-to-end ids A/B
   step 5: measure prefill wall, then decide A6 MoE union batching spec
+
+## INVENTORY GAPS — CLOSED (same session, final)
+
+1. hc_combine_dev indexing: idx over [hc*E], `res[idx] += out[d] * w` where
+   w = 2*sigmoid(inj_raw[s]*inv) — inj is a PER-STREAM scalar (lo_inj+hclr),
+   out is [E] shared across streams. FLAT TRICK DOES NOT WORK: out/inj
+   indexing is position-local. Need trivial windowed variant hc_combine_win:
+   idx over npos*hc*E decomposed to (p,s,d), position-strided slab reads.
+   Bitwise-trivial (elementwise, no reductions). NOT YET WRITTEN — first
+   kernel of next session (10 lines).
+
+2. gdn_merged_tail = gdn_attn_part + ffn_combine_tail. Expert chain input:
+   quantize_q8_batch_to(xsrc, 1, embd, ...) — BATCH API ALREADY EXISTS and is
+   already called with the right shape, just npos=1. Windowed: pass npos>1 —
+   MUST CHECK its input stride assumption (contiguous [npos][embd]?) and
+   output layout before relying on it — read quantize_q8_batch implementation
+   FIRST THING next session.
+
+3. MoE fallback in windowed mode reads mixed_w[p] position slices — no kernel
+   changes needed (pointers are just offsets into the slab).
+
+4. Router gemv: proj2 is the logits output — windowed needs proj2_w
+   [npos][260] and npos sequential-router-gemv launches in v1 (F32 weights,
+   outside gemv_multi_w; tiny — 260×2048 — cost negligible even unbatched),
+   then ONE download of the whole slab instead of per-position.
+
+All atomic kernels now validated bitwise and committed:
+  gemv_multi_q8_0_w / gemv_multi_w dispatch (prior session)
+  gdn_conv_win + gdn_conv_histupd / gdn_rec_multi (prior session)
+  hc_downlo_win / hc_upmix_win / hc_norm_win (this session, hcwvalid.cu PASS)
+Missing atoms (both trivial): hc_combine_win, embedding broadcast-upload
+(host-side loop, no kernel). QSA/MoE stay per-position fallback in v1.
