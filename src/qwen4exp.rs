@@ -418,6 +418,8 @@ pub static PIN_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 pub static PIN_MORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static MORE_TOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MORE_PRED: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<usize>>>> = std::sync::OnceLock::new();
+pub static INLINE_ADMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static INLINE_FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// (pos << 8) | layer of the last launched lookahead gemv — the consumption
 /// site lives in a different function scope than the launch
 pub static MORE_LAUNCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -469,6 +471,17 @@ pub struct ExpVram {
     flagbuf: u64,
     seq_ctr: u32,
     pending_seq: std::collections::HashMap<(usize, usize), u32>,
+    /// Inline zero-copy fast path: the resolution thread enqueues the DMA
+    /// copies itself instead of handing the job to a worker — measured
+    /// discovery-to-completion drops from ~750us (400us thread wakeup +
+    /// 350us service) to ~100-150us, which is the whole miss bubble in the
+    /// expert chain. Completion lands in PINNED HOST memory written by the
+    /// copy engine in-stream after the copies (cuStreamWriteValue32 accepts
+    /// pinned host addresses on this WDDM stack — pinflagprobe), so the host
+    /// spin is a local-memory poll with no worker roundtrip at all.
+    inline_stream: *mut std::ffi::c_void,
+    pin_flags: usize, // host pinned slab, 64*257 u32 slots, init to 1
+    pending_pin: std::collections::HashMap<(usize, usize), (usize, u32)>,
     /// Evicted blocks whose freeing is deferred until the GPU provably stops
     /// reading them: the event recorded on the compute stream at eviction
     /// time completes only after every kernel enqueued so far — including all
@@ -937,12 +950,38 @@ impl ExpVram {
                 None => 0,
             }
         };
+        let (inline_stream, pin_flags) = {
+            let st = cu.create_stream().unwrap_or(std::ptr::null_mut());
+            let slab = cu.pinned_alloc(64 * 257 * 4);
+            let pf = if slab.is_null() {
+                0usize
+            } else {
+                unsafe {
+                    std::ptr::write_bytes(slab as *mut u8, 0, 64 * 257 * 4);
+                    // slots initialize to 1, matching the device flagbuf —
+                    // monotonic sequence numbers start at 2
+                    let w = slab as *mut u32;
+                    for i in 0..64 * 257 {
+                        std::ptr::write_volatile(w.add(i), 1u32);
+                    }
+                }
+                slab as usize
+            };
+            if st.is_null() || pf == 0 {
+                (std::ptr::null_mut(), 0usize)
+            } else {
+                (st, pf)
+            }
+        };
         ExpVram {
             cu,
             shard_files,
             flagbuf,
             seq_ctr: 2,
             pending_seq: std::collections::HashMap::new(),
+            inline_stream,
+            pin_flags,
+            pending_pin: std::collections::HashMap::new(),
             map: std::collections::HashMap::new(),
             pending: std::collections::HashMap::new(),
             lru: std::collections::VecDeque::new(),
@@ -1066,9 +1105,21 @@ impl ExpVram {
             ent.hot = true;
             let flag = self.pending.get(&key).cloned();
             if let Some(f) = &flag {
+                // inline-admission harvest: the copy engine signals through
+                // pinned host memory, nobody ever writes the Arc flag — fold
+                // a completed pinned sequence into it here
+                if f.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                    if let Some((addr, seq)) = self.pending_pin.get(&key) {
+                        let v = unsafe { std::ptr::read_volatile(*addr as *const u32) };
+                        if v >= *seq {
+                            f.store(1, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                }
                 if f.load(std::sync::atomic::Ordering::Acquire) != 0 {
                     self.pending.remove(&key);
                     self.pending_seq.remove(&key);
+                    self.pending_pin.remove(&key);
                     return Some((ent.gate, ent.up, ent.down, None));
                 }
             }
@@ -1143,6 +1194,73 @@ impl ExpVram {
         } else {
             self.flagbuf + ((key.0.min(63) * 257 + eslot) * 4) as u64
         };
+        // Inline zero-copy admission: when every piece is raw-copyable out
+        // of the dma-registered host slabs, the resolution thread submits
+        // the three copies itself — the worker roundtrip costs ~400us of
+        // thread wakeup plus ~300us of batched service, which is most of the
+        // per-miss bubble in the expert chain. The copies complete in stream
+        // order before the pinned-flag write; resolution harvests the flag
+        // with a local-memory poll. Fall through to the worker path for
+        // conversions, unregistered memory or submission failure.
+        if !speculative
+            && !self.inline_stream.is_null()
+            && self.pin_flags != 0
+            && std::env::var_os("TENSORHIVE_Q4_NOZCOPY").is_none()
+            && std::env::var_os("TENSORHIVE_Q4_NOINLINE").is_none()
+        {
+            let conv_free = spec.iter().all(|sp| sp.0 != quant::GGML_TYPE_IQ4_XS);
+            if conv_free {
+                if let Some(memcpy_async) = self.cu.memcpy_async_fn() {
+                    let pieces = [
+                        (fpos[0], gate.len(), g),
+                        (fpos[1], up.len(), u),
+                        (fpos[2], down.len(), d),
+                    ];
+                    let mut zc = [0usize; 3];
+                    let mut ok = conv_free;
+                    for (i, (fp, len, _)) in pieces.iter().enumerate() {
+                        ok = ok && fp.0 == 0 && match arena_translate(fp.1, *len) {
+                            Some((ptr, true)) => { zc[i] = ptr; true }
+                            _ => false,
+                        };
+                    }
+                    if ok {
+                        let mut submitted = true;
+                        for (i, (_, len, dst)) in pieces.iter().enumerate() {
+                            let rc = unsafe {
+                                memcpy_async(
+                                    *dst,
+                                    zc[i] as *const std::ffi::c_void,
+                                    *len,
+                                    1,
+                                    self.inline_stream,
+                                )
+                            };
+                            if rc != 0 { submitted = false; break; }
+                        }
+                        let eslot = if key.1 == usize::MAX { 256 } else { key.1.min(255) };
+                        let slot_addr = self.pin_flags + (key.0.min(63) * 257 + eslot) * 4;
+                        if submitted {
+                            submitted = self.cu.stream_write_value32(self.inline_stream, slot_addr as u64, seq);
+                        }
+                        if submitted {
+                            INLINE_ADMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            self.map.insert(key, ExpEnt { gate: g, up: u, down: d, glen, ulen, dlen, bytes, hot: true });
+                            self.pending.insert(key, flag.clone());
+                            self.pending_seq.insert(key, seq);
+                            self.pending_pin.insert(key, (slot_addr, seq));
+                            self.lru.push_back(key);
+                            self.used += bytes;
+                            return Some((g, u, d, Some(flag)));
+                        }
+                        INLINE_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        // submission failure mid-way: drain the partial copies
+                        // before the worker re-uploads the same slots cleanly
+                        self.cu.sync_stream(self.inline_stream);
+                    }
+                }
+            }
+        }
         let job = UploadJob {
             flag_addr,
             seq,
@@ -5998,6 +6116,10 @@ impl Q4Exp {
                 None => return Ok(None),
             }
         }
+        let pinwaits: Vec<Option<(usize, u32)>> = pending_keys
+            .iter()
+            .map(|k| ev.pending_pin.get(k).copied())
+            .collect();
         let flagbuf = ev.flagbuf;
         let waits: Vec<(u64, u32)> = pending_keys
             .iter()
@@ -6027,10 +6149,21 @@ impl Q4Exp {
                 let _ = cu.stream_wait_value32_geq(*addr, *seq);
             }
         } else {
-            for f in &pending_flags {
+            for (fi, f) in pending_flags.iter().enumerate() {
                 loop {
                     match f.load(std::sync::atomic::Ordering::Acquire) {
-                        0 => std::hint::spin_loop(),
+                        0 => {
+                            // inline-admission completions land in pinned
+                            // host memory — harvest them into the Arc flags
+                            // rather than waiting on a worker roundtrip
+                            if let Some(Some((addr, seq))) = pinwaits.get(fi) {
+                                let v = unsafe { std::ptr::read_volatile(*addr as *const u32) };
+                                if v >= *seq {
+                                    f.store(1, std::sync::atomic::Ordering::Release);
+                                }
+                            }
+                            std::hint::spin_loop()
+                        }
                         1 => break,
                         _ => return Ok(None),
                     }
@@ -7201,7 +7334,7 @@ impl Q4Exp {
                 eprintln!("[lspan] {}", line);
             }
             eprintln!(
-                "[q4dev] tot {:.1} prol {:.1} fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1} q{:.0} s{:.0}) spec {:.0}%x{:.2} more {:.0}% ms",
+                "[q4dev] tot {:.1} prol {:.1} fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1} q{:.0} s{:.0}) spec {:.0}%x{:.2} more {:.0}% inl {}/fb{} ms",
                 t_total.elapsed().as_secs_f32() * 1000.0,
                 t_prolog,
                 t_fwd.elapsed().as_secs_f32() * 1000.0,
@@ -7225,7 +7358,9 @@ impl Q4Exp {
                 SPEC_EXACT.swap(0, std::sync::atomic::Ordering::Relaxed) as f32
                     / SPEC_LAYERS.swap(0, std::sync::atomic::Ordering::Relaxed).max(1) as f32,
                 100.0 * MORE_HIT.swap(0, std::sync::atomic::Ordering::Relaxed) as f32
-                    / MORE_TOT.swap(0, std::sync::atomic::Ordering::Relaxed).max(1) as f32
+                    / MORE_TOT.swap(0, std::sync::atomic::Ordering::Relaxed).max(1) as f32,
+                INLINE_ADMITS.swap(0, std::sync::atomic::Ordering::Relaxed),
+                INLINE_FALLBACK.swap(0, std::sync::atomic::Ordering::Relaxed)
             );
         }
         Ok(logits)
