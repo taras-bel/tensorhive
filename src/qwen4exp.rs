@@ -7495,7 +7495,7 @@ impl Q4Exp {
                     acc_exp += cu.evt_ms(layer_evts[l * 3 + 1], layer_evts[l * 3 + 2]);
                 }
             }
-            if timing && pos == 30 && !layer_evts.is_empty() {
+            if timing && pos % 16 == 0 && !layer_evts.is_empty() {
                 let mut gdn_c = 0f32; let mut gdn_n = 0usize; let mut qsa_c = 0f32; let mut qsa_n = 0usize;
                 let mut line = String::new();
                 for l in 0..cfg.n_layer {
@@ -7508,7 +7508,7 @@ impl Q4Exp {
                 eprintln!("[lspan] {}", line);
             }
             eprintln!(
-                "[q4dev] tot {:.1} prol {:.1} fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1} q{:.0} s{:.0}) spec {:.0}%x{:.2} more {:.0}% inl {}/fb{} ms",
+                "[q4dev] tot {:.1} prol {:.1} fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1} q{:.0} s{:.0}) spec {:.0}%x{:.2} more {:.0}% inl {}/fb{} g{}/{} ms",
                 t_total.elapsed().as_secs_f32() * 1000.0,
                 t_prolog,
                 t_fwd.elapsed().as_secs_f32() * 1000.0,
@@ -7534,7 +7534,9 @@ impl Q4Exp {
                 100.0 * MORE_HIT.swap(0, std::sync::atomic::Ordering::Relaxed) as f32
                     / MORE_TOT.swap(0, std::sync::atomic::Ordering::Relaxed).max(1) as f32,
                 INLINE_ADMITS.swap(0, std::sync::atomic::Ordering::Relaxed),
-                INLINE_FALLBACK.swap(0, std::sync::atomic::Ordering::Relaxed)
+                INLINE_FALLBACK.swap(0, std::sync::atomic::Ordering::Relaxed),
+                GRAPH_OK.load(std::sync::atomic::Ordering::Relaxed),
+                GRAPH_REPLAY.swap(0, std::sync::atomic::Ordering::Relaxed)
             );
         }
         Ok(logits)
