@@ -1072,6 +1072,12 @@ fn generate_qwen4exp(
         }
         recent.push(next);
         generated += 1;
+        if let Some(path) = std::env::var_os("TENSORHIVE_Q4_TOKDUMP") {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(f, "{}", next);
+            }
+        }
         if generated >= params.max_tokens {
             break;
         }
