@@ -1,5 +1,15 @@
 # Qwen4-35B-A3B: разбор decode и очередь задач
 
+> ## ОБНОВЛЕНИЕ ПОСЛЕ СЕССИИ AUTO-PREWARM (актуальное состояние)
+> **decode 64.2-64.9 tok/s sustained** (baseline был 45-49, strata parity 79.65 —
+> gap 1.63x → 1.23x). Главные закрытые пункты: Q09 (HC fusion, +4%), Q05 реализован
+> как budget-scaled prewarm (+30%, главный выигрыш проекта).
+> **Ключевой разворот**: spin мёртв (0.0ms), GPU busy 85-90% — starvation решена.
+> Q06/WV/cache-политики больше НЕ perf-релевантны. Bottleneck теперь GPU kernel time,
+> и он node-floor dominated (9-12us/узел serial). Следующая задача — expert chain
+> fusion (спецификация в конце WORKLOG.md): phaseA+silu и phaseB+combine fusion,
+> 5-8 узлов → 3 на слой, ожидание 1.6-2.4ms/token. Не воскрешать закрытые ветки.
+
 База: tensorhive `602cbcf`, Windows, RTX 5090 Laptop, 64 GB RAM. Ссылки на
 Strata относительно `D:/tmp/strata-src/engine/src/` (`eb6613f`, документация
 engine 0.1.84). В логе запущен **0.1.79**. Сопоставление по строкам лога,
