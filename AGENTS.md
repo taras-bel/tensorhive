@@ -451,3 +451,18 @@
 - real generation на выходе сессии: ~75 tok/s (temp0.7 rp1.0), hit 90%
 - Следующий большой рычаг: rslv+moe spin 1.3-3.2ms/tok (miss latency в критическом
   пути) — спецификация в WORKLOG хвосте
+
+## qwen4exp сессия inline+devres (2026-07-24, commit 7b59146)
+- write_value32 РАБОТАЕТ на pinned host memory в этом WDDM стеке (pinflagprobe):
+  copies+sync_stream 54us, copies+writeflag+spin 101us hot-loop для 3x700KB
+- Upload worker roundtrip стоит ~750us discovery→completion (400us Windows
+  thread wakeup при core parking + 350us batched svc) — inline admission
+  (7b59146) устраняет, но end-to-end эффект мал: upload latency УЖЕ перекрыт
+- **devres корректен (mixflag fix работает, ids байт-идентичны) но МЕДЛЕННЕЕ
+  host mode: 52.2 vs 64.7 dense ABBA** — +3 узла/слой сериализации + watcher
+  miss-path. НЕ дефолтить.
+- Структурная истина decode: chain 5.7+exp 5.0ms GPU-serialized kernels —
+  host полностью перекрыт в обоих режимах. spin/rslv мертвы как perf-задачи
+  окончательно. Рычаги: WINDOWS multi-token (2x класс), megafusion (20-30%).
+- Ловушка валидации: старый ids_ref не воспроизводится cross-сессия —
+  fragile fork позиция 2. Использовать same-binary A/B reference.
