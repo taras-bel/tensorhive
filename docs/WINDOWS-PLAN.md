@@ -82,3 +82,51 @@ draft невозможен без обучения/конвертации их �
 - batch-invariance: наши fp reductions не bitwise-stable по ширине —
   greedy-identity сломается на fp-noise уровне — приемлемо если не
   влияет на acceptance статистически (strata точны, мы будем приблизительны)
+
+## Ревизия 2026-07-24c — measure-first результаты и DFlash2 путь (A→B→C принят)
+
+### Измеренные факты (эта сессия)
+- gemv_multi cost scaling на production shapes: q4k npos2=1.01x npos4=1.34x;
+  q8_0_w после int4-оптимизации активаций: npos2=1.33x npos4=1.33x (плоско!) npos8=2.2x,
+  bitwise-identity PASS npos1-4 (wvalid.cu harness, 8192x2048 shape)
+- acceptance adaptive suffix drafting на реальной генерации (512tok temp0.7 rp1.1,
+  strata-faithful longest-match симуляция): coverage 5-11%, cond-accept 0.9-4.2,
+  throughput x1.07-1.16 creative/code — маргинально, НО не ноль
+- DFlash2 чекпоинт RadixArk/Qwen4-35B-A3B-Dflash2 скачан в D:/models/qwen4/dflash2.safetensors
+  (395M params BF16, 5 sliding-attention слоёв hidden 2048, 16Q/2KV heads head_dim 128,
+  intermediate 6144, conv_kernel 2 group 16, selector rank 256 top-k 16, block_size 8,
+  mask_token 248077, taps target layers [19,23,27,31,35], has_embed_tokens FALSE —
+  embeddings и lm_head берутся у target-модели). Измеренный AL (токенов/verify-step):
+  MT-Bench 2.8-3.0, pooled 4.35-4.66, code 3.9-4.9 — для нашего use-case 1.5-1.8x decode.
+- config: D:/models/qwen4/dflash2-config.json
+
+### Готовые строительные блоки (закоммичено)
+- gemv_multi_q4k_w (kernels.cu:645) — windowed expert gemv, npos≤4
+- gemv_multi_q8_0_w (kernels.cu) — windowed dense gemv, npos≤8, bitwise-validated
+- cuda.rs gemv_multi_w dispatch — dtype-select q4k_w/q8_0_w, npos params
+- НЕТ production callers — это infrastructure для windowed forward
+
+### План фаз (принят пользователем 2026-07-24c)
+Phase A — windowed forward pass, валидация на prefill (lossless):
+  A1. батчинг dense-проекций через gemv_multi_w (qkv+beta fusion → windowed variant,
+      router+shexp merge → windowed variant, ssm_out+combine epilogue → windowed)
+  A2. GDN recurrence: проекции батчатся по N позициям, state stepping sequential —
+      либо rec3 xN launch'ей, либо fused multi-step kernel с state-resident в регистрах
+      (state 64KB/head — читать/писать 1 раз на окно вместо N)
+  A3. conv state (PLE) — per-position stepping, checkpointed
+  A4. QSA full-attention слои: causal-in-window — позиция i видит cache + позиции <i окна
+  A5. hc machinery батчинг (hc=4 streams независимы per position)
+  A6. MoE: routing per position, expert application сгруппирован по экспертам —
+      gemv_multi_q4k_w батчит позиции одного эксперта
+  A7. prefill driver: chunked windows по 4-8 позиций, logits только последней позиции
+  Validation: prefill-then-decode parity vs sequential (approximate — batch-invariance
+  fp caveat), wall-time 3-6x на prefill
+Phase B — verify+rollback+adaptive suffix drafting:
+  KV rollback = truncation, SSM state checkpoint per window-start + re-stepping,
+  acceptance-aware controller (strata priors {0.35,0.6,0.8,0.92} по длине матча)
+Phase C — DFlash2 integration:
+  C1. конвертер safetensors→tensorhive формат (bf16→f16/f32, 81 tensor)
+  C2. drafter forward: 5 sliding-window attention слоёв, mask-token block input,
+      embeddings/head от target — маленькая модель, 2-4% стоимости окна
+  C3. tap export: hidden states target layers [19,23,27,31,35] во время verify
+  C4. block verification width 8 (anchor+7), acceptance length target 2.8+

@@ -1021,6 +1021,71 @@ extern "C" __global__ void gemv_multi_q8_0(const unsigned char *const *__restric
 }
 
 
+// Windowed multi-row q8_0 variant: weight fragment loaded once per lane per
+// block (8 x load_i32_2, stride 34 is only 2-byte aligned) and reused across
+// npos positions — the dense-chain analogue of gemv_multi_q4k_w. Per-position
+// lane math, dp4a sequence, float expression order and reduce tree are
+// verbatim gemv_multi_q8_0, so each position's output is bit-identical to the
+// single-position kernel. Output layout y[p*pos_stride + mat*out_mat_stride
+// + lrow]; activations for position p at q8 + p*act_pos_stride etc.
+extern "C" __global__ void gemv_multi_q8_0_w(const unsigned char *const *__restrict__ wtable,
+                                             const signed char *__restrict__ q8,
+                                             const float *__restrict__ q8d,
+                                             float *__restrict__ y, int rows_per, int cols,
+                                             int row_bytes, int nblocks,
+                                             int act_stride_q8, int act_stride_d, int out_mat_stride,
+                                             int npos, int act_pos_stride, int d_pos_stride, int pos_stride) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int mat = (int)(row / rows_per);
+    const long lrow = row % rows_per;
+    const unsigned char *w = wtable[mat];
+    if (w == 0) {
+        if (lane == 0) {
+            for (int p = 0; p < npos; ++p) y[(long)p * pos_stride + (long)mat * out_mat_stride + lrow] = 0.0f;
+        }
+        return;
+    }
+    const unsigned char *rp = w + lrow * (long)row_bytes;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = lane; b < nblocks; b += 32) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2);
+        // weight fragment: 8 x 32-bit words, loaded once, reused across positions
+        int wv[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wv[i] = load_i32_2(w4 + i * 4);
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            if (p >= npos) break;
+            const signed char *q4 = q8 + (long)p * act_pos_stride + (long)mat * act_stride_q8 + (long)b * 32;
+            const float ad = q8d[(long)p * d_pos_stride + (long)mat * act_stride_d + b];
+            // activation blocks are 32-byte aligned inside the activation
+            // array (32-value blocks, cudaMalloc base, integral strides), so
+            // two 128-bit loads replace eight 32-bit ones — same register
+            // values feeding the same dp4a sequence, bitwise-identical.
+            const int4 qa = *reinterpret_cast<const int4 *>(q4);
+            const int4 qb = *reinterpret_cast<const int4 *>(q4 + 16);
+            const int *aw = reinterpret_cast<const int *>(&qa);
+            const int *bw = reinterpret_cast<const int *>(&qb);
+            int ip = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                ip = __dp4a(wv[i], aw[i], ip);
+                ip = __dp4a(wv[i + 4], bw[i], ip);
+            }
+            acc[p] += d * ad * (float)ip;
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        if (p >= npos) break;
+        float a = warp_reduce(acc[p]);
+        if (lane == 0) y[(long)p * pos_stride + (long)mat * out_mat_stride + lrow] = a;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fused phase-B down projection + weighted combine: one warp per output row,
 // looping over the experts. The per-row dot replicates the lane math of

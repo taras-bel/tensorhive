@@ -851,6 +851,7 @@ impl Cuda {
                             "gemv_multi_q6k_rb2",
                             "gemv_multi_q4k_w",
                             "gemv_multi_q8_0",
+                            "gemv_multi_q8_0_w",
                             "gemv_multi_q5k",
                             "gemv_multi_q6k",
                             "exp_downcomb_q5k",
@@ -3501,6 +3502,78 @@ impl Cuda {
         } else {
             ((rows_total + wpb - 1) / wpb).max(1) as u32
         };
+        self.launch(kname, grid, blk as u32, 0, &mut args)
+    }
+
+    /// Windowed multi-position gemv: one weight read serves npos activation
+    /// positions (verify-window batching). dtype-selects gemv_multi_q4k_w or
+    /// gemv_multi_q8_0_w; per-position outputs are bit-identical to the
+    /// single-position kernels (same lane math and reduce tree). npos <= 8.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_multi_w(
+        &self,
+        dtype: u32,
+        table: *mut c_void,
+        rows_per: usize,
+        cols: usize,
+        row_bytes: usize,
+        nblocks: usize,
+        nmat: usize,
+        q8: *mut c_void,
+        q8d: *mut c_void,
+        y: *mut c_void,
+        act_stride_q8: usize,
+        act_stride_d: usize,
+        out_mat_stride: usize,
+        npos: usize,
+        act_pos_stride: usize,
+        d_pos_stride: usize,
+        pos_stride: usize,
+    ) -> bool {
+        if npos == 0 || npos > 8 {
+            return false;
+        }
+        let kname = match dtype {
+            t if t == quant::GGML_TYPE_Q4_K && row_bytes % 16 == 0 && cols % 256 == 0 && npos <= 4 => "gemv_multi_q4k_w",
+            t if t == quant::GGML_TYPE_Q8_0 && cols % 32 == 0 => "gemv_multi_q8_0_w",
+            _ => return false,
+        };
+        let rows_total = nmat * rows_per;
+        let mut a_t = table;
+        let mut a_q8 = q8;
+        let mut a_q8d = q8d;
+        let mut a_y = y;
+        let mut a_rp = rows_per as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let mut a_sq8 = act_stride_q8 as i32;
+        let mut a_sd = act_stride_d as i32;
+        let mut a_oms = out_mat_stride as i32;
+        let mut a_npos = npos as i32;
+        let mut a_aps = act_pos_stride as i32;
+        let mut a_dps = d_pos_stride as i32;
+        let mut a_ps = pos_stride as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_t),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_i32(&mut a_rp),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+            Self::arg_i32(&mut a_sq8),
+            Self::arg_i32(&mut a_sd),
+            Self::arg_i32(&mut a_oms),
+            Self::arg_i32(&mut a_npos),
+            Self::arg_i32(&mut a_aps),
+            Self::arg_i32(&mut a_dps),
+            Self::arg_i32(&mut a_ps),
+        ];
+        let blk: usize = 128;
+        let wpb = blk / 32;
+        let grid = ((rows_total + wpb - 1) / wpb).max(1) as u32;
         self.launch(kname, grid, blk as u32, 0, &mut args)
     }
 
