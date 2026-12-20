@@ -857,6 +857,7 @@ impl Cuda {
                             "gdn_rec_multi",
                             "hc_downlo_win",
                             "hc_upmix_win",
+                            "hc_norm_win",
                             "gemv_multi_q5k",
                             "gemv_multi_q6k",
                             "exp_downcomb_q5k",

@@ -4031,6 +4031,44 @@ extern "C" __global__ void hc_norm(const float *__restrict__ res,
     }
 }
 
+
+// hc_norm_win = windowed variant of hc_norm: grid (hc, npos) — blockIdx.x
+// stream, blockIdx.y position. Per-(stream, position) reduction and
+// normalize math byte-identical to hc_norm on the position slice. res/xn are
+// position-major slabs with strides resstride/xnstride (elements).
+extern "C" __global__ void hc_norm_win(const float *__restrict__ res,
+                                       const float *__restrict__ gamma,
+                                       float *__restrict__ xn, int E, float eps,
+                                       long resstride, long xnstride) {
+    const int s = blockIdx.x;
+    const float *row = res + (long)blockIdx.y * resstride + (long)s * E;
+    __shared__ float red[32];
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < E; d += blockDim.x) {
+        const float v = row[d];
+        ss += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_down_sync(0xffffffffu, ss, off);
+    }
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = (threadIdx.x < (blockDim.x + 31) / 32) ? red[threadIdx.x] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float scale = rsqrtf(red[0] / (float)E + eps);
+    const float *g = gamma + (long)s * E;
+    float *o = xn + (long)blockIdx.y * xnstride + (long)s * E;
+    for (int d = threadIdx.x; d < E; d += blockDim.x) {
+        o[d] = row[d] * scale * g[d];
+    }
+}
+
 // lo[i] = silu(lo_inject[i] * inv) for i in [0, n)
 extern "C" __global__ void hc_lo(const float *__restrict__ lo_inject,
                                  float *__restrict__ lo, int n, float inv) {
