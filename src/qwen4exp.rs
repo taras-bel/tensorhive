@@ -2756,6 +2756,19 @@ impl Q4Exp {
         cu.launch("hc_combine_dev", ((n_embd * hc + 255) / 256) as u32, 256, 0, &mut args)
     }
 
+    /// Byte offset of layer `l`'s parity logits slot inside the pinned host
+    /// slab. SINGLE SOURCE OF TRUTH for every consumer: the router gemv writer
+    /// here, the host poison/poll/readback in forward_dev and the device-side
+    /// route_resolve must compute the same address — an earlier inconsistency
+    /// had the nopoll readback and the device resolver consume the BASE of the
+    /// pin buffer while the gemv wrote the parity tail, so those paths read
+    /// never-written memory. Slots: 260 floats per parity (256 experts +
+    /// shared gate + slack) x 4 parities in the tail.
+    #[inline]
+    fn logit_slot_byte_off(pin_floats: usize, l: usize) -> usize {
+        (pin_floats - 1040 + (l % 4) * 260) * 4
+    }
+
     /// The ffn-side capturable sequence of the merged layer chain: residual
     /// combine of the attention output (already in attnout), then the ffn hc
     /// mixing chain, the router projection and the shared-expert gate logit —
@@ -2791,7 +2804,7 @@ impl Q4Exp {
         let lout = if ws.pin.is_null() {
             ws.proj2.ptr()
         } else {
-            unsafe { (ws.pin as *mut u8).add((ws.pin_floats - 1040 + (l % 4) * 260) * 4) as *mut std::ffi::c_void }
+            unsafe { (ws.pin as *mut u8).add(Self::logit_slot_byte_off(ws.pin_floats, l)) as *mut std::ffi::c_void }
         };
         let rwptr = cu.quant_weight_ptr(&rn, r_rows, r_cols, rt.dtype, rb)?;
         if !cu.gemv_dev_raw_float_ptr(rwptr, r_rows, r_cols, rt.dtype, ws.mixed.ptr(), lout) {
@@ -3979,8 +3992,14 @@ impl Q4Exp {
             // read the same place the ffn prologue wrote the router logits:
             // the zero-copy pinned slab when present (device-accessible via
             // UVA), the proj2 device fallback otherwise — matching the host
-            // resolution path bit for bit
-            let mut a_logits = if hcws.pin.is_null() { hcws.proj2.ptr() } else { hcws.pin };
+            // resolution path bit for bit. The pin writer targets the PARITY
+            // TAIL slot, not the buffer base — the resolver previously read
+            // the base and resolved never-written memory.
+            let mut a_logits = if hcws.pin.is_null() {
+                hcws.proj2.ptr()
+            } else {
+                unsafe { (hcws.pin as *mut u8).add(Self::logit_slot_byte_off(hcws.pin_floats, l)) as *mut std::ffi::c_void }
+            };
             let mut a_mirror = mirror_l;
             let mut a_sptr = sptr_l;
             let mut a_tab = tab_ptr;
@@ -6444,14 +6463,20 @@ impl Q4Exp {
             // any real value. logits are bounded (~±40); -1e30 never collides.
             // Ordering: the host reads the valid logits of this layer before
             // the next iteration rewrites the magic, so no cross-layer race.
+            // device-side resolution readiness is needed up here: when the
+            // device resolver handles this layer there is NO host poll, the
+            // poison serves no purpose, and writing it would race the still
+            // in-flight chain four layers back that shares this parity slot
+            // (devres mode has no per-layer host sync to order against).
+            let devres_ok = self.devres_ready(l) && self.expert_mats(l).is_some();
             let poll_logits = !ws.pin.is_null() && nexp_logits <= ws.pin_floats
                 && std::env::var_os("TENSORHIVE_Q4_NOPOLL").is_none();
-            if poll_logits {
+            if poll_logits && !devres_ok {
                 unsafe {
                     // the router gemv writes the per-parity slab in the pin
                     // tail (see ffn_combine_tail) — poison the same slab
                     let p = (ws.pin as *mut u8)
-                        .add((ws.pin_floats - 1040 + (l % 4) * 260) * 4) as *mut f32;
+                        .add(Self::logit_slot_byte_off(ws.pin_floats, l)) as *mut f32;
                     for i in 0..nexp_logits {
                         std::ptr::write_volatile(p.add(i), -1e30f32);
                     }
@@ -6633,7 +6658,8 @@ impl Q4Exp {
             }
             // device-side resolution: the expert graph self-resolves routing,
             // cache state and table construction — no sync, no host work
-            let devres_ok = self.devres_ready(l) && self.expert_mats(l).is_some();
+            // (devres_ok computed at the iteration head: the poison decision
+            // needed it before the chain launches)
             if devres_ok {
                 self.devres_watcher_spawn();
                 let mats = self.expert_mats(l);
@@ -6659,7 +6685,7 @@ impl Q4Exp {
             let ts2 = std::time::Instant::now();
             if poll_logits {
                 let p = unsafe { (ws.pin as *const u8)
-                    .add((ws.pin_floats - 1040 + (l % 4) * 260) * 4) as *const f32 };
+                    .add(Self::logit_slot_byte_off(ws.pin_floats, l)) as *const f32 };
                 let mut spins = 0u32;
                 let polldbg = std::env::var_os("TENSORHIVE_Q4_POLLDBG").is_some();
                 let ok = loop {
@@ -6706,13 +6732,13 @@ impl Q4Exp {
             let t_syncend = std::time::Instant::now();
             let tdl = std::time::Instant::now();
             if !ws.pin.is_null() && nexp_logits <= ws.pin_floats {
-                // the chain wrote the logits into pinned host memory directly
-                let p = if poll_logits {
-                    unsafe { (ws.pin as *const u8)
-                        .add((ws.pin_floats - 1040 + (l % 4) * 260) * 4) as *const f32 }
-                } else {
-                    ws.pin as *const f32
-                };
+                // the chain wrote the logits into pinned host memory directly.
+                // The writer ALWAYS targets the parity tail slot when the pin
+                // slab exists — poll or no poll, the readback address is the
+                // same (the nopoll path previously read the buffer base:
+                // never-written memory, garbage routing)
+                let p = unsafe { (ws.pin as *const u8)
+                    .add(Self::logit_slot_byte_off(ws.pin_floats, l)) as *const f32 };
                 unsafe {
                     std::ptr::copy_nonoverlapping(p, logits_buf.as_mut_ptr(), nexp_logits);
                 }
