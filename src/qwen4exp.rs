@@ -4009,6 +4009,7 @@ impl Q4Exp {
             let mut a_layer: i32 = l as i32;
             let mut a_nexp: i32 = 256;
             let mut a_k: i32 = (nexp - 1) as i32;
+            let mut a_mix: i32 = (gm.0 != um.0) as i32;
             let mut args = [
                 crate::cuda::Cuda::arg_ptr(&mut a_logits),
                 crate::cuda::Cuda::arg_ptr(&mut a_mirror),
@@ -4020,6 +4021,7 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_i32(&mut a_layer),
                 crate::cuda::Cuda::arg_i32(&mut a_nexp),
                 crate::cuda::Cuda::arg_i32(&mut a_k),
+                crate::cuda::Cuda::arg_i32(&mut a_mix),
             ];
             if !cu.launch("route_resolve", 1, 256, 0, &mut args) {
                 eprintln!("[devres] route_resolve launch failed l{l}");

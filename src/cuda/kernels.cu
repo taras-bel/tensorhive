@@ -4267,7 +4267,7 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
                                          unsigned int *__restrict__ misscnt,
                                          const unsigned int *__restrict__ posptr,
                                          unsigned int layer,
-                                         int n_expert, int k) {
+                                         int n_expert, int k, int mixflag) {
     // single block, 256 threads; n_expert == 256 in practice
     const int t = threadIdx.x;
     __shared__ float smax[32];
@@ -4317,8 +4317,13 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
     }
     __syncthreads();
     if (t == 0) {
-        // fused interleaved phase-A layout: entry 2e = gate, 2e+1 = up --
-        // one gemv launch consumes all 18 entries densely
+        // phase-A layout must match the chain consumer per layer: same-dtype
+        // layers read interleaved pairs (entry 2e = gate, 2e+1 = up — one
+        // gemv launch consumes all of them densely); mixed-dtype layers read
+        // contiguous spans, gates at u64[0..8), ups at u64[8..16), because
+        // the dtype boundary forces separate launches per half. mixflag
+        // selects the layout; the shared pair at u64[16]/[17] is identical
+        // in both.
         unsigned long long *tgu = (unsigned long long *)(tab);
         unsigned long long *tdown = (unsigned long long *)(tab + 144);
         float *tw = (float *)(tab + 216);
@@ -4331,14 +4336,16 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
         for (int e = 0; e < n_expert; e++) {
             const int r = srank[e];
             if (r >= k) continue;
+            const int gi = mixflag ? r : 2 * r;
+            const int ui = mixflag ? 8 + r : 2 * r + 1;
             const unsigned long long g = mirror[e * 3];
             if (g != 0ull) {
-                tgu[2 * r] = g;
-                tgu[2 * r + 1] = mirror[e * 3 + 1];
+                tgu[gi] = g;
+                tgu[ui] = mirror[e * 3 + 1];
                 tdown[r] = mirror[e * 3 + 2];
             } else {
-                tgu[2 * r] = 0ull;
-                tgu[2 * r + 1] = 0ull;
+                tgu[gi] = 0ull;
+                tgu[ui] = 0ull;
                 tdown[r] = 0ull;
                 misss[nmiss] = make_int2(r, e);
                 nmiss++;
@@ -4352,9 +4359,10 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
                 mw[nmiss - 1] = sw[e] / wsum_safe;
             }
         }
-        // shared expert at position k: always resident
-        tgu[2 * k] = sptr[0];
-        tgu[2 * k + 1] = sptr[1];
+        // shared expert: always at u64[16]/[17] — byte offsets 128/136 in
+        // both layouts (interleaved position 2k equals 16 when k == 8)
+        tgu[16] = sptr[0];
+        tgu[17] = sptr[1];
         tdown[k] = sptr[2];
         const float gl = logits[n_expert];
         tw[k] = 1.0f / (1.0f + expf(-gl));
@@ -4402,16 +4410,22 @@ extern "C" __global__ void miss_doorbell(const unsigned int *__restrict__ misscn
 extern "C" __global__ void tab_patch(unsigned char *__restrict__ tab,
                                      const int2 *__restrict__ misss,
                                      const unsigned long long *__restrict__ staging,
-                                     const unsigned int *__restrict__ misscnt_pin) {
+                                     const unsigned int *__restrict__ misscnt_pin,
+                                     int mixflag) {
     if (threadIdx.x != 0) return;
     const unsigned int n = misscnt_pin[0];
-    unsigned long long *tgate = (unsigned long long *)(tab);
-    unsigned long long *tup = (unsigned long long *)(tab + 72);
+    // same per-layer layout contract as route_resolve: interleaved pairs
+    // (2pos/2pos+1) for same-dtype layers, contiguous spans (pos / 8+pos)
+    // for mixed-dtype ones. The previous contiguous [0..72)/[72..144) form
+    // was a relic of the pre-fusion nine-entry table and matched neither.
+    unsigned long long *tgu = (unsigned long long *)(tab);
     unsigned long long *tdown = (unsigned long long *)(tab + 144);
     for (unsigned int i = 0; i < n && i < 8; i++) {
         const int pos = misss[i].x;
-        tgate[pos] = staging[pos * 3];
-        tup[pos] = staging[pos * 3 + 1];
+        const int gi = mixflag ? pos : 2 * pos;
+        const int ui = mixflag ? 8 + pos : 2 * pos + 1;
+        tgu[gi] = staging[pos * 3];
+        tgu[ui] = staging[pos * 3 + 1];
         tdown[pos] = staging[pos * 3 + 2];
     }
 }
