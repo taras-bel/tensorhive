@@ -1471,6 +1471,57 @@ extern "C" __global__ void gemv_q8_0_q8(const unsigned char *__restrict__ w,
 // y2. Lane math verbatim-replicated from gemv_q8_0_q8 / gemv_f32 so per-row
 // numerics are bit-identical to the split launches; the only added logic is
 // the row-range branch selecting weight base and output pointer.
+
+// ssm_out gemv with the hc residual-combine folded into thread 0's epilogue:
+// after the bitwise-replicated splitk reduction writes y[row], the same total
+// feeds res[s*E+row] += total * w(s) for each hc stream, with
+// w(s) = 2/(1+exp(-inj[s]*inv)) — the exact fp-op sequence of hc_combine_dev.
+// attnout is still written (host fallback paths download it). Only launched
+// when the caller guarantees the standalone combine node is skipped.
+extern "C" __global__ void gemv_q8_0_q8_combine(const unsigned char *__restrict__ w,
+                                                const signed char *__restrict__ q8,
+                                                const float *__restrict__ q8d,
+                                                float *__restrict__ y,
+                                                float *__restrict__ res,
+                                                const float *__restrict__ inj,
+                                                int rows, int cols,
+                                                int row_bytes, int nblocks,
+                                                int E, int hc, float inv) {
+    __shared__ float sk_red[32];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    float acc = 0.0f;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_g = lane >> 3;
+    const int first = (nblocks * warp) / nwarps;
+    const int last = (nblocks * (warp + 1)) / nwarps;
+    for (int b = first + lane_g; b < last; b += 4) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+        const signed char *q4 = q8 + (long)b * 32 + lane_b;
+        const int ip = __dp4a(load_i32_2(w4), load_q8_i32(q4), 0);
+        acc += d * q8d[b] * (float)ip;
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) sk_red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        for (int i = 0; i < nwarps; ++i) total += sk_red[i];
+        y[row] = total;
+        for (int s = 0; s < hc; ++s) {
+            const float iv = inj[s] * inv;
+            const float wgt = 2.0f / (1.0f + expf(-iv));
+            res[s * E + row] += total * wgt;
+        }
+    }
+}
+
 extern "C" __global__ void gemv2_q8_0_q8(const unsigned char *__restrict__ w1,
                                          const unsigned char *__restrict__ w2,
                                          const signed char *__restrict__ q8,

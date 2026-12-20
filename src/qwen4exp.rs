@@ -2874,7 +2874,23 @@ impl Q4Exp {
         let cu = self.w.cuda.as_ref()?;
         let cfg = &self.cfg;
         let inv = 1.0 / cfg.hc as f32;
-        if !Self::combine_launch(ws, cu, &ws.attnout, cfg.n_embd, cfg.hc, cfg.hc_lr, inv) {
+        // when the ssm_out gemv fused the combine epilogue (same static
+        // predicate), the standalone combine node disappears from the chain.
+        let sn = format!("blk.{l}.ssm_out.weight");
+        let epilog = Self::ssm_epilogue_enabled()
+            && cu.has_kernel("gemv_q8_0_q8_combine")
+            && Self::dp4a_enabled()
+            && match self.w.t(&sn) {
+                Ok(st) => {
+                    let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
+                    st.dtype == quant::GGML_TYPE_Q8_0
+                        && s_rows == cfg.n_embd
+                        && st.dims[0] as usize % 32 == 0
+                        && (st.dims[0] as usize) <= 8192
+                }
+                Err(_) => false,
+            };
+        if !epilog && !Self::combine_launch(ws, cu, &ws.attnout, cfg.n_embd, cfg.hc, cfg.hc_lr, inv) {
             return None;
         }
         self.hc_chain_kernels(
@@ -3055,7 +3071,31 @@ impl Q4Exp {
         let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
         let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st.dtype, sb)?;
         let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.recout.ptr(), s_cols, ws.q8v.ptr(), ws.q8s.ptr());
-        let done_s = if q8ok {
+        // dense fusion: fold the hc residual-combine into the gemv epilogue.
+        // The skip decision in ffn_combine_tail uses this same static predicate
+        // set, so capture-time recording stays consistent either way.
+        let epilog = q8ok
+            && Self::ssm_epilogue_enabled()
+            && st.dtype == quant::GGML_TYPE_Q8_0
+            && s_rows == cfg.n_embd
+            && s_cols % 32 == 0
+            && s_cols <= 8192
+            && cu.has_kernel("gemv_q8_0_q8_combine")
+            && match quant::nbytes(quant::GGML_TYPE_Q8_0, s_cols) {
+                Ok(rb) => {
+                    let inv = 1.0 / cfg.hc as f32;
+                    let inj = unsafe { (ws.lo_inj.ptr() as *mut u8).add(cfg.hc_lr * 4) as *mut std::ffi::c_void };
+                    cu.gemv_q8_0_q8_combine_ptr(
+                        swptr, ws.q8v.ptr(), ws.q8s.ptr(), ws.attnout.ptr(),
+                        ws.res.ptr(), inj, s_rows, s_cols, rb, rb / 34,
+                        cfg.n_embd, cfg.hc, inv,
+                    )
+                }
+                Err(_) => false,
+            };
+        let done_s = if epilog {
+            true
+        } else if q8ok {
             Self::gemv_chain_q8(cu, ws, swptr, s_rows, s_cols, st.dtype, ws.recout.ptr(), ws.attnout.ptr())
         } else {
             cu.gemv_dev_raw_float_ptr(swptr, s_rows, s_cols, st.dtype, ws.recout.ptr(), ws.attnout.ptr())
@@ -3064,6 +3104,14 @@ impl Q4Exp {
             return None;
         }
         Some(())
+    }
+
+    /// Static half of the ssm_out-combine epilogue fusion predicate: env gate
+    /// plus dp4a availability. Both the gemv launch site and the combine-skip
+    /// site evaluate the same deterministic conditions within a capture pass.
+    fn ssm_epilogue_enabled() -> bool {
+        static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ONCE.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none())
     }
 
     /// Device pointer to an F32 shadow of a BF16 weight tensor, converted

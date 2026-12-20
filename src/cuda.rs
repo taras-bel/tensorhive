@@ -857,6 +857,7 @@ impl Cuda {
                             "exp_downcomb_q6k",
                             "exp_phasea_q4k",
                             "gemv2_q8_0_q8",
+                            "gemv_q8_0_q8_combine",
                             "gemv2_f32",
                             "silu_mul_multi",
                             "waxpy_reduce",
@@ -3137,6 +3138,13 @@ impl Cuda {
     }
 
 
+
+    /// Whether a kernel image registered under `name` is available — used by
+    /// cross-site fusion predicates that must agree without launching.
+    pub fn has_kernel(&self, name: &str) -> bool {
+        self.kernels.get(name).is_some()
+    }
+
     /// Merged two-matrix gemv against one q8-quantized input (dense chain
     /// fusion): rows [0, rows1) of the grid project w1 into y1, the next
     /// rows2 rows project w2 into y2. q8_0 weights only — the caller checks
@@ -3191,6 +3199,71 @@ impl Cuda {
         unsafe {
             cu_launch(
                 func, (rows1 + rows2).max(1) as u32, 1, 1, 128, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
+
+    /// ssm_out gemv with hc residual-combine epilogue (dense chain fusion):
+    /// bitwise-replicated gemv_q8_0_q8 plus res[s*E+row] += total*w(s) per
+    /// stream. The caller must skip the standalone hc_combine_dev node.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv_q8_0_q8_combine_ptr(
+        &self,
+        wptr: *mut c_void,
+        q8: *mut c_void,
+        q8d: *mut c_void,
+        y: *mut c_void,
+        res: *mut c_void,
+        inj: *mut c_void,
+        rows: usize,
+        cols: usize,
+        row_bytes: usize,
+        nblocks: usize,
+        e: usize,
+        hc: usize,
+        inv: f32,
+    ) -> bool {
+        let func = match self.kernels.get("gemv_q8_0_q8_combine") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut a_w = wptr;
+        let mut a_q8 = q8;
+        let mut a_q8d = q8d;
+        let mut a_y = y;
+        let mut a_res = res;
+        let mut a_inj = inj;
+        let mut a_rows = rows as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let mut a_e = e as i32;
+        let mut a_hc = hc as i32;
+        let mut a_inv = inv;
+        let mut args = [
+            Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_y),
+            Self::arg_ptr(&mut a_res),
+            Self::arg_ptr(&mut a_inj),
+            Self::arg_i32(&mut a_rows),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+            Self::arg_i32(&mut a_e),
+            Self::arg_i32(&mut a_hc),
+            Self::arg_f32(&mut a_inv),
+        ];
+        unsafe {
+            cu_launch(
+                func, rows.max(1) as u32, 1, 1, 128, 1, 1, 0,
                 self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
             ) == 0
         }
