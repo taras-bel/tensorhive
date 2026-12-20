@@ -446,6 +446,9 @@ pub struct ExpVram {
     pub hits: usize,
     pub misses: usize,
     tx: std::sync::mpsc::Sender<UploadJob>,
+    /// speculative/prewarm uploads: workers service the demand channel first,
+    /// so prefetch traffic can never delay a miss on the critical path
+    tx_spec: std::sync::mpsc::Sender<UploadJob>,
     /// Evicted blocks whose freeing is deferred until the GPU provably stops
     /// reading them: the event recorded on the compute stream at eviction
     /// time completes only after every kernel enqueued so far — including all
@@ -771,9 +774,11 @@ impl ExpVram {
             .unwrap_or(dynamic)
             << 20;
         let (tx, rx) = std::sync::mpsc::channel::<UploadJob>();
+        let (tx_spec, rx_spec) = std::sync::mpsc::channel::<UploadJob>();
         // several workers: pageable staged copies serialize poorly per thread,
         // and concurrent copies overlap through independent driver staging
         let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        let rx_spec = std::sync::Arc::new(std::sync::Mutex::new(rx_spec));
         let nworkers: usize = std::env::var("TENSORHIVE_Q4_WORKERS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -781,6 +786,7 @@ impl ExpVram {
         let read_pool = ReadPool::spawn(shard_files.clone());
         for _ in 0..nworkers {
             let rx = rx.clone();
+            let rx_spec = rx_spec.clone();
             let shard_files_w = shard_files.clone();
             let pool_w = read_pool.clone();
             std::thread::spawn(move || {
@@ -794,7 +800,34 @@ impl ExpVram {
                 let mut slot: *mut std::ffi::c_void = std::ptr::null_mut();
                 let mut slot_len = 0usize;
                 let mut copystream: *mut std::ffi::c_void = std::ptr::null_mut();
-                while let Ok(j) = rx.lock().unwrap().recv() {
+                loop {
+                    // demand first: a queued speculative prefetch must never
+                    // delay a miss sitting on the decode critical path
+                    // NOTE: the lock guards must drop before any re-lock --
+                    // temporaries in an if-let chain live for the whole
+                    // expression, and Mutex is not reentrant (deadlocked the
+                    // pool once)
+                    let j = {
+                        let d = { rx.lock().unwrap().try_recv().ok() };
+                        if d.is_some() {
+                            d
+                        } else {
+                            let s = { rx_spec.lock().unwrap().try_recv().ok() };
+                            if s.is_some() {
+                                s
+                            } else {
+                                let w = rx.lock().unwrap()
+                                    .recv_timeout(std::time::Duration::from_millis(2))
+                                    .ok();
+                                if w.is_some() {
+                                    w
+                                } else {
+                                    rx_spec.lock().unwrap().try_recv().ok()
+                                }
+                            }
+                        }
+                    };
+                    let Some(j) = j else { continue };
                 unsafe {
                     WRK_QUEUE_NS.fetch_add(j.enq.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     let svc0 = std::time::Instant::now();
@@ -829,6 +862,7 @@ impl ExpVram {
             hits: 0,
             misses: 0,
             tx,
+            tx_spec,
             deferred: std::collections::VecDeque::new(),
             evts_idle: Vec::new(),
             evictions: 0,
@@ -932,6 +966,7 @@ impl ExpVram {
         down: &[u8],
         spec: [(u32, usize); 3],
         fpos: [(i32, u64); 3],
+        speculative: bool,
     ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, Option<std::sync::Arc<std::sync::atomic::AtomicU8>>)> {
         if !self.deferred.is_empty() {
             self.reap_deferred();
@@ -1025,7 +1060,8 @@ impl ExpVram {
             flag: flag.clone(),
             enq: std::time::Instant::now(),
         };
-        if self.tx.send(job).is_err() {
+        let txc = if speculative { &self.tx_spec } else { &self.tx };
+        if txc.send(job).is_err() {
             self.pool_free(g, glen);
             self.pool_free(u, ulen);
             self.pool_free(d, dlen);
@@ -3365,7 +3401,7 @@ impl Q4Exp {
                     self.piece_fpos(ut, 0),
                     self.piece_fpos(dt, 0),
                 ];
-                let r = ev.lock().unwrap().ensure((l, usize::MAX), sg, su, sd, sspec, sfpos);
+                let r = ev.lock().unwrap().ensure((l, usize::MAX), sg, su, sd, sspec, sfpos, false);
                 match r {
                     Some((_, _, _, fl)) => {
                         if let Some(f) = fl {
@@ -3504,7 +3540,7 @@ impl Q4Exp {
                                     (u.shard, u.base + (e * usz) as u64),
                                     (d.shard, d.base + (e * dsz) as u64),
                                 ];
-                                let _ = ctx.ev.lock().unwrap().ensure((l, e), gb, ub, db, spec, fpos);
+                                let _ = ctx.ev.lock().unwrap().ensure((l, e), gb, ub, db, spec, fpos, false);
                             }
                         }
                         if dbg {
@@ -4860,7 +4896,7 @@ impl Q4Exp {
                     self.piece_fpos(up_t, e * g_rows * urb_src),
                     self.piece_fpos(down_t, e * d_rows * drb_src),
                 ];
-                if let Some((_, _, _, fl)) = ev.ensure((l, e), gb, ub, db, spec, fpos) {
+                if let Some((_, _, _, fl)) = ev.ensure((l, e), gb, ub, db, spec, fpos, true) {
                     if let Some(f) = fl {
                         flags.push(f);
                     }
@@ -4927,7 +4963,7 @@ impl Q4Exp {
             self.piece_fpos(up_t, e * g_rows * urb_src),
             self.piece_fpos(down_t, e * d_rows * drb_src),
         ];
-        let _ = ev.ensure((l, e), gb, ub, db, spec, fpos);
+        let _ = ev.ensure((l, e), gb, ub, db, spec, fpos, true);
     }
 
     /// Popularity prewarm tick: enqueue a few of the hottest not-yet-resident
@@ -5217,7 +5253,7 @@ impl Q4Exp {
                 self.piece_fpos(down_t, e * d_rows * drb_src),
             ];
             let te = std::time::Instant::now();
-            let r = ev.ensure((l, e), gb, ub, db, spec, fpos);
+            let r = ev.ensure((l, e), gb, ub, db, spec, fpos, false);
             t_ens += te.elapsed();
             match r {
                 Some((g, u, d, flag)) => {
@@ -5242,7 +5278,7 @@ impl Q4Exp {
                 self.piece_fpos(su_t, 0),
                 self.piece_fpos(sd_t, 0),
             ];
-            let r = ev.ensure((l, usize::MAX), sgfull, sufull, sdfull, sspec, sfpos);
+            let r = ev.ensure((l, usize::MAX), sgfull, sufull, sdfull, sspec, sfpos, false);
             t_ens += te.elapsed();
             match r {
                 Some((g, u, d, flag)) => {
@@ -5533,7 +5569,7 @@ impl Q4Exp {
                     self.piece_fpos(down_t, e * dm.rows * dm.rb_src),
                 ]
             };
-            match ev.ensure(j.key, gb, ub, db, cspec, fpos) {
+            match ev.ensure(j.key, gb, ub, db, cspec, fpos, true) {
                 Some(r) => resolved.push((j, r)),
                 None => return Ok(None),
             }
@@ -5865,7 +5901,10 @@ impl Q4Exp {
                 && std::env::var_os("TENSORHIVE_Q4_NOPOLL").is_none();
             if poll_logits {
                 unsafe {
-                    let p = ws.pin as *mut f32;
+                    // the router gemv writes the per-parity slab in the pin
+                    // tail (see ffn_combine_tail) — poison the same slab
+                    let p = (ws.pin as *mut u8)
+                        .add((ws.pin_floats - 1040 + (l % 4) * 260) * 4) as *mut f32;
                     for i in 0..nexp_logits {
                         std::ptr::write_volatile(p.add(i), -1e30f32);
                     }
@@ -6027,18 +6066,27 @@ impl Q4Exp {
             if devdbg && l == 0 { eprintln!("[devdbg] l0 pre-sync"); }
             let ts2 = std::time::Instant::now();
             if poll_logits {
-                let p = ws.pin as *const f32;
+                let p = unsafe { (ws.pin as *const u8)
+                    .add((ws.pin_floats - 1040 + (l % 4) * 260) * 4) as *const f32 };
                 let mut spins = 0u32;
+                let polldbg = std::env::var_os("TENSORHIVE_Q4_POLLDBG").is_some();
                 let ok = loop {
                     let mut ready = true;
+                    let mut badidx = 0usize;
+                    let mut nbad = 0usize;
                     for i in 0..nexp_logits {
                         if unsafe { std::ptr::read_volatile(p.add(i)) } == -1e30f32 {
                             ready = false;
-                            break;
+                            badidx = i;
+                            nbad += 1;
                         }
                     }
                     if ready {
                         break true;
+                    }
+                    if polldbg && spins % 5_000_000 == 0 && spins > 0 && pos < 3 {
+                        eprintln!("[polldbg] pos{pos} l{l} spins={spins} nbad={nbad} lastbad={badidx} v0={:e} v256={:e}",
+                            unsafe { std::ptr::read_volatile(p) }, unsafe { std::ptr::read_volatile(p.add(256)) });
                     }
                     spins += 1;
                     if spins > 200_000_000 {
@@ -6067,7 +6115,12 @@ impl Q4Exp {
             let tdl = std::time::Instant::now();
             if !ws.pin.is_null() && nexp_logits <= ws.pin_floats {
                 // the chain wrote the logits into pinned host memory directly
-                let p = ws.pin as *const f32;
+                let p = if poll_logits {
+                    unsafe { (ws.pin as *const u8)
+                        .add((ws.pin_floats - 1040 + (l % 4) * 260) * 4) as *const f32 }
+                } else {
+                    ws.pin as *const f32
+                };
                 unsafe {
                     std::ptr::copy_nonoverlapping(p, logits_buf.as_mut_ptr(), nexp_logits);
                 }

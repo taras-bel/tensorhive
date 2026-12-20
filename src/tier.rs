@@ -68,6 +68,20 @@ pub struct ArenaInner {
     pub(crate) total: usize,
 }
 
+impl ArenaInner {
+    /// Base address of the contiguous allocation (for direct byte access by
+    /// consumers that hold the arena alive, e.g. the qwen4exp cpu-miss arena).
+    pub fn base_ptr(&self) -> usize {
+        self.base as usize
+    }
+}
+
+/// Convenience free-function form of [`ArenaInner::base_ptr`].
+pub fn arena_base(ar: &std::sync::Arc<ArenaInner>) -> usize {
+    ar.base_ptr()
+}
+
+
 /// Spans of every tier arena ever carved, recorded so the decode path can
 /// test whether expert bytes are DMA-able straight out of the tier (each
 /// arena is registered with CUDA once for copy-engine streaming). Multiple

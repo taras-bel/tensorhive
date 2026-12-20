@@ -298,6 +298,8 @@ pub struct Cuda {
     graph_instantiate_v2: Option<CuGraphInstantiateV2>,
     graph_launch: Option<CuGraphLaunch>,
     graph_exec_destroy: Option<CuGraphExecDestroy>,
+    stream_write_value32: Option<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>,
+    stream_wait_value32: Option<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>,
     /// Executable graphs handed out to engines, freed with the device.
     graph_execs: Mutex<Vec<*mut c_void>>,
     /// Bumped whenever a cached weight buffer is added or replaced. A captured
@@ -607,6 +609,8 @@ impl Cuda {
             let mut copy_stream: *mut c_void = std::ptr::null_mut();
             let mut begin_capture = None;
             let mut end_capture = None;
+            let mut stream_write_value32 = None;
+            let mut stream_wait_value32 = None;
                         let mut get_capture_info = None;
             let mut evt_create = None;
             let mut evt_record = None;
@@ -651,6 +655,15 @@ impl Cuda {
                         // Versioned symbols: the unversioned names keep legacy ABIs.
                         begin_capture = drv.get::<CuStreamBeginCapture>(b"cuStreamBeginCapture_v2\0")
                             .or_else(|_| drv.get::<CuStreamBeginCapture>(b"cuStreamBeginCapture\0"))
+                            .ok().map(|f| *f);
+                        // stream memory operations: device-side semaphores that let
+                        // the compute stream wait on upload completion without a
+                        // host spin. _v2 takes full CUdeviceptr addressing.
+                        stream_write_value32 = drv.get::<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>(b"cuStreamWriteValue32_v2 ")
+                            .or_else(|_| drv.get::<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>(b"cuStreamWriteValue32 "))
+                            .ok().map(|f| *f);
+                        stream_wait_value32 = drv.get::<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>(b"cuStreamWaitValue32_v2 ")
+                            .or_else(|_| drv.get::<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>(b"cuStreamWaitValue32 "))
                             .ok().map(|f| *f);
                         end_capture = drv.get::<CuStreamEndCapture>(b"cuStreamEndCapture\0").ok().map(|f| *f);
                         get_capture_info = drv.get::<unsafe extern "C" fn(*mut c_void, *mut i32, *mut u64, *mut *mut c_void, *mut *mut c_void, *mut usize) -> i32>(b"cuStreamGetCaptureInfo_v2 ")
@@ -950,6 +963,8 @@ impl Cuda {
                 graph_instantiate_v2,
                 graph_launch,
                 graph_exec_destroy,
+                stream_write_value32,
+                stream_wait_value32,
                 graph_execs: Mutex::new(Vec::new()),
                 weight_gen: std::sync::atomic::AtomicU64::new(0),
                 module,
@@ -4141,6 +4156,31 @@ pub fn gemv_batch_dp4a_raw(
         }
     }
     /// Record on the main compute stream; false when the record failed.
+    /// Device-side semaphore write on the given stream: lands in-order after
+    /// every copy enqueued before it, so observers know the data is ready.
+    pub fn stream_write_value32(&self, stream: *mut c_void, addr: u64, val: u32) -> bool {
+        match self.stream_write_value32 {
+            Some(f) => unsafe { f(stream, addr, val, 0) == 0 },
+            None => false,
+        }
+    }
+
+    /// In-stream wait on the main compute stream until the device memory at
+    /// addr reaches val (GEQ, monotonic sequence numbers). The host returns
+    /// immediately -- the GPU itself idles, so downstream kernels never read
+    /// half-uploaded weights and the host pipeline never stalls.
+    pub fn stream_wait_value32_geq(&self, addr: u64, val: u32) -> bool {
+        // CU_STREAM_WAIT_VALUE_GEQ = 0x3
+        match self.stream_wait_value32 {
+            Some(f) => unsafe { f(self.stream, addr, val, 0x3) == 0 },
+            None => false,
+        }
+    }
+
+    pub fn memops_supported(&self) -> bool {
+        self.stream_write_value32.is_some() && self.stream_wait_value32.is_some()
+    }
+
     pub fn evt_record_main(&self, e: *mut c_void) -> bool {
         if let (Some(f), false) = (self.evt_record, e.is_null()) {
             unsafe { f(e, self.stream) == 0 }
