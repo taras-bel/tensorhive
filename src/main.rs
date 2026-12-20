@@ -1004,11 +1004,32 @@ fn generate_qwen4exp(
     let mut recent: Vec<u32> = Vec::new();
 
     // prefill: decode-step recursion over the prompt; the last prompt token's
-    // logits produce the first generated token
+    // logits produce the first generated token. TENSORHIVE_Q4_WIN=1 switches
+    // to chunked windowed prefill (window size TENSORHIVE_Q4_WINN, default 4)
+    // — Phase A of docs/WINDOWED-FORWARD-DESIGN.md; I1 is a sequential
+    // fallback internally, batched increments land behind the same interface.
     let t_prefill = std::time::Instant::now();
     let mut logits = Vec::new();
-    for &t in &ids {
-        logits = eng.forward(&mut st, t)?;
+    let win_n: usize = std::env::var("TENSORHIVE_Q4_WINN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    if std::env::var_os("TENSORHIVE_Q4_WIN").is_some() && ids.len() > 1 {
+        let mut it = ids.as_slice();
+        // the final chunk is shrunk so the LAST prompt token is always the
+        // last position of its window — its logits seed generation
+        while !it.is_empty() {
+            let n = it.len().min(win_n);
+            let (head, tail) = it.split_at(n);
+            let batch = eng.forward_win(&mut st, head)?;
+            logits = batch.into_iter().last().unwrap_or_default();
+            it = tail;
+        }
+    } else {
+        for &t in &ids {
+            logits = eng.forward(&mut st, t)?;
+        }
     }
     let prefill_ms = t_prefill.elapsed().as_millis();
 

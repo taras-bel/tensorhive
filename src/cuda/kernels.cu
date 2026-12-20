@@ -4814,6 +4814,135 @@ extern "C" __global__ void hc_upmix(const unsigned char *__restrict__ w,
     }
 }
 
+
+// hc_downlo_win = windowed multi-position variant of hc_downlo. Weight byte
+// and scale load once per lane per block, reused across positions; each
+// position's accumulation chain, warp butterfly, cross-warp serial sum and
+// silu/inject epilogue are bitwise identical to npos separate hc_downlo
+// launches on the activation slices. x is a position-major fp32 slab with
+// stride xstride; lo/lo_inj outputs are position-strided by lostride.
+// npos <= 8. Validated bitwise (convalid-style harness) before integration.
+extern "C" __global__ void hc_downlo_win(const unsigned char *__restrict__ w,
+                                         const float *__restrict__ x,
+                                         float *__restrict__ lo,
+                                         float *__restrict__ lo_inj,
+                                         int rows, int cols,
+                                         int row_bytes, int nblocks,
+                                         int hclr, float inv,
+                                         int npos, long xstride,
+                                         long lostride) {
+    __shared__ float sk_red[8 * 32];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    float acc[8];
+#pragma unroll
+    for (int p = 0; p < 8; ++p) acc[p] = 0.0f;
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char q = reinterpret_cast<const signed char *>(blk + 2)[lane];
+        const float wv = d * (float)q;
+        for (int p = 0; p < npos; ++p)
+            acc[p] += wv * x[(long)p * xstride + b * 32 + lane];
+    }
+    for (int p = 0; p < npos; ++p) {
+        acc[p] = warp_reduce(acc[p]);
+        if (lane == 0) sk_red[p * 32 + warp] = acc[p];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int p = 0; p < npos; ++p) {
+            float total = 0.0f;
+            for (int i = 0; i < nwarps; ++i) total += sk_red[p * 32 + i];
+            if (row < hclr) {
+                const float v = total * inv;
+                lo[(long)p * lostride + row] = v / (1.0f + expf(-v));
+            } else {
+                lo_inj[(long)p * lostride + row] = total;
+            }
+        }
+    }
+}
+
+// hc_upmix_win = windowed multi-position variant of hc_upmix. Per-output-d
+// warp structure unchanged; packed weight words and scales load once per
+// (tile, stream), reused across positions. Per position the accg[s] chain
+// order, butterfly and stream-mix epilogue are bitwise identical to separate
+// hc_upmix launches. x (lo latents), xn (stream-major normalized hidden) and
+// mixed are position-strided slabs. npos <= 4 (register pressure accg[4][4]).
+extern "C" __global__ void hc_upmix_win(const unsigned char *__restrict__ w,
+                                        const float *__restrict__ x,
+                                        const float *__restrict__ xn,
+                                        float *__restrict__ mixed,
+                                        int rows, int cols,
+                                        int row_bytes, int nblocks,
+                                        int E, int hc, float inv,
+                                        int npos, long xstride,
+                                        long xnstride, long mstride) {
+    const int lane = threadIdx.x & 31;
+    const int d = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (d >= E) return;
+    const int lane_g = lane >> 3;
+    const int lane_b = (lane & 7) * 4;
+    float accg[4][4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s)
+#pragma unroll
+        for (int p = 0; p < 4; ++p) accg[s][p] = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + lane_g;
+        if (b < nblocks) {
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (s >= hc) break;
+                const long row = (long)s * E + d;
+                const unsigned char *blk = w + row * (long)row_bytes + (long)b * 34;
+                const float dw = h2f(blk);
+                const signed char *wq = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+                unsigned short wlo; memcpy(&wlo, wq, 2);
+                unsigned short whi; memcpy(&whi, wq + 2, 2);
+                int packed = (int)wlo | ((int)whi << 16);
+                const float w0 = (float)(signed char)(packed & 0xff);
+                const float w1 = (float)(signed char)((packed >> 8) & 0xff);
+                const float w2 = (float)(signed char)((packed >> 16) & 0xff);
+                const float w3 = (float)(signed char)((packed >> 24) & 0xff);
+                for (int p = 0; p < npos; ++p) {
+                    const float4 xv = *reinterpret_cast<const float4 *>(
+                        x + (long)p * xstride + (long)b * 32 + lane_b);
+                    float part = 0.0f;
+                    part += w0 * xv.x;
+                    part += w1 * xv.y;
+                    part += w2 * xv.z;
+                    part += w3 * xv.w;
+                    accg[s][p] += dw * part;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s)
+#pragma unroll
+        for (int p = 0; p < 4; ++p)
+            for (int o = 16; o > 0; o >>= 1)
+                accg[s][p] += __shfl_xor_sync(0xffffffffu, accg[s][p], o);
+    if (lane == 0) {
+        for (int p = 0; p < npos; ++p) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (s >= hc) break;
+                const float g = accg[s][p];
+                acc += xn[(long)p * xnstride + s * E + d] / (1.0f + expf(-g));
+            }
+            mixed[(long)p * mstride + d] = acc * inv;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // QSA dense-regime decode attention (qwen4exp): exact for pos+1 <= idx_top_k
 // because the indexer selection then covers every position. The sparse

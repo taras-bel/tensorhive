@@ -855,6 +855,8 @@ impl Cuda {
                             "gdn_conv_win",
                             "gdn_conv_histupd",
                             "gdn_rec_multi",
+                            "hc_downlo_win",
+                            "hc_upmix_win",
                             "gemv_multi_q5k",
                             "gemv_multi_q6k",
                             "exp_downcomb_q5k",

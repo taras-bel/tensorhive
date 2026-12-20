@@ -7366,6 +7366,19 @@ impl Q4Exp {
         Ok(logits)
     }
 
+    /// Windowed forward (Phase A): processes up to 8 consecutive positions.
+    /// I1 skeleton — per-position sequential fallback, establishes the driver
+    /// interface; the batched implementation replaces the internals
+    /// incrementally (I2/I3 per docs/WINDOWED-FORWARD-DESIGN.md). Returns one
+    /// logits vector per input token, in order.
+    pub fn forward_win(&self, st: &mut Q4State, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for &t in tokens {
+            out.push(self.forward(st, t)?);
+        }
+        Ok(out)
+    }
+
     pub fn forward(&self, st: &mut Q4State, token: u32) -> Result<Vec<f32>> {
         if std::env::var_os("TENSORHIVE_Q4_NODEVRES").is_none()
             && self.hcws.is_some()
