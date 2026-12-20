@@ -5808,7 +5808,7 @@ impl Q4Exp {
         let spec_k: usize = std::env::var("TENSORHIVE_Q4_SPECK")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2);
+            .unwrap_or(4);
         let speculate = std::env::var_os("TENSORHIVE_Q4_NOSPEC").is_none();
         // publish the decode position for the device attention kernels —
         // stream-ordered, no host sync
