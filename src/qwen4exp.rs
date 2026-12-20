@@ -7352,6 +7352,13 @@ impl Q4Exp {
                     }
                 }
             }
+            if let Some(path) = std::env::var_os("TENSORHIVE_Q4_ROUTEDUMP") {
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                    let ids: Vec<String> = order.iter().map(|e| e.to_string()).collect();
+                    let _ = writeln!(f, "{} {} {}", pos, l, ids.join(","));
+                }
+            }
             if let Ok(mut p) = self.prev_experts.lock() {
                 if let Some(slot) = p.get_mut(l) {
                     // speculative-routing accuracy probe: overlap of this
