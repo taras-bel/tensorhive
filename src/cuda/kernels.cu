@@ -4069,6 +4069,30 @@ extern "C" __global__ void hc_norm_win(const float *__restrict__ res,
     }
 }
 
+
+// hc_combine_win = windowed variant of hc_combine_dev: idx over npos*hc*E
+// decomposed to (p, s, d); per-element fp math byte-identical (elementwise).
+// res position stride resstride, out (the projection output shared across
+// streams) stride outstride, inj per-position base at lo_inj+hclr with
+// position stride injstride — caller passes the already-hclr-offset pointer.
+extern "C" __global__ void hc_combine_win(float *__restrict__ res,
+                                          const float *__restrict__ out,
+                                          const float *__restrict__ inj_raw,
+                                          int E, int hc, float inv,
+                                          int npos, long resstride,
+                                          long outstride, long injstride) {
+    const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long per = (long)E * hc;
+    if (idx >= per * npos) return;
+    const int p = (int)(idx / per);
+    const long rem = idx - (long)p * per;
+    const int s = (int)(rem / E);
+    const int d = (int)(rem - (long)s * E);
+    const float iv = inj_raw[(long)p * injstride + s] * inv;
+    const float w = 2.0f / (1.0f + expf(-iv));
+    res[(long)p * resstride + rem] += out[(long)p * outstride + d] * w;
+}
+
 // lo[i] = silu(lo_inject[i] * inv) for i in [0, n)
 extern "C" __global__ void hc_lo(const float *__restrict__ lo_inject,
                                  float *__restrict__ lo, int n, float inv) {
@@ -4977,6 +5001,143 @@ extern "C" __global__ void hc_upmix_win(const unsigned char *__restrict__ w,
                 acc += xn[(long)p * xnstride + s * E + d] / (1.0f + expf(-g));
             }
             mixed[(long)p * mstride + d] = acc * inv;
+        }
+    }
+}
+
+
+// gemv2_q8_0_q8_win = windowed multi-position variant of gemv2_q8_0_q8 (the
+// production fused qkv_gate+beta_alpha dense-chain kernel). Weight fragments
+// (4 bytes per lane per block) load once, reused across positions. Per
+// position the lane math replicates the single-position kernel exactly:
+// same lane_b/lane_g mapping, same per-4byte dp4a partial, same fp multiply
+// d*q8d[b]*ip per lane-block, same b-strided accumulation order, same warp
+// butterfly, same cross-warp serial sum — bitwise identical to npos separate
+// gemv2_q8_0_q8 launches. Activations: q8/q8d position-major slabs with
+// strides act_pos_stride/d_pos_stride; outputs y1/y2 position-strided.
+extern "C" __global__ void gemv2_q8_0_q8_win(const unsigned char *__restrict__ w1,
+                                             const unsigned char *__restrict__ w2,
+                                             const signed char *__restrict__ q8,
+                                             const float *__restrict__ q8d,
+                                             float *__restrict__ y1, float *__restrict__ y2,
+                                             int rows1, int rows2, int cols,
+                                             int row_bytes, int nblocks,
+                                             int npos, long act_pos_stride,
+                                             long d_pos_stride,
+                                             long y1_pos_stride, long y2_pos_stride) {
+    __shared__ float sk_red[8 * 32];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    const unsigned char *w;
+    long rrow;
+    int ysel;
+    if (row < rows1) {
+        w = w1; rrow = row; ysel = 0;
+    } else {
+        rrow = row - rows1;
+        if (rrow >= rows2) return;
+        w = w2; ysel = 1;
+    }
+    const unsigned char *rp = w + rrow * (long)row_bytes;
+    float acc[8];
+#pragma unroll
+    for (int p = 0; p < 8; ++p) acc[p] = 0.0f;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_g = lane >> 3;
+    const int first = (nblocks * warp) / nwarps;
+    const int last = (nblocks * (warp + 1)) / nwarps;
+    for (int b = first + lane_g; b < last; b += 4) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+        const int wf = load_i32_2(w4);
+        for (int p = 0; p < npos; ++p) {
+            const signed char *q4 = q8 + (long)p * act_pos_stride + (long)b * 32 + lane_b;
+            const int ip = __dp4a(wf, load_q8_i32(q4), 0);
+            acc[p] += d * q8d[(long)p * d_pos_stride + b] * (float)ip;
+        }
+    }
+    for (int p = 0; p < npos; ++p) {
+        acc[p] = warp_reduce(acc[p]);
+        if (lane == 0) sk_red[p * 32 + warp] = acc[p];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int p = 0; p < npos; ++p) {
+            float total = 0.0f;
+            for (int i = 0; i < nwarps; ++i) total += sk_red[p * 32 + i];
+            if (ysel == 0) y1[(long)p * y1_pos_stride + rrow] = total;
+            else y2[(long)p * y2_pos_stride + rrow] = total;
+        }
+    }
+}
+
+
+// gemv_q8_0_q8_combine_win = windowed multi-position variant of
+// gemv_q8_0_q8_combine (production fused ssm_out gemv + hc stream combine).
+// Per position: identical lane math (lane_b/lane_g, per-4byte dp4a partial,
+// d*q8d[b]*ip fp expression, butterfly, cross-warp serial) and identical
+// epilogue fp sequence (res[s*E+row] += total*wgt ascending s). Weight
+// fragment loaded once per lane per block, reused across positions.
+// q8/q8d/y/res are position-major slabs; inj per position at lo_inj+hclr
+// with position stride inj_pos_stride.
+extern "C" __global__ void gemv_q8_0_q8_combine_win(const unsigned char *__restrict__ w,
+                                                    const signed char *__restrict__ q8,
+                                                    const float *__restrict__ q8d,
+                                                    float *__restrict__ y,
+                                                    float *__restrict__ res,
+                                                    const float *__restrict__ inj,
+                                                    int rows, int cols,
+                                                    int row_bytes, int nblocks,
+                                                    int E, int hc, float inv,
+                                                    int npos, long act_pos_stride,
+                                                    long d_pos_stride,
+                                                    long y_pos_stride,
+                                                    long res_pos_stride,
+                                                    long inj_pos_stride) {
+    __shared__ float sk_red[8 * 32];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    float acc[8];
+#pragma unroll
+    for (int p = 0; p < 8; ++p) acc[p] = 0.0f;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_g = lane >> 3;
+    const int first = (nblocks * warp) / nwarps;
+    const int last = (nblocks * (warp + 1)) / nwarps;
+    for (int b = first + lane_g; b < last; b += 4) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+        const int wf = load_i32_2(w4);
+        for (int p = 0; p < npos; ++p) {
+            const signed char *q4 = q8 + (long)p * act_pos_stride + (long)b * 32 + lane_b;
+            const int ip = __dp4a(wf, load_q8_i32(q4), 0);
+            acc[p] += d * q8d[(long)p * d_pos_stride + b] * (float)ip;
+        }
+    }
+    for (int p = 0; p < npos; ++p) {
+        acc[p] = warp_reduce(acc[p]);
+        if (lane == 0) sk_red[p * 32 + warp] = acc[p];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int p = 0; p < npos; ++p) {
+            float total = 0.0f;
+            for (int i = 0; i < nwarps; ++i) total += sk_red[p * 32 + i];
+            y[(long)p * y_pos_stride + row] = total;
+            const float *pinj = inj + (long)p * inj_pos_stride;
+            for (int s = 0; s < hc; ++s) {
+                const float iv = pinj[s] * inv;
+                const float wgt = 2.0f / (1.0f + expf(-iv));
+                res[(long)p * res_pos_stride + s * E + row] += total * wgt;
+            }
         }
     }
 }
