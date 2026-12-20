@@ -4082,6 +4082,61 @@ extern "C" __global__ void gdn_conv(const float *__restrict__ x,
     h[2] = xv;
 }
 
+// Windowed batched conv: positions of the window are independent given the
+// raw inputs, because the causal taps read either the pre-window history
+// (positions t-3..t-1 crossing the boundary) or in-window raw inputs. The
+// per-position fp expression is verbatim gdn_conv, so outputs are bitwise
+// identical to sequential stepping. hist is updated once at the end with the
+// last three raw inputs of the window (the launch must be alone in its use of
+// hist). Position p input at x + p*x_stride, output at out + p*out_stride.
+// Launch: total threads C*N, c = idx % C, p = idx / C.
+extern "C" __global__ void gdn_conv_win(const float *__restrict__ x,
+                                        const float *__restrict__ w,
+                                        float *__restrict__ hist,
+                                        float *__restrict__ out, int C,
+                                        int npos, int x_stride, int out_stride) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= C * npos) return;
+    const int c = idx % C;
+    const int p = idx / C;
+    const float *wc = w + 4 * c;
+    const float *xp = x + (long)p * x_stride;
+    // taps: position p-k for k=3..1; negative index -> history snapshot
+    float t0, t1, t2;
+    const float *h = hist + 3 * c;
+    // p-3: window positions are 0-based; history holds inputs at -3,-2,-1
+    t0 = (p - 3 >= 0) ? (x + (long)(p - 3) * x_stride)[c] : (p - 3 == -1) ? h[2] : (p - 3 == -2) ? h[1] : h[0];
+    t1 = (p - 2 >= 0) ? (x + (long)(p - 2) * x_stride)[c] : (p - 2 == -1) ? h[2] : (p - 2 == -2) ? h[1] : h[0];
+    t2 = (p - 1 >= 0) ? (x + (long)(p - 1) * x_stride)[c] : (p - 1 == -1) ? h[2] : (p - 1 == -2) ? h[1] : h[0];
+    const float xv = xp[c];
+    const float acc = wc[0] * t0 + wc[1] * t1 + wc[2] * t2 + wc[3] * xv;
+    (out + (long)p * out_stride)[c] = acc / (1.0f + expf(-acc));
+    // NOTE: hist is read-only here. Updating it in the same launch would race
+    // the boundary threads that still read the pre-window values — there is no
+    // cross-block ordering inside one kernel. Use gdn_conv_histupd afterwards.
+}
+
+// Windowed conv history update: after gdn_conv_win, fold the last three raw
+// window inputs into hist (oldest-first), with the correct fallbacks for
+// windows shorter than 3. Separate launch so the readers in conv_win are
+// stream-ordered before it.
+extern "C" __global__ void gdn_conv_histupd(const float *__restrict__ x,
+                                            float *__restrict__ hist, int C,
+                                            int npos, int x_stride) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float *h = hist + 3 * c;
+    const float h1 = h[1];
+    const float h2 = h[2];
+    const float xn1 = (x + (long)(npos - 1) * x_stride)[c];
+    const float xn2 = npos >= 2 ? (x + (long)(npos - 2) * x_stride)[c] : 0.0f;
+    const float xn3 = npos >= 3 ? (x + (long)(npos - 3) * x_stride)[c] : 0.0f;
+    // resulting history: last three inputs oldest-first
+    h[0] = npos >= 3 ? xn3 : npos == 2 ? h2 : h1;
+    h[1] = npos >= 2 ? xn2 : h2;
+    h[2] = xn1;
+}
+
 // Gated delta-rule recurrence for one decode step, one block per value head
 // (32 blocks x 128 threads). Folds in: l2-normalization of q/k, the decayed
 // delta-rule state update, the output readout against the updated state, and
@@ -4466,7 +4521,160 @@ extern "C" __global__ void gdn_rec3(const float *__restrict__ convout,
     }
 }
 
-// copies the small expert indirection table from a pinned host slot into
+// Fused multi-step GDN recurrence: one launch steps the state through npos
+// window positions with the state rows resident in lane registers across
+// steps — read once at the start, written once at the end, instead of a
+// round trip per position. Per-step lane math, reduction trees and fp
+// expression order are verbatim gdn_rec3, so each position's output and the
+// final state are bitwise identical to npos sequential rec3 launches (the
+// register residency does not alter values; in-stream ordering of rec3 is
+// replayed by the in-kernel step loop with the same dependencies).
+// Per-warp rows: nwarp = blockDim/32 warps, rows strided warp + i*nwarp as in
+// rec3 — 1024 threads cover 128 rows in 4 iterations, r[4] float4 per lane.
+// Position p slices: convout + p*conv_stride (q at kh*hd, k at 2048+kh*hd,
+// v at 4096+vh*hd inside), zslab + p*z_stride, ba + p*ba_stride,
+// out + p*out_stride.
+extern "C" __global__ void gdn_rec_multi(const float *__restrict__ convout,
+                                         const float *__restrict__ zslab,
+                                         const float *__restrict__ ba,
+                                         const float *__restrict__ dtv,
+                                         const float *__restrict__ av,
+                                         const float *__restrict__ gamma,
+                                         float *__restrict__ S,
+                                         float *__restrict__ out, int nkh,
+                                         float eps, int npos,
+                                         int conv_stride, int z_stride,
+                                         int ba_stride, int out_stride) {
+    const int hd = 128;
+    const int vh = blockIdx.x;
+    const int kh = vh % nkh;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nwarp = blockDim.x >> 5;
+
+    __shared__ float sk[128], sq[128], sv[128], sz[128], so[128];
+    __shared__ float red[32];
+
+    float *shead = S + (long)vh * hd * hd;
+    // load the warp's state rows into registers once
+    float4 r[4];
+    const int niter = hd / nwarp;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i >= niter) break;
+        const int row = warp + i * nwarp;
+        r[i] = reinterpret_cast<const float4 *>(shead + (long)row * hd)[lane];
+    }
+
+    for (int step = 0; step < npos; ++step) {
+        const float *cp = convout + (long)step * conv_stride;
+        const float *zp = zslab + (long)step * z_stride;
+        const float *bap = ba + (long)step * ba_stride;
+        float *op = out + (long)step * out_stride;
+
+        const float beta_in = bap[vh];
+        const float alpha_in = bap[32 + vh];
+        const float beta = 1.0f / (1.0f + expf(-beta_in));
+        const float ap = alpha_in + dtv[vh];
+        const float alpha = ap > 20.0f ? ap : logf(1.0f + expf(ap));
+        const float decay = expf(alpha * av[vh]);
+
+        const float *qh = cp + kh * hd;
+        const float *khp = cp + 2048 + kh * hd;
+        const float *vhp = cp + 4096 + vh * hd;
+        const float *zh = zp + vh * hd;
+        __syncthreads();
+        if (tid < hd) {
+            sq[tid] = qh[tid];
+            sk[tid] = khp[tid];
+            sv[tid] = vhp[tid];
+            sz[tid] = zh[tid];
+        }
+        __syncthreads();
+
+        if (tid < hd) {
+            float pq = sq[tid] * sq[tid];
+            float pk = sk[tid] * sk[tid];
+            for (int off = 16; off > 0; off >>= 1) {
+                pq += __shfl_down_sync(0xffffffffu, pq, off);
+                pk += __shfl_down_sync(0xffffffffu, pk, off);
+            }
+            if (lane == 0) {
+                red[warp] = pq;
+                red[16 + warp] = pk;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            red[0] = red[0] + red[1] + red[2] + red[3];
+            red[16] = red[16] + red[17] + red[18] + red[19];
+        }
+        __syncthreads();
+        const float qscale = rsqrtf(red[0] + eps);
+        const float kscale = rsqrtf(red[16] + eps);
+        if (tid < hd) {
+            sq[tid] *= qscale;
+            sk[tid] *= kscale;
+        }
+        __syncthreads();
+
+        float4 sk4 = *reinterpret_cast<const float4 *>(sk + lane * 4);
+        float4 sq4 = *reinterpret_cast<const float4 *>(sq + lane * 4);
+
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (i >= niter) break;
+            const int row = warp + i * nwarp;
+            float4 rr = r[i];
+            float d0 = decay * rr.x, d1 = decay * rr.y, d2 = decay * rr.z, d3 = decay * rr.w;
+            float acc = d0 * sk4.x + d1 * sk4.y + d2 * sk4.z + d3 * sk4.w;
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+            acc = __shfl_sync(0xffffffffu, acc, 0);
+            const float dv = (sv[row] - acc) * beta;
+            rr.x = d0 + sk4.x * dv;
+            rr.y = d1 + sk4.y * dv;
+            rr.z = d2 + sk4.z * dv;
+            rr.w = d3 + sk4.w * dv;
+            r[i] = rr;
+            float acco = rr.x * sq4.x + rr.y * sq4.y + rr.z * sq4.z + rr.w * sq4.w;
+            for (int off = 16; off > 0; off >>= 1) acco += __shfl_down_sync(0xffffffffu, acco, off);
+            if (lane == 0) so[row] = acco * rsqrtf((float)hd);
+        }
+        __syncthreads();
+
+        if (tid < hd) {
+            float v = so[tid] * so[tid];
+            for (int off = 16; off > 0; off >>= 1) {
+                v += __shfl_down_sync(0xffffffffu, v, off);
+            }
+            if (lane == 0) {
+                red[warp] = v;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            red[0] = red[0] + red[1] + red[2] + red[3];
+        }
+        __syncthreads();
+        const float rscale = rsqrtf(red[0] / (float)hd + eps);
+        if (tid < hd) {
+            const float zz = sz[tid];
+            op[vh * hd + tid] = so[tid] * rscale * gamma[tid] / (1.0f + expf(-zz));
+        }
+        // shared reuse next step is ordered by the syncthreads at step head
+    }
+
+    // write back the state rows once
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i >= niter) break;
+        const int row = warp + i * nwarp;
+        reinterpret_cast<float4 *>(shead + (long)row * hd)[lane] = r[i];
+    }
+}
+
+// copies the small expert indirection table from a pinned host slot into// copies the small expert indirection table from a pinned host slot into
 // the device buffer, as the first node of the captured expert graph: the
 // host writes the pinned slot with a plain memcpy and the copy retires
 // inside the graph, so no separate memcpy submission (measured 27us of
