@@ -153,3 +153,31 @@ I5+. MoE batching (A6), QSA windowed attention (A4), epilogue fusions перен
 - qkv_gate/beta_alpha/ssm_out/shexp — q8 activations + q8_0 weights — gemv_multi_w ГОТОВ.
 - experts Q4_K/Q6_K — gemv_multi_q4k_w готов (npos≤4), q6k multi НЕ написан (нужен для
   down-proj batching в A6 — отдельная работа, образец gemv_multi_q6k single-pos есть).
+
+## Status update (session cont., commit 976ef91)
+
+DONE:
+- I1 complete: forward_win chunked prefill driver behind TENSORHIVE_Q4_WIN=1,
+  per-position sequential fallback internally (bitwise by construction).
+  Same-binary A/B ids byte-identical. Interface proven end-to-end.
+- hc_downlo_win / hc_upmix_win kernels written + harness-validated bitwise
+  (hcwvalid.cu: downlo npos 1/2/4/8 PASS incl. lo_inj tail rows; upmix npos
+  1/2/4 PASS, register cap npos<=4 — chunk wider windows in pairs/quads).
+  Layout note: kernels index lo/lo_inj by ABSOLUTE row with a single position
+  stride — allocate both slabs with stride rows per position (lo wastes
+  rows-hclr floats per position, negligible).
+
+REMAINING for I2 (windowed dense chain), in dependency order:
+1. hc_norm batched variant (grouped rmsnorm per stream — reductions within
+   one position only, trivially batchable; grid hc x npos blocks).
+2. Windowed workspace struct (slab layout per ORCHESTRATION DESIGN above)
+   with the hc slab strides as noted. xn slab stride hc*embd per position,
+   lo/lo_inj stride rows_d, mixed stride embd.
+3. forward_dev_win internals: embedding gather per position (trivial),
+   hc chain via win kernels, quantize_q8_batch for qkv inputs,
+   gemv_multi_w q8_0 for qkv_gate/ssm_out/attention-out projections.
+   GDN layer path first (bitwise achievable); QSA layers stay per-position
+   fallback in v1 (approximate anyway).
+4. I3: conv_win+histupd+rec_multi integration behind the same interface.
+5. TENSORHIVE_Q4_WINDBG per-position download compare on first window —
+   the parity harness after every increment.
