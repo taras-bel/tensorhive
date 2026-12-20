@@ -1014,7 +1014,7 @@ fn generate_qwen4exp(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4)
-        .clamp(1, 8);
+        .clamp(1, 4); // hc_upmix_win register cap: npos <= 4
     if std::env::var_os("TENSORHIVE_Q4_WIN").is_some() && ids.len() > 1 {
         let mut it = ids.as_slice();
         // the final chunk is shrunk so the LAST prompt token is always the

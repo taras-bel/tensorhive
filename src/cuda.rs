@@ -861,6 +861,7 @@ impl Cuda {
                             "gemv2_q8_0_q8_win",
                             "gemv_q8_0_q8_combine_win",
                             "hc_combine_win",
+                            "dcopy",
                             "gemv_multi_q5k",
                             "gemv_multi_q6k",
                             "exp_downcomb_q5k",
@@ -4638,6 +4639,42 @@ pub fn gemv_batch_dp4a_raw(
         }
     }
 
+    /// 2D-grid launch variant (gridX x gridY) — needed by kernels whose
+    /// blockIdx.y carries the window position (hc_norm_win).
+    pub fn launch_xy(
+        &self,
+        kname: &str,
+        grid_x: u32,
+        grid_y: u32,
+        block: u32,
+        shared: u32,
+        args: &mut [*mut c_void],
+    ) -> bool {
+        let func = match self.kernels.get(kname) {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        unsafe {
+            let rc = cu_launch(
+                func,
+                grid_x.max(1),
+                grid_y.max(1),
+                1,
+                block,
+                1,
+                1,
+                shared,
+                self.stream,
+                args.as_mut_ptr(),
+                std::ptr::null_mut(),
+            );
+            rc == 0
+        }
+    }
     pub fn launch_graph(&self, e: usize) -> bool {
         let e = e as *mut c_void;
         match self.graph_launch {
@@ -4658,6 +4695,9 @@ pub fn gemv_batch_dp4a_raw(
         p as *mut *mut c_void as *mut c_void
     }
 
+    pub fn arg_i64(v: &mut i64) -> *mut c_void {
+        v as *mut i64 as *mut c_void
+    }
     pub fn arg_i32(v: &mut i32) -> *mut c_void {
         v as *mut i32 as *mut c_void
     }

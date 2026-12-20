@@ -1390,6 +1390,28 @@ struct HcWorkspace {
     q8s: crate::cuda::DevBuf,     // 8k/32 f32 scales + pad
 }
 
+/// Windowed multi-position workspace for Phase-A prefill batching
+/// (docs/WINDOWED-FORWARD-DESIGN.md). Position-major contiguous slabs, exact
+/// strides — per-position slices are plain pointer offsets, so the existing
+/// single-position kernels run unmodified on slices while the validated
+/// windowed kernels batch the dense GDN chain. Allocated once (cudaMalloc is
+/// expensive on WDDM); sized for npos_max = 8.
+struct WinWorkspace {
+    res_w: crate::cuda::DevBuf,     // [8][hc*embd] f32 — residual streams
+    xn_w: crate::cuda::DevBuf,      // [8][hc*embd] — normed streams
+    lo_inj_w: crate::cuda::DevBuf,  // [8][hc_lr+hc+8] — down+inject out (absolute-row indexing)
+    lo_w: crate::cuda::DevBuf,      // [8][hc_lr+8] — latent (same stride as lo_inj for the win kernels)
+    mixed_w: crate::cuda::DevBuf,   // [8][embd] — hc chain output
+    q8v_w: crate::cuda::DevBuf,     // [8][8192+64] — q8 activation values
+    q8s_w: crate::cuda::DevBuf,     // [8][8192/32+8] f32 — q8 scales
+    proj_w: crate::cuda::DevBuf,    // [8][16384] — qkvz projection slab
+    proj2_w: crate::cuda::DevBuf,   // [8][1024] — beta_alpha
+    convout_w: crate::cuda::DevBuf, // [8][8192]
+    recout_w: crate::cuda::DevBuf,  // [8][4096]
+    attnout_w: crate::cuda::DevBuf, // [8][2048]
+    router_w: crate::cuda::DevBuf,  // [8][1024] — router logits per position
+}
+
 /// Result of the multi-expert device pipeline: either downloaded to host
 /// (legacy path) or left resident in the workspace accumulation buffer.
 enum MoeOut {
@@ -1733,6 +1755,7 @@ pub struct Q4Exp {
     devres: Option<std::sync::Arc<DevRes>>,
     expws: Option<ExpWorkspace>,
     hcws: Option<HcWorkspace>,
+    winws: Option<WinWorkspace>,
     gdndev: Vec<Option<GdnDev>>,
     qsadev: Vec<Option<QsaDev>>,
     /// Captured per-layer chain graphs: gdn attention side and ffn prologue.
@@ -1817,6 +1840,7 @@ impl Q4Exp {
             expv: None,
             devres: None,
             expws: None,
+            winws: None,
             hcws: None,
             gdndev: Vec::new(),
             qsadev: Vec::new(),
@@ -2061,6 +2085,24 @@ impl Q4Exp {
                     }
                     if ok && hcw.gammas.len() == 2 * e.cfg.n_layer {
                         e.hcws = Some(hcw);
+                        let ww = (|| {
+                            Some(WinWorkspace {
+                                res_w: cu.alloc_buf(8 * hce * 4)?,
+                                xn_w: cu.alloc_buf(8 * hce * 4)?,
+                                lo_inj_w: cu.alloc_buf(8 * 264 * 4)?,
+                                lo_w: cu.alloc_buf(8 * 264 * 4)?,
+                                mixed_w: cu.alloc_buf(8 * e.cfg.n_embd * 4)?,
+                                q8v_w: cu.alloc_buf(8 * (8192 + 64))?,
+                                q8s_w: cu.alloc_buf(8 * (8192 / 32 + 8) * 4)?,
+                                proj_w: cu.alloc_buf(8 * 16384 * 4)?,
+                                proj2_w: cu.alloc_buf(8 * 1024 * 4)?,
+                                convout_w: cu.alloc_buf(8 * 8192 * 4)?,
+                                recout_w: cu.alloc_buf(8 * 4096 * 4)?,
+                                attnout_w: cu.alloc_buf(8 * 2048 * 4)?,
+                                router_w: cu.alloc_buf(8 * 1024 * 4)?,
+                            })
+                        })();
+                        e.winws = ww;
                         eprintln!("[qwen4exp] hc device-chain enabled");
                     }
                 }
@@ -3083,6 +3125,10 @@ impl Q4Exp {
             &format!("blk.{l}.hc_attn_down_inject.weight"),
             &format!("blk.{l}.hc_attn_up.weight"),
         )?;
+        if l == 0 {
+            let wsx = self.hcws.as_ref()?;
+            Self::windbg1(cu, wsx.mixed.ptr(), 2048, "mixed_attn", 0);
+        }
         let gd = self.gdndev.get(l)?.as_ref()?;
         let qn = format!("blk.{l}.attn_qkv_gate.weight");
         let bn = format!("blk.{l}.ssm_beta_alpha.weight");
@@ -3100,6 +3146,9 @@ impl Q4Exp {
         let qwptr = cu.quant_weight_ptr(&qn, q_rows, q_cols, qt.dtype, qb)?;
         let bwptr = cu.quant_weight_ptr(&bn, b_rows, b_cols, bt.dtype, bb)?;
         let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        if l == 0 {
+            Self::windbg_q8(cu, ws.q8v.ptr(), ws.q8s.ptr(), 2048, "Pq8");
+        }
         // dense fusion: qkv_gate and beta_alpha are independent projections of
         // the same q8 input — one launch when both are q8_0 with equal cols.
         let merged_qb = q8ok
@@ -3153,6 +3202,11 @@ impl Q4Exp {
                 return None;
             }
         }
+        if l == 0 {
+            Self::windbg1(cu, ws.proj.ptr(), 12288, "projqkv", 0);
+            Self::windbg1(cu, ws.proj2.ptr(), 64, "betaalpha", 0);
+            Self::windbg1(cu, ws.convout.ptr(), conv_ch, "convout", 0);
+        }
         // recurrence: one block per value head
         {
             let zptr = unsafe { (ws.proj.ptr() as *mut u8).add(conv_ch * 4) as *mut std::ffi::c_void };
@@ -3181,6 +3235,9 @@ impl Q4Exp {
             if !cu.launch("gdn_rec3", nvh as u32, 1024, 0, &mut args) {
                 return None;
             }
+        }
+        if l == 0 {
+            Self::windbg1(cu, ws.recout.ptr(), 4096, "recout", 0);
         }
         let sn = format!("blk.{l}.ssm_out.weight");
         let st = self.w.t(&sn).ok()?;
@@ -7371,7 +7428,774 @@ impl Q4Exp {
     /// interface; the batched implementation replaces the internals
     /// incrementally (I2/I3 per docs/WINDOWED-FORWARD-DESIGN.md). Returns one
     /// logits vector per input token, in order.
+    /// Windowed variant of hc_chain_kernels (fused path only — same env-gate
+    /// preconditions, validated bitwise per kernel). Operates on the
+    /// position-major slabs of WinWorkspace; per-position fp math is
+    /// byte-identical to the single-position chain.
+    fn hc_chain_win(
+        &self,
+        ww: &WinWorkspace,
+        l: usize,
+        ffn: bool,
+        down_inject_name: &str,
+        up_name: &str,
+        npos: usize,
+    ) -> Option<()> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let cfg = &self.cfg;
+        let hc = cfg.hc;
+        let n_embd = cfg.n_embd;
+        let hclr = cfg.hc_lr;
+        let hce = n_embd * hc;
+        let inv = 1.0 / hc as f32;
+        let dt = self.w.t(down_inject_name).ok()?;
+        let ut = self.w.t(up_name).ok()?;
+        let db = self.w.g.tensor_bytes(dt).ok()?;
+        let ub = self.w.g.tensor_bytes(ut).ok()?;
+        let d_cols = dt.dims[0] as usize;
+        let d_rows: usize = dt.dims[1..].iter().product::<u64>() as usize;
+        let u_cols = ut.dims[0] as usize;
+        let u_rows: usize = ut.dims[1..].iter().product::<u64>() as usize;
+        if dt.dtype != crate::quant::GGML_TYPE_Q8_0 || ut.dtype != crate::quant::GGML_TYPE_Q8_0 {
+            return None;
+        }
+        if d_rows > 264 || d_cols % 32 != 0 || u_cols % 32 != 0 || hc != 4 {
+            return None;
+        }
+        let dwptr = cu.quant_weight_ptr(down_inject_name, d_rows, d_cols, dt.dtype, db)?;
+        let uwptr = cu.quant_weight_ptr(up_name, u_rows, u_cols, ut.dtype, ub)?;
+        let gamma = &ws.gammas[l * 2 + usize::from(ffn)];
+        // 1. grouped rmsnorm, grid (hc, npos)
+        {
+            let mut a_res = ww.res_w.ptr();
+            let mut a_g = gamma.ptr();
+            let mut a_xn = ww.xn_w.ptr();
+            let mut a_e = n_embd as i32;
+            let mut a_eps = cfg.eps;
+            let mut a_rs = hce as i64;
+            let mut a_xs = hce as i64;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_res),
+                crate::cuda::Cuda::arg_ptr(&mut a_g),
+                crate::cuda::Cuda::arg_ptr(&mut a_xn),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_f32(&mut a_eps),
+                crate::cuda::Cuda::arg_i64(&mut a_rs),
+                crate::cuda::Cuda::arg_i64(&mut a_xs),
+            ];
+            if !cu.launch_xy("hc_norm_win", hc as u32, npos as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        // 2. down+inject projection, rows blocks of 128, all positions
+        {
+            let rb_d = crate::quant::nbytes(dt.dtype, d_cols).ok()?;
+            let mut a_w = dwptr;
+            let mut a_x = ww.xn_w.ptr();
+            let mut a_lo = ww.lo_w.ptr();
+            let mut a_li = ww.lo_inj_w.ptr();
+            let mut a_rows = d_rows as i32;
+            let mut a_cols = d_cols as i32;
+            let mut a_rb = rb_d as i32;
+            let mut a_nb = (rb_d / 34) as i32;
+            let mut a_hclr = hclr as i32;
+            let mut a_inv = inv;
+            let mut a_npos = npos as i32;
+            let mut a_xs = hce as i64;
+            let mut a_ls = 264i64;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_w),
+                crate::cuda::Cuda::arg_ptr(&mut a_x),
+                crate::cuda::Cuda::arg_ptr(&mut a_lo),
+                crate::cuda::Cuda::arg_ptr(&mut a_li),
+                crate::cuda::Cuda::arg_i32(&mut a_rows),
+                crate::cuda::Cuda::arg_i32(&mut a_cols),
+                crate::cuda::Cuda::arg_i32(&mut a_rb),
+                crate::cuda::Cuda::arg_i32(&mut a_nb),
+                crate::cuda::Cuda::arg_i32(&mut a_hclr),
+                crate::cuda::Cuda::arg_f32(&mut a_inv),
+                crate::cuda::Cuda::arg_i32(&mut a_npos),
+                crate::cuda::Cuda::arg_i64(&mut a_xs),
+                crate::cuda::Cuda::arg_i64(&mut a_ls),
+            ];
+            if !cu.launch("hc_downlo_win", d_rows as u32, 128, 0, &mut args) {
+                return None;
+            }
+        }
+        // 3. up projection + stream mix, ceil(E/4) blocks of 128
+        {
+            let rb_u = crate::quant::nbytes(ut.dtype, u_cols).ok()?;
+            let mut a_w = uwptr;
+            let mut a_x = ww.lo_w.ptr();
+            let mut a_xn = ww.xn_w.ptr();
+            let mut a_m = ww.mixed_w.ptr();
+            let mut a_rows = u_rows as i32;
+            let mut a_cols = u_cols as i32;
+            let mut a_rb = rb_u as i32;
+            let mut a_nb = (rb_u / 34) as i32;
+            let mut a_e = n_embd as i32;
+            let mut a_hc = hc as i32;
+            let mut a_inv = inv;
+            let mut a_npos = npos as i32;
+            let mut a_xs = 264i64;
+            let mut a_xns = hce as i64;
+            let mut a_ms = n_embd as i64;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_w),
+                crate::cuda::Cuda::arg_ptr(&mut a_x),
+                crate::cuda::Cuda::arg_ptr(&mut a_xn),
+                crate::cuda::Cuda::arg_ptr(&mut a_m),
+                crate::cuda::Cuda::arg_i32(&mut a_rows),
+                crate::cuda::Cuda::arg_i32(&mut a_cols),
+                crate::cuda::Cuda::arg_i32(&mut a_rb),
+                crate::cuda::Cuda::arg_i32(&mut a_nb),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_i32(&mut a_hc),
+                crate::cuda::Cuda::arg_f32(&mut a_inv),
+                crate::cuda::Cuda::arg_i32(&mut a_npos),
+                crate::cuda::Cuda::arg_i64(&mut a_xs),
+                crate::cuda::Cuda::arg_i64(&mut a_xns),
+                crate::cuda::Cuda::arg_i64(&mut a_ms),
+            ];
+            let grid = ((n_embd + 3) / 4) as u32;
+            if !cu.launch("hc_upmix_win", grid, 128, 0, &mut args) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+
+    #[allow(clippy::too_many_arguments)]
+    fn windbg_slab(cu: &crate::cuda::Cuda, ptr: *mut std::ffi::c_void, npos: usize,
+                   stride: usize, cnt: usize, tag: &str, l: usize) {
+        if std::env::var_os("TENSORHIVE_Q4_WINDBG").is_none() { return; }
+        if !cu.sync_dev() { return; }
+        for p in 0..npos.min(2) {
+            let mut buf = vec![0f32; cnt];
+            let src = unsafe { (ptr as *mut u8).add(p * stride * 4) as *mut std::ffi::c_void };
+            if !cu.download_pin(src, buf.as_mut_ptr(), cnt) { return; }
+            let sum: f32 = buf.iter().map(|v| v.abs()).sum();
+            let sumsq: f32 = buf.iter().map(|v| v * v).sum();
+            eprintln!("[windbg] l{l} {tag} p{p} first4={:.6},{:.6},{:.6},{:.6} asum={:.4} sq={:.4}",
+                      buf[0], buf[1], buf[2], buf[3], sum, sumsq);
+        }
+    }
+
+    fn windbg1(cu: &crate::cuda::Cuda, ptr: *mut std::ffi::c_void, cnt: usize, tag: &str, pos: usize) {
+        if std::env::var_os("TENSORHIVE_Q4_WINDBG").is_none() { return; }
+        if !cu.sync_dev() { return; }
+        let mut buf = vec![0f32; cnt];
+        if !cu.download_pin(ptr, buf.as_mut_ptr(), cnt) { return; }
+        let sum: f32 = buf.iter().map(|v| v.abs()).sum();
+        let sumsq: f32 = buf.iter().map(|v| v * v).sum();
+        eprintln!("[windbg] P{pos} {tag} first4={:.6},{:.6},{:.6},{:.6} asum={:.4} sq={:.4}",
+                  buf[0], buf[1], buf[2], buf[3], sum, sumsq);
+    }
+
+    fn windbg_q8(cu: &crate::cuda::Cuda, q8v: *mut std::ffi::c_void, q8s: *mut std::ffi::c_void,
+                 cnt: usize, tag: &str) {
+        if std::env::var_os("TENSORHIVE_Q4_WINDBG").is_none() { return; }
+        if !cu.sync_dev() { return; }
+        let mut vb = vec![0u8; cnt];
+        if !cu.download_pin(q8v, vb.as_mut_ptr() as *mut f32, cnt / 4) { return; }
+        let mut sc = vec![0f32; 8];
+        if !cu.download_pin(q8s, sc.as_mut_ptr(), 8) { return; }
+        let hexs: String = vb[..32].iter().map(|b| format!("{:02x}", b)).collect();
+        let sum: u32 = vb.iter().map(|&b| b as u32).sum();
+        eprintln!("[windbg] {tag} q8hex32={hexs} bytesum={sum} sc={:.7},{:.7},{:.7},{:.7}",
+                  sc[0], sc[1], sc[2], sc[3]);
+    }
+
+    /// Windowed multi-position forward — Phase A of
+    /// docs/WINDOWED-FORWARD-DESIGN.md. GDN layers run the validated bitwise
+    /// windowed dense chain; QSA layers and all MoE tails run per-position
+    /// fallback replicating forward_dev's host-resolution flow (decode-only
+    /// machinery — prewarm/speculation/devres/polling — is skipped: it does
+    /// not affect numerics, only decode overlap). Positions are independent
+    /// except GDN conv/recurrence state chaining, handled inside the win
+    /// kernels. End-to-end ids A/B vs sequential is the acceptance test.
+    fn forward_dev_win(&self, st: &mut Q4State, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let npos = tokens.len();
+        let cfg = &self.cfg;
+        let hc = cfg.hc;
+        let n_embd = cfg.n_embd;
+        let hclr = cfg.hc_lr;
+        let hce = n_embd * hc;
+        let inv = 1.0 / hc as f32;
+        let ws = self.hcws.as_ref().ok_or_else(|| anyhow::anyhow!("no hcws"))?;
+        let ww = self.winws.as_ref().ok_or_else(|| anyhow::anyhow!("no winws"))?;
+        let cu_arc = self.w.cuda.as_ref().ok_or_else(|| anyhow::anyhow!("no cuda"))?.clone();
+        let cu = &*cu_arc;
+        let pos0 = st.pos;
+        // embedding prolog: all streams re-anchored per position, one upload
+        let embd_t = self.w.t("token_embd.weight")?;
+        let mut res_host = vec![0f32; npos * hce];
+        for (p, &tok) in tokens.iter().enumerate() {
+            let mut emb = vec![0f32; n_embd];
+            self.w.row_f32(embd_t, tok as usize, &mut emb)?;
+            for s in 0..hc {
+                res_host[p * hce + s * n_embd..p * hce + (s + 1) * n_embd].copy_from_slice(&emb);
+            }
+        }
+        let res_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(res_host.as_ptr() as *const u8, res_host.len() * 4)
+        };
+        if !cu.upload_bytes_raw(ww.res_w.ptr(), res_bytes) {
+            anyhow::bail!("win res upload failed");
+        }
+        let session_start = st.tokens.is_empty();
+        st.tokens.extend_from_slice(tokens);
+        let nexp_logits = cfg.n_expert + 1;
+        let mut all_logits: Vec<Vec<f32>> = Vec::new();
+        let mut dbg_first = true;
+
+        for l in 0..cfg.n_layer {
+            if cfg.ple_layer == Some(l) {
+                // host PLE per position — production roundtrips the residual
+                // streams once per token; positions process in order since
+                // the conv state chains. st.tokens is truncated to exactly
+                // what sequential processing would see (ple_rows indexes
+                // end-relative); the final position restores full length.
+                for p in 0..npos {
+                    // rebuild (not plain truncate): truncate() cannot restore
+                    // already-dropped tokens, so rebuild the exact prefix
+                    // sequential processing would see from the window slice
+                    st.tokens.truncate(pos0);
+                    st.tokens.extend_from_slice(&tokens[..p + 1]);
+                    if !cu.sync_dev() {
+                        anyhow::bail!("win sync before ple");
+                    }
+                    let mut rh = vec![0f32; n_embd * hc];
+                    {
+                        let srcp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                        if !cu.download_pin(srcp, rh.as_mut_ptr(), hce) {
+                            anyhow::bail!("win res download for ple");
+                        }
+                    }
+                    self.ple_step(st, l, &mut rh)?;
+                    let upb: &[u8] = unsafe {
+                        std::slice::from_raw_parts(rh.as_ptr() as *const u8, rh.len() * 4)
+                    };
+                    {
+                        let dstp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                        if !cu.upload_bytes_raw(dstp, upb) {
+                            anyhow::bail!("win res upload after ple");
+                        }
+                    }
+                }
+            }
+            let nogdn = std::env::var_os("TENSORHIVE_Q4_WINNOGDN").is_some();
+            if cfg.recurrent[l] && !nogdn {
+                // ---------- GDN layer: windowed dense chain ----------
+                let dbg = dbg_first;
+                if dbg { dbg_first = false; }
+                if session_start {
+                    if let Some(gd) = self.gdndev.get(l).and_then(|g| g.as_ref()) {
+                        let conv_chz = cfg.ssm_d_state * cfg.ssm_n_group * 2 + cfg.ssm_d_state * cfg.ssm_dt_rank;
+                        if Self::gdn_dev_zero(cu, gd, conv_chz, dc_const(cfg), cfg.ssm_dt_rank, cfg.ssm_d_state).is_none() {
+                            anyhow::bail!("win dev zero failed");
+                        }
+                    }
+                }
+                if self.hc_chain_win(ww, l, false,
+                        &format!("blk.{l}.hc_attn_down_inject.weight"),
+                        &format!("blk.{l}.hc_attn_up.weight"), npos).is_none() {
+                    anyhow::bail!("win hc attn chain failed l{l}");
+                }
+                if dbg { Self::windbg_slab(cu, ww.mixed_w.ptr(), npos, 2048, 2048, "mixed_attn", l); }
+                let gd = self.gdndev.get(l).and_then(|g| g.as_ref())
+                    .ok_or_else(|| anyhow::anyhow!("no gdndev l{l}"))?;
+                let hd = cfg.ssm_d_state;
+                let nkh = cfg.ssm_n_group;
+                let nvh = cfg.ssm_dt_rank;
+                let key_dim = hd * nkh;
+                let val_dim = hd * nvh;
+                let conv_ch = key_dim * 2 + val_dim;
+                // quantize mixed_w [npos][embd] contiguous -> q8 flat scratch
+                if !cu.quantize_q8_batch_to(&ww.mixed_w, npos, n_embd, ww.q8v_w.ptr(), ww.q8s_w.ptr()) {
+                    anyhow::bail!("win quantize qkv failed l{l}");
+                }
+                if dbg { Self::windbg_q8(cu, ww.q8v_w.ptr(), ww.q8s_w.ptr(), 2048, "Wq8p0"); }
+                let qn = format!("blk.{l}.attn_qkv_gate.weight");
+                let bn = format!("blk.{l}.ssm_beta_alpha.weight");
+                let qt = self.w.t(&qn)?;
+                let bt = self.w.t(&bn)?;
+                let qb = self.w.g.tensor_bytes(qt)?;
+                let bb = self.w.g.tensor_bytes(bt)?;
+                let q_cols = qt.dims[0] as usize;
+                let q_rows: usize = qt.dims[1..].iter().product::<u64>() as usize;
+                let b_rows: usize = bt.dims[1..].iter().product::<u64>() as usize;
+                if qt.dtype != crate::quant::GGML_TYPE_Q8_0 || bt.dtype != crate::quant::GGML_TYPE_Q8_0 {
+                    anyhow::bail!("win qkv dtype unsupported l{l}");
+                }
+                let qwptr = cu.quant_weight_ptr(&qn, q_rows, q_cols, qt.dtype, qb)
+                    .ok_or_else(|| anyhow::anyhow!("qkv wptr"))?;
+                let bwptr = cu.quant_weight_ptr(&bn, b_rows, q_cols, bt.dtype, bb)
+                    .ok_or_else(|| anyhow::anyhow!("ba wptr"))?;
+                let rb_q = crate::quant::nbytes(qt.dtype, q_cols)?;
+                {
+                    let mut a_w1 = qwptr;
+                    let mut a_w2 = bwptr;
+                    let mut a_q = ww.q8v_w.ptr();
+                    let mut a_qd = ww.q8s_w.ptr();
+                    let mut a_y1 = ww.proj_w.ptr();
+                    let mut a_y2 = ww.proj2_w.ptr();
+                    let mut a_r1 = q_rows as i32;
+                    let mut a_r2 = b_rows as i32;
+                    let mut a_c = q_cols as i32;
+                    let mut a_rb = rb_q as i32;
+                    let mut a_nb = (rb_q / 34) as i32;
+                    let mut a_npos = npos as i32;
+                    let mut a_aps = q_cols as i64;
+                    let mut a_dps = (q_cols / 32) as i64;
+                    let mut a_y1s = 16384i64;
+                    let mut a_y2s = 1024i64;
+                    let mut args = [
+                        crate::cuda::Cuda::arg_ptr(&mut a_w1),
+                        crate::cuda::Cuda::arg_ptr(&mut a_w2),
+                        crate::cuda::Cuda::arg_ptr(&mut a_q),
+                        crate::cuda::Cuda::arg_ptr(&mut a_qd),
+                        crate::cuda::Cuda::arg_ptr(&mut a_y1),
+                        crate::cuda::Cuda::arg_ptr(&mut a_y2),
+                        crate::cuda::Cuda::arg_i32(&mut a_r1),
+                        crate::cuda::Cuda::arg_i32(&mut a_r2),
+                        crate::cuda::Cuda::arg_i32(&mut a_c),
+                        crate::cuda::Cuda::arg_i32(&mut a_rb),
+                        crate::cuda::Cuda::arg_i32(&mut a_nb),
+                        crate::cuda::Cuda::arg_i32(&mut a_npos),
+                        crate::cuda::Cuda::arg_i64(&mut a_aps),
+                        crate::cuda::Cuda::arg_i64(&mut a_dps),
+                        crate::cuda::Cuda::arg_i64(&mut a_y1s),
+                        crate::cuda::Cuda::arg_i64(&mut a_y2s),
+                    ];
+                    if !cu.launch("gemv2_q8_0_q8_win", (q_rows + b_rows) as u32, 128, 0, &mut args) {
+                        anyhow::bail!("win qkv gemv failed l{l}");
+                    }
+                }
+                if dbg {
+                    Self::windbg_slab(cu, ww.proj_w.ptr(), npos, 16384, 12288, "projqkv", l);
+                    Self::windbg_slab(cu, ww.proj2_w.ptr(), npos, 1024, 64, "betaalpha", l);
+                }
+                // conv batched + separate hist update (same-stream ordering)
+                {
+                    let mut a_x = ww.proj_w.ptr();
+                    let mut a_w = gd.convw.ptr();
+                    let mut a_h = gd.hist.ptr();
+                    let mut a_o = ww.convout_w.ptr();
+                    let mut a_c = conv_ch as i32;
+                    let mut a_npos = npos as i32;
+                    let mut a_xs = 16384i32;
+                    let mut a_os = 8192i32;
+                    let mut args = [
+                        crate::cuda::Cuda::arg_ptr(&mut a_x),
+                        crate::cuda::Cuda::arg_ptr(&mut a_w),
+                        crate::cuda::Cuda::arg_ptr(&mut a_h),
+                        crate::cuda::Cuda::arg_ptr(&mut a_o),
+                        crate::cuda::Cuda::arg_i32(&mut a_c),
+                        crate::cuda::Cuda::arg_i32(&mut a_npos),
+                        crate::cuda::Cuda::arg_i32(&mut a_xs),
+                        crate::cuda::Cuda::arg_i32(&mut a_os),
+                    ];
+                    let grid = ((conv_ch * npos + 255) / 256) as u32;
+                    if !cu.launch("gdn_conv_win", grid, 256, 0, &mut args) {
+                        anyhow::bail!("win conv failed l{l}");
+                    }
+                    let mut a2_x = ww.proj_w.ptr();
+                    let mut a2_h = gd.hist.ptr();
+                    let mut a2_c = conv_ch as i32;
+                    let mut a2_npos = npos as i32;
+                    let mut a2_xs = 16384i32;
+                    let mut args2 = [
+                        crate::cuda::Cuda::arg_ptr(&mut a2_x),
+                        crate::cuda::Cuda::arg_ptr(&mut a2_h),
+                        crate::cuda::Cuda::arg_i32(&mut a2_c),
+                        crate::cuda::Cuda::arg_i32(&mut a2_npos),
+                        crate::cuda::Cuda::arg_i32(&mut a2_xs),
+                    ];
+                    if !cu.launch("gdn_conv_histupd", ((conv_ch + 255) / 256) as u32, 256, 0, &mut args2) {
+                        anyhow::bail!("win histupd failed l{l}");
+                    }
+                }
+                if dbg { Self::windbg_slab(cu, ww.convout_w.ptr(), npos, 8192, 8192, "convout", l); }
+                // fused multi-step recurrence
+                {
+                    let zptr = unsafe { (ww.proj_w.ptr() as *mut u8).add(conv_ch * 4) as *mut std::ffi::c_void };
+                    let mut a_c = ww.convout_w.ptr();
+                    let mut a_z = zptr;
+                    let mut a_ba = ww.proj2_w.ptr();
+                    let mut a_dt = gd.dt.ptr();
+                    let mut a_a = gd.aa.ptr();
+                    let mut a_g = gd.gamma.ptr();
+                    let mut a_s = gd.state.ptr();
+                    let mut a_o = ww.recout_w.ptr();
+                    let mut a_nkh = nkh as i32;
+                    let mut a_eps = cfg.eps;
+                    let mut a_npos = npos as i32;
+                    let mut a_cs = 8192i32;
+                    let mut a_zs = 16384i32;
+                    let mut a_bas = 1024i32;
+                    let mut a_os = 4096i32;
+                    let mut args = [
+                        crate::cuda::Cuda::arg_ptr(&mut a_c),
+                        crate::cuda::Cuda::arg_ptr(&mut a_z),
+                        crate::cuda::Cuda::arg_ptr(&mut a_ba),
+                        crate::cuda::Cuda::arg_ptr(&mut a_dt),
+                        crate::cuda::Cuda::arg_ptr(&mut a_a),
+                        crate::cuda::Cuda::arg_ptr(&mut a_g),
+                        crate::cuda::Cuda::arg_ptr(&mut a_s),
+                        crate::cuda::Cuda::arg_ptr(&mut a_o),
+                        crate::cuda::Cuda::arg_i32(&mut a_nkh),
+                        crate::cuda::Cuda::arg_f32(&mut a_eps),
+                        crate::cuda::Cuda::arg_i32(&mut a_npos),
+                        crate::cuda::Cuda::arg_i32(&mut a_cs),
+                        crate::cuda::Cuda::arg_i32(&mut a_zs),
+                        crate::cuda::Cuda::arg_i32(&mut a_bas),
+                        crate::cuda::Cuda::arg_i32(&mut a_os),
+                    ];
+                    if !cu.launch("gdn_rec_multi", nvh as u32, 1024, 0, &mut args) {
+                        anyhow::bail!("win rec failed l{l}");
+                    }
+                }
+                if dbg { Self::windbg_slab(cu, ww.recout_w.ptr(), npos, 4096, 4096, "recout", l); }
+                // ssm_out + fused combine into res_w
+                if !cu.quantize_q8_batch_to(&ww.recout_w, npos, 4096, ww.q8v_w.ptr(), ww.q8s_w.ptr()) {
+                    anyhow::bail!("win quantize ssm failed l{l}");
+                }
+                let sn = format!("blk.{l}.ssm_out.weight");
+                let st2 = self.w.t(&sn)?;
+                let sb = self.w.g.tensor_bytes(st2)?;
+                let s_cols = st2.dims[0] as usize;
+                let s_rows: usize = st2.dims[1..].iter().product::<u64>() as usize;
+                if st2.dtype != crate::quant::GGML_TYPE_Q8_0 || s_rows != n_embd {
+                    anyhow::bail!("win ssm dtype unsupported l{l}");
+                }
+                let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st2.dtype, sb)
+                    .ok_or_else(|| anyhow::anyhow!("ssm wptr"))?;
+                let rb_s = crate::quant::nbytes(st2.dtype, s_cols)?;
+                {
+                    let inj = unsafe { (ww.lo_inj_w.ptr() as *mut u8).add(hclr * 4) as *mut std::ffi::c_void };
+                    let mut a_w = swptr;
+                    let mut a_q = ww.q8v_w.ptr();
+                    let mut a_qd = ww.q8s_w.ptr();
+                    let mut a_y = ww.attnout_w.ptr();
+                    let mut a_r = ww.res_w.ptr();
+                    let mut a_i = inj;
+                    let mut a_rows = s_rows as i32;
+                    let mut a_cols = s_cols as i32;
+                    let mut a_rb = rb_s as i32;
+                    let mut a_nb = (rb_s / 34) as i32;
+                    let mut a_e = n_embd as i32;
+                    let mut a_hc = hc as i32;
+                    let mut a_inv = inv;
+                    let mut a_npos = npos as i32;
+                    let mut a_aps = s_cols as i64;
+                    let mut a_dps = (s_cols / 32) as i64;
+                    let mut a_ys = n_embd as i64;
+                    let mut a_rs = hce as i64;
+                    let mut a_is = 264i64;
+                    let mut args = [
+                        crate::cuda::Cuda::arg_ptr(&mut a_w),
+                        crate::cuda::Cuda::arg_ptr(&mut a_q),
+                        crate::cuda::Cuda::arg_ptr(&mut a_qd),
+                        crate::cuda::Cuda::arg_ptr(&mut a_y),
+                        crate::cuda::Cuda::arg_ptr(&mut a_r),
+                        crate::cuda::Cuda::arg_ptr(&mut a_i),
+                        crate::cuda::Cuda::arg_i32(&mut a_rows),
+                        crate::cuda::Cuda::arg_i32(&mut a_cols),
+                        crate::cuda::Cuda::arg_i32(&mut a_rb),
+                        crate::cuda::Cuda::arg_i32(&mut a_nb),
+                        crate::cuda::Cuda::arg_i32(&mut a_e),
+                        crate::cuda::Cuda::arg_i32(&mut a_hc),
+                        crate::cuda::Cuda::arg_f32(&mut a_inv),
+                        crate::cuda::Cuda::arg_i32(&mut a_npos),
+                        crate::cuda::Cuda::arg_i64(&mut a_aps),
+                        crate::cuda::Cuda::arg_i64(&mut a_dps),
+                        crate::cuda::Cuda::arg_i64(&mut a_ys),
+                        crate::cuda::Cuda::arg_i64(&mut a_rs),
+                        crate::cuda::Cuda::arg_i64(&mut a_is),
+                    ];
+                    if !cu.launch("gemv_q8_0_q8_combine_win", s_rows as u32, 128, 0, &mut args) {
+                        anyhow::bail!("win ssm combine failed l{l}");
+                    }
+                }
+                if dbg { Self::windbg_slab(cu, ww.res_w.ptr(), npos, hce, hce, "res_postattn", l); }
+                // ffn hc chain windowed
+                if self.hc_chain_win(ww, l, true,
+                        &format!("blk.{l}.hc_ffn_down_inject.weight"),
+                        &format!("blk.{l}.hc_ffn_up.weight"), npos).is_none() {
+                    anyhow::bail!("win hc ffn chain failed l{l}");
+                }
+                if dbg { Self::windbg_slab(cu, ww.mixed_w.ptr(), npos, 2048, 2048, "mixed_ffn", l); }
+                // router gemvs per position (F32, tiny) into router_w slices
+                let rn = format!("blk.{l}.ffn_gate_inp.weight");
+                let rt = self.w.t(&rn)?;
+                let rb2 = self.w.g.tensor_bytes(rt)?;
+                let r_cols = rt.dims[0] as usize;
+                let r_rows: usize = rt.dims[1..].iter().product::<u64>() as usize;
+                let gn = format!("blk.{l}.ffn_gate_inp_shexp.weight");
+                let gt = self.w.t(&gn)?;
+                let gb = self.w.g.tensor_bytes(gt)?;
+                let rwptr = cu.quant_weight_ptr(&rn, r_rows, r_cols, rt.dtype, rb2)
+                    .ok_or_else(|| anyhow::anyhow!("router wptr"))?;
+                let gwptr = cu.quant_weight_ptr(&gn, 1, r_cols, gt.dtype, gb)
+                    .ok_or_else(|| anyhow::anyhow!("shexp wptr"))?;
+                let rslot = 1024usize;
+                for p in 0..npos {
+                    let xp = unsafe { (ww.mixed_w.ptr() as *mut u8).add(p * n_embd * 4) as *mut std::ffi::c_void };
+                    let lout = unsafe { (ww.router_w.ptr() as *mut u8).add(p * rslot * 4) as *mut std::ffi::c_void };
+                    let yout = unsafe { (lout as *mut u8).add(r_rows * 4) as *mut std::ffi::c_void };
+                    let merged = cu.gemv2_f32_ptr(rwptr, gwptr, xp, lout, yout, r_rows, 1, r_cols, r_cols * 4);
+                    if !merged {
+                        if !cu.gemv_dev_raw_float_ptr(rwptr, r_rows, r_cols, rt.dtype, xp, lout)
+                            || !cu.gemv_dev_raw_float_ptr(gwptr, 1, r_cols, gt.dtype, xp, yout) {
+                            anyhow::bail!("win router gemv failed l{l} p{p}");
+                        }
+                    }
+                }
+                // one sync + one slab download for the whole window
+                if !cu.sync_dev() {
+                    anyhow::bail!("win router sync l{l}");
+                }
+                let mut rslab = vec![0f32; npos * rslot];
+                if !cu.download_pin(ww.router_w.ptr(), rslab.as_mut_ptr(), npos * rslot) {
+                    anyhow::bail!("win router download l{l}");
+                }
+                // per-position host resolution + moe + combine
+                let ews = self.expws.as_ref().ok_or_else(|| anyhow::anyhow!("no expws"))?;
+                for p in 0..npos {
+                    let base = &rslab[p * rslot..p * rslot + nexp_logits];
+                    let gate_logit = base[cfg.n_expert];
+                    let mut router: Vec<f32> = base[..cfg.n_expert].to_vec();
+                    softmax(&mut router);
+                    let k = cfg.n_expert_used.min(cfg.n_expert);
+                    let mut order: Vec<usize> = (0..router.len()).collect();
+                    order.sort_by(|&a, &b| router[b].partial_cmp(&router[a]).unwrap_or(std::cmp::Ordering::Equal));
+                    order.truncate(k);
+                    let wsum: f32 = order.iter().map(|&e| router[e]).sum();
+                    let renorm = if wsum > 0.0 { wsum } else { 1.0 };
+                    // moe input: copy mixed slice into the single-pos workspace
+                    {
+                        let srcp = unsafe { (ww.mixed_w.ptr() as *mut u8).add(p * n_embd * 4) as *mut std::ffi::c_void };
+                        let mut a_s = srcp;
+                        let mut a_d = ws.mixed.ptr();
+                        let mut a_n = n_embd as i64;
+                        let mut args = [
+                            crate::cuda::Cuda::arg_ptr(&mut a_s),
+                            crate::cuda::Cuda::arg_ptr(&mut a_d),
+                            crate::cuda::Cuda::arg_i64(&mut a_n),
+                        ];
+                        if !cu.launch("dcopy", ((n_embd + 255) / 256) as u32, 256, 0, &mut args) {
+                            anyhow::bail!("win mixed copy failed l{l}");
+                        }
+                    }
+                    let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm)?;
+                    if dev.is_none() {
+                        anyhow::bail!("win moe incomplete l{l} p{p}");
+                    }
+                    // combine: position-strided res/inj, out = ews.ff
+                    {
+                        let resp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                        let injp = unsafe { (ww.lo_inj_w.ptr() as *mut u8).add((p * 264 + hclr) * 4) as *mut std::ffi::c_void };
+                        let mut a_r = resp;
+                        let mut a_o = ews.ff.ptr();
+                        let mut a_i = injp;
+                        let mut a_e = n_embd as i32;
+                        let mut a_hc = hc as i32;
+                        let mut a_inv = inv;
+                        let mut args = [
+                            crate::cuda::Cuda::arg_ptr(&mut a_r),
+                            crate::cuda::Cuda::arg_ptr(&mut a_o),
+                            crate::cuda::Cuda::arg_ptr(&mut a_i),
+                            crate::cuda::Cuda::arg_i32(&mut a_e),
+                            crate::cuda::Cuda::arg_i32(&mut a_hc),
+                            crate::cuda::Cuda::arg_f32(&mut a_inv),
+                        ];
+                        if !cu.launch("hc_combine_dev", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
+                            anyhow::bail!("win ffn combine failed l{l}");
+                        }
+                    }
+                }
+            } else {
+                // ---------- QSA layer: per-position fallback ----------
+                for p in 0..npos {
+                    let pos = pos0 + p;
+                    // copy res slice into the single-pos workspace
+                    {
+                        let srcp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                        let mut a_s = srcp;
+                        let mut a_d = ws.res.ptr();
+                        let mut a_n = hce as i64;
+                        let mut args = [
+                            crate::cuda::Cuda::arg_ptr(&mut a_s),
+                            crate::cuda::Cuda::arg_ptr(&mut a_d),
+                            crate::cuda::Cuda::arg_i64(&mut a_n),
+                        ];
+                        if !cu.launch("dcopy", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
+                            anyhow::bail!("win qsa res copy-in failed l{l}");
+                        }
+                    }
+                    // publish pos
+                    {
+                        let mut a_p = ws.posd.ptr();
+                        let mut a_v = pos as i32;
+                        let mut args = [
+                            crate::cuda::Cuda::arg_ptr(&mut a_p),
+                            crate::cuda::Cuda::arg_i32(&mut a_v),
+                        ];
+                        if !cu.launch("pos_set", 1, 1, 0, &mut args) {
+                            anyhow::bail!("win pos publish failed");
+                        }
+                    }
+                    if cfg.recurrent[l] {
+                        if self.gdn_merged_tail(l).is_none() {
+                            anyhow::bail!("win gdn fallback chain failed l{l}");
+                        }
+                    } else if self.qsa_attn_tail(l).is_none() {
+                        anyhow::bail!("win qsa attn chain failed l{l}");
+                    }
+                    let qsa_fast_cap = self.qsa_cap();
+                    let qsa_fast = cfg.recurrent[l] || (pos + 1 <= qsa_fast_cap
+                        && self.qsadev.get(l).and_then(|q| q.as_ref()).is_some());
+                    if !qsa_fast {
+                        if st.kv_len[l] == 0 && pos > 0 {
+                            if let Some(qd) = self.qsadev.get(l).and_then(|q| q.as_ref()) {
+                                self.qsa_reconstruct_host(st, l, qd, cu, pos)?;
+                            }
+                        }
+                        if !cu.sync_dev() {
+                            anyhow::bail!("win qsa sync l{l}");
+                        }
+                        let layout = self.qsa_proj_layout(l).ok_or_else(|| anyhow::anyhow!("qsa layout"))?;
+                        let total: usize = layout.iter().sum();
+                        let mut slab = vec![0f32; total];
+                        if !cu.download_pin(ws.proj.ptr(), slab.as_mut_ptr(), total) {
+                            if !cu.download(&ws.proj, &mut slab) {
+                                anyhow::bail!("win qsa slab download");
+                            }
+                        }
+                        let (rq, rk, rv, riq, rik) = (layout[0], layout[1], layout[2], layout[3], layout[4]);
+                        let q_full = slab[..rq].to_vec();
+                        let k_cur = slab[rq..rq + rk].to_vec();
+                        let v_cur = slab[rq + rk..rq + rk + rv].to_vec();
+                        let q_idx = slab[rq + rk + rv..rq + rk + rv + riq].to_vec();
+                        let k_idx = slab[rq + rk + rv + riq..].to_vec();
+                        let attn_out = self.qsa_core(st, l, q_full, k_cur, v_cur, q_idx, k_idx, pos)?;
+                        let bytes: &[u8] = unsafe {
+                            std::slice::from_raw_parts(attn_out.as_ptr() as *const u8, attn_out.len() * 4)
+                        };
+                        if !cu.upload_bytes(&ws.proj, bytes) {
+                            anyhow::bail!("win attnout upload l{l}");
+                        }
+                    }
+                    if !cfg.recurrent[l] && self.qsa_outproj_combine_tail(l).is_none() {
+                        anyhow::bail!("win qsa combine chain failed l{l}");
+                    }
+                    // MoE tail: router was launched inside the combine tail
+                    // writing ws.proj2 — resolve per position through the
+                    // single-pos workspace, combine into ws.res, copy back.
+                    if !cu.sync_dev() {
+                        anyhow::bail!("win qsa router sync l{l}");
+                    }
+                    let mut logits_buf = vec![0f32; nexp_logits];
+                    if !ws.pin.is_null() && nexp_logits <= ws.pin_floats {
+                        let pp = unsafe { (ws.pin as *const u8)
+                            .add(Self::logit_slot_byte_off(ws.pin_floats, l)) as *const f32 };
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(pp, logits_buf.as_mut_ptr(), nexp_logits);
+                        }
+                    } else if !cu.download(&ws.proj2, &mut logits_buf) {
+                        anyhow::bail!("win qsa logits download l{l}");
+                    }
+                    let gate_logit = logits_buf[cfg.n_expert];
+                    let mut router: Vec<f32> = logits_buf[..cfg.n_expert].to_vec();
+                    softmax(&mut router);
+                    let k = cfg.n_expert_used.min(cfg.n_expert);
+                    let mut order: Vec<usize> = (0..router.len()).collect();
+                    order.sort_by(|&a, &b| router[b].partial_cmp(&router[a]).unwrap_or(std::cmp::Ordering::Equal));
+                    order.truncate(k);
+                    let wsum: f32 = order.iter().map(|&e| router[e]).sum();
+                    let renorm = if wsum > 0.0 { wsum } else { 1.0 };
+                    let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm)?;
+                    if dev.is_none() {
+                        anyhow::bail!("win qsa moe incomplete l{l} p{p}");
+                    }
+                    let ews = self.expws.as_ref().ok_or_else(|| anyhow::anyhow!("no expws"))?;
+                    if !Self::combine_launch(ws, cu, &ews.ff, n_embd, hc, hclr, inv) {
+                        anyhow::bail!("win qsa ffn combine l{l}");
+                    }
+                    if !cu.sync_dev() {
+                        anyhow::bail!("win qsa combine sync l{l}");
+                    }
+                    {
+                        let dstp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                        let mut a_s = ws.res.ptr();
+                        let mut a_d = dstp;
+                        let mut a_n = hce as i64;
+                        let mut args = [
+                            crate::cuda::Cuda::arg_ptr(&mut a_s),
+                            crate::cuda::Cuda::arg_ptr(&mut a_d),
+                            crate::cuda::Cuda::arg_i64(&mut a_n),
+                        ];
+                        if !cu.launch("dcopy", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
+                            anyhow::bail!("win qsa res copy-out failed l{l}");
+                        }
+                    }
+                }
+            }
+        }
+        // final logits: only the last position is consumed by the driver —
+        // copy its res slice into the single-pos workspace and reuse the
+        // production head chain verbatim.
+        {
+            let srcp = unsafe { (ww.res_w.ptr() as *mut u8).add((npos - 1) * hce * 4) as *mut std::ffi::c_void };
+            let mut a_s = srcp;
+            let mut a_d = ws.res.ptr();
+            let mut a_n = hce as i64;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_s),
+                crate::cuda::Cuda::arg_ptr(&mut a_d),
+                crate::cuda::Cuda::arg_i64(&mut a_n),
+            ];
+            if !cu.launch("dcopy", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
+                anyhow::bail!("win final res copy failed");
+            }
+        }
+        let logits = if let Some(lg) = self.head_chain_gpu(ws, cu) {
+            lg
+        } else {
+            if !cu.sync_dev() {
+                anyhow::bail!("win final sync");
+            }
+            let mut res_final = vec![0f32; n_embd * hc];
+            if !cu.download(&ws.res, &mut res_final) {
+                anyhow::bail!("win final res download");
+            }
+            let mixed = self.hc_mix_head(&res_final)?;
+            self.w.matvec("output.weight", &mixed)?
+        };
+        for _ in 0..npos - 1 {
+            all_logits.push(Vec::new());
+        }
+        all_logits.push(logits);
+        st.pos += npos;
+        Ok(all_logits)
+    }
+
     pub fn forward_win(&self, st: &mut Q4State, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        // windowed device path: same device-readiness preconditions as
+        // forward_dev plus the win workspace. npos 1 falls through to the
+        // sequential loop (no batching benefit anyway).
+        let dev_ok = std::env::var_os("TENSORHIVE_Q4_NODEVRES").is_none()
+            && self.hcws.is_some()
+            && self.expws.is_some()
+            && self.winws.is_some()
+            && !self.gdndev.is_empty()
+            && self.gdndev.iter().zip(self.cfg.recurrent.iter()).all(|(g, r)| !r || g.is_some());
+        if dev_ok && (tokens.len() > 1 || std::env::var_os("TENSORHIVE_Q4_WIN1").is_some()) && tokens.len() <= 8 {
+            return self.forward_dev_win(st, tokens);
+        }
         let mut out = Vec::with_capacity(tokens.len());
         for &t in tokens {
             out.push(self.forward(st, t)?);

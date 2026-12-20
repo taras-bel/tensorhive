@@ -1524,7 +1524,7 @@ extern "C" __global__ void gemv_q8_0_q8(const unsigned char *__restrict__ w,
         const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
         const signed char *q4 = q8 + (long)b * 32 + lane_b;
         const int ip = __dp4a(load_i32_2(w4), load_q8_i32(q4), 0);
-        acc += d * q8d[b] * (float)ip;
+        acc = __fadd_rn(acc, __fmul_rn(__fmul_rn(d, q8d[b]), (float)ip));
     }
     ROW_SPLITK_DONE
 }
@@ -1570,7 +1570,7 @@ extern "C" __global__ void gemv_q8_0_q8_combine(const unsigned char *__restrict_
         const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
         const signed char *q4 = q8 + (long)b * 32 + lane_b;
         const int ip = __dp4a(load_i32_2(w4), load_q8_i32(q4), 0);
-        acc += d * q8d[b] * (float)ip;
+        acc = __fadd_rn(acc, __fmul_rn(__fmul_rn(d, q8d[b]), (float)ip));
     }
     acc = warp_reduce(acc);
     if (lane == 0) sk_red[warp] = acc;
@@ -1621,7 +1621,7 @@ extern "C" __global__ void gemv2_q8_0_q8(const unsigned char *__restrict__ w1,
         const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
         const signed char *q4 = q8 + (long)b * 32 + lane_b;
         const int ip = __dp4a(load_i32_2(w4), load_q8_i32(q4), 0);
-        acc += d * q8d[b] * (float)ip;
+        acc = __fadd_rn(acc, __fmul_rn(__fmul_rn(d, q8d[b]), (float)ip));
     }
     acc = warp_reduce(acc);
     if (lane == 0) sk_red[warp] = acc;
@@ -4093,6 +4093,16 @@ extern "C" __global__ void hc_combine_win(float *__restrict__ res,
     res[(long)p * resstride + rem] += out[(long)p * outstride + d] * w;
 }
 
+
+// dcopy = contiguous f32 device-to-device copy, in-stream. Used by the
+// windowed prefill fallback paths to shuttle position slices between the
+// windowed slabs and the single-position workspace.
+extern "C" __global__ void dcopy(const float *__restrict__ src,
+                                 float *__restrict__ dst, long n) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
 // lo[i] = silu(lo_inject[i] * inv) for i in [0, n)
 extern "C" __global__ void hc_lo(const float *__restrict__ lo_inject,
                                  float *__restrict__ lo, int n, float inv) {
@@ -5056,7 +5066,7 @@ extern "C" __global__ void gemv2_q8_0_q8_win(const unsigned char *__restrict__ w
         for (int p = 0; p < npos; ++p) {
             const signed char *q4 = q8 + (long)p * act_pos_stride + (long)b * 32 + lane_b;
             const int ip = __dp4a(wf, load_q8_i32(q4), 0);
-            acc[p] += d * q8d[(long)p * d_pos_stride + b] * (float)ip;
+            acc[p] = __fadd_rn(acc[p], __fmul_rn(__fmul_rn(d, q8d[(long)p * d_pos_stride + b]), (float)ip));
         }
     }
     for (int p = 0; p < npos; ++p) {
@@ -5119,7 +5129,7 @@ extern "C" __global__ void gemv_q8_0_q8_combine_win(const unsigned char *__restr
         for (int p = 0; p < npos; ++p) {
             const signed char *q4 = q8 + (long)p * act_pos_stride + (long)b * 32 + lane_b;
             const int ip = __dp4a(wf, load_q8_i32(q4), 0);
-            acc[p] += d * q8d[(long)p * d_pos_stride + b] * (float)ip;
+            acc[p] = __fadd_rn(acc[p], __fmul_rn(__fmul_rn(d, q8d[(long)p * d_pos_stride + b]), (float)ip));
         }
     }
     for (int p = 0; p < npos; ++p) {
