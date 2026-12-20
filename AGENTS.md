@@ -436,3 +436,18 @@
 - Каждая сериализационная граница 7-11us независимо от размера kernel (chainbench)
 - chain window/слой ~135-150us при ~46MB memory work — 2x overhead запас остаётся
 - Машинные аномалии экстремальны: однажды 2.82 tok/s uniform slowdown, не воспроизвелось
+
+## qwen4exp сессия q8v2+epilogue (2026-07, commit a0023f5)
+- **q8_0 v2 vectorization ИЗМЕРЕННО МЁРТВА** (q8bench.cu в C:\Users\user): splitk v1
+  уже memory-bound на больших shapes (qkv 1300+GB/s L2-assisted, v2naive ±5%);
+  мелкие shapes latency-floor 128-276GB/s. Не воскрешать — нет там выигрыша
+- ssm_out+combine epilogue fusion: kernel-level verified (+1.25us vs ~10-15us узла),
+  ids байт-идентичны. Для эффектов <8% — ТОЛЬКО kernel-level изоляция + ids gate
+- **ТЕРМАЛЬНЫЙ ДРЕЙФ — главная методологическая ловушка машины**: в sustained серии
+  монотонная деградация 80→73 tok/s независимо от конфига; end-to-end ABBA не
+  разрешает эффекты <8%. Рецепт: n=100 короткие прогоны, плотное чередование,
+  kernel-level изоляция для мелких эффектов
+- Не мерить nvcc-bench параллельно с generation — числа мусор
+- real generation на выходе сессии: ~75 tok/s (temp0.7 rp1.0), hit 90%
+- Следующий большой рычаг: rslv+moe spin 1.3-3.2ms/tok (miss latency в критическом
+  пути) — спецификация в WORKLOG хвосте
