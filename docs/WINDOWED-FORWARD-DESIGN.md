@@ -138,3 +138,18 @@ I2. windowed dense chain (шаги 1-3,6-7) — gemv bitwise-safe, parity exact 
 I3. conv_win+histupd+rec_multi интеграция (шаги 4-5) — harness-validated уже
 I4. prefill driver switch + end-to-end ids compare + wall measurement
 I5+. MoE batching (A6), QSA windowed attention (A4), epilogue fusions перенос
+
+## Критическое уточнение dataflow (2026-07-24d, прочитан hc_downlo)
+- hc gemvs (down_inject/up) используют F32 активации (x[b*32+lane] float), НЕ q8!
+  gemv_multi_w неприменим — нужен gemv_multi_q8_0_xf32_w (оконный f32-act вариант)
+  ИЛИ оконные варианты fused hc_downlo/hc_upmix. Веса hc: ~4.4MB/слой×2 вызова(attn+ffn)
+  — значимая доля dense трафика. Production fusion: silu-epilogue в downlo, stream-mix
+  в up — на первом проходе unfused (gemv+elementwise), fusion перенос после parity.
+  ВНИМАНИЕ bitwise: hc gemv fp32-mul НЕ dp4a — windowed вариант сохраняет fp32 math
+  (иначе parity сломается — разные округления).
+- router ffn_gate_inp F32 weights — gemv_multi_w не покрывает F32-веса вообще:
+  нужен f32-weight multi gemv или батчить router отдельно (маленький, 0.5MB).
+- indexer q/k proj BF16 — третья dtype-семья для QSA слоёв (A4 инкремент).
+- qkv_gate/beta_alpha/ssm_out/shexp — q8 activations + q8_0 weights — gemv_multi_w ГОТОВ.
+- experts Q4_K/Q6_K — gemv_multi_q4k_w готов (npos≤4), q6k multi НЕ написан (нужен для
+  down-proj batching в A6 — отдельная работа, образец gemv_multi_q6k single-pos есть).
