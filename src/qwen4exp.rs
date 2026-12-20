@@ -2543,11 +2543,13 @@ impl Q4Exp {
         // zero-copy logits: the gemvs write straight into pinned host memory
         // (UVA — device-accessible through the same pointer), so the post-sync
         // read needs no download memcpy at all. Fallback to the device slab
-        // when no pinned slab exists.
+        // when no pinned slab exists. Per-layer-parity slots: the software-
+        // pipelined layer loop runs chain launches ahead of resolutions, so
+        // concurrent in-flight chains must never share a slab.
         let lout = if ws.pin.is_null() {
             ws.proj2.ptr()
         } else {
-            ws.pin
+            unsafe { (ws.pin as *mut u8).add((ws.pin_floats - 1040 + (l % 4) * 260) * 4) as *mut std::ffi::c_void }
         };
         let rwptr = cu.quant_weight_ptr(&rn, r_rows, r_cols, rt.dtype, rb)?;
         if !cu.gemv_dev_raw_float_ptr(rwptr, r_rows, r_cols, rt.dtype, ws.mixed.ptr(), lout) {
@@ -5809,7 +5811,7 @@ impl Q4Exp {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(4);
-        let speculate = std::env::var_os("TENSORHIVE_Q4_NOSPEC").is_none();
+        let speculate = std::env::var_os("TENSORHIVE_Q4_SPEC").is_some();
         // publish the decode position for the device attention kernels —
         // stream-ordered, no host sync
         {
