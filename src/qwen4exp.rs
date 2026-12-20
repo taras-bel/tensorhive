@@ -410,6 +410,19 @@ struct ExpEnt {
 // full token behind, so a slot is never rewritten while still being read.
 pub static PIN_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// MoRE lookahead prediction slab: 4 parity slots x 260 f32 of router logits
+/// for the next layer, written by a gemv against the current input state
+/// while the layer chain executes. Cosine similarity of adjacent-layer
+/// residual streams (~0.91 CKA in the strata measurements) makes the routing
+/// predictable one layer ahead without any trained predictor.
+pub static PIN_MORE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static MORE_TOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MORE_PRED: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<usize>>>> = std::sync::OnceLock::new();
+/// (pos << 8) | layer of the last launched lookahead gemv — the consumption
+/// site lives in a different function scope than the launch
+pub static MORE_LAUNCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MORE_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub static SPEC_TOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SPEC_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static SPEC_EXACT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5386,6 +5399,60 @@ impl Q4Exp {
         MOE_SPIN_NS.fetch_add(t_spin.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         MOE_RESOLV_NS.fetch_add(t_resolv.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 
+        // MoRE consumption: the prediction gemv for layer l+1 was launched
+        // before this layer's chain, so the passed logits poll implies it has
+        // completed. Read the predicted router logits, pick the top-k and
+        // pre-stage the cold ones over the speculative channel — when layer
+        // l+1 resolves, its misses are already resident or in flight.
+        // freshness by construction: the stored target layer equals l+1 only
+        // when this iteration's lookahead gemv launched — the previous layer
+        // iteration overwrote it with its own target
+        let more_here = {
+            let v = MORE_LAUNCHED.load(std::sync::atomic::Ordering::Relaxed);
+            (v & 0xff) as usize == l + 1 && v != 0
+        };
+        if more_here {
+            let pm = PIN_MORE.load(std::sync::atomic::Ordering::Relaxed);
+            if pm != 0 {
+                let src = unsafe { ((pm + (l % 4) * 260 * 4) as *const u8) as *const f32 };
+                let mut plog = vec![0f32; cfg.n_expert];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src, plog.as_mut_ptr(), cfg.n_expert);
+                }
+                softmax(&mut plog);
+                let kk = cfg.n_expert_used.min(cfg.n_expert);
+                let mut porder: Vec<usize> = (0..plog.len()).collect();
+                porder.sort_by(|&a, &b| plog[b].partial_cmp(&plog[a]).unwrap_or(std::cmp::Ordering::Equal));
+                porder.truncate(kk);
+                // accuracy bookkeeping: scored when layer l+1 resolves for real
+                {
+                    let mp = MORE_PRED.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+                    if let Ok(mut g) = mp.lock() {
+                        if g.len() < 64 {
+                            g.resize(64, Vec::new());
+                        }
+                        g[l + 1] = porder.clone();
+                    }
+                }
+                if let Some(ev) = &self.expv {
+                    if let Ok(mut evg) = ev.lock() {
+                        if evg.occupancy() < 0.85 {
+                            // throttle: every speculative read steals disk
+                            // bandwidth from demand misses — only the top
+                            // few confidence-ranked candidates are worth it
+                            let morek: usize = std::env::var("TENSORHIVE_Q4_MOREK")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(3);
+                            for &e in porder.iter().take(morek) {
+                                self.enqueue_expert(&mut evg, l + 1, e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if std::env::var_os("TENSORHIVE_Q4_VRAMDBG").is_some() && gate_t.dtype == quant::GGML_TYPE_IQ4_XS && l == 5 {
             static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -5990,6 +6057,51 @@ impl Q4Exp {
                     }
                 }
             }
+            // MoRE lookahead: while this layer's chain executes, evaluate the
+            // NEXT layer's router against the current input state and prefetch
+            // its predicted cold experts over the speculative channel. The gemv
+            // lands long before this layer's logits poll passes, so consumption
+            // below needs no synchronization of its own.
+            // OPT-IN: measured net-negative in the pinned configuration
+            // (accuracy 45% but predicted experts are mostly pinned-resident
+            // already — miss prevention ~0 while prefetch bandwidth theft is
+            // real: 48→41 tok/s at MOREK=3, 31 at full depth). Valuable only
+            // in unpinned or windowed regimes — kept for those.
+            let more_ok = std::env::var_os("TENSORHIVE_Q4_MORE").is_some()
+                && l + 1 < cfg.n_layer
+                && !ws.pin.is_null();
+            #[allow(unused_mut, unused_assignments)]
+            let mut more_launched = false;
+            if more_ok {
+                let rn = format!("blk.{}.ffn_gate_inp.weight", l + 1);
+                if let Ok(rt) = self.w.t(&rn) {
+                    if let Ok(rb) = self.w.g.tensor_bytes(rt) {
+                        let r_cols = rt.dims[0] as usize;
+                        let r_rows: usize = rt.dims[1..].iter().product::<u64>() as usize;
+                        if r_rows <= 512 {
+                            if let Some(rwptr) = cu.quant_weight_ptr(&rn, r_rows, r_cols, rt.dtype, rb) {
+                                let mut pm = PIN_MORE.load(std::sync::atomic::Ordering::Relaxed);
+                                if pm == 0 {
+                                    let p = cu.pinned_alloc(4 * 260 * 4);
+                                    if !p.is_null() {
+                                        match PIN_MORE.compare_exchange(0, p as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
+                                            Ok(_) => pm = p as usize,
+                                            Err(cur) => { cu.pinned_free(p); pm = cur; }
+                                        }
+                                    }
+                                }
+                                if pm != 0 {
+                                    let out = unsafe { ((pm + (l % 4) * 260 * 4) as *mut u8) as *mut std::ffi::c_void };
+                                    if cu.gemv_dev_raw_float_ptr(rwptr, r_rows, r_cols, rt.dtype, ws.mixed.ptr(), out) {
+                                        MORE_LAUNCHED.store(((pos as u64) << 8) | (l as u64 + 1), std::sync::atomic::Ordering::Relaxed);
+                                        more_launched = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if speculate {
                 self.speculate_layer(l + spec_k);
             }
@@ -6229,6 +6341,17 @@ impl Q4Exp {
                     POP_COUNT[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
+            if let Some(mp) = MORE_PRED.get() {
+                if let Ok(g) = mp.lock() {
+                    if let Some(pred) = g.get(l) {
+                        if !pred.is_empty() {
+                            let same = pred.iter().filter(|e| order.contains(e)).count();
+                            MORE_TOT.fetch_add(pred.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                            MORE_HIT.fetch_add(same as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
             if let Ok(mut p) = self.prev_experts.lock() {
                 if let Some(slot) = p.get_mut(l) {
                     // speculative-routing accuracy probe: overlap of this
@@ -6385,7 +6508,7 @@ impl Q4Exp {
                 eprintln!("[lspan] {}", line);
             }
             eprintln!(
-                "[q4dev] tot {:.1} prol {:.1} fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1} q{:.0} s{:.0}) spec {:.0}%x{:.2} ms",
+                "[q4dev] tot {:.1} prol {:.1} fwd {:.1} sync {:.1} gpu {:.1} chain {:.1} exp {:.1} rslv+moe {:.1} (ens {:.1} spin {:.1}) qsa {:.1} ln {:.1} dl {:.1} wrk(st {:.1} ht {:.1} cv {:.1} q{:.0} s{:.0}) spec {:.0}%x{:.2} more {:.0}% ms",
                 t_total.elapsed().as_secs_f32() * 1000.0,
                 t_prolog,
                 t_fwd.elapsed().as_secs_f32() * 1000.0,
@@ -6407,7 +6530,9 @@ impl Q4Exp {
                 100.0 * SPEC_HIT.swap(0, std::sync::atomic::Ordering::Relaxed) as f32
                     / SPEC_TOT.swap(0, std::sync::atomic::Ordering::Relaxed).max(1) as f32,
                 SPEC_EXACT.swap(0, std::sync::atomic::Ordering::Relaxed) as f32
-                    / SPEC_LAYERS.swap(0, std::sync::atomic::Ordering::Relaxed).max(1) as f32
+                    / SPEC_LAYERS.swap(0, std::sync::atomic::Ordering::Relaxed).max(1) as f32,
+                100.0 * MORE_HIT.swap(0, std::sync::atomic::Ordering::Relaxed) as f32
+                    / MORE_TOT.swap(0, std::sync::atomic::Ordering::Relaxed).max(1) as f32
             );
         }
         Ok(logits)
