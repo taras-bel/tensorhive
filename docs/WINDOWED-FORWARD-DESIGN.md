@@ -289,3 +289,38 @@ All atomic kernels now validated bitwise and committed:
   hc_downlo_win / hc_upmix_win / hc_norm_win (this session, hcwvalid.cu PASS)
 Missing atoms (both trivial): hc_combine_win, embedding broadcast-upload
 (host-side loop, no kernel). QSA/MoE stay per-position fallback in v1.
+
+## A6 WINDOWED UNION MOE — дизайн (2026-12-20b, measure-first данные)
+
+### Измеренная база
+- union cardinality: 18.2 distinct/32 slots (ratio 0.57, consecutive overlap 4/8)
+- resolution = 55% windowed prefill wall (spin 32% + host 23%); cache уже дедуплицирует
+  трафик между позициями → выигрыш в LATENCY-структуре, не в байтах
+- сериализация: pos p spin завершается → pos p+1 ensure только начинается; copy engine
+  дренажируется между позициями, per-position latency не пайплайнится
+
+### Drain root cause (побочное расследование)
+- prewarm_tick/speculate_layer вызываются ТОЛЬКО в forward_dev (decode path)
+- sequential prefill: burst стартует на позиции 0, дренажируется в медленном prefill
+- windowed prefill: burst НЕ стартует → весь popularity-burst (тысячи экспертов)
+  срабатывает на первом decode-токене → demand copies конкурируют за сериальный
+  copy engine → 1263ms первый токен. Это не перенос работы prefill, а потерянный overlap.
+
+### Дизайн v1 (GDN layers)
+1. Router slab уже батчен (один download на окно) — вычислить orders/weights для ВСЕХ
+   позиций upfront на хосте (pure compute, детерминировано идентично per-position)
+2. union experts в порядке первого появления + shared expert
+3. prewarm_union: один lock, ensure(speculative=false) для каждого distinct,
+   сбор flags + pinwaits, drop lock, ОДИН spin на всех
+4. per-position цикл использует прекомьютед routes; moe_gpu_multi_devin внутри
+   находит всё resident — spin'ы no-op
+5. QSA fallback layers: v1 не трогает (logits зависят от post-attention state,
+   сериализованы по построению) — кандидат на v2 если замер оправдает
+6. prewarm_tick parity: вызвать на l==0 первого окна — semantic parity с sequential
+   (burst overlap'ится с prefill работой вместо decode-start взрыва)
+
+### Ожидаемый выигрыш
+spin-компонента (750ms/2340ms) сжимается с sum-of-per-position-latencies до
+batch-latency; host-компонента слегка; честная мера — wall A/B same-binary.
+Численная идентичность: гарантирована по построению (ensure idempotent, compute
+путь не меняется) — bitwise ids check обязателен.

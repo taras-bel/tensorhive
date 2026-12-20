@@ -4481,8 +4481,8 @@ impl Q4Exp {
         let mut warmed = false;
         {
             if let Ok(mut v) = store.lock() {
-                if v.len() < 64 {
-                    v.resize(64, None);
+                if v.len() < 256 {
+                    v.resize(256, None);
                 }
                 match v[l] {
                     None => {
@@ -5536,7 +5536,7 @@ impl Q4Exp {
         router: &[f32],
         renorm: f32,
     ) -> Result<Option<Vec<f32>>> {
-        match self.moe_gpu_multi_impl(None, Some(x), l, order, router, renorm, true)? {
+        match self.moe_gpu_multi_impl(None, Some(x), l, order, router, renorm, true, 0)? {
             Some(MoeOut::Host(v)) => Ok(Some(v)),
             _ => Ok(None),
         }
@@ -5647,6 +5647,109 @@ impl Q4Exp {
                 std::hint::spin_loop();
             }
         }
+    }
+
+    /// Windowed union prewarm: resolve every distinct expert the window's
+    /// positions routed to in ONE resolution pass. Per-position resolution
+    /// serializes discovery behind each position's spin — the copy engine
+    /// drains between positions and per-miss latencies sum instead of
+    /// pipelining. Here all misses enqueue back to back (deep queue,
+    /// demand-class inline admission), the lock drops, and a single spin
+    /// waits for the batch. The per-position compute path then finds every
+    /// expert resident: its ensures are cache hits and its spins no-ops.
+    /// Numerically identical by construction — ensure is idempotent and the
+    /// compute path is untouched.
+    fn prewarm_union(&self, l: usize, experts: &[usize]) {
+        let cfg = &self.cfg;
+        let embd = cfg.n_embd;
+        let ff = cfg.ff_exp;
+        let (Ok(gate_t), Ok(up_t), Ok(down_t)) = (
+            self.w.t(&format!("blk.{l}.ffn_gate_exps.weight")),
+            self.w.t(&format!("blk.{l}.ffn_up_exps.weight")),
+            self.w.t(&format!("blk.{l}.ffn_down_exps.weight")),
+        ) else {
+            return;
+        };
+        let (Ok(grb_src), Ok(urb_src), Ok(drb_src)) = (
+            quant::nbytes(gate_t.dtype, embd),
+            quant::nbytes(up_t.dtype, embd),
+            quant::nbytes(down_t.dtype, ff),
+        ) else {
+            return;
+        };
+        let (Ok(gfull), Ok(ufull), Ok(dfull)) = (
+            self.w.g.tensor_bytes(gate_t),
+            self.w.g.tensor_bytes(up_t),
+            self.w.g.tensor_bytes(down_t),
+        ) else {
+            return;
+        };
+        let g_rows = gate_t.dims[1] as usize;
+        let d_rows = down_t.dims[1] as usize;
+        let spec = [
+            (gate_t.dtype, embd),
+            (up_t.dtype, embd),
+            (down_t.dtype, ff),
+        ];
+        let Some(evarc) = &self.expv else {
+            return;
+        };
+        let mut ev = evarc.lock().unwrap();
+        let mut flags: Vec<(std::sync::Arc<std::sync::atomic::AtomicU8>, (usize, usize))> = Vec::new();
+        for &e in experts {
+            if (e + 1) * g_rows * grb_src > gfull.len() || (e + 1) * d_rows * drb_src > dfull.len() {
+                continue;
+            }
+            let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
+            let ub = &ufull[e * g_rows * urb_src..(e + 1) * g_rows * urb_src];
+            let db = &dfull[e * d_rows * drb_src..(e + 1) * d_rows * drb_src];
+            let fpos = [
+                self.piece_fpos(gate_t, e * g_rows * grb_src),
+                self.piece_fpos(up_t, e * g_rows * urb_src),
+                self.piece_fpos(down_t, e * d_rows * drb_src),
+            ];
+            if let Some((_, _, _, flag)) = ev.ensure((l, e), gb, ub, db, spec, fpos, false) {
+                if let Some(f) = flag {
+                    flags.push((f, (l, e)));
+                }
+            }
+        }
+        // shared expert rides the same batch — it is part of every position's chain
+        if let (Ok(sg_t), Ok(su_t), Ok(sd_t)) = (
+            self.w.t(&format!("blk.{l}.ffn_gate_shexp.weight")),
+            self.w.t(&format!("blk.{l}.ffn_up_shexp.weight")),
+            self.w.t(&format!("blk.{l}.ffn_down_shexp.weight")),
+        ) {
+            if let (Ok(sgfull), Ok(sufull), Ok(sdfull)) = (
+                self.w.g.tensor_bytes(sg_t),
+                self.w.g.tensor_bytes(su_t),
+                self.w.g.tensor_bytes(sd_t),
+            ) {
+                let sspec = [
+                    (sg_t.dtype, embd),
+                    (su_t.dtype, embd),
+                    (sd_t.dtype, ff),
+                ];
+                let sfpos = [
+                    self.piece_fpos(sg_t, 0),
+                    self.piece_fpos(su_t, 0),
+                    self.piece_fpos(sd_t, 0),
+                ];
+                if let Some((_, _, _, flag)) = ev.ensure((l, usize::MAX), sgfull, sufull, sdfull, sspec, sfpos, false) {
+                    if let Some(f) = flag {
+                        flags.push((f, (l, usize::MAX)));
+                    }
+                }
+            }
+        }
+        drop(ev);
+        // No spin here by design: the per-position compute path spins on its
+        // own experts as before — but those uploads have now been in flight
+        // since layer entry instead of starting at the position's own
+        // resolution window. A batch-wide spin would be fully exposed (the
+        // GPU stands idle — nothing has been launched yet), whereas the
+        // per-position spins overlap the previous positions' expert chains.
+        let _ = flags;
     }
 
     fn enqueue_expert(&self, ev: &mut ExpVram, l: usize, e: usize) {
@@ -5878,6 +5981,12 @@ impl Q4Exp {
     }
 
 
+    /// pos_slot: window position salt for the pinned table slot — the
+    /// tab_copy node inside the expert graph reads the pinned host slot at
+    /// EXECUTION time, not at launch, so positions pipelining through one
+    /// layer must not share a slot: the host would overwrite position p's
+    /// table before the GPU copied it (confirmed nondeterminism race).
+    /// Decode passes 0 — its per-layer host sync already serializes reuse.
     fn moe_gpu_multi_devin(
         &self,
         mixed: &crate::cuda::DevBuf,
@@ -5886,8 +5995,9 @@ impl Q4Exp {
         order: &[usize],
         router: &[f32],
         renorm: f32,
+        pos_slot: usize,
     ) -> Result<Option<()>> {
-        match self.moe_gpu_multi_impl(Some((mixed, shared_logit)), None, l, order, router, renorm, false)? {
+        match self.moe_gpu_multi_impl(Some((mixed, shared_logit)), None, l, order, router, renorm, false, pos_slot)? {
             Some(MoeOut::Dev) => Ok(Some(())),
             _ => Ok(None),
         }
@@ -5902,6 +6012,7 @@ impl Q4Exp {
         router: &[f32],
         renorm: f32,
         want_host: bool,
+        pos_slot: usize,
     ) -> Result<Option<MoeOut>> {
         let cfg = &self.cfg;
         let embd = cfg.n_embd;
@@ -6348,7 +6459,7 @@ impl Q4Exp {
         // retires before the slot is rewritten.
         let mut pt = PIN_TAB.load(std::sync::atomic::Ordering::Relaxed);
         if pt == 0 {
-            let p = cu.pinned_alloc(64 * 256);
+            let p = cu.pinned_alloc(64 * 4 * 256);
             if p.is_null() {
                 return Ok(None);
             }
@@ -6357,7 +6468,7 @@ impl Q4Exp {
                 Err(cur) => { cu.pinned_free(p); pt = cur; }
             }
         }
-        let slot = (pt + (l % 64) * 256) as *mut u8;
+        let slot = (pt + ((l % 64) * 4 + pos_slot.min(3)) * 256) as *mut u8;
         unsafe {
             std::ptr::copy_nonoverlapping(tb.as_ptr(), slot, 252);
         }
@@ -6374,11 +6485,17 @@ impl Q4Exp {
             (sgm.dtype, sgm.rb, sgm.nb), (sum.dtype, sum.rb, sum.nb), (sdm.dtype, sdm.rb, sdm.nb),
         );
         let x_mixed = devin.is_some();
+        // graphs are keyed by (layer, pos_slot): the captured tab_copy reads
+        // the pinned slot baked in at capture time, which is only correct if
+        // every replay follows a table write for the SAME position slot.
+        // Decode always uses slot 0 (key l*4); windowed position p uses key
+        // l*4+p — each gets its own graph bound to its own slot.
+        let ekey = (l % 64) * 4 + pos_slot.min(3);
         let chain_ok = if x_mixed {
             // the devin input lives in the static workspace, so the recorded
             // topology is token-independent: capture once per layer, replay
             // with whatever table content this token's resolution produced
-            self.run_maybe_graphed(&self.expert_graphs, l, &cu, |eng| {
+            self.run_maybe_graphed(&self.expert_graphs, ekey, &cu, |eng| {
                 eng.expert_chain_kernels(
                     tab_src,
                     std::ptr::null_mut(),
@@ -7258,7 +7375,7 @@ impl Q4Exp {
                 let w: Vec<f32> = order.iter().map(|&e| router[e] / renorm).collect();
                 eprintln!("[hosttab] l0 pos{pos} order={order:?} weights={:.6?} sharedw={:.6}", w, sigmoid(gate_logit));
             }
-            let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm)?;
+            let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm, 0)?;
             if turndbg && pos == 40 && l % 10 == 0 {
                 eprintln!("[turn] l{l}: syncend->sele {:.0}us moe {:.0}us",
                     t_presele.duration_since(t_syncend).as_secs_f32() * 1e6,
@@ -7617,6 +7734,12 @@ impl Q4Exp {
     /// except GDN conv/recurrence state chaining, handled inside the win
     /// kernels. End-to-end ids A/B vs sequential is the acceptance test.
     fn forward_dev_win(&self, st: &mut Q4State, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let wtime = std::env::var_os("TENSORHIVE_Q4_WTIME").is_some();
+        let w_t0 = std::time::Instant::now();
+        use std::sync::atomic::Ordering::Relaxed as WRel;
+        let spin0 = MOE_SPIN_NS.load(WRel);
+        let resolv0 = MOE_RESOLV_NS.load(WRel);
+        let ens0 = MOE_ENSURE_NS.load(WRel);
         let npos = tokens.len();
         let cfg = &self.cfg;
         let hc = cfg.hc;
@@ -7652,6 +7775,9 @@ impl Q4Exp {
         let mut dbg_first = true;
 
         for l in 0..cfg.n_layer {
+            if l == 0 {
+                self.prewarm_tick();
+            }
             if cfg.ple_layer == Some(l) {
                 // host PLE per position — production roundtrips the residual
                 // streams once per token; positions process in order since
@@ -7962,19 +8088,42 @@ impl Q4Exp {
                 if !cu.download_pin(ww.router_w.ptr(), rslab.as_mut_ptr(), npos * rslot) {
                     anyhow::bail!("win router download l{l}");
                 }
-                // per-position host resolution + moe + combine
+                // routing decisions for ALL positions upfront — pure host
+                // compute over the already-downloaded slab, byte-identical
+                // to what the per-position loop computed before
                 let ews = self.expws.as_ref().ok_or_else(|| anyhow::anyhow!("no expws"))?;
+                let k = cfg.n_expert_used.min(cfg.n_expert);
+                let mut routes: Vec<(f32, Vec<f32>, Vec<usize>, f32)> = Vec::with_capacity(npos);
+                let mut union: Vec<usize> = Vec::new();
+                let mut seen = vec![false; cfg.n_expert];
                 for p in 0..npos {
                     let base = &rslab[p * rslot..p * rslot + nexp_logits];
                     let gate_logit = base[cfg.n_expert];
                     let mut router: Vec<f32> = base[..cfg.n_expert].to_vec();
                     softmax(&mut router);
-                    let k = cfg.n_expert_used.min(cfg.n_expert);
                     let mut order: Vec<usize> = (0..router.len()).collect();
                     order.sort_by(|&a, &b| router[b].partial_cmp(&router[a]).unwrap_or(std::cmp::Ordering::Equal));
                     order.truncate(k);
+                    if std::env::var_os("TENSORHIVE_Q4_WROUTE").is_some() {
+                        eprintln!("[wroute] l{} w{} p{} pos{} ord {:?}", l, pos0, p, pos0 + p, order);
+                    }
                     let wsum: f32 = order.iter().map(|&e| router[e]).sum();
                     let renorm = if wsum > 0.0 { wsum } else { 1.0 };
+                    for &e in &order {
+                        if !seen[e] {
+                            seen[e] = true;
+                            union.push(e);
+                        }
+                    }
+                    routes.push((gate_logit, router, order, renorm));
+                }
+                // union resolution: one pass, one spin — replaces the
+                // serialized per-position resolution windows
+                if std::env::var_os("TENSORHIVE_Q4_NOUNION").is_none() {
+                    self.prewarm_union(l, &union);
+                }
+                for p in 0..npos {
+                    let (gate_logit, router, order, renorm) = &routes[p];
                     // moe input: copy mixed slice into the single-pos workspace
                     {
                         let srcp = unsafe { (ww.mixed_w.ptr() as *mut u8).add(p * n_embd * 4) as *mut std::ffi::c_void };
@@ -7990,7 +8139,7 @@ impl Q4Exp {
                             anyhow::bail!("win mixed copy failed l{l}");
                         }
                     }
-                    let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm)?;
+                    let dev = self.moe_gpu_multi_devin(&ws.mixed, *gate_logit, l, order, router, *renorm, p)?;
                     if dev.is_none() {
                         anyhow::bail!("win moe incomplete l{l} p{p}");
                     }
@@ -8015,6 +8164,9 @@ impl Q4Exp {
                         if !cu.launch("hc_combine_dev", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
                             anyhow::bail!("win ffn combine failed l{l}");
                         }
+                    }
+                    if std::env::var_os("TENSORHIVE_Q4_WINSYNC").is_some() && !cu.sync_dev() {
+                        anyhow::bail!("win winsync failed l{l}");
                     }
                 }
             } else {
@@ -8115,9 +8267,12 @@ impl Q4Exp {
                     let mut order: Vec<usize> = (0..router.len()).collect();
                     order.sort_by(|&a, &b| router[b].partial_cmp(&router[a]).unwrap_or(std::cmp::Ordering::Equal));
                     order.truncate(k);
+                    if std::env::var_os("TENSORHIVE_Q4_WROUTE").is_some() {
+                        eprintln!("[wroute] l{} w{} p{} pos{} ord {:?}", l, pos0, p, pos, order);
+                    }
                     let wsum: f32 = order.iter().map(|&e| router[e]).sum();
                     let renorm = if wsum > 0.0 { wsum } else { 1.0 };
-                    let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm)?;
+                    let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm, p)?;
                     if dev.is_none() {
                         anyhow::bail!("win qsa moe incomplete l{l} p{p}");
                     }
@@ -8180,6 +8335,13 @@ impl Q4Exp {
         }
         all_logits.push(logits);
         st.pos += npos;
+        if wtime {
+            let wall = w_t0.elapsed().as_secs_f64() * 1000.0;
+            let spin = (MOE_SPIN_NS.load(WRel) - spin0) as f64 / 1e6;
+            let resolv = (MOE_RESOLV_NS.load(WRel) - resolv0) as f64 / 1e6;
+            let ens = (MOE_ENSURE_NS.load(WRel) - ens0) as f64 / 1e6;
+            eprintln!("[wtime] npos{npos} wall {wall:.1} spin {spin:.1} resolv {resolv:.1} ens {ens:.1} ms");
+        }
         Ok(all_logits)
     }
 
