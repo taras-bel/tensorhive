@@ -676,6 +676,32 @@ unsafe fn upload_expert_pipelined(
     let total: usize = pieces.iter().map(|p| p.1).sum();
     if conv_free && !slot.is_null() && total <= slot_len && !copystream.is_null() {
         if let Some(memcpy_async) = cu.memcpy_async_fn() {
+            // Zero-copy fast path (strata host-slab architecture): every
+            // piece lives in dma-registered RAM, so the copy engine streams
+            // straight out of memory -- no file read, no staging memcpy.
+            // ~90us of DMA per expert replaces 500-700us of staged reads.
+            if conv_free && !copystream.is_null() && std::env::var_os("TENSORHIVE_Q4_NOZCOPY").is_none() {
+                let mut zc: [usize; 3] = [0; 3];
+                let mut zc_ok = conv_free;
+                for (i, p) in pieces.iter().enumerate() {
+                    let (shard, off) = p.4;
+                    zc_ok = zc_ok && shard == 0 && match arena_translate(off, p.1) {
+                        Some((ptr, true)) => { zc[i] = ptr; true }
+                        _ => false,
+                    };
+                }
+                if zc_ok {
+                    let mut ok = true;
+                    for (i, p) in pieces.iter().enumerate() {
+                        let rc = memcpy_async(p.3, zc[i] as *const std::ffi::c_void, p.1, 1, copystream);
+                        if rc != 0 { ok = false; break; }
+                    }
+                    if ok {
+                        return cu.sync_stream(copystream);
+                    }
+                    cu.sync_stream(copystream);
+                }
+            }
             // Parallel-read fanout: post all three piece reads to the helper
             // pool, then issue each piece's DMA as soon as its read lands.
             // The submits stay back-to-back on this worker's own copy stream,
@@ -707,9 +733,17 @@ unsafe fn upload_expert_pipelined(
             for (bit, (src, src_len, _spec, dst, fpos)) in pieces.into_iter().enumerate() {
                 let region = slot.add(off);
                 if !posted[bit] {
-                    // pool congested or absent: inline serial read, same behavior
+                    // pool congested or absent: inline serial read, same behavior.
+                    // Host slabs first: memory-bandwidth copies beat NVMe even
+                    // when the slab is not dma-registered.
                     let mut direct = false;
-                    if fpos.0 >= 0 {
+                    if fpos.0 == 0 {
+                        if let Some((aptr, _)) = arena_translate(fpos.1, src_len) {
+                            std::ptr::copy_nonoverlapping(aptr as *const u8, region, src_len);
+                            direct = true;
+                        }
+                    }
+                    if !direct && fpos.0 >= 0 {
                         if let Some(f) = shard_files.get(fpos.0 as usize) {
                             use std::os::windows::fs::FileExt;
                             let dstd = std::slice::from_raw_parts_mut(region, src_len);
@@ -1466,6 +1500,40 @@ fn cpu_miss_worker(
 unsafe impl Send for DevRes {}
 unsafe impl Sync for DevRes {}
 
+
+// ---- Expert host slabs (strata rdna23_host_slabs equivalent) ----
+// Every expert tensor is copied once into large-page RAM at load and
+// registered with CUDA for copy-engine access. Steady-state misses then
+// DMA straight out of memory at copy-engine speed (~50 GB/s machine fact
+// for registered anonymous memory) instead of staged NVMe reads
+// (~3 GB/s/thread, 9 GB/s aggregate plateau). The registry is process-global
+// because the upload workers live inside ExpVram, outside the model's
+// lifetime topology; the memory itself never moves nor is released.
+static EXPERT_ARENAS: std::sync::OnceLock<Vec<(u64, std::sync::Arc<crate::tier::ArenaInner>, usize)>> =
+    std::sync::OnceLock::new();
+// sorted-by-fpos translation index: (tensor_fpos, arena_base, len, registered)
+static ARENA_INDEX: std::sync::OnceLock<Vec<(u64, u64, u64, bool)>> = std::sync::OnceLock::new();
+
+/// absolute file offset -> (RAM address, dma-registered) when the containing
+/// expert tensor is host-slabbed and the range fits inside it
+fn arena_translate(fpos: u64, len: usize) -> Option<(usize, bool)> {
+    let idx = ARENA_INDEX.get()?;
+    let mut lo = 0usize;
+    let mut hi = idx.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if idx[mid].0 <= fpos { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo == 0 { return None; }
+    let (base_fpos, abase, alen, reg) = idx[lo - 1];
+    let off = fpos - base_fpos;
+    if off + len as u64 <= alen {
+        Some(((abase + off) as usize, reg))
+    } else {
+        None
+    }
+}
+
 pub struct Q4Exp {
     pub cfg: Q4Config,
     // NOTE: field order is drop order — the expert cache and device workspace
@@ -2069,6 +2137,7 @@ impl Q4Exp {
             }
             eprintln!("[census] layer0 dense {:.1} MB | layer0 experts {:.1} MB", dense_l0 as f64/1e6, exp_l0 as f64/1e6);
         }
+        e.expert_slab_init();
         Ok(e)
     }
 
@@ -3316,6 +3385,101 @@ impl Q4Exp {
     /// ring, services misses through the ordinary cache-admission pipeline
     /// (overlapped DMA workers), publishes the final device pointers into the
     /// slot's staging row and releases the doorbell.
+    /// Build the process-global expert host slabs: read every expert tensor
+    /// once into large-page RAM (parallel positioned reads, one shot at load)
+    /// and register each slab with CUDA so copy-engine DMAs can stream
+    /// directly out of memory. This is the strata `rdna23_host_slabs`
+    /// architecture: the disk leaves the steady-state decode path entirely.
+    /// Cost is seconds at load; the file pages are never touched again and
+    /// the OS reclaims them under pressure naturally.
+    fn expert_slab_init(&self) {
+        if std::env::var_os("TENSORHIVE_Q4_NOARENA").is_some() {
+            return;
+        }
+        if EXPERT_ARENAS.get().is_some() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let mut arenas: Vec<(u64, std::sync::Arc<crate::tier::ArenaInner>, usize)> = Vec::new();
+        let mut fill: Vec<(usize, u64, usize)> = Vec::new();
+        for l in 0..self.cfg.n_layer {
+            for kind in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                let name = format!("blk.{l}.{kind}");
+                let Some(t) = self.w.g.tensor(&name) else { continue };
+                let Ok(len) = self.w.g.tensor_nbytes(t) else { continue };
+                let len = len as usize;
+                let (shard, fpos) = self.w.g.tensor_file_pos(t);
+                if shard != 0 { continue; }
+                let ar = crate::tier::AlignedBytes::arena(len + (1 << 20));
+                let base = crate::tier::arena_base(&ar);
+                if base == 0 { continue; }
+                fill.push((arenas.len(), fpos, len));
+                arenas.push((fpos, ar, len));
+            }
+        }
+        let path = self.w.g.primary_path().to_path_buf();
+        if !fill.is_empty() {
+            let jobs = std::sync::Arc::new(std::sync::Mutex::new(fill));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let jobs = jobs.clone();
+                let path = path.clone();
+                let bases: Vec<usize> = arenas.iter().map(|(_, ar, _)| crate::tier::arena_base(ar)).collect();
+                handles.push(std::thread::spawn(move || {
+                    use std::os::windows::fs::FileExt;
+                    let f = match std::fs::File::open(&path) { Ok(f) => f, Err(_) => return };
+                    loop {
+                        let job = jobs.lock().unwrap().pop();
+                        let Some((ai, fpos, len)) = job else { break };
+                        let base = bases[ai];
+                        let chunk = 16usize << 20;
+                        let mut done = 0usize;
+                        while done < len {
+                            let n = (len - done).min(chunk);
+                            let dst = unsafe { std::slice::from_raw_parts_mut((base + done) as *mut u8, n) };
+                            let mut got = 0usize;
+                            while got < n {
+                                match f.seek_read(&mut dst[got..], fpos + done as u64 + got as u64) {
+                                    Ok(0) => break,
+                                    Ok(k) => got += k,
+                                    Err(_) => break,
+                                }
+                            }
+                            if got < n { break; }
+                            done += n;
+                        }
+                    }
+                }));
+            }
+            for h in handles { let _ = h.join(); }
+        }
+        // register each slab with CUDA: registered anonymous memory streams
+        // at copy-engine speed (49.9 vs 49.5 GB/s pinned, machine fact).
+        // Registration failure (e.g. large-page incompatibility on some
+        // driver stacks) only costs the zero-copy path, not correctness.
+        let cu = self.w.cuda.as_ref();
+        let mut index: Vec<(u64, u64, u64, bool)> = Vec::with_capacity(arenas.len());
+        let mut nreg = 0usize;
+        for (fpos, ar, len) in &arenas {
+            let base = crate::tier::arena_base(ar);
+            let reg = match cu {
+                Some(cu) => cu.host_register(base as *mut std::ffi::c_void, *len) == 0,
+                None => false,
+            };
+            if reg { nreg += 1; }
+            index.push((*fpos, base as u64, *len as u64, reg));
+        }
+        index.sort_by_key(|e| e.0);
+        let gb: f64 = arenas.iter().map(|(_, _, l)| *l as f64).sum::<f64>() / 1e9;
+        eprintln!(
+            "[qwen4exp] expert host slabs: {gb:.1} GB in {:.1}s, {} arenas, {nreg} dma-registered",
+            t0.elapsed().as_secs_f32(),
+            arenas.len()
+        );
+        let _ = ARENA_INDEX.set(index);
+        let _ = EXPERT_ARENAS.set(arenas);
+    }
+
     fn devres_watcher_spawn(&self) {
         let Some(dr) = &self.devres else { return };
         if dr.watcher_started.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -3340,7 +3504,7 @@ impl Q4Exp {
         // steady-state path into hot streaming. Non-expert tensors stay on
         // the mmap — they are never on the cpu-miss path.
         let mut arenas: Vec<(u64, std::sync::Arc<crate::tier::ArenaInner>, usize)> = Vec::new();
-        if std::env::var_os("TENSORHIVE_Q4_NOARENA").is_none() {
+        if EXPERT_ARENAS.get().is_none() && std::env::var_os("TENSORHIVE_Q4_NOARENA").is_none() {
             let t0 = std::time::Instant::now();
             let mut fill: Vec<(usize, u64, usize, usize)> = Vec::new(); // (arena_idx, fpos, len, arena_off)
             for l in 0..self.cfg.n_layer {
@@ -3405,6 +3569,9 @@ impl Q4Exp {
             eprintln!("[qwen4exp] expert arena: {gb:.1} GB in {:.1}s", t0.elapsed().as_secs_f32());
         }
         let arena_of = |fpos: u64, len: usize| -> Option<usize> {
+            if let Some((p, _)) = arena_translate(fpos, len) {
+                return Some(p);
+            }
             for (fp, ar, alen) in &arenas {
                 if *fp == fpos && *alen >= len {
                     return Some(crate::tier::arena_base(ar));
