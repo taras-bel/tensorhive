@@ -421,3 +421,18 @@
 - Q06/WV/devres/cache-политики больше не perf-релевантны — не воскрешать
 - Следующая задача: expert chain fusion (phaseA+silu, phaseB+combine),
   спецификация в WORKLOG.md — ожидание 1.6-2.4ms/token к parity
+
+## qwen4exp сессия fusion (2026-07, commits 9c3a396..9f41ec7)
+- **Expert chain fusion (9c3a396)**: exp_downcomb (down+combine, per-expert outputs
+  больше не материализуются) + exp_phasea_q4k merge. 8 узлов → 4-5. chainbench:
+  76.9→46.1us/слой. ABBAx2: 51.63/39.37 → 68.67/86.16 tok/s. ids байт-идентичны.
+  Env gates: TENSORHIVE_Q4_NOPHASEA/NODOWNCOMB
+- **Dense fusion + sampler (9f41ec7)**: gemv2_q8_0_q8 (qkv+beta merge) + gemv2_f32
+  (router+shexp merge) — оба bitwise-replicated, gate TENSORHIVE_Q4_NODENSEFUSE.
+  sampler top-k heap: 1.65→0.31ms/tok
+- **Методология: циклический greedy bench ЗАВЫШАЕТ цифры** (99-101 tok/s) — реальная
+  генерация 51-68. Проверять на real prompt temp0.7. hit-rate инвертирован (bench
+  75% vs real 98%). GPU SM util 1-2% — decode latency-bound, не occupancy
+- Каждая сериализационная граница 7-11us независимо от размера kernel (chainbench)
+- chain window/слой ~135-150us при ~46MB memory work — 2x overhead запас остаётся
+- Машинные аномалии экстремальны: однажды 2.82 tok/s uniform slowdown, не воспроизвелось
