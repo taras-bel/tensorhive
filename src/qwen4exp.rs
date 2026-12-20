@@ -1329,6 +1329,13 @@ impl Drop for Q4Exp {
         if self.pop_path.as_os_str().is_empty() {
             return;
         }
+        // benchmark isolation: read-only popularity profile — measurement
+        // runs must leave the input file byte-identical so consecutive runs
+        // start from the same pinning/prewarm conditions
+        static NOPOPSAVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *NOPOPSAVE.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOPOPSAVE").is_some()) {
+            return;
+        }
         let nl = self.cfg.n_layer;
         let ne = self.cfg.n_expert;
         let mut out = Vec::with_capacity(13 + nl * ne * 4);
@@ -1700,9 +1707,16 @@ impl Q4Exp {
             qsa2_graphs: std::sync::Mutex::new(Vec::new()),
             prewarm: std::sync::Mutex::new(PrewarmState { order: Vec::new(), pos: 0, built: false }),
             pop_path: {
-                let mut p = path.as_os_str().to_os_string();
-                p.push(".pop");
-                std::path::PathBuf::from(p)
+                // benchmark isolation: TENSORHIVE_Q4_POPFILE redirects the
+                // popularity profile so measurement runs never read or mutate
+                // the live self-improving user profile next to the model
+                if let Some(ov) = std::env::var_os("TENSORHIVE_Q4_POPFILE") {
+                    std::path::PathBuf::from(ov)
+                } else {
+                    let mut p = path.as_os_str().to_os_string();
+                    p.push(".pop");
+                    std::path::PathBuf::from(p)
+                }
             },
         };
         for l in 0..n {

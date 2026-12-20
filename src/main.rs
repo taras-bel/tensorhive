@@ -1089,6 +1089,47 @@ fn generate_qwen4exp(
         let rate = h as f64 / (h + m).max(1) as f64 * 100.0;
         eprintln!("[qwen4exp] expert cache: {h} hits {m} misses ({rate:.1}% hit) resident {mb} MB");
     }
+    // benchmark-mode reporting (TENSORHIVE_Q4_BENCH=1): the exact generated
+    // id sequence and per-step wall times, printed once after the loop so
+    // the decode loop itself is undisturbed. Drives the uniform comparison
+    // boundaries of docs/Q4-DECODE-TASKS-RU.md Q01: first-step, first-16 and
+    // remaining-step statistics instead of a single blended average.
+    if std::env::var_os("TENSORHIVE_Q4_BENCH").is_some() {
+        let ids_str: Vec<String> = recent.iter().map(|t| t.to_string()).collect();
+        eprintln!("[bench] ids: {}", ids_str.join(" "));
+        let pct = |v: &[f32], p: f64| -> f32 {
+            if v.is_empty() {
+                return 0.0;
+            }
+            let mut s = v.to_vec();
+            s.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = ((s.len() as f64 - 1.0) * p).round() as usize;
+            s[idx.min(s.len() - 1)]
+        };
+        let mean = |v: &[f32]| -> f32 {
+            if v.is_empty() { 0.0 } else { v.iter().sum::<f32>() / v.len() as f32 }
+        };
+        let n = token_ms.len();
+        let first16 = &token_ms[..n.min(16)];
+        let rest = if n > 16 { &token_ms[16..] } else { &[][..] };
+        eprintln!(
+            "[bench] steps n={} first_ms={:.2} f16mean={:.2} f16p50={:.2} f16p95={:.2} restn={} restmean={:.2} restp50={:.2} restp95={:.2} allp50={:.2} allp95={:.2} prefill_ms={}",
+            n,
+            token_ms.first().copied().unwrap_or(0.0),
+            mean(first16),
+            pct(first16, 0.5),
+            pct(first16, 0.95),
+            rest.len(),
+            mean(rest),
+            pct(rest, 0.5),
+            pct(rest, 0.95),
+            pct(&token_ms, 0.5),
+            pct(&token_ms, 0.95),
+            prefill_ms,
+        );
+        let ms_str: Vec<String> = token_ms.iter().map(|v| format!("{v:.2}")).collect();
+        eprintln!("[bench] ms: {}", ms_str.join(","));
+    }
     Ok(())
 }
 
