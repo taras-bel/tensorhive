@@ -186,6 +186,52 @@ extern "C" __global__ void gemv_q8_0_v2(const unsigned char *__restrict__ w,
     if (lane == 0) y[row] = acc;
 }
 
+// RB2 q8_0 v2 variant: two rows per warp, activation float4 loads shared,
+// grid halves. Same fp op order per row — bitwise identical.
+extern "C" __global__ void gemv_q8_0_v2_rb2(const unsigned char *__restrict__ w,
+                                            const float *__restrict__ x,
+                                            float *__restrict__ y, int rows, int cols,
+                                            int row_bytes, int nblocks) {
+    const int lane = threadIdx.x & 31;
+    const long pair = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (pair * 2 >= rows) return;
+    const long row0 = pair * 2;
+    const unsigned char *rp0 = w + row0 * (long)row_bytes;
+    const unsigned char *rp1 = rp0 + row_bytes;
+    const int lane_g = lane >> 3;
+    const int lane_b = (lane & 7) * 4;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + lane_g;
+        if (b < nblocks) {
+            const float4 xv = *reinterpret_cast<const float4 *>(x + (long)b * 32 + lane_b);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const unsigned char *blk = (r == 0 ? rp0 : rp1) + (long)b * 34;
+                const float d = h2f(blk);
+                const signed char *wq = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+                unsigned short lo; memcpy(&lo, wq, 2);
+                unsigned short hi; memcpy(&hi, wq + 2, 2);
+                int packed = (int)lo | ((int)hi << 16);
+                float part = 0.0f;
+                part += (float)(signed char)(packed & 0xff) * xv.x;
+                part += (float)(signed char)((packed >> 8) & 0xff) * xv.y;
+                part += (float)(signed char)((packed >> 16) & 0xff) * xv.z;
+                part += (float)(signed char)((packed >> 24) & 0xff) * xv.w;
+                if (r == 0) acc0 += d * part; else acc1 += d * part;
+            }
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, o);
+        acc1 += __shfl_xor_sync(0xffffffffu, acc1, o);
+    }
+    if (lane == 0) {
+        y[row0] = acc0;
+        y[row0 + 1] = acc1;
+    }
+}
+
 // Q8_K: 256 int8 values, lane l handles positions l, 32+l, ..., 224+l.
 extern "C" __global__ void gemv_q8_k(const unsigned char *__restrict__ w,
                                      const float *__restrict__ x,
@@ -986,6 +1032,39 @@ extern "C" __global__ void silu_mul_multi(const float *__restrict__ gu,
     const float g = gu[e * 2 * ff + i];
     const float u = gu[e * 2 * ff + ff + i];
     out[idx] = g / (1.0f + expf(-g)) * u;
+}
+
+// fused silu(g)*u + q8 quantization: one warp per 32-wide activation group.
+// The float intermediate never touches memory — silu output lives in
+// registers, the warp max/scale/quantize pipeline consumes it directly.
+// Layout identical to running silu_mul_multi then quantize_q8_batch:
+// per-expert contiguous groups, scales one f32 per 32-group.
+extern "C" __global__ void silu_quant_multi(const float *__restrict__ gu,
+                                            signed char *__restrict__ qs,
+                                            float *__restrict__ d,
+                                            int ff, int nexp) {
+    const int wid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int groups_per = ff >> 5;
+    if (wid >= nexp * groups_per) return;
+    const int e = wid / groups_per;
+    const int gidx = wid % groups_per;
+    const int i0 = gidx * 32 + lane;
+    const float g = gu[e * 2 * ff + i0];
+    const float u = gu[e * 2 * ff + ff + i0];
+    const float x = g / (1.0f + expf(-g)) * u;
+    const float mx_raw = warp_max_f32(fabsf(x));
+    const float mx = __shfl_sync(0xffffffffu, mx_raw, 0);
+    const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
+    int q = __float2int_rn(x / scale);
+    q = max(-127, min(127, q));
+    const long base = (long)wid * 32;
+    qs[base + lane] = (signed char)q;
+    const int s = warp_sum_i32(q);
+    (void)s;
+    if (lane == 0) {
+        d[wid] = scale;
+    }
 }
 
 // weighted reduction over per-expert outputs: out[i] = sum_e w[e]*y[e*embd+i]

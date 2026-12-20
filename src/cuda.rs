@@ -844,6 +844,8 @@ impl Cuda {
                             "gemv_q3_k_q8v2",
                             "gemv_q5_k_q8v2",
                             "gemv_multi_q4k",
+                            "gemv_q8_0_v2_rb2",
+                            "silu_quant_multi",
                             "gemv_multi_q4k_rb2",
                             "gemv_multi_q5k_rb2",
                             "gemv_multi_q6k_rb2",
@@ -3301,12 +3303,29 @@ impl Cuda {
             Self::arg_i32(&mut a_sd),
             Self::arg_i32(&mut a_oms),
         ];
+        let blk: usize = std::env::var("TENSORHIVE_Q4_GMBLK").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+        let wpb = blk / 32;
         let grid = if rb2 {
-            ((rows_total / 2 + 3) / 4).max(1) as u32
+            ((rows_total / 2 + wpb - 1) / wpb).max(1) as u32
         } else {
-            ((rows_total + 3) / 4).max(1) as u32
+            ((rows_total + wpb - 1) / wpb).max(1) as u32
         };
-        self.launch(kname, grid, 128, 0, &mut args)
+        self.launch(kname, grid, blk as u32, 0, &mut args)
+    }
+
+    /// fused silu(g)*u + q8 quantization — one node instead of two, and
+    /// the float intermediate never leaves registers.
+    pub fn silu_quant_multi_dev(&self, gu: &DevBuf, q8: *mut c_void, q8d: *mut c_void, ff: usize, nexp: usize) -> bool {
+        let (mut a_g, mut a_q, mut a_d, mut a_ff, mut a_ne) = (gu.ptr(), q8, q8d, ff as i32, nexp as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_g),
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_d),
+            Self::arg_i32(&mut a_ff),
+            Self::arg_i32(&mut a_ne),
+        ];
+        let groups = nexp * (ff / 32);
+        self.launch("silu_quant_multi", ((groups + 3) / 4) as u32, 128, 0, &mut args)
     }
 
     /// silu(g)*u over interleaved per-expert [gate|up] row blocks.
@@ -3797,8 +3816,14 @@ pub fn gemv_batch_dp4a_raw(
             Some(v) => v,
             None => return false,
         };
+        let mut rb2 = false;
         if self.q8v2_eligible(dtype, rows, cols) {
-            kname = "gemv_q8_0_v2";
+            if rows % 2 == 0 && std::env::var_os("TENSORHIVE_Q4_NORB2").is_none() {
+                kname = "gemv_q8_0_v2_rb2";
+                rb2 = true;
+            } else {
+                kname = "gemv_q8_0_v2";
+            }
         }
         let func = match self.kernels.get(kname) {
             Some(f) => *f,
@@ -3816,6 +3841,8 @@ pub fn gemv_batch_dp4a_raw(
         let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         let grid = if is_splitk(kname) {
             rows as u32
+        } else if rb2 {
+            (((rows / 2) as u32) + warps - 1) / warps
         } else {
             ((rows as u32) + warps - 1) / warps
         };
@@ -3859,8 +3886,14 @@ pub fn gemv_batch_dp4a_raw(
             Some(v) => v,
             None => return false,
         };
+        let mut rb2 = false;
         if self.q8v2_eligible(dtype, rows, cols) {
-            kname = "gemv_q8_0_v2";
+            if rows % 2 == 0 && std::env::var_os("TENSORHIVE_Q4_NORB2").is_none() {
+                kname = "gemv_q8_0_v2_rb2";
+                rb2 = true;
+            } else {
+                kname = "gemv_q8_0_v2";
+            }
         }
         let func = match self.kernels.get(kname) {
             Some(f) => *f,
@@ -3878,6 +3911,8 @@ pub fn gemv_batch_dp4a_raw(
         let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         let grid = if is_splitk(kname) {
             rows as u32
+        } else if rb2 {
+            (((rows / 2) as u32) + warps - 1) / warps
         } else {
             ((rows as u32) + warps - 1) / warps
         };
@@ -5838,8 +5873,14 @@ pub fn gemv_batch_dp4a_raw(
             Some(v) => v,
             None => return false,
         };
+        let mut rb2 = false;
         if self.q8v2_eligible(dtype, rows, cols) {
-            kname = "gemv_q8_0_v2";
+            if rows % 2 == 0 && std::env::var_os("TENSORHIVE_Q4_NORB2").is_none() {
+                kname = "gemv_q8_0_v2_rb2";
+                rb2 = true;
+            } else {
+                kname = "gemv_q8_0_v2";
+            }
         }
         let func = match self.kernels.get(kname) {
             Some(f) => *f,
@@ -5864,6 +5905,8 @@ pub fn gemv_batch_dp4a_raw(
         let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         let grid = if is_splitk(kname) {
             rows as u32
+        } else if rb2 {
+            (((rows / 2) as u32) + warps - 1) / warps
         } else {
             ((rows as u32) + warps - 1) / warps
         };

@@ -3346,14 +3346,11 @@ impl Q4Exp {
             eprintln!("[chain] devres-chain fail #3");
             return None;
         }
-        // silu(g)*u over the interleaved layout -> per-expert contiguous acts
-        if !cu.silu_mul_multi_dev(&ws.gu, &ws.act9, ff, nexp) {
+        // fused silu(g)*u + q8 quantization: one node, and the float
+        // intermediate never leaves registers — bitwise the same values as
+        // the silu-then-quantize pair it replaces
+        if !cu.silu_quant_multi_dev(&ws.gu, q8a_vals, q8a_sc, ff, nexp) {
             eprintln!("[chain] devres-chain fail #6");
-            return None;
-        }
-        // quantize per-expert activations in one launch (rows = experts)
-        if !cu.quantize_q8_batch_to(&ws.act9, nexp, ff, q8a_vals, q8a_sc) {
-            eprintln!("[chain] devres-chain fail #7");
             return None;
         }
         // phase B: dtype boundary again — routed down one launch over the
