@@ -844,6 +844,9 @@ impl Cuda {
                             "gemv_q3_k_q8v2",
                             "gemv_q5_k_q8v2",
                             "gemv_multi_q4k",
+                            "gemv_multi_q4k_rb2",
+                            "gemv_multi_q5k_rb2",
+                            "gemv_multi_q6k_rb2",
                             "gemv_multi_q4k_w",
                             "gemv_multi_q8_0",
                             "gemv_multi_q5k",
@@ -3255,10 +3258,21 @@ impl Cuda {
         act_stride_d: usize,
         out_mat_stride: usize,
     ) -> bool {
+        let want_rb2 = rows_per % 2 == 0 && std::env::var_os("TENSORHIVE_Q4_NORB2").is_none();
+        let mut rb2 = false;
         let kname = match dtype {
-            t if t == quant::GGML_TYPE_Q4_K && row_bytes % 16 == 0 && cols % 256 == 0 => "gemv_multi_q4k",
-            t if t == quant::GGML_TYPE_Q5_K && row_bytes % 16 == 0 && cols % 256 == 0 => "gemv_multi_q5k",
-            t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => "gemv_multi_q6k",
+            t if t == quant::GGML_TYPE_Q4_K && row_bytes % 16 == 0 && cols % 256 == 0 => {
+                rb2 = want_rb2;
+                if rb2 { "gemv_multi_q4k_rb2" } else { "gemv_multi_q4k" }
+            }
+            t if t == quant::GGML_TYPE_Q5_K && row_bytes % 16 == 0 && cols % 256 == 0 => {
+                rb2 = want_rb2;
+                if rb2 { "gemv_multi_q5k_rb2" } else { "gemv_multi_q5k" }
+            }
+            t if t == quant::GGML_TYPE_Q6_K && cols % 256 == 0 => {
+                rb2 = want_rb2;
+                if rb2 { "gemv_multi_q6k_rb2" } else { "gemv_multi_q6k" }
+            }
             t if t == quant::GGML_TYPE_Q8_0 && cols % 32 == 0 => "gemv_multi_q8_0",
             _ => return false,
         };
@@ -3287,7 +3301,11 @@ impl Cuda {
             Self::arg_i32(&mut a_sd),
             Self::arg_i32(&mut a_oms),
         ];
-        let grid = ((rows_total + 3) / 4).max(1) as u32;
+        let grid = if rb2 {
+            ((rows_total / 2 + 3) / 4).max(1) as u32
+        } else {
+            ((rows_total + 3) / 4).max(1) as u32
+        };
         self.launch(kname, grid, 128, 0, &mut args)
     }
 

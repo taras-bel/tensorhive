@@ -509,6 +509,88 @@ extern "C" __global__ void gemv_multi_q4k(const unsigned char *const *__restrict
     if (lane == 0) y[(long)mat * out_mat_stride + lrow] = acc;
 }
 
+// RB2 variant: each warp processes TWO adjacent rows of the same matrix.
+// Activation loads amortize across the pair and the block count halves --
+// on WDDM the per-node graph replay cost scales with grid size, so halving
+// the grid is worth almost as much as halving the launch count. rows_per
+// must be even (guarded host-side).
+extern "C" __global__ void gemv_multi_q4k_rb2(const unsigned char *const *__restrict__ wtable,
+                                              const signed char *__restrict__ q8,
+                                              const float *__restrict__ q8d,
+                                              float *__restrict__ y, int rows_per, int cols,
+                                              int row_bytes, int nblocks,
+                                              int act_stride_q8, int act_stride_d, int out_mat_stride) {
+    const int lane = threadIdx.x & 31;
+    const long pair = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int pairs_per = rows_per >> 1;
+    const int mat = (int)(pair / pairs_per);
+    const long lrow0 = (long)(pair % pairs_per) * 2;
+    const unsigned char *w = wtable[mat];
+    if (w == 0) {
+        if (lane == 0) {
+            y[(long)mat * out_mat_stride + lrow0] = 0.0f;
+            y[(long)mat * out_mat_stride + lrow0 + 1] = 0.0f;
+        }
+        return;
+    }
+    const signed char *q8m = q8 + (long)mat * act_stride_q8;
+    const float *q8dm = q8d + (long)mat * act_stride_d;
+    const unsigned char *rp0 = w + lrow0 * (long)row_bytes;
+    const unsigned char *rp1 = rp0 + row_bytes;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    const int u = lr >> 1;
+    const int h = lr & 1;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + sub;
+        if (b < nblocks) {
+            const long abase = (long)b * 256;
+            const int4 qa = *reinterpret_cast<const int4 *>(q8m + abase + 2 * u * 32 + h * 16);
+            const int4 qb = *reinterpret_cast<const int4 *>(q8m + abase + (2 * u + 1) * 32 + h * 16);
+            const int *aw = reinterpret_cast<const int *>(&qa);
+            const int *bw = reinterpret_cast<const int *>(&qb);
+            int qsa = 0, qsb = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                qsa = __dp4a(0x01010101, aw[i], qsa);
+                qsb = __dp4a(0x01010101, bw[i], qsb);
+            }
+            const float da_a = q8dm[b * 8 + 2 * u];
+            const float da_b = q8dm[b * 8 + 2 * u + 1];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const unsigned char *blk = (r == 0 ? rp0 : rp1) + (long)b * 144;
+                const float d = h2f(blk);
+                const float mn = h2f(blk + 2);
+                const unsigned char *scales = blk + 4;
+                const int4 wv4 = __ldcs(reinterpret_cast<const int4 *>(blk + 16 + u * 32 + h * 16));
+                int sca, mna, scb, mnb;
+                scale_min_k4(2 * u, scales, sca, mna);
+                scale_min_k4(2 * u + 1, scales, scb, mnb);
+                const int *ww = reinterpret_cast<const int *>(&wv4);
+                int ipa = 0, ipb = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int wlo = ww[i] & 0x0F0F0F0F;
+                    const int whi = (ww[i] >> 4) & 0x0F0F0F0F;
+                    ipa = __dp4a(wlo, aw[i], ipa);
+                    ipb = __dp4a(whi, bw[i], ipb);
+                }
+                const float contrib = (d * (float)sca * da_a) * (float)ipa - (mn * (float)mna * da_a) * (float)qsa
+                                    + (d * (float)scb * da_b) * (float)ipb - (mn * (float)mnb * da_b) * (float)qsb;
+                if (r == 0) acc0 += contrib; else acc1 += contrib;
+            }
+        }
+    }
+    acc0 = warp_reduce(acc0);
+    acc1 = warp_reduce(acc1);
+    if (lane == 0) {
+        y[(long)mat * out_mat_stride + lrow0] = acc0;
+        y[(long)mat * out_mat_stride + lrow0 + 1] = acc1;
+    }
+}
+
 // Windowed multi-row variant: each weight row is read ONCE and applied to
 // npos activation vectors — the whole point of verify-window batching, since
 // the weight bytes dominate and activations are small/L2-resident. Output
@@ -652,6 +734,85 @@ extern "C" __global__ void gemv_multi_q5k(const unsigned char *const *__restrict
     if (lane == 0) y[(long)mat * out_mat_stride + lrow] = acc;
 }
 
+// RB2 q5k variant: two adjacent rows per warp — activation loads/qsum
+// amortize across the pair, grid halves.
+extern "C" __global__ void gemv_multi_q5k_rb2(const unsigned char *const *__restrict__ wtable,
+                                              const signed char *__restrict__ q8,
+                                              const float *__restrict__ q8d,
+                                              float *__restrict__ y, int rows_per, int cols,
+                                              int row_bytes, int nblocks,
+                                              int act_stride_q8, int act_stride_d, int out_mat_stride) {
+    const int lane = threadIdx.x & 31;
+    const long pair = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int pairs_per = rows_per >> 1;
+    const int mat = (int)(pair / pairs_per);
+    const long lrow0 = (long)(pair % pairs_per) * 2;
+    const unsigned char *w = wtable[mat];
+    if (w == 0) {
+        if (lane == 0) {
+            y[(long)mat * out_mat_stride + lrow0] = 0.0f;
+            y[(long)mat * out_mat_stride + lrow0 + 1] = 0.0f;
+        }
+        return;
+    }
+    const signed char *q8m = q8 + (long)mat * act_stride_q8;
+    const float *q8dm = q8d + (long)mat * act_stride_d;
+    const unsigned char *rp0 = w + lrow0 * (long)row_bytes;
+    const unsigned char *rp1 = rp0 + row_bytes;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    const int u = lr >> 1;
+    const int h = lr & 1;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + sub;
+        if (b < nblocks) {
+            const long abase = (long)b * 256;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int t = h * 16 + i * 4;
+                const int pa = 2 * u * 32 + t;
+                const int pb = (2 * u + 1) * 32 + t;
+                const int xa = load_q8_i32(q8m + abase + pa);
+                const int xb2 = load_q8_i32(q8m + abase + pb);
+                const int qsa = __dp4a(0x01010101, xa, 0);
+                const int qsb = __dp4a(0x01010101, xb2, 0);
+                const float da_a = q8dm[b * 8 + (pa >> 5)];
+                const float da_b = q8dm[b * 8 + (pb >> 5)];
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const unsigned char *blk = (r == 0 ? rp0 : rp1) + (long)b * 176;
+                    const float d = h2f(blk);
+                    const float mn = h2f(blk + 2);
+                    const unsigned char *scales = blk + 4;
+                    const int4 wv4 = __ldcs(reinterpret_cast<const int4 *>(blk + 48 + u * 32 + h * 16));
+                    const int4 qhv4 = *reinterpret_cast<const int4 *>(blk + 16 + h * 16);
+                    int sca, mna, scb, mnb;
+                    scale_min_k4(2 * u, scales, sca, mna);
+                    scale_min_k4(2 * u + 1, scales, scb, mnb);
+                    const int *ww = reinterpret_cast<const int *>(&wv4);
+                    const int *hh = reinterpret_cast<const int *>(&qhv4);
+                    const int hia = ((hh[i] >> (2 * u)) & 0x01010101) << 4;
+                    const int hib = ((hh[i] >> (2 * u + 1)) & 0x01010101) << 4;
+                    const int wlo = (ww[i] & 0x0F0F0F0F) + hia;
+                    const int whi = ((ww[i] >> 4) & 0x0F0F0F0F) + hib;
+                    const int ipa = __dp4a(wlo, xa, 0);
+                    const int ipb = __dp4a(whi, xb2, 0);
+                    const float contrib = (d * (float)sca * da_a) * (float)ipa - (mn * (float)mna * da_a) * (float)qsa
+                                        + (d * (float)scb * da_b) * (float)ipb - (mn * (float)mnb * da_b) * (float)qsb;
+                    if (r == 0) acc0 += contrib; else acc1 += contrib;
+                }
+            }
+        }
+    }
+    acc0 = warp_reduce(acc0);
+    acc1 = warp_reduce(acc1);
+    if (lane == 0) {
+        y[(long)mat * out_mat_stride + lrow0] = acc0;
+        y[(long)mat * out_mat_stride + lrow0 + 1] = acc1;
+    }
+}
+
 extern "C" __global__ void gemv_multi_q6k(const unsigned char *const *__restrict__ wtable,
                                           const signed char *__restrict__ q8,
                                           const float *__restrict__ q8d,
@@ -705,6 +866,73 @@ extern "C" __global__ void gemv_multi_q6k(const unsigned char *const *__restrict
     }
     acc = warp_reduce(acc);
     if (lane == 0) y[(long)mat * out_mat_stride + lrow] = acc;
+}
+
+// RB2 q6k variant: two adjacent rows per warp — activation loads and the
+// qsum correction amortize across the pair, grid halves.
+extern "C" __global__ void gemv_multi_q6k_rb2(const unsigned char *const *__restrict__ wtable,
+                                              const signed char *__restrict__ q8,
+                                              const float *__restrict__ q8d,
+                                              float *__restrict__ y, int rows_per, int cols,
+                                              int row_bytes, int nblocks,
+                                              int act_stride_q8, int act_stride_d, int out_mat_stride) {
+    const int lane = threadIdx.x & 31;
+    const long pair = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int pairs_per = rows_per >> 1;
+    const int mat = (int)(pair / pairs_per);
+    const long lrow0 = (long)(pair % pairs_per) * 2;
+    const unsigned char *w = wtable[mat];
+    if (w == 0) {
+        if (lane == 0) {
+            y[(long)mat * out_mat_stride + lrow0] = 0.0f;
+            y[(long)mat * out_mat_stride + lrow0 + 1] = 0.0f;
+        }
+        return;
+    }
+    const signed char *q8m = q8 + (long)mat * act_stride_q8;
+    const float *q8dm = q8d + (long)mat * act_stride_d;
+    const unsigned char *rp0 = w + lrow0 * (long)row_bytes;
+    const unsigned char *rp1 = rp0 + row_bytes;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_s = lane >> 3;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int b = 0; b < nblocks; ++b) {
+#pragma unroll
+        for (int n = 0; n < 256; n += 128) {
+            const int g = lane_s;
+            const signed char *q4 = q8m + (long)b * 256 + n + g * 32 + lane_b;
+            const int qv = load_q8_i32(q4);
+            const int qsum = __dp4a(0x01010101, qv, 0);
+            const int sc_idx = n / 16 + 2 * g + (lane_b >= 16 ? 1 : 0);
+            const float dv = q8dm[b * 8 + (n + g * 32) / 32];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const unsigned char *blk = (r == 0 ? rp0 : rp1) + (long)b * 210;
+                const float d = h2f(blk + 208);
+                const signed char *sc = reinterpret_cast<const signed char *>(blk + 192);
+                const unsigned char *ql0 = blk + n / 2 + lane_b;
+                const unsigned char *ql1 = ql0 + 32;
+                const unsigned char *qh0 = blk + 128 + n / 4 + lane_b;
+                const int ql0v = load_i32_2(reinterpret_cast<const signed char *>(ql0));
+                const int ql1v = load_i32_2(reinterpret_cast<const signed char *>(ql1));
+                const int qhv = load_i32_2(reinterpret_cast<const signed char *>(qh0));
+                const int w0 = (ql0v & 0x0F0F0F0F) | ((qhv & 0x03030303) << 4);
+                const int w1 = (ql1v & 0x0F0F0F0F) | (((qhv >> 2) & 0x03030303) << 4);
+                const int w2 = ((ql0v >> 4) & 0x0F0F0F0F) | (((qhv >> 4) & 0x03030303) << 4);
+                const int w3 = ((ql1v >> 4) & 0x0F0F0F0F) | (((qhv >> 6) & 0x03030303) << 4);
+                const int wg = (g == 0) ? w0 : (g == 1) ? w1 : (g == 2) ? w2 : w3;
+                const int ip = __dp4a(wg, qv, 0);
+                const float contrib = d * dv * (float)sc[sc_idx] * (float)(ip - 32 * qsum);
+                if (r == 0) acc0 += contrib; else acc1 += contrib;
+            }
+        }
+    }
+    acc0 = warp_reduce(acc0);
+    acc1 = warp_reduce(acc1);
+    if (lane == 0) {
+        y[(long)mat * out_mat_stride + lrow0] = acc0;
+        y[(long)mat * out_mat_stride + lrow0 + 1] = acc1;
+    }
 }
 
 // Q8_0 multi-expert variant for the shared expert matrices: warp-per-row,
@@ -4010,8 +4238,9 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
     }
     __syncthreads();
     if (t == 0) {
-        unsigned long long *tgate = (unsigned long long *)(tab);
-        unsigned long long *tup = (unsigned long long *)(tab + 72);
+        // fused interleaved phase-A layout: entry 2e = gate, 2e+1 = up --
+        // one gemv launch consumes all 18 entries densely
+        unsigned long long *tgu = (unsigned long long *)(tab);
         unsigned long long *tdown = (unsigned long long *)(tab + 144);
         float *tw = (float *)(tab + 216);
         float wsum = 0.0f;
@@ -4025,12 +4254,12 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
             if (r >= k) continue;
             const unsigned long long g = mirror[e * 3];
             if (g != 0ull) {
-                tgate[r] = g;
-                tup[r] = mirror[e * 3 + 1];
+                tgu[2 * r] = g;
+                tgu[2 * r + 1] = mirror[e * 3 + 1];
                 tdown[r] = mirror[e * 3 + 2];
             } else {
-                tgate[r] = 0ull;
-                tup[r] = 0ull;
+                tgu[2 * r] = 0ull;
+                tgu[2 * r + 1] = 0ull;
                 tdown[r] = 0ull;
                 misss[nmiss] = make_int2(r, e);
                 nmiss++;
@@ -4045,8 +4274,8 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
             }
         }
         // shared expert at position k: always resident
-        tgate[k] = sptr[0];
-        tup[k] = sptr[1];
+        tgu[2 * k] = sptr[0];
+        tgu[2 * k + 1] = sptr[1];
         tdown[k] = sptr[2];
         const float gl = logits[n_expert];
         tw[k] = 1.0f / (1.0f + expf(-gl));

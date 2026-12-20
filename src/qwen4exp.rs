@@ -3307,28 +3307,43 @@ impl Q4Exp {
             eprintln!("[chain] devres-chain fail #1");
             return None;
         }
-        // phase A routed gates: out rows land at expert-interleaved positions
-        if !cu.gemv_multi_raw(gm.0, tp, ff, embd, gm.1, gm.2, routed, q8x_vals, q8x_sc, gu, 0, 0, 2 * ff) {
-            eprintln!("[chain] devres-chain fail #2");
-            return None;
+        // phase A fused: one launch covers every gate+up of every expert.
+        // The table carries entries interleaved [g0,u0,g1,u1,...] so mat 2e
+        // (gate) lands its rows at y[2e*ff] and mat 2e+1 (up) at y[(2e+1)*ff]
+        // -- byte-identical to the layout the four split launches produced,
+        // but a single graph node instead of four dependent ones. gate/up
+        // share shape and dtype in qwen4exp; mixed dtypes fall back to the
+        // split sequence using the same interleaved entries.
+        // phase A routed: the shared experts are q8_0 while routed are
+        // q4k/q5k/q6k — dtype uniformity is a hard per-launch boundary, so
+        // fusion happens WITHIN each group. Table carries routed entries
+        // interleaved [g0,u0,...,g7,u7] at [0..128) — one launch covers all
+        // 16 mats, output rows land byte-identical to the split sequence.
+        // Mixed gate/up dtype layers (exactly one) fall back to contiguous
+        // spans inside the same region: gates [0..64), ups [64..128).
+        if gm.0 == um.0 {
+            if !cu.gemv_multi_raw(gm.0, tp, ff, embd, gm.1, gm.2, 2 * routed, q8x_vals, q8x_sc, gu, 0, 0, ff) {
+                eprintln!("[chain] devres-chain fail #2");
+                return None;
+            }
+        } else {
+            if !cu.gemv_multi_raw(gm.0, tp, ff, embd, gm.1, gm.2, routed, q8x_vals, q8x_sc, gu, 0, 0, 2 * ff) {
+                eprintln!("[chain] devres-chain fail #2g");
+                return None;
+            }
+            let up_tab = unsafe { tp.add(64) };
+            let up_y = unsafe { (gu as *mut f32).add(ff) } as *mut std::ffi::c_void;
+            if !cu.gemv_multi_raw(um.0, up_tab, ff, embd, um.1, um.2, routed, q8x_vals, q8x_sc, up_y, 0, 0, 2 * ff) {
+                eprintln!("[chain] devres-chain fail #2u");
+                return None;
+            }
         }
-        let sh_g_tab = unsafe { tp.add(routed * 8) };
-        let sh_g_y = unsafe { (gu as *mut f32).add(2 * routed * ff) } as *mut std::ffi::c_void;
-        if !cu.gemv_multi_raw(sgm.0, sh_g_tab, ff, embd, sgm.1, sgm.2, 1, q8x_vals, q8x_sc, sh_g_y, 0, 0, ff) {
+        // phase A shared: both halves q8_0 — one launch over the interleaved
+        // pair at [128..144); base offset places rows at positions 16ff/17ff
+        let sh_tab = unsafe { tp.add(128) };
+        let sh_y = unsafe { (gu as *mut f32).add(2 * routed * ff) } as *mut std::ffi::c_void;
+        if !cu.gemv_multi_raw(sgm.0, sh_tab, ff, embd, sgm.1, sgm.2, 2, q8x_vals, q8x_sc, sh_y, 0, 0, ff) {
             eprintln!("[chain] devres-chain fail #3");
-            return None;
-        }
-        // phase A routed ups: same positions shifted by ff
-        let up_tab = unsafe { tp.add(72) };
-        let up_y = unsafe { (gu as *mut f32).add(ff) } as *mut std::ffi::c_void;
-        if !cu.gemv_multi_raw(um.0, up_tab, ff, embd, um.1, um.2, routed, q8x_vals, q8x_sc, up_y, 0, 0, 2 * ff) {
-            eprintln!("[chain] devres-chain fail #4");
-            return None;
-        }
-        let sh_u_tab = unsafe { tp.add(72 + routed * 8) };
-        let sh_u_y = unsafe { (gu as *mut f32).add((2 * routed + 1) * ff) } as *mut std::ffi::c_void;
-        if !cu.gemv_multi_raw(sum.0, sh_u_tab, ff, embd, sum.1, sum.2, 1, q8x_vals, q8x_sc, sh_u_y, 0, 0, ff) {
-            eprintln!("[chain] devres-chain fail #5");
             return None;
         }
         // silu(g)*u over the interleaved layout -> per-expert contiguous acts
@@ -3341,13 +3356,15 @@ impl Q4Exp {
             eprintln!("[chain] devres-chain fail #7");
             return None;
         }
-        // phase B routed: rows_per = embd, activation strided per expert
+        // phase B: dtype boundary again — routed down one launch over the
+        // contiguous span, shared down a second launch with its own q8_0
+        // dtype. Entries contiguous at [144..216) exactly as the split
+        // design always had them.
         let tb_down = unsafe { tp.add(144) };
         if !cu.gemv_multi_raw(dm.0, tb_down, embd, ff, dm.1, dm.2, routed, q8a_vals, q8a_sc, gu, ff, ff / 32, embd) {
             eprintln!("[chain] devres-chain fail #8");
             return None;
         }
-        // phase B shared: single mat, activation pre-offset to the shared slot
         let sh_b_tab = unsafe { tp.add(144 + routed * 8) };
         let sh_q8 = unsafe { q8a_vals.add(routed * ff) };
         let sh_q8d = unsafe { q8a_sc.add(routed * (ff / 32) * 4) };
@@ -5804,14 +5821,35 @@ impl Q4Exp {
         //   [144..216)  9 phase-B down ptrs
         //   [216..252)  9 f32 expert weights
         let t_chain = std::time::Instant::now();
-        // grouped layout: gates [0..72), ups [72..144), downs [144..216),
-        // weights f32 [216..252) — one span per tensor dtype, so a mixed
-        // gate/up dtype layer needs no special casing
+        // fused layout: phase A pairs interleaved [0..144), downs [144..216),
+        // weights f32 [216..252)
+        // phase-A layout keyed on dtype equality (must match the chain's
+        // interpretation): same dtype — interleaved pairs [g0,u0,g1,u1,...]
+        // for the single fused launch; mixed — contiguous spans, gates
+        // [0..72) ups [72..144), one launch per dtype. Either way the gemv
+        // output positions land byte-identical in the interleaved gu slab.
         let mut tb = [0u8; 256];
+        // routed entries occupy positions 0..nexp-2 in ptrs, the shared
+        // expert is the last one. Phase-A layout: same-dtype layers write
+        // routed pairs interleaved at [0..128); mixed layers write routed
+        // gates contiguous [0..64) and ups at [64..128). The shared pair is
+        // always interleaved at [128..144) — both halves are q8_0.
+        let same_dt = gm.dtype == um.dtype;
+        let routed = nexp - 1;
         for e in 0..nexp {
             let (g, u, d) = ptrs[e];
-            tb[e * 8..e * 8 + 8].copy_from_slice(&(g as u64).to_le_bytes());
-            tb[72 + e * 8..72 + e * 8 + 8].copy_from_slice(&(u as u64).to_le_bytes());
+            if e < routed {
+                if same_dt {
+                    tb[e * 16..e * 16 + 8].copy_from_slice(&(g as u64).to_le_bytes());
+                    tb[e * 16 + 8..e * 16 + 16].copy_from_slice(&(u as u64).to_le_bytes());
+                } else {
+                    tb[e * 8..e * 8 + 8].copy_from_slice(&(g as u64).to_le_bytes());
+                    tb[64 + e * 8..64 + e * 8 + 8].copy_from_slice(&(u as u64).to_le_bytes());
+                }
+            } else {
+                tb[128..136].copy_from_slice(&(g as u64).to_le_bytes());
+                tb[136..144].copy_from_slice(&(u as u64).to_le_bytes());
+            }
             tb[144 + e * 8..144 + e * 8 + 8].copy_from_slice(&(d as u64).to_le_bytes());
             tb[216 + e * 4..216 + e * 4 + 4].copy_from_slice(&wgts[e].to_le_bytes());
         }
