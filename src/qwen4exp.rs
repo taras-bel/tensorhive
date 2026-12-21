@@ -615,8 +615,11 @@ struct UploadJob {
 
 /// Length a piece occupies in VRAM after the upload-time conversion.
 fn conv_len(dtype: u32, src_len: usize, cols: usize) -> usize {
-    if dtype == quant::GGML_TYPE_IQ4_XS {
-        let rows = src_len / (cols / 256 * 136);
+    if quant::needs_q8_requant(dtype) {
+        let Ok(row_src) = quant::nbytes(dtype, cols) else {
+            return src_len;
+        };
+        let rows = src_len / row_src;
         rows * (cols / 32 * 34)
     } else {
         src_len
@@ -647,7 +650,7 @@ unsafe fn upload_piece(
 ) -> bool {
     let bytes = std::slice::from_raw_parts(src, src_len);
     let owned;
-    let (eff, eff_len) = if dtype == quant::GGML_TYPE_IQ4_XS {
+    let (eff, eff_len) = if quant::needs_q8_requant(dtype) {
         let tc = std::time::Instant::now();
         match quant::requant_to_q8_0(dtype, bytes, cols) {
             Ok(v) => {
@@ -666,7 +669,7 @@ unsafe fn upload_piece(
         // several times the demand-paged mmap fault rate on cold pages, and
         // land warm bytes at memcpy speed — strictly better than the copy.
         let mut direct = false;
-        if fpos.0 >= 0 && dtype != quant::GGML_TYPE_IQ4_XS {
+        if fpos.0 >= 0 && !quant::needs_q8_requant(dtype) {
             if let Some(f) = shard_files.get(fpos.0 as usize) {
                 use std::os::windows::fs::FileExt;
                 let dst = std::slice::from_raw_parts_mut(slot, eff_len);
@@ -733,7 +736,7 @@ unsafe fn upload_expert_pipelined(
     // submissions -- piece-granular jobs with per-piece syncs measured
     // 2.5x WORSE (spin 15.6 vs 6ms): 24 unbatched submits per layer lose
     // more to WDDM submission overhead than parallel reads gain.
-    let conv_free = pieces.iter().all(|p| p.2 .0 != quant::GGML_TYPE_IQ4_XS);
+    let conv_free = pieces.iter().all(|p| !quant::needs_q8_requant(p.2 .0));
     let total: usize = pieces.iter().map(|p| p.1).sum();
     if conv_free && !slot.is_null() && total <= slot_len && !copystream.is_null() {
         if let Some(memcpy_async) = cu.memcpy_async_fn() {
@@ -1323,7 +1326,7 @@ impl ExpVram {
             && std::env::var_os("TENSORHIVE_Q4_NOZCOPY").is_none()
             && std::env::var_os("TENSORHIVE_Q4_NOINLINE").is_none()
         {
-            let conv_free = spec.iter().all(|sp| sp.0 != quant::GGML_TYPE_IQ4_XS);
+            let conv_free = spec.iter().all(|sp| !quant::needs_q8_requant(sp.0));
             if conv_free {
                 if let Some(memcpy_async) = self.cu.memcpy_async_fn() {
                     let pieces = [
@@ -4728,7 +4731,7 @@ impl Q4Exp {
                                 (evg.inline_stream, evg.cu.clone(), evg.cu.memcpy_async_fn())
                             };
                             let mut inline_ok = false;
-                            let conv_free = spec.iter().all(|sp| sp.0 != quant::GGML_TYPE_IQ4_XS);
+                            let conv_free = spec.iter().all(|sp| !quant::needs_q8_requant(sp.0));
                             if !inline_stream.is_null()
                                 && memcpy_async.is_some()
                                 && conv_free
@@ -4919,7 +4922,7 @@ impl Q4Exp {
         let load = |t: &TensorInfo, cols: usize| -> Option<(u32, usize, usize)> {
             let mut dtype = t.dtype;
             let mut rb = quant::nbytes(t.dtype, cols).ok()?;
-            if dtype == quant::GGML_TYPE_IQ4_XS {
+            if quant::needs_q8_requant(dtype) {
                 dtype = quant::GGML_TYPE_Q8_0;
                 rb = cols / 32 * 34;
             }
@@ -6181,17 +6184,17 @@ impl Q4Exp {
 
     fn moe_gpu_dtypes_ok(&self, l: usize) -> bool {
         let supported = |dt: u32| {
-            matches!(
-                dt,
-                quant::GGML_TYPE_Q4_0
-                    | quant::GGML_TYPE_Q8_0
-                    | quant::GGML_TYPE_Q2_K
-                    | quant::GGML_TYPE_Q3_K
-                    | quant::GGML_TYPE_Q4_K
-                    | quant::GGML_TYPE_Q5_K
-                    | quant::GGML_TYPE_Q6_K
-                    | quant::GGML_TYPE_IQ4_XS
-            )
+            quant::needs_q8_requant(dt)
+                || matches!(
+                    dt,
+                    quant::GGML_TYPE_Q4_0
+                        | quant::GGML_TYPE_Q8_0
+                        | quant::GGML_TYPE_Q2_K
+                        | quant::GGML_TYPE_Q3_K
+                        | quant::GGML_TYPE_Q4_K
+                        | quant::GGML_TYPE_Q5_K
+                        | quant::GGML_TYPE_Q6_K
+                )
         };
         for name in [
             format!("blk.{l}.ffn_gate_exps.weight"),
@@ -6857,18 +6860,22 @@ impl Q4Exp {
         }
         let load_mat = |t: &TensorInfo| -> Result<Mat> {
             let cols = t.dims[0] as usize;
-            let rb = quant::nbytes(t.dtype, cols)?;
-            let bb = match t.dtype {
+            let mut dtype = t.dtype;
+            let mut rb = quant::nbytes(t.dtype, cols)?;
+            if quant::needs_q8_requant(dtype) {
+                dtype = quant::GGML_TYPE_Q8_0;
+                rb = cols / 32 * 34;
+            }
+            let bb = match dtype {
                 quant::GGML_TYPE_Q8_0 => 34,
                 quant::GGML_TYPE_Q2_K => 84,
                 quant::GGML_TYPE_Q3_K => 110,
                 quant::GGML_TYPE_Q4_K => 144,
                 quant::GGML_TYPE_Q5_K => 176,
                 quant::GGML_TYPE_Q6_K => 210,
-                quant::GGML_TYPE_IQ4_XS => 136,
                 _ => anyhow::bail!("no multi kernel for dtype {}", t.dtype),
             };
-            Ok(Mat { dtype: t.dtype, rb, nb: rb / bb })
+            Ok(Mat { dtype, rb, nb: rb / bb })
         };
         // multi kernels need uniform dtype across the span of one launch
         let dtype_ok = |dt: u32, rb: usize, cols: usize| {
@@ -6883,7 +6890,7 @@ impl Q4Exp {
         // dtypes lacking a device kernel are requantized to Q8_0 inside the
         // upload workers; the launch geometry then follows the converted rows
         let eff = |dt: u32, cols: usize| -> (u32, usize) {
-            if dt == quant::GGML_TYPE_IQ4_XS {
+            if quant::needs_q8_requant(dt) {
                 (quant::GGML_TYPE_Q8_0, cols / 32 * 34)
             } else {
                 (dt, 0)
@@ -7418,7 +7425,7 @@ impl Q4Exp {
             let mut dtype = t.dtype;
             // upload workers requantize kernel-less dtypes to Q8_0, so the
             // resident bytes follow the converted row geometry
-            if dtype == quant::GGML_TYPE_IQ4_XS {
+            if quant::needs_q8_requant(dtype) {
                 dtype = quant::GGML_TYPE_Q8_0;
                 rb = cols / 32 * 34;
             }

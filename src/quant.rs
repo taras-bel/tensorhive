@@ -7,6 +7,10 @@
 use anyhow::{bail, Result};
 use half::f16;
 
+use crate::quant_iq_tables::{
+    IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
+};
+
 pub const GGML_TYPE_F32: u32 = 0;
 pub const GGML_TYPE_F16: u32 = 1;
 pub const GGML_TYPE_Q4_0: u32 = 2;
@@ -21,9 +25,33 @@ pub const GGML_TYPE_Q4_K: u32 = 12;
 pub const GGML_TYPE_Q5_K: u32 = 13;
 pub const GGML_TYPE_Q6_K: u32 = 14;
 pub const GGML_TYPE_Q8_K: u32 = 15;
+pub const GGML_TYPE_IQ2_XXS: u32 = 16;
+pub const GGML_TYPE_IQ2_XS: u32 = 17;
+pub const GGML_TYPE_IQ3_XXS: u32 = 18;
+pub const GGML_TYPE_IQ1_S: u32 = 19;
 pub const GGML_TYPE_IQ4_NL: u32 = 20;
+pub const GGML_TYPE_IQ3_S: u32 = 21;
+pub const GGML_TYPE_IQ2_S: u32 = 22;
 pub const GGML_TYPE_IQ4_XS: u32 = 23;
+pub const GGML_TYPE_IQ1_M: u32 = 29;
 pub const GGML_TYPE_BF16: u32 = 30;
+pub const GGML_TYPE_Q2_0: u32 = 42;
+
+pub fn needs_q8_requant(t: u32) -> bool {
+    matches!(
+        t,
+        GGML_TYPE_IQ2_XXS
+            | GGML_TYPE_IQ2_XS
+            | GGML_TYPE_IQ3_XXS
+            | GGML_TYPE_IQ1_S
+            | GGML_TYPE_IQ4_NL
+            | GGML_TYPE_IQ3_S
+            | GGML_TYPE_IQ2_S
+            | GGML_TYPE_IQ4_XS
+            | GGML_TYPE_IQ1_M
+            | GGML_TYPE_Q2_0
+    )
+}
 
 pub fn type_name(t: u32) -> &'static str {
     match t {
@@ -41,9 +69,17 @@ pub fn type_name(t: u32) -> &'static str {
         GGML_TYPE_Q5_K => "Q5_K",
         GGML_TYPE_Q6_K => "Q6_K",
         GGML_TYPE_Q8_K => "Q8_K",
+        GGML_TYPE_IQ2_XXS => "IQ2_XXS",
+        GGML_TYPE_IQ2_XS => "IQ2_XS",
+        GGML_TYPE_IQ3_XXS => "IQ3_XXS",
+        GGML_TYPE_IQ1_S => "IQ1_S",
         GGML_TYPE_IQ4_NL => "IQ4_NL",
+        GGML_TYPE_IQ3_S => "IQ3_S",
+        GGML_TYPE_IQ2_S => "IQ2_S",
         GGML_TYPE_IQ4_XS => "IQ4_XS",
+        GGML_TYPE_IQ1_M => "IQ1_M",
         GGML_TYPE_BF16 => "BF16",
+        GGML_TYPE_Q2_0 => "Q2_0",
         _ => "unsupported",
     }
 }
@@ -54,7 +90,10 @@ pub fn block_size(t: u32) -> Option<usize> {
         GGML_TYPE_Q4_0 | GGML_TYPE_Q4_1 | GGML_TYPE_Q5_0 | GGML_TYPE_Q5_1
         | GGML_TYPE_Q8_0 | GGML_TYPE_Q8_1 => 32,
         GGML_TYPE_Q2_K | GGML_TYPE_Q3_K | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K
-        | GGML_TYPE_Q6_K | GGML_TYPE_Q8_K => 256,
+        | GGML_TYPE_Q6_K | GGML_TYPE_Q8_K | GGML_TYPE_IQ2_XXS | GGML_TYPE_IQ2_XS
+        | GGML_TYPE_IQ3_XXS | GGML_TYPE_IQ1_S | GGML_TYPE_IQ3_S | GGML_TYPE_IQ2_S
+        | GGML_TYPE_IQ1_M => 256,
+        GGML_TYPE_Q2_0 => 64,
         GGML_TYPE_IQ4_NL => 32,
         GGML_TYPE_IQ4_XS => 256,
         GGML_TYPE_BF16 => 1,
@@ -78,9 +117,17 @@ pub fn type_size(t: u32) -> Option<usize> {
         GGML_TYPE_Q5_K => 176,
         GGML_TYPE_Q6_K => 210,
         GGML_TYPE_Q8_K => 292,
+        GGML_TYPE_IQ2_XXS => 66,
+        GGML_TYPE_IQ2_XS => 74,
+        GGML_TYPE_IQ3_XXS => 98,
+        GGML_TYPE_IQ1_S => 50,
+        GGML_TYPE_IQ3_S => 110,
+        GGML_TYPE_IQ2_S => 82,
+        GGML_TYPE_IQ1_M => 56,
         GGML_TYPE_IQ4_NL => 18,
         GGML_TYPE_IQ4_XS => 136,
         GGML_TYPE_BF16 => 2,
+        GGML_TYPE_Q2_0 => 18,
         _ => return None,
     })
 }
@@ -100,6 +147,25 @@ pub fn nbytes(t: u32, n: usize) -> Result<usize> {
 
 fn f16_at(b: &[u8], off: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([b[off], b[off + 1]])).to_f32()
+}
+
+fn u16_at(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+fn u32_at(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+const IQ1S_DELTA: f32 = 0.125;
+
+#[inline]
+fn sign_mask(v: u8, bit: usize) -> f32 {
+    if v & (1u8 << bit) != 0 {
+        -1.0
+    } else {
+        1.0
+    }
 }
 
 fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
@@ -366,6 +432,194 @@ fn dequant_block(t: u32, b: &[u8], out: &mut [f32]) {
                 for j in 0..16 {
                     out[ib * 32 + j] = dl * GRID[(qrow[j] & 0x0F) as usize] as f32;
                     out[ib * 32 + j + 16] = dl * GRID[(qrow[j] >> 4) as usize] as f32;
+                }
+            }
+        }
+        GGML_TYPE_Q2_0 => {
+            let d = f16_at(b, 0);
+            let qs = &b[2..18];
+            for j in 0..64 {
+                let q = (qs[j / 4] >> ((j % 4) * 2)) & 3;
+                out[j] = d * (q as i32 - 1) as f32;
+            }
+        }
+        GGML_TYPE_IQ2_XXS => {
+            let d = f16_at(b, 0);
+            for ib32 in 0..8 {
+                let q = &b[2 + ib32 * 8..2 + ib32 * 8 + 8];
+                let aux32 = u32_at(q, 4);
+                let db = d * (0.5 + (aux32 >> 28) as f32) * 0.25;
+                for l in 0..4 {
+                    let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
+                    let grid = IQ2XXS_GRID[q[l] as usize].to_le_bytes();
+                    for j in 0..8 {
+                        out[ib32 * 32 + l * 8 + j] = db * grid[j] as f32 * sign_mask(signs, j);
+                    }
+                }
+            }
+        }
+        GGML_TYPE_IQ2_XS => {
+            let d = f16_at(b, 0);
+            let scales = &b[66..74];
+            for ib32 in 0..8 {
+                let db0 = d * (0.5 + (scales[ib32] & 0x0f) as f32) * 0.25;
+                let db1 = d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25;
+                let db = [db0, db1];
+                for l in 0..4 {
+                    let qoff = 2 + ib32 * 8 + l * 2;
+                    let qv = u16_at(b, qoff);
+                    let grid = IQ2XS_GRID[(qv & 511) as usize].to_le_bytes();
+                    let signs = KSIGNS_IQ2XS[(qv >> 9) as usize];
+                    let dl = db[l / 2];
+                    for j in 0..8 {
+                        out[ib32 * 32 + l * 8 + j] = dl * grid[j] as f32 * sign_mask(signs, j);
+                    }
+                }
+            }
+        }
+        GGML_TYPE_IQ2_S => {
+            let d = f16_at(b, 0);
+            let qs = &b[2..34];
+            let signs_qs = &b[34..66];
+            let qh = &b[66..74];
+            let scales = &b[74..82];
+            for ib32 in 0..8 {
+                let db0 = d * (0.5 + (scales[ib32] & 0x0f) as f32) * 0.25;
+                let db1 = d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25;
+                let db = [db0, db1];
+                for l in 0..4 {
+                    let idx =
+                        qs[ib32 * 4 + l] as usize | (((qh[ib32] as usize) << (8 - 2 * l)) & 0x300);
+                    let grid = IQ2S_GRID[idx].to_le_bytes();
+                    let signs = signs_qs[ib32 * 4 + l];
+                    let dl = db[l / 2];
+                    for j in 0..8 {
+                        out[ib32 * 32 + l * 8 + j] = dl * grid[j] as f32 * sign_mask(signs, j);
+                    }
+                }
+            }
+        }
+        GGML_TYPE_IQ3_XXS => {
+            let d = f16_at(b, 0);
+            for ib32 in 0..8 {
+                let aux32 = u32_at(b, 2 + 64 + ib32 * 4);
+                let db = d * (0.5 + (aux32 >> 28) as f32) * 0.5;
+                for l in 0..4 {
+                    let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
+                    let g1 = IQ3XXS_GRID[b[2 + ib32 * 8 + 2 * l] as usize].to_le_bytes();
+                    let g2 = IQ3XXS_GRID[b[2 + ib32 * 8 + 2 * l + 1] as usize].to_le_bytes();
+                    for j in 0..4 {
+                        out[ib32 * 32 + l * 8 + j] = db * g1[j] as f32 * sign_mask(signs, j);
+                        out[ib32 * 32 + l * 8 + j + 4] =
+                            db * g2[j] as f32 * sign_mask(signs, j + 4);
+                    }
+                }
+            }
+        }
+        GGML_TYPE_IQ3_S => {
+            let d = f16_at(b, 0);
+            let qs = &b[2..66];
+            let qh = &b[66..74];
+            let signs = &b[74..106];
+            let scales = &b[106..110];
+            for ibpair in 0..4 {
+                let ib32 = ibpair * 2;
+                let db1 = d * (1 + 2 * (scales[ibpair] & 0x0f) as i32) as f32;
+                let db2 = d * (1 + 2 * (scales[ibpair] >> 4) as i32) as f32;
+                for half in 0..2 {
+                    let ib = ib32 + half;
+                    let db = if half == 0 { db1 } else { db2 };
+                    let qhb = qh[ib] as usize;
+                    let qsbase = ib * 8;
+                    let sgbase = ib * 4;
+                    for l in 0..4 {
+                        let idx1 = qs[qsbase + 2 * l] as usize | ((qhb << (8 - 2 * l)) & 256);
+                        let idx2 = qs[qsbase + 2 * l + 1] as usize | ((qhb << (7 - 2 * l)) & 256);
+                        let g1 = IQ3S_GRID[idx1].to_le_bytes();
+                        let g2 = IQ3S_GRID[idx2].to_le_bytes();
+                        let sg = signs[sgbase + l];
+                        for j in 0..4 {
+                            out[ib * 32 + l * 8 + j] = db * g1[j] as f32 * sign_mask(sg, j);
+                            out[ib * 32 + l * 8 + j + 4] = db * g2[j] as f32 * sign_mask(sg, j + 4);
+                        }
+                    }
+                }
+            }
+        }
+        GGML_TYPE_IQ1_S => {
+            let d = f16_at(b, 0);
+            let qs = &b[2..34];
+            let qh = &b[34..50];
+            for ib in 0..8 {
+                let qhv = u16_at(qh, ib * 2) as usize;
+                let dl = d * (2 * ((qhv >> 12) & 7) + 1) as f32;
+                let delta = if qhv & 0x8000 != 0 {
+                    -IQ1S_DELTA
+                } else {
+                    IQ1S_DELTA
+                };
+                for l in 0..4 {
+                    let idx = qs[ib * 4 + l] as usize | (((qhv >> (3 * l)) & 7) << 8);
+                    let grid = IQ1S_GRID[idx].to_le_bytes();
+                    for j in 0..8 {
+                        out[ib * 32 + l * 8 + j] = dl * ((grid[j] as i8) as f32 + delta);
+                    }
+                }
+            }
+        }
+        GGML_TYPE_IQ1_M => {
+            let qs = &b[0..32];
+            let qh = &b[32..48];
+            let scales = &b[48..56];
+            let sc0 = u16_at(scales, 0) as u32;
+            let sc1 = u16_at(scales, 2) as u32;
+            let sc2 = u16_at(scales, 4) as u32;
+            let sc3 = u16_at(scales, 6) as u32;
+            let scale_bits =
+                ((sc0 >> 12) | ((sc1 >> 8) & 0x00f0) | ((sc2 >> 4) & 0x0f00) | (sc3 & 0xf000))
+                    as u16;
+            let d = f16::from_bits(scale_bits).to_f32();
+            for ib in 0..8 {
+                let scv = u16_at(scales, ib & !1) as usize;
+                let shift = 6 * (ib % 2);
+                let dl1 = d * (2 * ((scv >> shift) & 7) + 1) as f32;
+                let dl2 = d * (2 * ((scv >> (shift + 3)) & 7) + 1) as f32;
+                let qh0 = qh[ib * 2] as usize;
+                let qh1 = qh[ib * 2 + 1] as usize;
+                let idx = [
+                    qs[ib * 4] as usize | ((qh0 << 8) & 0x700),
+                    qs[ib * 4 + 1] as usize | ((qh0 << 4) & 0x700),
+                    qs[ib * 4 + 2] as usize | ((qh1 << 8) & 0x700),
+                    qs[ib * 4 + 3] as usize | ((qh1 << 4) & 0x700),
+                ];
+                let delta = [
+                    if qh0 & 0x08 != 0 {
+                        -IQ1S_DELTA
+                    } else {
+                        IQ1S_DELTA
+                    },
+                    if qh0 & 0x80 != 0 {
+                        -IQ1S_DELTA
+                    } else {
+                        IQ1S_DELTA
+                    },
+                    if qh1 & 0x08 != 0 {
+                        -IQ1S_DELTA
+                    } else {
+                        IQ1S_DELTA
+                    },
+                    if qh1 & 0x80 != 0 {
+                        -IQ1S_DELTA
+                    } else {
+                        IQ1S_DELTA
+                    },
+                ];
+                for l in 0..4 {
+                    let grid = IQ1S_GRID[idx[l]].to_le_bytes();
+                    let dl = if l < 2 { dl1 } else { dl2 };
+                    for j in 0..8 {
+                        out[ib * 32 + l * 8 + j] = dl * ((grid[j] as i8) as f32 + delta[l]);
+                    }
                 }
             }
         }

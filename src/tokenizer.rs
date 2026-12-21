@@ -172,6 +172,9 @@ impl Tokenizer {
 ]*|\s*[
 ]+|\s+(?!\S)|\s+"
             }
+            "qwen35" | "qwen4" => {
+                r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+            }
             "inkling2" => {
                 // llama.cpp GPT4O/tekken words: ASCII case splits the two
                 // word shapes, while non-ASCII letters/marks can satisfy both
@@ -208,7 +211,7 @@ impl Tokenizer {
             specials,
             stop,
             add_bos,
-            ignore_merges: pre_name == "inkling2",
+            ignore_merges: pre_name == "inkling2" || pre_name == "qwen4",
         })
     }
 

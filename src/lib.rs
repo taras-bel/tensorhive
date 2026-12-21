@@ -12,6 +12,7 @@ pub mod npu;
 pub mod opencl;
 pub mod passport;
 pub mod quant;
+pub mod quant_iq_tables;
 pub mod qwen4exp;
 pub mod safetensors;
 pub mod convert;
