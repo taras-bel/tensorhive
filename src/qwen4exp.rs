@@ -8156,7 +8156,6 @@ impl Q4Exp {
                 t_dload += tdl.elapsed().as_secs_f32() * 1000.0;
             }
             let gate_logit = logits_buf[cfg.n_expert];
-            let router: Vec<f32> = logits_buf[..cfg.n_expert].to_vec();
             let rldump_all = std::env::var("TENSORHIVE_Q4_FFDUMP").map(|v| v == "all").unwrap_or(false);
             if std::env::var_os("TENSORHIVE_Q4_FFDUMP").is_some() && (l == 0 || rldump_all) {
                 let mut h = 0xcbf29ce484222325u64;
@@ -8169,16 +8168,45 @@ impl Q4Exp {
                 eprintln!("[rlhost] l{l} pos{pos} rl={:.6?} rlh={h:016x}", &logits_buf[..4]);
             }
 
-            // expert selection on host
-            let mut router = router;
-            softmax(&mut router);
+            // expert selection on host: softmax in place and exact stable
+            // top-k insertion. This is the same ordering contract as the old
+            // stable full sort (weight descending, lower index first on ties),
+            // but avoids two per-layer heap allocations and the 256-way sort.
+            softmax(&mut logits_buf[..cfg.n_expert]);
+            let router = &logits_buf[..cfg.n_expert];
             let k = cfg.n_expert_used.min(cfg.n_expert);
-            let mut order: Vec<usize> = (0..router.len()).collect();
-            order.sort_by(|&a, &b| router[b].partial_cmp(&router[a]).unwrap_or(std::cmp::Ordering::Equal));
-            order.truncate(k);
+            let mut order_arr = [usize::MAX; 8];
+            let mut order_vec = Vec::new();
+            let order: &[usize] = if k == 8 && router.len() >= 8 {
+                let mut n = 0usize;
+                for i in 0..router.len() {
+                    let mut ins = n;
+                    for j in 0..n {
+                        if router[i] > router[order_arr[j]] {
+                            ins = j;
+                            break;
+                        }
+                    }
+                    if ins < 8 {
+                        let mut z = if n < 8 { n } else { 7 };
+                        while z > ins {
+                            order_arr[z] = order_arr[z - 1];
+                            z -= 1;
+                        }
+                        order_arr[ins] = i;
+                        if n < 8 { n += 1; }
+                    }
+                }
+                &order_arr
+            } else {
+                order_vec.extend(0..router.len());
+                order_vec.sort_by(|&a, &b| router[b].partial_cmp(&router[a]).unwrap_or(std::cmp::Ordering::Equal));
+                order_vec.truncate(k);
+                &order_vec
+            };
             let wsum: f32 = order.iter().map(|&e| router[e]).sum();
             let renorm = if wsum > 0.0 { wsum } else { 1.0 };
-            for &e in &order {
+            for &e in order {
                 let idx = l * 512 + e.min(511);
                 if idx < POP_COUNT.len() {
                     POP_COUNT[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8214,12 +8242,13 @@ impl Q4Exp {
                         let same = slot.iter().filter(|e| order.contains(e)).count();
                         SPEC_TOT.fetch_add(8, std::sync::atomic::Ordering::Relaxed);
                         SPEC_HIT.fetch_add(same as u64, std::sync::atomic::Ordering::Relaxed);
-                        if slot.as_slice() == order.as_slice() {
+                        if slot.as_slice() == order {
                             SPEC_EXACT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         SPEC_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    *slot = order.clone();
+                    slot.clear();
+                    slot.extend_from_slice(order);
                 }
             }
 
@@ -8239,7 +8268,7 @@ impl Q4Exp {
                 let bits: Vec<String> = w.iter().map(|x| format!("{:08x}", x.to_bits())).collect();
                 eprintln!("[hosttab] l0 pos{pos} order={order:?} weights={:.6?} sharedw={:.6} twh={h:016x} bits={}", w, sharedw, bits.join(","));
             }
-            let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm, 0)?;
+            let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, order, router, renorm, 0)?;
             if turndbg && pos == 40 && l % 10 == 0 {
                 eprintln!("[turn] l{l}: syncend->sele {:.0}us moe {:.0}us",
                     t_presele.duration_since(t_syncend).as_secs_f32() * 1e6,
@@ -8299,11 +8328,13 @@ impl Q4Exp {
                     eprintln!("[cpost] l{l} pos{pos} resh={h:016x}");
                 }
             }
-            // WDDM submission batching experiment: without a flush kick the
-            // driver may hold the expert work in the user-mode buffer until
-            // the next sync point, extending the GPU-idle resolution window
+            // WDDM submission batching: without a flush kick the driver may
+            // hold the expert work in the user-mode buffer until the next
+            // sync point, extending the GPU-idle resolution window. Measured
+            // ABBA win ~0.45ms/token with bitwise-identical output; keep an
+            // opt-out for isolation tests.
             static FLUSHK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *FLUSHK.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_FLUSHK").is_some()) {
+            if *FLUSHK.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOFLUSHK").is_none()) {
                 cu.flush_stream();
             }
             if timing && !layer_evts.is_empty() {

@@ -157,6 +157,7 @@ pub struct Gguf {
     pub version: u32,
     pub metadata: HashMap<String, MetaValue>,
     pub tensors: Vec<TensorInfo>,
+    tensor_index: HashMap<String, usize>,
     pub data_start: usize,
     /// One mmap per shard; multi-part models (`...-00001-of-00002.gguf`) are
     /// opened as a single logical model with tensors tagged by shard.
@@ -374,8 +375,12 @@ impl Gguf {
             .and_then(|v| v.as_u64())
             .unwrap_or(32) as usize;
         validate_layout(&tensors, &maps, &data_starts, alignment)?;
+        let mut tensor_index = HashMap::with_capacity(tensors.len());
+        for (i, t) in tensors.iter().enumerate() {
+            tensor_index.entry(t.name.clone()).or_insert(i);
+        }
         let data_start = data_starts[0];
-        Ok(Self { version, metadata, tensors, data_start, maps, data_starts, shard_files: shard_paths })
+        Ok(Self { version, metadata, tensors, tensor_index, data_start, maps, data_starts, shard_files: shard_paths })
     }
 
     pub fn get(&self, key: &str) -> Option<&MetaValue> {
@@ -421,7 +426,7 @@ impl Gguf {
     }
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
-        self.tensors.iter().find(|t| t.name == name)
+        self.tensor_index.get(name).map(|&i| &self.tensors[i])
     }
 
     /// Byte length of a tensor's payload.
