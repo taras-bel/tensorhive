@@ -267,7 +267,7 @@ struct Scratch {
 
 pub struct Cuda {
     _cudart_lib: Library,
-    _cublas_lib: Library,
+    _cublas_lib: Option<Library>,
     _cuda_lib: Option<Library>,
     malloc: CudaMalloc,
     free: CudaFree,
@@ -283,7 +283,7 @@ pub struct Cuda {
     stream_sync: Option<CudaStreamSynchronize>,
     mem_get_info: CudaMemGetInfo,
     sync: CudaDeviceSynchronize,
-    gemm: CublasGemmEx,
+    gemm: Option<CublasGemmEx>,
     gemm_batched: Option<CublasGemmStridedBatchedEx>,
     handle: *mut c_void,
     cu_launch: Option<CuLaunchKernel>,
@@ -549,7 +549,13 @@ impl Cuda {
             return None;
         }
         let cudart_lib = load_cudart()?;
-        let cublas_lib = load_cublas()?;
+        // cuBLAS is optional: it accelerates batched prefill GEMM/attention,
+        // but the decode path is fully covered by the custom kernels. Shipping
+        // without the (huge) cublasLt redistributable must not kill CUDA.
+        let cublas_lib = load_cublas();
+        if cublas_lib.is_none() {
+            eprintln!("[cuda] cublas not found — batched-GEMM acceleration off, decode unaffected");
+        }
         // SAFETY: symbol names and signatures are fixed by the CUDA runtime ABI.
         unsafe {
             let malloc: CudaMalloc = *cudart_lib.get(b"cudaMalloc\0").ok()?;
@@ -590,22 +596,24 @@ impl Cuda {
             let mem_get_info: CudaMemGetInfo = *cudart_lib.get(b"cudaMemGetInfo\0").ok()?;
             let sync: CudaDeviceSynchronize = *cudart_lib.get(b"cudaDeviceSynchronize\0").ok()?;
             let get_count: CudaGetDeviceCount = *cudart_lib.get(b"cudaGetDeviceCount\0").ok()?;
-            let create: CublasCreate = *cublas_lib.get(b"cublasCreate_v2\0").ok()?;
-            let set_stream: Option<CublasSetStream> =
-                cublas_lib.get(b"cublasSetStream_v2\0").ok().map(|s| *s);
-            let gemm: CublasGemmEx = *cublas_lib.get(b"cublasGemmEx\0").ok()?;
-            let gemm_batched: Option<CublasGemmStridedBatchedEx> = cublas_lib
-                .get::<CublasGemmStridedBatchedEx>(b"cublasGemmStridedBatchedEx\0")
-                .ok()
-                .map(|s| *s);
+            let create: Option<CublasCreate> = cublas_lib.as_ref()
+                .and_then(|l| l.get::<CublasCreate>(b"cublasCreate_v2\0").ok().map(|s| *s));
+            let set_stream: Option<CublasSetStream> = cublas_lib.as_ref()
+                .and_then(|l| l.get::<CublasSetStream>(b"cublasSetStream_v2\0").ok().map(|s| *s));
+            let gemm: Option<CublasGemmEx> = cublas_lib.as_ref()
+                .and_then(|l| l.get::<CublasGemmEx>(b"cublasGemmEx\0").ok().map(|s| *s));
+            let gemm_batched: Option<CublasGemmStridedBatchedEx> = cublas_lib.as_ref()
+                .and_then(|l| l.get::<CublasGemmStridedBatchedEx>(b"cublasGemmStridedBatchedEx\0").ok().map(|s| *s));
 
             let mut count = 0i32;
             if get_count(&mut count).failed() || count <= 0 {
                 return None;
             }
             let mut handle: *mut c_void = std::ptr::null_mut();
-            if create(&mut handle).failed() || handle.is_null() {
-                return None;
+            if let Some(create) = create {
+                if create(&mut handle).failed() {
+                    handle = std::ptr::null_mut();
+                }
             }
             let mut free_bytes = 0usize;
             let mut total = 0usize;
@@ -2931,8 +2939,12 @@ impl Cuda {
         let beta = 0.0f32;
         // Rows `start..start+count` of the resident f16 matrix.
         let a_ptr = unsafe { (w.ptr as *mut u8).add(start * cols * 2) } as *const c_void;
+        let gemm = match self.gemm {
+            Some(g) if !self.handle.is_null() => g,
+            _ => return None,
+        };
         let rc = unsafe {
-            (self.gemm)(
+            gemm(
                 self.handle,
                 CUBLAS_OP_T,
                 CUBLAS_OP_N,
@@ -6381,8 +6393,12 @@ pub fn gemv_batch_dp4a_raw(
         // A = W row-major [rows, cols] used as column-major [cols, rows],
         // transposed -> [rows, cols]; B = X row-major [batch, cols] as
         // column-major [cols, batch].
+        let gemm = match self.gemm {
+            Some(g) if !self.handle.is_null() => g,
+            _ => return false,
+        };
         let rc = unsafe {
-            (self.gemm)(
+            gemm(
                 self.handle,
                 CUBLAS_OP_T,
                 CUBLAS_OP_N,
