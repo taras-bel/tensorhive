@@ -5442,10 +5442,12 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
             const int gi = mixflag ? r : 2 * r;
             const int ui = mixflag ? 8 + r : 2 * r + 1;
             const unsigned long long g = mirror[e * 3];
-            if (g != 0ull) {
+            const unsigned long long uu = mirror[e * 3 + 1];
+            const unsigned long long dd = mirror[e * 3 + 2];
+            if (g != 0ull && uu != 0ull && dd != 0ull) {
                 tgu[gi] = g;
-                tgu[ui] = mirror[e * 3 + 1];
-                tdown[r] = mirror[e * 3 + 2];
+                tgu[ui] = uu;
+                tdown[r] = dd;
             } else {
                 tgu[gi] = 0ull;
                 tgu[ui] = 0ull;
@@ -5496,13 +5498,12 @@ extern "C" __global__ void miss_doorbell(const unsigned int *__restrict__ misscn
     const unsigned int want = misscnt[0];
     if (want == 0) return;
     const unsigned int seq = misscnt[2];
-    unsigned int spins = 0;
-    // PROBE BUILD: bounded 50us spin — diagnostics for copy starvation,
-    // numerically wrong output but reveals whether copies flow again
+    // unbounded wait: the watcher services misses through the copy engine
+    // (~500us-class) and the chain must not proceed on unpatched entries —
+    // a bounded bail here was a probe-build diagnostic and produces
+    // numerically wrong output
     while (*done_pin != seq) {
         __nanosleep(200);
-        spins++;
-        if (spins > 250u) break;
     }
 }
 

@@ -3679,10 +3679,13 @@ impl Q4Exp {
         } else {
             &ws.norm
         };
-        if !cu.quantize_q8_batch_to(xsrc, 1, embd, q8x_vals, q8x_sc) {
+        static NOQCHAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let noqchain = *NOQCHAIN.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOG_QUANT").is_some());
+        if !noqchain && !cu.quantize_q8_batch_to(xsrc, 1, embd, q8x_vals, q8x_sc) {
             eprintln!("[chain] devres-chain fail #1");
             return None;
         }
+        let _ = xsrc;
         // phase A fused: one launch covers every gate+up of every expert.
         // The table carries entries interleaved [g0,u0,g1,u1,...] so mat 2e
         // (gate) lands its rows at y[2e*ff] and mat 2e+1 (up) at y[(2e+1)*ff]
@@ -4202,44 +4205,47 @@ impl Q4Exp {
                         if dbg {
                             eprintln!("[watcher] l{l} seq{seq} target{target}");
                         }
-                        // cpu-miss dispatch: every missed expert goes to the
-                        // host pool which evaluates it straight out of the
-                        // gguf mmap — no upload, no wait, no table patching.
-                        // The merge kernel at the layer's tail spins on the
-                        // completion counter and adds the contributions in.
-                        let embd4 = 4 * (ctx.pd_stride / 36); // stride = 9*embd*4 -> embd = stride/36
-                        let slotdata = ctx.pindata + l * ctx.pd_stride;
+                        // upload-stall service: every missed expert is admitted
+                        // through the ordinary cache path and the chain waits on
+                        // the doorbell — the gemvs then run on device in fixed
+                        // table order, bitwise-identical to host resolution. The
+                        // cpu-compute merge path is gone: its summation order and
+                        // kernel numerics diverged from the gpu pipeline.
+                        let mut entries: Vec<(usize, usize)> = Vec::new(); // (pos, expert)
                         for i in 0..target {
                             let ent = unsafe { std::ptr::read_volatile((slot + 16 + i * 8) as *const [i32; 2]) };
-                            let pos = ent[0] as usize;
-                            let e = ent[1] as usize;
-                            let w = unsafe { std::ptr::read_volatile((slot + 272 + i * 4) as *const f32) };
+                            entries.push((ent[0] as usize, ent[1] as usize));
+                        }
+                        // pass 1: kick off every admission up front — the copy
+                        // engine overlaps the DMAs instead of serializing them
+                        // behind per-miss completion waits
+                        for &(_, e) in &entries {
                             let (g, u, d) = &ctx.geom[l];
-                            let embd = embd4 / 4;
-                            let job = CpuMissJob {
-                                layer: l,
-                                expert: e,
-                                weight: w,
-                                g: (g.ptr, g.rows * g.rb, g.dtype, g.rb),
-                                u: (u.ptr, u.rows * u.rb, u.dtype, u.rb),
-                                d: (d.ptr, d.rows * d.rb, d.dtype, d.rb),
-                                rows_gu: g.rows,
-                                rows_d: d.rows,
-                                xin: slotdata,
-                                out: slotdata + embd4 + pos * embd4,
-                                cnt: slot + 12,
-                                embd,
-                            };
-                            {
-                                let (mx, cv) = &*ctx.dr.cpuq;
-                                mx.lock().unwrap().push_back(job);
-                                cv.notify_one();
-                            }
-                            // cache warming, best-effort single shot: a hit
-                            // next time costs no cpu at all. Never retry —
-                            // blocking the watcher delays every later layer's
-                            // dispatch, and a full cache simply stays static
-                            if std::env::var_os("TENSORHIVE_Q4_NOWARM").is_none() {
+                            let esz = g.rows * g.rb;
+                            let usz = u.rows * u.rb;
+                            let dsz = d.rows * d.rb;
+                            let gb = unsafe { std::slice::from_raw_parts((g.ptr + e * esz) as *const u8, esz) };
+                            let ub = unsafe { std::slice::from_raw_parts((u.ptr + e * usz) as *const u8, usz) };
+                            let db = unsafe { std::slice::from_raw_parts((d.ptr + e * dsz) as *const u8, dsz) };
+                            let spec = [(g.dtype, g.cols), (u.dtype, u.cols), (d.dtype, d.cols)];
+                            let fpos = [
+                                (g.shard, g.base + (e * esz) as u64),
+                                (u.shard, u.base + (e * usz) as u64),
+                                (d.shard, d.base + (e * dsz) as u64),
+                            ];
+                            let _ = ctx.ev.lock().unwrap().ensure((l, e), gb, ub, db, spec, fpos, false);
+                        }
+                        // pass 2: harvest completion — the copy engine signals
+                        // through pinned memory and ensure() folds it into the
+                        // per-key flag, so re-ensuring is the completion probe.
+                        // On completion the final device pointers land in the
+                        // slot's staging rows for tab_patch.
+                        let mut pending = entries.clone();
+                        let mut rounds = 0u32;
+                        while !pending.is_empty() {
+                            let mut still = Vec::new();
+                            for &(pos, e) in &pending {
+                                let (g, u, d) = &ctx.geom[l];
                                 let esz = g.rows * g.rb;
                                 let usz = u.rows * u.rb;
                                 let dsz = d.rows * d.rb;
@@ -4252,11 +4258,53 @@ impl Q4Exp {
                                     (u.shard, u.base + (e * usz) as u64),
                                     (d.shard, d.base + (e * dsz) as u64),
                                 ];
-                                let _ = ctx.ev.lock().unwrap().ensure((l, e), gb, ub, db, spec, fpos, false);
+                                let r = ctx.ev.lock().unwrap().ensure((l, e), gb, ub, db, spec, fpos, false);
+                                match r {
+                                    Some((gp, up, dp, None)) => {
+                                        // upload complete — publish final pointers
+                                        let st = slot + 80 + pos * 24;
+                                        unsafe {
+                                            std::ptr::write_volatile(st as *mut u64, gp as u64);
+                                            std::ptr::write_volatile((st + 8) as *mut u64, up as u64);
+                                            std::ptr::write_volatile((st + 16) as *mut u64, dp as u64);
+                                        }
+                                    }
+                                    Some((_, _, _, Some(_))) => still.push((pos, e)),
+                                    None => {
+                                        // admission impossible (budget): zeros make
+                                        // the expert contribute nothing — wrong but
+                                        // bounded, and impossible in practice since
+                                        // eviction would have disabled devres first
+                                        eprintln!("[watcher] admission failed l{l} e{e}");
+                                        let st = slot + 80 + pos * 24;
+                                        unsafe {
+                                            std::ptr::write_volatile(st as *mut u64, 0);
+                                            std::ptr::write_volatile((st + 8) as *mut u64, 0);
+                                            std::ptr::write_volatile((st + 16) as *mut u64, 0);
+                                        }
+                                    }
+                                }
+                            }
+                            pending = still;
+                            if !pending.is_empty() {
+                                rounds += 1;
+                                if rounds > 200_000 {
+                                    eprintln!("[watcher] upload completion timeout l{l}");
+                                    for &(pos, _) in &pending {
+                                        let st = slot + 80 + pos * 24;
+                                        unsafe {
+                                            std::ptr::write_volatile(st as *mut u64, 0);
+                                            std::ptr::write_volatile((st + 8) as *mut u64, 0);
+                                            std::ptr::write_volatile((st + 16) as *mut u64, 0);
+                                        }
+                                    }
+                                    break;
+                                }
+                                std::hint::spin_loop();
                             }
                         }
                         if dbg {
-                            eprintln!("[watcher] l{l} seq{seq} dispatched {target} cpu-misses");
+                            eprintln!("[watcher] l{l} seq{seq} uploaded {target} misses");
                         }
                         unsafe { std::ptr::write_volatile((slot + 4) as *mut u32, seq) };
                         last_done[l] = seq;
@@ -4320,6 +4368,19 @@ impl Q4Exp {
     /// a doorbell that holds only while a watcher DMAs the rare missed
     /// experts, and a patch kernel copying their final pointers — then runs
     /// the identical gemv sequence. The host never enters the routing path.
+    #[allow(clippy::too_many_arguments)]
+    fn expert_chain_devres_direct(
+        &self,
+        l: usize,
+        pos: usize,
+        m: ((u32, usize, usize), (u32, usize, usize), (u32, usize, usize), (u32, usize, usize), (u32, usize, usize), (u32, usize, usize)),
+        nexp: usize,
+        ff_d: usize,
+        embd_d: usize,
+    ) -> bool {
+        self.expert_chain_devres(l, pos, m.0, m.1, m.2, m.3, m.4, m.5, nexp, ff_d, embd_d).is_some()
+    }
+
     fn expert_chain_devres(
         &self,
         l: usize,
@@ -4333,6 +4394,30 @@ impl Q4Exp {
         nexp: usize,
         ff: usize,
         embd: usize,
+    ) -> Option<()> {
+        self.expert_chain_devres_res(l, pos, gm.0 != um.0, nexp)?;
+        let ws = self.expws.as_ref()?;
+        let dr = self.devres.as_ref()?;
+        let slot = l % 64;
+        let tab_ptr = unsafe { dr.tabs.ptr().add(slot * 256) };
+        self.expert_chain_kernels(
+            std::ptr::null(),
+            tab_ptr,
+            gm, um, dm, sgm, sum, sdm,
+            nexp, ff, embd, true,
+        )?;
+        Some(())
+    }
+
+    // resolution half of the devres chain: route_resolve + doorbell +
+    // tab_patch. Split out so graph-capture bisection can record/replay the
+    // halves independently (TENSORHIVE_Q4_NOG_RES / TENSORHIVE_Q4_NOG_KERN).
+    fn expert_chain_devres_res(
+        &self,
+        l: usize,
+        pos: usize,
+        mix: bool,
+        nexp: usize,
     ) -> Option<()> {
         let ws = self.expws.as_ref()?;
         let dr = self.devres.as_ref()?;
@@ -4348,26 +4433,6 @@ impl Q4Exp {
         let mirror_l = unsafe { dr.mirror.ptr().add(l * 257 * 3 * 8) };
         let sptr_l = unsafe { mirror_l.add(256 * 3 * 8) };
 
-        // 0. publish the expert input into the pinned cpu-miss arena first:
-        // in-stream ordering guarantees visibility before the miss list the
-        // resolution kernel is about to write, so host workers can start the
-        // moment the watcher dispatches them
-        {
-            let xin_slot = unsafe { (dr.pindata as *mut u8).add(slot * dr.pindata_stride) };
-            let mut a_src = hcws.mixed.ptr();
-            let mut a_dst = xin_slot as *mut std::ffi::c_void;
-            let mut a_n: i32 = embd as i32;
-            let mut xargs = [
-                crate::cuda::Cuda::arg_ptr(&mut a_src),
-                crate::cuda::Cuda::arg_ptr(&mut a_dst),
-                crate::cuda::Cuda::arg_i32(&mut a_n),
-            ];
-            let grid = ((embd as u32) + 255) / 256;
-            if !cu.launch("xinp_copy", grid, 256, 0, &mut xargs) {
-                eprintln!("[devres] xinp_copy launch failed l{l}");
-                return None;
-            }
-        }
         // 1. routing resolution on device
         {
             // read the same place the ffn prologue wrote the router logits:
@@ -4390,7 +4455,7 @@ impl Q4Exp {
             let mut a_layer: i32 = l as i32;
             let mut a_nexp: i32 = 256;
             let mut a_k: i32 = (nexp - 1) as i32;
-            let mut a_mix: i32 = (gm.0 != um.0) as i32;
+            let mut a_mix: i32 = mix as i32;
             let mut args = [
                 crate::cuda::Cuda::arg_ptr(&mut a_logits),
                 crate::cuda::Cuda::arg_ptr(&mut a_mirror),
@@ -4422,37 +4487,67 @@ impl Q4Exp {
                 eprintln!("[devtab] l0 pos{pos} weights={:.6?} gates={:x?}", w, g);
             }
         }
-        // 2. the gemv sequence over hit entries; missed experts read as
-        // zero-weight rows and contribute nothing here
+        // 2. doorbell + patch: hit-only layers pass through instantly; on a
+        // miss the stream holds until the watcher has DMAed the experts into
+        // the cache and published the final pointers in the pinned staging
+        // rows, then tab_patch folds them into the indirection table. Every
+        // expert is therefore gpu-computed in fixed table order — bitwise
+        // identical to host-mode resolution regardless of hit timing.
+        {
+            let mut a_misscnt = misscnt;
+            let mut a_done = done_pin;
+            let mut dargs = [
+                crate::cuda::Cuda::arg_ptr(&mut a_misscnt),
+                crate::cuda::Cuda::arg_ptr(&mut a_done),
+            ];
+            if !cu.launch("miss_doorbell", 1, 32, 0, &mut dargs) {
+                eprintln!("[devres] miss_doorbell launch failed l{l}");
+                return None;
+            }
+            let mut a_tab2 = tab_ptr;
+            let mut a_misss2 = misss;
+            let mut a_staging = staging;
+            let mut a_misscnt2 = misscnt;
+            let mut a_mix2: i32 = mix as i32;
+            let mut pargs = [
+                crate::cuda::Cuda::arg_ptr(&mut a_tab2),
+                crate::cuda::Cuda::arg_ptr(&mut a_misss2),
+                crate::cuda::Cuda::arg_ptr(&mut a_staging),
+                crate::cuda::Cuda::arg_ptr(&mut a_misscnt2),
+                crate::cuda::Cuda::arg_i32(&mut a_mix2),
+            ];
+            if !cu.launch("tab_patch", 1, 32, 0, &mut pargs) {
+                eprintln!("[devres] tab_patch launch failed l{l}");
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    // kernels half of the devres chain: quantize + fused gemv sequence over
+    // the (already patched) indirection table — capture-bisect counterpart.
+    fn expert_chain_devres_kern(
+        &self,
+        l: usize,
+        gm: (u32, usize, usize),
+        um: (u32, usize, usize),
+        dm: (u32, usize, usize),
+        sgm: (u32, usize, usize),
+        sum: (u32, usize, usize),
+        sdm: (u32, usize, usize),
+        nexp: usize,
+        ff: usize,
+        embd: usize,
+    ) -> Option<()> {
+        let dr = self.devres.as_ref()?;
+        let slot = l % 64;
+        let tab_ptr = unsafe { dr.tabs.ptr().add(slot * 256) };
         self.expert_chain_kernels(
             std::ptr::null(),
             tab_ptr,
             gm, um, dm, sgm, sum, sdm,
             nexp, ff, embd, true,
         )?;
-        // 3. merge the host-computed misses: spins inside the stream until
-        // the cpu pool publishes every contribution, then folds them in.
-        // The host thread never waits — the layer pipeline stays full.
-        {
-            let ws = self.expws.as_ref()?;
-            let out_base = unsafe { (dr.pindata as *mut u8).add(slot * dr.pindata_stride + embd * 4) };
-            let mut a_ff = ws.ff.ptr();
-            let mut a_out = out_base as *mut std::ffi::c_void;
-            let mut a_misss = misss;
-            let mut a_misscnt = misscnt;
-            let mut a_embd: i32 = embd as i32;
-            let mut margs = [
-                crate::cuda::Cuda::arg_ptr(&mut a_ff),
-                crate::cuda::Cuda::arg_ptr(&mut a_out),
-                crate::cuda::Cuda::arg_ptr(&mut a_misss),
-                crate::cuda::Cuda::arg_ptr(&mut a_misscnt),
-                crate::cuda::Cuda::arg_i32(&mut a_embd),
-            ];
-            if !cu.launch("merge_cpu", 1, 256, 0, &mut margs) {
-                eprintln!("[devres] merge_cpu launch failed l{l}");
-                return None;
-            }
-        }
         Some(())
     }
 
@@ -7257,7 +7352,38 @@ impl Q4Exp {
                 // Baked pointers are all layer-static (tabs/pinring/mirror
                 // slots, parity logit slot); pos is diagnostics-only.
                 let ekey = (l % 64) * 4;
+                let noexg = std::env::var_os("TENSORHIVE_Q4_NOEXGRAPH").is_some();
+                // capture-bisect gates: NOG_RES records only the gemv kernels
+                // (resolution runs imperatively before), NOG_KERN records only
+                // the resolution trio (kernels run imperatively after)
+                let nog_res = std::env::var_os("TENSORHIVE_Q4_NOG_RES").is_some();
+                let nog_kern = std::env::var_os("TENSORHIVE_Q4_NOG_KERN").is_some();
                 let ran = match mats {
+                    Some(m) if noexg => self.expert_chain_devres_direct(l, pos, m, nexp, ff_d, embd_d),
+                    Some(m) if nog_res => {
+                        let res = self.expert_chain_devres_res(l, pos, m.0.0 != m.1.0, nexp);
+                        // NOG_QUANT bisect: quantize runs imperatively, the
+                        // graph holds only the gemv sequence
+                        let qok = if std::env::var_os("TENSORHIVE_Q4_NOG_QUANT").is_some() {
+                            if let Some(ws) = self.expws.as_ref() {
+                                if let Some(hcws) = self.hcws.as_ref() {
+                                    let embd_r = (embd_d + 15) & !15;
+                                    let qv = ws.q8x.ptr();
+                                    let qs = unsafe { ws.q8x.ptr().add(embd_r) };
+                                    cu.quantize_q8_batch_to(&hcws.mixed, 1, embd_d, qv, qs)
+                                } else { false }
+                            } else { false }
+                        } else { true };
+                        res.is_some() && qok && self.run_maybe_graphed(&self.expert_graphs, ekey + 1, cu, |eng| {
+                            eng.expert_chain_devres_kern(l, m.0, m.1, m.2, m.3, m.4, m.5, nexp, ff_d, embd_d)
+                        })
+                    }
+                    Some(m) if nog_kern => {
+                        let g = self.run_maybe_graphed(&self.expert_graphs, ekey + 2, cu, |eng| {
+                            eng.expert_chain_devres_res(l, pos, m.0.0 != m.1.0, nexp)
+                        });
+                        g && self.expert_chain_devres_kern(l, m.0, m.1, m.2, m.3, m.4, m.5, nexp, ff_d, embd_d).is_some()
+                    }
                     Some(m) => self.run_maybe_graphed(&self.expert_graphs, ekey, cu, |eng| {
                         eng.expert_chain_devres(l, pos, m.0, m.1, m.2, m.3, m.4, m.5, nexp, ff_d, embd_d)
                     }),
@@ -7265,6 +7391,25 @@ impl Q4Exp {
                 };
                 if !ran {
                     anyhow::bail!("devres expert chain failed l{l}");
+                }
+                // pipeline-depth diagnostic: a full device sync after every
+                // expert chain collapses the in-flight window — if graphed
+                // devres corruption vanishes under this, the root cause is a
+                // cross-layer execution-overlap race, not capture semantics
+                if std::env::var_os("TENSORHIVE_Q4_SYNCEXPERT").is_some() {
+                    cu.sync_dev();
+                }
+                // numeric probe: layer-0 expert output fingerprint — compares
+                // the ff accumulator across modes at the same token position
+                if l == 0 && std::env::var_os("TENSORHIVE_Q4_FFDUMP").is_some() {
+                    if let Some(ws) = self.expws.as_ref() {
+                        cu.flush_stream();
+                        cu.sync_dev();
+                        let mut raw = [0u8; 32];
+                        let okd = cu.download_ptr(ws.ff.ptr(), &mut raw);
+                        let img: [f32; 8] = unsafe { std::mem::transmute::<[u8; 32], [f32; 8]>(raw) };
+                        eprintln!("[ffdump] l0 pos{pos} ff={:.6?} dl={}", img, okd);
+                    }
                 }
             }
             if !devres_ok {
