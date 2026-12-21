@@ -90,6 +90,7 @@ impl Q35Config {
 pub struct Q35Weights {
     pub g: Gguf,
     pub cuda: Option<Arc<crate::cuda::Cuda>>,
+    pub had: Option<Hadamard>,
 }
 
 impl Q35Weights {
@@ -98,6 +99,14 @@ impl Q35Weights {
     }
 
     pub fn matvec(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
+        let xt;
+        let x = match &self.had {
+            Some(h) => {
+                xt = h.transform(name, x);
+                &xt[..]
+            }
+            None => x,
+        };
         let t = self.t(name)?;
         let cols = t.dims[0] as usize;
         let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
@@ -139,6 +148,25 @@ impl Q35Weights {
     /// Any unsupported dtype/kernel falls back to the host path by returning None.
     pub fn matvec_many(&self, names: &[String], x: &[f32]) -> Option<Vec<Vec<f32>>> {
         let cu = self.cuda.as_ref()?;
+        // Hadamard folding: the input transform depends only on the input
+        // vector, so a homogeneous batch shares one transform. Mixed batches
+        // (never produced by the forward pass) refuse the fast path — callers
+        // fall back to per-name matvec, which transforms each input correctly.
+        let xt;
+        let x = match &self.had {
+            Some(h) => {
+                let folded = names.iter().filter(|n| h.names.contains(n.as_str())).count();
+                if folded == 0 {
+                    x
+                } else if folded == names.len() {
+                    xt = h.transform(&names[0], x);
+                    &xt[..]
+                } else {
+                    return None;
+                }
+            }
+            None => x,
+        };
         let mut reqs: Vec<(&str, usize, usize, u32, &[u8])> = Vec::with_capacity(names.len());
         for n in names {
             let t = self.t(n).ok()?;
@@ -241,6 +269,154 @@ fn rope_neox_partial(head: &mut [f32], pos: usize, n_rot: usize, base: f32) {
     }
 }
 
+/// prism.hadamard folding (Loyal-style ternary qwen35): the stored weight is
+/// W_f = W·H·D with the normalized block Hadamard H and ±1 signs D folded in,
+/// so a matmul input must be transformed as x → D·(H·x) (explicit-post sign
+/// mode: signs after the rotation). H is the Sylvester-Walsh matrix with
+/// entries (-1)^popcount(r&c)/sqrt(block) — exactly what the in-place
+/// butterfly produces — applied independently per block_size chunk of the
+/// input. For grouped-GDN models the ssm_out input additionally permutes from
+/// tiled head order [hd, nk, rep] to grouped [hd, rep, nk] first.
+pub struct Hadamard {
+    pub block: usize,
+    pub signs: std::collections::HashMap<usize, Vec<f32>>,
+    pub names: std::collections::HashSet<String>,
+    pub gdn_v_grouped: bool,
+    pub dt_rank: usize,
+    pub n_group: usize,
+}
+
+impl Hadamard {
+    pub fn from_gguf(g: &Gguf) -> Option<Self> {
+        let mode = g.get_str("prism.hadamard.sign_mode")?;
+        if mode != "explicit-post" {
+            eprintln!("[qwen35] hadamard sign_mode {mode} unsupported — weights will be wrong");
+            return None;
+        }
+        let block = g.get_u64("prism.hadamard.block_size").unwrap_or(0) as usize;
+        if block == 0 || (block & (block - 1)) != 0 {
+            eprintln!("[qwen35] hadamard bad block_size {block}");
+            return None;
+        }
+        let widths = g.get_array("prism.hadamard.sign_widths")?;
+        let values = g.get_array("prism.hadamard.sign_values")?;
+        let names_arr = g.get_array("prism.hadamard.weight_names")?;
+        let widths: Vec<usize> = widths
+            .iter()
+            .filter_map(|v| match v {
+                MetaValue::I32(x) => Some(*x as usize),
+                MetaValue::U32(x) => Some(*x as usize),
+                _ => None,
+            })
+            .collect();
+        let values: Vec<f32> = values
+            .iter()
+            .filter_map(|v| match v {
+                MetaValue::I32(x) => Some(*x as f32),
+                _ => None,
+            })
+            .collect();
+        let mut signs = std::collections::HashMap::new();
+        let mut off = 0usize;
+        for &w in &widths {
+            if w % block != 0 || off + w > values.len() {
+                eprintln!("[qwen35] hadamard sign width {w} invalid");
+                return None;
+            }
+            signs.insert(w, values[off..off + w].to_vec());
+            off += w;
+        }
+        let names: std::collections::HashSet<String> = names_arr
+            .iter()
+            .filter_map(|v| match v {
+                MetaValue::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
+        let h = Self {
+            block,
+            signs,
+            names,
+            gdn_v_grouped: matches!(g.get("prism.hadamard.gdn_v_grouped"), Some(MetaValue::Bool(true))),
+            dt_rank: g.get_u64("qwen35.ssm.time_step_rank").unwrap_or(0) as usize,
+            n_group: g.get_u64("qwen35.ssm.group_count").unwrap_or(0) as usize,
+        };
+        eprintln!(
+            "[qwen35] hadamard folding: {} weights, block {}, sign widths {:?}",
+            h.names.len(),
+            h.block,
+            h.signs.keys().collect::<Vec<_>>()
+        );
+        Some(h)
+    }
+
+    /// In-place fast Walsh-Hadamard butterfly on one chunk (length must be a
+    /// power of two). Computes y = H·x for H(r,c) = (-1)^popcount(r&c).
+    fn fwht(x: &mut [f32]) {
+        let n = x.len();
+        let mut h = 1usize;
+        while h < n {
+            let mut i = 0;
+            while i < n {
+                for j in i..i + h {
+                    let a = x[j];
+                    let b = x[j + h];
+                    x[j] = a + b;
+                    x[j + h] = a - b;
+                }
+                i += 2 * h;
+            }
+            h *= 2;
+        }
+    }
+
+    /// Transform a matmul input for the folded weight `name`. Returns the
+    /// input unchanged (borrowed) when the weight is not folded.
+    pub fn transform<'a>(&self, name: &str, x: &'a [f32]) -> std::borrow::Cow<'a, [f32]> {
+        if !self.names.contains(name) {
+            return std::borrow::Cow::Borrowed(x);
+        }
+        let width = x.len();
+        let mut v = x.to_vec();
+        // grouped-GDN permutation for ssm_out inputs: within each head block of
+        // dt_rank elements transpose the [n_group, rep] tile into [rep, n_group].
+        if self.gdn_v_grouped && name.contains(".ssm_out.") && self.dt_rank > 0 && self.n_group > 0 {
+            let nv = self.dt_rank;
+            let nk = self.n_group;
+            let rep = nv / nk;
+            if rep > 1 && width % nv == 0 {
+                let src = v.clone();
+                for hd in 0..width / nv {
+                    for k in 0..nk {
+                        for r in 0..rep {
+                            v[hd * nv + r * nk + k] = src[hd * nv + k * rep + r];
+                        }
+                    }
+                }
+            }
+        }
+        let scale = 1.0f32 / (self.block as f32).sqrt();
+        if width % self.block == 0 {
+            for chunk in v.chunks_exact_mut(self.block) {
+                Self::fwht(chunk);
+            }
+            if let Some(sg) = self.signs.get(&width) {
+                for (e, &s) in v.iter_mut().zip(sg.iter()) {
+                    *e *= scale * s;
+                }
+            } else {
+                for e in v.iter_mut() {
+                    *e *= scale;
+                }
+            }
+        }
+        std::borrow::Cow::Owned(v)
+    }
+}
+
 pub struct Q35State {
     pub pos: usize,
     kv_k: Vec<Vec<f32>>,
@@ -293,7 +469,8 @@ impl Q35Exp {
         if cuda.is_some() {
             eprintln!("[qwen35] CUDA dense offload enabled");
         }
-        let w = Q35Weights { g, cuda };
+        let had = Hadamard::from_gguf(&g);
+        let w = Q35Weights { g, cuda, had };
         let mut e = Self {
             cfg,
             w,
