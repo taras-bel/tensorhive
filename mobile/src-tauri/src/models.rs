@@ -20,6 +20,8 @@ pub struct CatalogEntry {
 }
 
 pub const CATALOG: &[CatalogEntry] = &[
+    CatalogEntry { name: "Qwen4 35B-A3B (MoE)", repo: "unsloth/Qwen4-35B-A3B-GGUF", arch: "qwen4exp", params_b: 35.0, note: "the tensorhive production model — hybrid linear/full attention MoE, 3B active params", moe: true },
+    CatalogEntry { name: "Qwen4 35B-A3B Uncensored (MoE)", repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", arch: "qwen4exp", params_b: 35.0, note: "uncensored finetune of the production model", moe: true },
     CatalogEntry { name: "Qwen3 0.6B", repo: "Qwen/Qwen3-0.6B-GGUF", arch: "qwen3", params_b: 0.6, note: "tiny, fast sanity check", moe: false },
     CatalogEntry { name: "Qwen3 1.7B", repo: "Qwen/Qwen3-1.7B-GGUF", arch: "qwen3", params_b: 1.7, note: "small dense", moe: false },
     CatalogEntry { name: "Qwen3 4B", repo: "Qwen/Qwen3-4B-GGUF", arch: "qwen3", params_b: 4.0, note: "strong small dense", moe: false },
@@ -258,10 +260,28 @@ fn read_gguf_kv_buf(buf: &[u8], on_str: &mut dyn FnMut(&str, &str)) {
     let _ = parse();
 }
 
+/// Production whitelist: the qwen4-35b-a3b family is the only user-facing
+/// model line — everything else on disk is an engine-development artifact
+/// that can only confuse (truncated heads, experimental arches, broken
+/// weight-transfer previews). Name-based because quants/finetunes/versions
+/// of the family all carry it in the filename. TENSORHIVE_SHOW_ALL_MODELS=1
+/// lifts the filter — the dev workflow needs the full zoo.
+pub fn production_model_name(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("qwen4") && n.contains("35b")
+}
+
+fn whitelist_active() -> bool {
+    std::env::var_os("TENSORHIVE_SHOW_ALL_MODELS").is_none()
+}
+
 pub fn scan_local() -> Vec<LocalModel> {
     let mut out = Vec::new();
     for dir in model_dirs() {
         scan_dir(&dir, 0, &mut out);
+    }
+    if whitelist_active() {
+        out.retain(|m| production_model_name(&m.name));
     }
     out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
     out
@@ -407,8 +427,10 @@ pub fn catalog(ram_total_gb: f64) -> Vec<CatalogModel> {
         else if n.contains("Q6_K") { 4 }
         else { 5 }
     };
+    let whitelist = whitelist_active();
     CATALOG
         .iter()
+        .filter(|e| !whitelist || e.arch == "qwen4exp")
         .map(|e| {
             let all = hf_files(&agent, e.repo);
             // Cap by VARIANT, not by file: a 19-part split set is one logical
