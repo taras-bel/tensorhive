@@ -2254,6 +2254,14 @@ async fn serve(
     util_cap: f32,
 ) -> Result<()> {
     use axum::routing::{get, post};
+    // qwen4exp is a hybrid GDN/QSA architecture the generic engine cannot
+    // represent (recurrent layers carry no attn_q/attn_k/attn_v tensors);
+    // without this dispatch the server used to die during model load, which
+    // made the production model unusable from the GUI. The qwen4exp server
+    // is serialized single-session — the personal-use shape the GUI drives.
+    if gguf_arch(path).as_deref() == Some("qwen4exp") {
+        return serve_qwen4exp(path, host, port, template).await;
+    }
     let dev = tensorhive::gpu::Device::parse(device)?;
     // One model and one engine with a paged KV pool of `parallel` slots:
     // requests share the weights and are decoded as one batched forward per
@@ -2335,6 +2343,364 @@ async fn models() -> axum::Json<serde_json::Value> {
         "object": "list",
         "data": [{"id": "tensorhive", "object": "model", "owned_by": "local"}]
     }))
+}
+
+// ---- qwen4exp serialized server -----------------------------------------
+//
+// The continuous-batching machinery above is tied to the generic Engine's
+// paged-KV forward and cannot drive the hybrid GDN/QSA reference engine.
+// This server instead serializes requests through one persistent Q4Exp
+// session — the single-user shape the GUI actually produces — and reuses
+// the running state across turns: when the new prompt is a pure extension
+// of the token stream already inside the recurrent/KV state (the normal
+// chat growth pattern), only the suffix delta is prefilled instead of the
+// whole history. A mismatch (edited history, new conversation) resets the
+// state and re-prefills from scratch. Correctness invariant: `processed`
+// always equals exactly the tokens inside the state, nothing else.
+
+struct Q4Session {
+    st: tensorhive::qwen4exp::Q4State,
+    processed: Vec<u32>,
+}
+
+struct Q4Job {
+    ids: Vec<u32>,
+    params: tensorhive::sample::GenParams,
+    tx: tokio::sync::mpsc::Sender<StreamMsg>,
+}
+
+struct Q4Server {
+    tok: tensorhive::tokenizer::Tokenizer,
+    bos: Option<u32>,
+    template: String,
+    job_tx: std::sync::mpsc::Sender<Q4Job>,
+}
+
+type Q4ServerState = std::sync::Arc<Q4Server>;
+
+async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -> Result<()> {
+    use axum::routing::{get, post};
+    use tensorhive::qwen4exp::{Q4Exp, Q4State};
+
+    // Q4Exp holds raw CUDA pointers and is deliberately !Send/!Sync. Rather
+    // than papering over that with unsafe impls, the engine never crosses
+    // threads at all: one driver thread loads it, owns it and the session
+    // state forever, and axum handlers communicate through channels. Jobs
+    // queue in arrival order inside the channel — exactly the serialization
+    // the single-user GUI shape needs, with no locking anywhere.
+    let gg = Gguf::open(path)?;
+    let tok = Tokenizer::from_gguf(&gg)?;
+    let bos = gg.get_u64("tokenizer.ggml.bos_token_id").map(|b| b as u32);
+    drop(gg);
+
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<Q4Job>();
+    let path2 = path.clone();
+    std::thread::Builder::new()
+        .name("qwen4exp-driver".into())
+        .spawn(move || {
+            let eng = match Q4Exp::load(&path2) {
+                Ok(e) => std::sync::Arc::new(e),
+                Err(e) => {
+                    eprintln!("[qwen4exp-server] model load failed: {e}");
+                    return;
+                }
+            };
+            let mut sess = Q4Session {
+                st: Q4State::new(&eng.cfg),
+                processed: Vec::new(),
+            };
+            eprintln!("[qwen4exp-server] driver ready");
+            let gg2 = Gguf::open(&path2).expect("reopening gguf for driver tokenizer");
+            let dtok = Tokenizer::from_gguf(&gg2).expect("driver tokenizer");
+            while let Ok(job) = job_rx.recv() {
+                let r = q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.params, |bytes| {
+                    job.tx.blocking_send(StreamMsg::Text(String::from_utf8_lossy(bytes).to_string())).is_ok()
+                });
+                match r {
+                    Ok((pt, ct, finish)) => {
+                        let _ = job.tx.blocking_send(StreamMsg::Done {
+                            prompt_tokens: pt,
+                            completion_tokens: ct,
+                            finish,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = job.tx.blocking_send(StreamMsg::Err(format!("{e}")));
+                    }
+                }
+                let _ = job.tx.blocking_send(StreamMsg::End);
+            }
+        })
+        .context("spawning qwen4exp driver thread")?;
+
+    let state: Q4ServerState = std::sync::Arc::new(Q4Server {
+        tok,
+        bos,
+        template: template.to_string(),
+        job_tx,
+    });
+    let app = axum::Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(q4_chat_completions))
+        .route("/v1/completions", post(q4_completions))
+        .layer(tower_http::cors::CorsLayer::permissive())
+        .with_state(state);
+    let addr = format!("{host}:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .with_context(|| format!("binding {addr}"))?;
+    println!("[+] tensorhive serving qwen4exp on http://{addr} (serialized single session, prefix reuse)");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// Encode segments for the qwen4exp server — same markup rules as the
+/// generic path: markup segments parse control tokens, content stays literal.
+fn q4_encode(state: &Q4Server, segments: &[(String, bool)]) -> Result<Vec<u32>> {
+    let mut ids = state.tok.encode_segments(segments);
+    if let Some(b) = state.bos {
+        ids.insert(0, b);
+    }
+    if ids.is_empty() {
+        anyhow::bail!("empty prompt");
+    }
+    Ok(ids)
+}
+
+/// Drive one full generation inside the session lock. Runs on a blocking
+/// thread: forward() is synchronous CPU/GPU work. Token pieces are pushed
+/// into `sink` as they become valid UTF-8; the return value is the finish
+/// reason plus usage counters. The session's `processed` invariant is
+/// maintained token-for-token with what the state actually consumed.
+fn q4_drive(
+    eng: &tensorhive::qwen4exp::Q4Exp,
+    tok: &tensorhive::tokenizer::Tokenizer,
+    sess: &mut Q4Session,
+    ids: &[u32],
+    params: &tensorhive::sample::GenParams,
+    mut sink: impl FnMut(&[u8]) -> bool,
+) -> Result<(usize, usize, &'static str)> {
+    use tensorhive::sample::Sampler;
+
+    // Prefix reuse: the session state is valid for exactly `processed`.
+    // Pure extension -> prefill only the suffix; anything else -> reset.
+    let lcp = ids
+        .iter()
+        .zip(sess.processed.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    // Pure extension -> prefill only the suffix; anything else -> reset.
+    // An EXACT repeat (delta would be empty) must reset too: with no prompt
+    // token consumed there are no logits to seed sampling from, and the
+    // state-position bookkeeping would desync.
+    let delta_start = if !sess.processed.is_empty() && lcp == sess.processed.len() && lcp < ids.len() {
+        lcp
+    } else {
+        sess.st = tensorhive::qwen4exp::Q4State::new(&eng.cfg);
+        sess.processed.clear();
+        0
+    };
+    let reused = delta_start;
+
+    let mut logits = Vec::new();
+    for &t in &ids[delta_start..] {
+        logits = eng.forward(&mut sess.st, t)?;
+        sess.processed.push(t);
+    }
+    if ids.is_empty() {
+        anyhow::bail!("empty prompt");
+    }
+
+    let mut sampler = Sampler::new(params.seed);
+    let mut recent: Vec<u32> = Vec::new();
+    let stop_bytes: Vec<Vec<u8>> = params.stop.iter().map(|s| s.clone().into_bytes()).collect();
+    let mut out_bytes: Vec<u8> = Vec::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut generated = 0usize;
+    let mut finish = "length";
+
+    for _ in 0..params.max_tokens {
+        let next = if params.temperature <= 0.0 {
+            tensorhive::sample::greedy(&logits, params, &recent)
+        } else {
+            sampler.sample(&logits, params, &recent)
+        };
+        if tok.is_stop(next) {
+            finish = "stop";
+            break;
+        }
+        let piece = tok.decode_bytes(&[next]);
+        out_bytes.extend_from_slice(&piece);
+        // Emit the longest valid-UTF-8 prefix; keep the tail buffered so
+        // multi-byte characters never split across chunks.
+        pending.extend_from_slice(&piece);
+        let mut good = pending.len();
+        while good > 0 && std::str::from_utf8(&pending[..good]).is_err() {
+            good -= 1;
+        }
+        // from_utf8 fails on truncated trailing sequences too, so back off
+        // at most 3 bytes — anything longer means real corruption, emit it.
+        if good == 0 && pending.len() >= 4 {
+            good = pending.len();
+        }
+        if good > 0 {
+            let chunk: Vec<u8> = pending.drain(..good).collect();
+            if !sink(&chunk) {
+                finish = "stop";
+                break;
+            }
+        }
+        if stop_bytes.iter().any(|s| !s.is_empty() && out_bytes.len() >= s.len() && out_bytes.ends_with(s)) {
+            finish = "stop";
+            break;
+        }
+        recent.push(next);
+        generated += 1;
+        if generated >= params.max_tokens {
+            break;
+        }
+        logits = eng.forward(&mut sess.st, next)?;
+        sess.processed.push(next);
+    }
+    if !pending.is_empty() {
+        let rest = pending.clone();
+        sink(&rest);
+    }
+    Ok((reused + (ids.len() - delta_start), generated, finish))
+}
+
+async fn q4_run_request(
+    state: Q4ServerState,
+    segments: Vec<(String, bool)>,
+    params: tensorhive::sample::GenParams,
+    model_id: String,
+    chat: bool,
+    stream: bool,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use tokio_stream::StreamExt;
+    let ids = match q4_encode(&state, &segments) {
+        Ok(v) => v,
+        Err(e) => return error_json(&format!("tokenize: {e}")).into_response(),
+    };
+    // Queue the job; concurrent requests serialize inside the channel in
+    // arrival order. 128 chunks of backlog is minutes of generated text —
+    // a client slower than that has effectively disconnected anyway.
+    let (tx, rx) = tokio::sync::mpsc::channel::<StreamMsg>(128);
+    if state.job_tx.send(Q4Job { ids, params, tx }).is_err() {
+        return error_json("generation failed: driver thread is not running").into_response();
+    }
+    if !stream {
+        let mut rx = rx;
+        let mut text = String::new();
+        let mut usage = (0usize, 0usize);
+        let mut finish = "stop";
+        while let Some(msg) = rx.recv().await {
+            match msg {
+                StreamMsg::Text(c) => text.push_str(&c),
+                StreamMsg::Done { prompt_tokens, completion_tokens, finish: f } => {
+                    usage = (prompt_tokens, completion_tokens);
+                    finish = f;
+                }
+                StreamMsg::Err(e) => return error_json(&format!("generation failed: {e}")).into_response(),
+                StreamMsg::End => break,
+                _ => {}
+            }
+        }
+        let (pt, ct) = usage;
+        let body = if chat {
+            serde_json::json!({
+                "id": unique_id("chatcmpl"),
+                "object": "chat.completion",
+                "created": now_secs(),
+                "model": model_id,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": text},
+                    "finish_reason": finish
+                }],
+                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+            })
+        } else {
+            serde_json::json!({
+                "id": unique_id("cmpl"),
+                "object": "text_completion",
+                "created": now_secs(),
+                "model": model_id,
+                "choices": [{"index": 0, "text": text, "finish_reason": finish}],
+                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
+            })
+        };
+        return axum::Json(body).into_response();
+    }
+    // Streaming: the driver already emits exactly the message sequence the
+    // SSE mapping needs — forward the channel verbatim.
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |msg| {
+        let event = match msg {
+            StreamMsg::End => axum::response::sse::Event::default().data("[DONE]"),
+            StreamMsg::Done { finish, .. } | StreamMsg::Finish(finish) => {
+                let payload = if chat {
+                    serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
+                } else {
+                    serde_json::json!({"choices": [{"index": 0, "text": "", "finish_reason": finish}]})
+                };
+                axum::response::sse::Event::default().data(payload.to_string())
+            }
+            StreamMsg::Reasoning(chunk) => {
+                let payload = if chat {
+                    serde_json::json!({"choices": [{"index": 0, "delta": {"reasoning_content": chunk}, "finish_reason": null}]})
+                } else {
+                    serde_json::json!({"choices": [{"index": 0, "text": "", "reasoning_content": chunk, "finish_reason": null}]})
+                };
+                axum::response::sse::Event::default().data(payload.to_string())
+            }
+            StreamMsg::Err(e) => {
+                let payload = serde_json::json!({"error": {"message": e, "type": "internal_error"}});
+                axum::response::sse::Event::default().event("error").data(payload.to_string())
+            }
+            StreamMsg::Text(chunk) => {
+                let payload = if chat {
+                    serde_json::json!({"choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": null}]})
+                } else {
+                    serde_json::json!({"choices": [{"index": 0, "text": chunk, "finish_reason": null}]})
+                };
+                axum::response::sse::Event::default().data(payload.to_string())
+            }
+        };
+        Ok::<_, std::convert::Infallible>(event)
+    });
+    axum::response::sse::Sse::new(stream).into_response()
+}
+
+async fn q4_chat_completions(
+    axum::extract::State(state): axum::extract::State<Q4ServerState>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    let segments = render_segments(&body, &state.template);
+    let params = params_from(&body, 0.0);
+    let model_id = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tensorhive")
+        .to_string();
+    let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    q4_run_request(state, segments, params, model_id, true, stream).await
+}
+
+async fn q4_completions(
+    axum::extract::State(state): axum::extract::State<Q4ServerState>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    let segments = render_segments(&body, &state.template);
+    let params = params_from(&body, 0.0);
+    let model_id = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tensorhive")
+        .to_string();
+    let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    q4_run_request(state, segments, params, model_id, false, stream).await
 }
 
 async fn chat_completions(
@@ -2546,7 +2912,14 @@ fn params_from(body: &serde_json::Value, util_cap: f32) -> GenParams {
 /// their bytes must reach the model exactly as sent (A09).
 fn render_segments(body: &serde_json::Value, template: &str) -> Vec<(String, bool)> {
     if let Some(p) = body.get("prompt").and_then(|v| v.as_str()) {
-        return vec![(p.to_string(), false)];
+        // Raw completions are pre-rendered prompts: the client owns the
+        // template (the desktop GUI renders chatml client-side and sends the
+        // result here), so control tokens must parse atomically — otherwise
+        // <|im_start|> reaches the model as meaningless text pieces and the
+        // turn structure never forms. llama.cpp's /completion behaves the
+        // same way. The injection defense still applies where it belongs:
+        // user CONTENT inside server-rendered chat templates stays literal.
+        return vec![(p.to_string(), true)];
     }
     let mut system = String::new();
     let mut turns: Vec<(String, String)> = Vec::new();
@@ -2699,6 +3072,11 @@ enum StreamMsg {
     Text(String),
     Reasoning(String),
     Finish(&'static str),
+    Done {
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        finish: &'static str,
+    },
     Err(String),
     End,
 }
@@ -2835,6 +3213,19 @@ fn stream_completion(
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |msg| {
         let event = match msg {
             StreamMsg::End => axum::response::sse::Event::default().data("[DONE]"),
+            // usage-carrying terminal message of the qwen4exp driver; the
+            // continuous-batching server never emits it, the Finish arm below
+            // covers its own terminal frame — map identically for completeness.
+            StreamMsg::Done { finish, .. } => {
+                let payload = if chat {
+                    serde_json::json!({
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]
+                    })
+                } else {
+                    serde_json::json!({"choices": [{"index": 0, "text": "", "finish_reason": finish}]})
+                };
+                axum::response::sse::Event::default().data(payload.to_string())
+            }
             StreamMsg::Reasoning(chunk) => {
                 let payload = if chat {
                     serde_json::json!({
