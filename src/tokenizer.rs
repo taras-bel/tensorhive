@@ -38,6 +38,9 @@ pub struct Tokenizer {
     pub merges: HashMap<(String, String), usize>,
     pub scores: Vec<f32>,
     spm: bool,
+    /// Gemma4 uses SPM-style text normalization (spaces become U+2581) but
+    /// ordinary merge-rank BPE rather than SentencePiece unigram scoring.
+    gemma4_bpe: bool,
     add_space_prefix: bool,
     pub bos: Option<u32>,
     pub eos: Option<u32>,
@@ -101,6 +104,7 @@ impl Tokenizer {
             .map(|a| a.iter().map(|v| v.as_f32().unwrap_or(0.0)).collect())
             .unwrap_or_default();
         let model_name = g.get_str("tokenizer.ggml.model").unwrap_or("");
+        let gemma4_bpe = model_name.eq_ignore_ascii_case("gemma4");
         let spm = model_name.eq_ignore_ascii_case("llama")
             || tokens.iter().any(|t| t.contains('\u{2581}'));
         let add_space_prefix = match g.get("tokenizer.ggml.add_space_prefix") {
@@ -126,7 +130,13 @@ impl Tokenizer {
         let type_of = |i: usize| -> u8 {
             token_types.get(i).copied().unwrap_or_else(|| {
                 let t = &tokens[i];
-                if t.starts_with("<|") && t.ends_with("|>") { 3 } else { 1 }
+                if (t.starts_with("<|") && t.ends_with("|>"))
+                    || (t.starts_with('<') && t.ends_with("|>") && t.len() > 3)
+                {
+                    3
+                } else {
+                    1
+                }
             })
         };
         let mut specials: Vec<(String, u32)> = tokens
@@ -144,7 +154,7 @@ impl Tokenizer {
         // End-of-turn control tokens by well-known name: eos metadata points
         // at the base end-of-text id on several families (gemma <eos> vs
         // <end_of_turn>), so metadata alone is not sufficient.
-        const EOT_NAMES: [&str; 5] = ["<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<end_of_turn>", "<|end_of_text|>"];
+        const EOT_NAMES: [&str; 6] = ["<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<end_of_turn>", "<|end_of_text|>", "<turn|>"];
         for (i, t) in tokens.iter().enumerate() {
             if type_of(i) == 3 && EOT_NAMES.contains(&t.as_str()) {
                 stop.push(i as u32);
@@ -171,6 +181,9 @@ impl Tokenizer {
 \p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[
 ]*|\s*[
 ]+|\s+(?!\S)|\s+"
+            }
+            _ if gemma4_bpe => {
+                r"[^\n]+|\n+"
             }
             "qwen35" | "qwen4" => {
                 r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -199,6 +212,7 @@ impl Tokenizer {
             merges,
             scores,
             spm,
+            gemma4_bpe,
             add_space_prefix,
             bos,
             eos,
@@ -253,6 +267,9 @@ impl Tokenizer {
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
+        if self.gemma4_bpe {
+            return self.gemma4_encode(text);
+        }
         if self.spm {
             return self.spm_encode(text);
         }
@@ -339,6 +356,35 @@ impl Tokenizer {
                 ids.extend(self.encode_specials(text));
             } else {
                 ids.extend(self.encode(text));
+            }
+        }
+        ids
+    }
+
+    /// Gemma4 merge-rank BPE over literal Unicode text. Spaces are normalized
+    /// to U+2581; input is not byte-level encoded. Newline runs are isolated
+    /// by the pretokenizer, and an exact newline-run vocabulary entry is atomic
+    /// (llama.cpp's Gemma4 workaround for otherwise unreachable long merges).
+    fn gemma4_encode(&self, text: &str) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for m in self.pre.find_iter(text).flatten() {
+            let piece = m.as_str().replace(' ', "\u{2581}");
+            if piece.chars().all(|c| c == '\n') {
+                if let Some(&id) = self.tok_to_id.get(&piece) {
+                    ids.push(id);
+                    continue;
+                }
+            }
+            for sym in self.bpe(&piece) {
+                if let Some(&id) = self.tok_to_id.get(&sym) {
+                    ids.push(id);
+                } else {
+                    for b in sym.as_bytes() {
+                        if let Some(&id) = self.byte_tok.get(b) {
+                            ids.push(id);
+                        }
+                    }
+                }
             }
         }
         ids

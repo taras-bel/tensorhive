@@ -2,6 +2,7 @@ pub mod capreg;
 pub mod cuda;
 pub mod cont;
 pub mod engine;
+pub mod gemma4;
 pub mod gguf;
 pub mod hub;
 pub mod hwprobe;

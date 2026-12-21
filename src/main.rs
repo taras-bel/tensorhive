@@ -468,6 +468,16 @@ fn wrap_segments(prompt: &str, template: &str) -> Vec<(String, bool)> {
             (" [/INST]".to_string(), true),
         ],
         "muse" | "muse-glimmer" => muse_segments("", &[("user".to_string(), prompt.to_string())], None),
+        // Gemma4 canonical turn structure (from the model's bundled chat
+        // template): an empty system turn carrying only the think marker,
+        // then the user turn, then the model turn opener. Control tokens use
+        // the inverted-bracket spelling <|turn> … <turn|> and must be atomic
+        // input units — as ordinary text they are meaningless byte pieces.
+        "gemma4" => vec![
+            ("<|turn>system\n<|think|>\n<turn|>\n<|turn>user\n".to_string(), true),
+            (prompt.to_string(), false),
+            ("<turn|>\n<|turn>model\n".to_string(), true),
+        ],
         _ => vec![(prompt.to_string(), false)],
     }
 }
