@@ -21,3 +21,4 @@ docs/mmq-build-log.txt
 # Session working memory (local only — never commit)
 WORKLOG.md
 q4cmp-out/
+target/

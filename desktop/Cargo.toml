@@ -1,0 +1,20 @@
+[package]
+name = "tensorhive-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "TensorHive native desktop shell (cpui, Opaline design system)"
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "tensorhive-gui"
+path = "src/main.rs"
+
+[dependencies]
+cpui = "0.4.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.10", features = ["tls", "json"] }
+
+[dev-dependencies]
+cpui-test = "0.4.0"
+tempfile = "3"
