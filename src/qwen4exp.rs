@@ -409,6 +409,35 @@ struct ExpEnt {
 // window. Reuse safety: the host syncs every layer, the GPU cannot lag a
 // full token behind, so a slot is never rewritten while still being read.
 pub static PIN_TAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+// Table slots are 512 bytes even though the device table itself is 252:
+// [252] is the release sequence and [256] the target/control sequence used
+// by the prelaunched gated chain. Ordinary ungated chains never touch them.
+const PIN_TAB_STRIDE: usize = 512;
+const PIN_TAB_RELEASE_OFF: usize = 252;
+const PIN_TAB_CONTROL_OFF: usize = 256;
+static PIN_TAB_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+// If resolution fails after a gated chain was already submitted, the gate must
+// still be released during unwind/early return: otherwise teardown can wait
+// forever behind it. The abort table is all-zero; the expert kernels treat
+// null weight pointers as zero-output rows, so the already-launched chain
+// retires harmlessly and the caller's ordinary error path decides what to do.
+struct PrelaunchAbort {
+    slot: *mut u8,
+    seq: u32,
+    armed: bool,
+}
+impl Drop for PrelaunchAbort {
+    fn drop(&mut self) {
+        if self.armed {
+            unsafe {
+                std::ptr::write_bytes(self.slot, 0, 252);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                std::ptr::write_volatile(self.slot.add(PIN_TAB_RELEASE_OFF) as *mut u32, self.seq);
+            }
+        }
+    }
+}
 
 /// MoRE lookahead prediction slab: 4 parity slots x 260 f32 of router logits
 /// for the next layer, written by a gemv against the current input state
@@ -1907,6 +1936,10 @@ pub struct Q4Exp {
     ffn_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     layer_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     expert_graphs: std::sync::Mutex<Vec<Option<usize>>>,
+    /// Prelaunched/gated expert chains use a separate graph namespace: their
+    /// first node is tab_copy_wait and must never be confused with the ordinary
+    /// ungated expert graph captured under the same (layer,pos_slot) key.
+    expert_gate_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     /// devres expert-chain graphs: MUST be a store disjoint from expert_graphs —
     /// host-mode prefill tails capture under (l%64)*4+pos_slot keys, so devres
     /// keys ekey/+1/+2 collide with them in a shared store and decode replays
@@ -1995,6 +2028,7 @@ impl Q4Exp {
             ffn_graphs: std::sync::Mutex::new(Vec::new()),
             layer_graphs: std::sync::Mutex::new(Vec::new()),
             expert_graphs: std::sync::Mutex::new(Vec::new()),
+            expert_gate_graphs: std::sync::Mutex::new(Vec::new()),
             devres_graphs: std::sync::Mutex::new(Vec::new()),
             bf16sh: std::sync::Mutex::new(std::collections::HashMap::new()),
             prev_experts: std::sync::Mutex::new(Vec::new()),
@@ -4057,6 +4091,7 @@ impl Q4Exp {
         ff: usize,
         embd: usize,
         x_mixed: bool,
+        wait_gated: bool,
     ) -> Option<()> {
         let ws = self.expws.as_ref()?;
         let cu = self.w.cuda.as_ref()?;
@@ -4081,7 +4116,8 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_ptr(&mut a_dst),
                 crate::cuda::Cuda::arg_i32(&mut a_n),
             ];
-            if !cu.launch("tab_copy", 1, 256, 0, &mut targs) {
+            let tab_kernel = if wait_gated { "tab_copy_wait" } else { "tab_copy" };
+            if !cu.launch(tab_kernel, 1, 256, 0, &mut targs) {
                 eprintln!("[chain] devres-chain fail #0");
                 return None;
             }
@@ -4964,7 +5000,7 @@ impl Q4Exp {
             std::ptr::null(),
             tab_ptr,
             gm, um, dm, sgm, sum, sdm,
-            nexp, ff, embd, true,
+            nexp, ff, embd, true, false,
         )?;
         Some(())
     }
@@ -5119,7 +5155,7 @@ impl Q4Exp {
             std::ptr::null(),
             tab_ptr,
             gm, um, dm, sgm, sum, sdm,
-            nexp, ff, embd, true,
+            nexp, ff, embd, true, false,
         )?;
         Some(())
     }
@@ -6223,7 +6259,7 @@ impl Q4Exp {
         router: &[f32],
         renorm: f32,
     ) -> Result<Option<Vec<f32>>> {
-        match self.moe_gpu_multi_impl(None, Some(x), l, order, router, renorm, true, 0)? {
+        match self.moe_gpu_multi_impl(None, Some(x), l, order, router, renorm, true, 0, None)? {
             Some(MoeOut::Host(v)) => Ok(Some(v)),
             _ => Ok(None),
         }
@@ -6675,6 +6711,91 @@ impl Q4Exp {
     }
 
 
+    fn pin_tab_slot(cu: &crate::cuda::Cuda, l: usize, pos_slot: usize) -> Option<*mut u8> {
+        let mut pt = PIN_TAB.load(std::sync::atomic::Ordering::Relaxed);
+        if pt == 0 {
+            let p = cu.pinned_alloc(64 * 4 * PIN_TAB_STRIDE);
+            if p.is_null() {
+                return None;
+            }
+            unsafe { std::ptr::write_bytes(p as *mut u8, 0, 64 * 4 * PIN_TAB_STRIDE) };
+            match PIN_TAB.compare_exchange(0, p as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
+                Ok(_) => pt = p as usize,
+                Err(cur) => { cu.pinned_free(p); pt = cur; }
+            }
+        }
+        Some((pt + ((l % 64) * 4 + pos_slot.min(3)) * PIN_TAB_STRIDE) as *mut u8)
+    }
+
+    /// Submit the expert chain before routing resolution. The chain's first
+    /// node is a sequence-gated table copy, so the GPU can sit in that gate
+    /// the moment the dense/router tail retires while the host is still
+    /// polling, selecting and resolving experts. When resolution finishes it
+    /// publishes the table and releases the sequence; no cuGraphLaunch or
+    /// WDDM submission remains inside the post-router critical path.
+    ///
+    /// Conservative cache-pressure guard: a prelaunched gate precedes any
+    /// later eviction event in stream order, so an eviction-driven allocation
+    /// wait could circularly depend on the gate. Keep this experiment off
+    /// unless there is deterministic headroom for a whole layer's worst-case
+    /// expert set; the long-term fix is a pre-gate eviction fence.
+    fn expert_prelaunch_devin(&self, l: usize, pos_slot: usize) -> Option<u32> {
+        static NOPREEXP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *NOPREEXP.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOPREEXP").is_some()) {
+            return None;
+        }
+        if std::env::var_os("TENSORHIVE_Q4_FFDUMP").is_some() || self.devres_ready(l) {
+            return None;
+        }
+        let cfg = &self.cfg;
+        let embd = cfg.n_embd;
+        let ff = cfg.ff_exp;
+        let nexp = 9usize;
+        let cu = self.w.cuda.as_ref()?;
+        self.expws.as_ref()?;
+        {
+            let ev = self.expv.as_ref()?.lock().ok()?;
+            // 256MB is a conservative multiple of one layer's complete
+            // routed+shared expert footprint on this model (~20MB). If even
+            // every selected expert missed, admission still cannot evict.
+            if ev.used.saturating_add(256usize << 20) > ev.budget {
+                return None;
+            }
+        }
+        let mats = self.expert_mats(l)?;
+        let slot = Self::pin_tab_slot(cu, l, pos_slot)?;
+        let seq = PIN_TAB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).max(1);
+        unsafe {
+            // Disarm the previous use before publishing the new target: both
+            // words otherwise still contain the old sequence, so a control-read
+            // race could let the gate pass before this token's table exists.
+            std::ptr::write_volatile(slot.add(PIN_TAB_RELEASE_OFF) as *mut u32, 0);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            std::ptr::write_volatile(slot.add(PIN_TAB_CONTROL_OFF) as *mut u32, seq);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let tab_src = slot as *const std::ffi::c_void;
+        let ekey = (l % 64) * 4 + pos_slot.min(3);
+        let ran = self.run_maybe_graphed(&self.expert_gate_graphs, ekey, cu, |eng| {
+            eng.expert_chain_kernels(
+                tab_src,
+                std::ptr::null_mut(),
+                mats.0, mats.1, mats.2, mats.3, mats.4, mats.5,
+                nexp, ff, embd, true, true,
+            )
+        });
+        if ran {
+            Some(seq)
+        } else {
+            // A partial prelaunch may already have queued the gate. Unblock it
+            // before reporting failure so teardown cannot hang behind it.
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            unsafe { std::ptr::write_volatile(slot.add(PIN_TAB_RELEASE_OFF) as *mut u32, seq) };
+            None
+        }
+    }
+
+
     /// pos_slot: window position salt for the pinned table slot — the
     /// tab_copy node inside the expert graph reads the pinned host slot at
     /// EXECUTION time, not at launch, so positions pipelining through one
@@ -6690,8 +6811,9 @@ impl Q4Exp {
         router: &[f32],
         renorm: f32,
         pos_slot: usize,
+        prelaunch_seq: Option<u32>,
     ) -> Result<Option<()>> {
-        match self.moe_gpu_multi_impl(Some((mixed, shared_logit)), None, l, order, router, renorm, false, pos_slot)? {
+        match self.moe_gpu_multi_impl(Some((mixed, shared_logit)), None, l, order, router, renorm, false, pos_slot, prelaunch_seq)? {
             Some(MoeOut::Dev) => Ok(Some(())),
             _ => Ok(None),
         }
@@ -6707,6 +6829,7 @@ impl Q4Exp {
         renorm: f32,
         want_host: bool,
         pos_slot: usize,
+        prelaunch_seq: Option<u32>,
     ) -> Result<Option<MoeOut>> {
         let cfg = &self.cfg;
         let embd = cfg.n_embd;
@@ -6720,6 +6843,9 @@ impl Q4Exp {
             Some(w) => w,
             None => return Ok(None),
         };
+        let mut preguard = prelaunch_seq.and_then(|seq| {
+            Self::pin_tab_slot(&cu, l, pos_slot).map(|slot| PrelaunchAbort { slot, seq, armed: true })
+        });
         if order.len() != 8 || ff % 256 != 0 || embd % 256 != 0 {
             return Ok(None);
         }
@@ -7151,20 +7277,21 @@ impl Q4Exp {
         // only next token for the same layer; the host syncs every layer, so
         // the GPU can never lag a full token behind -- the copy always
         // retires before the slot is rewritten.
-        let mut pt = PIN_TAB.load(std::sync::atomic::Ordering::Relaxed);
-        if pt == 0 {
-            let p = cu.pinned_alloc(64 * 4 * 256);
-            if p.is_null() {
-                return Ok(None);
-            }
-            match PIN_TAB.compare_exchange(0, p as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
-                Ok(_) => pt = p as usize,
-                Err(cur) => { cu.pinned_free(p); pt = cur; }
-            }
-        }
-        let slot = (pt + ((l % 64) * 4 + pos_slot.min(3)) * 256) as *mut u8;
+        let Some(slot) = Self::pin_tab_slot(&cu, l, pos_slot) else {
+            return Ok(None);
+        };
         unsafe {
             std::ptr::copy_nonoverlapping(tb.as_ptr(), slot, 252);
+        }
+        if let Some(seq) = prelaunch_seq {
+            // Publish only after every table byte is in the pinned slot. The
+            // gated tab_copy observes this release value and then reads the
+            // table at device execution time.
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            unsafe { std::ptr::write_volatile(slot.add(PIN_TAB_RELEASE_OFF) as *mut u32, seq) };
+            if let Some(g) = preguard.as_mut() {
+                g.armed = false;
+            }
         }
         let tab_src = slot as *const std::ffi::c_void;
         if let Some(xh) = x {
@@ -7185,7 +7312,10 @@ impl Q4Exp {
         // Decode always uses slot 0 (key l*4); windowed position p uses key
         // l*4+p — each gets its own graph bound to its own slot.
         let ekey = (l % 64) * 4 + pos_slot.min(3);
-        let chain_ok = if x_mixed {
+        let prelaunched = prelaunch_seq.is_some() && x_mixed;
+        let chain_ok = if prelaunched {
+            true
+        } else if x_mixed {
             // the devin input lives in the static workspace, so the recorded
             // topology is token-independent: capture once per layer, replay
             // with whatever table content this token's resolution produced
@@ -7194,7 +7324,7 @@ impl Q4Exp {
                     tab_src,
                     std::ptr::null_mut(),
                     mats.0, mats.1, mats.2, mats.3, mats.4, mats.5,
-                    nexp, ff, embd, x_mixed,
+                    nexp, ff, embd, x_mixed, false,
                 )
             })
         } else {
@@ -7202,7 +7332,7 @@ impl Q4Exp {
                 tab_src,
                 std::ptr::null_mut(),
                 mats.0, mats.1, mats.2, mats.3, mats.4, mats.5,
-                nexp, ff, embd, x_mixed,
+                nexp, ff, embd, x_mixed, false,
             )
             .is_some()
         };
@@ -7921,6 +8051,11 @@ impl Q4Exp {
                 }
             }
 
+            let preexp_seq = if !devres_ok && poll_logits {
+                self.expert_prelaunch_devin(l, 0)
+            } else {
+                None
+            };
             if timing && !layer_evts.is_empty() {
                 cu.evt_mark(layer_evts[l * 3 + 1]);
             }
@@ -8268,7 +8403,7 @@ impl Q4Exp {
                 let bits: Vec<String> = w.iter().map(|x| format!("{:08x}", x.to_bits())).collect();
                 eprintln!("[hosttab] l0 pos{pos} order={order:?} weights={:.6?} sharedw={:.6} twh={h:016x} bits={}", w, sharedw, bits.join(","));
             }
-            let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, order, router, renorm, 0)?;
+            let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, order, router, renorm, 0, preexp_seq)?;
             if turndbg && pos == 40 && l % 10 == 0 {
                 eprintln!("[turn] l{l}: syncend->sele {:.0}us moe {:.0}us",
                     t_presele.duration_since(t_syncend).as_secs_f32() * 1e6,
@@ -9107,7 +9242,7 @@ impl Q4Exp {
                             anyhow::bail!("win mixed copy failed l{l}");
                         }
                     }
-                    let dev = self.moe_gpu_multi_devin(&ws.mixed, *gate_logit, l, order, router, *renorm, p)?;
+                    let dev = self.moe_gpu_multi_devin(&ws.mixed, *gate_logit, l, order, router, *renorm, p, None)?;
                     if dev.is_none() {
                         anyhow::bail!("win moe incomplete l{l} p{p}");
                     }
@@ -9240,7 +9375,7 @@ impl Q4Exp {
                     }
                     let wsum: f32 = order.iter().map(|&e| router[e]).sum();
                     let renorm = if wsum > 0.0 { wsum } else { 1.0 };
-                    let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm, p)?;
+                    let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm, p, None)?;
                     if dev.is_none() {
                         anyhow::bail!("win qsa moe incomplete l{l} p{p}");
                     }

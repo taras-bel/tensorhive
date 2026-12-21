@@ -5026,6 +5026,31 @@ extern "C" __global__ void tab_copy(const unsigned char *__restrict__ src,
     }
 }
 
+// Sequence-gated pinned table copy used by prelaunched expert chains. The
+// first word pair lives after the 252-byte table in the pinned slot: control
+// is written before graph submission and release after the finished table.
+// The gate rereads both because the slot's previous use otherwise contains a
+// stale matched sequence.
+extern "C" __global__ void tab_copy_wait(const unsigned char *__restrict__ src,
+                                         unsigned char *__restrict__ dst, int n) {
+    if (threadIdx.x == 0) {
+        volatile const unsigned int *rel = reinterpret_cast<volatile const unsigned int *>(src + 252);
+        volatile const unsigned int *ctrl = reinterpret_cast<volatile const unsigned int *>(src + 256);
+        for (;;) {
+            const unsigned int target = ctrl[0];
+            if (target != 0 && rel[0] == target) break;
+            __nanosleep(32);
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        volatile const unsigned char *vs = reinterpret_cast<volatile const unsigned char *>(src);
+        dst[i] = vs[i];
+    }
+}
+
 // generic device buffer zeroing (state reset between sessions)
 extern "C" __global__ void dev_zero(float *__restrict__ p, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

@@ -885,6 +885,7 @@ impl Cuda {
                             "gdn_rec3",
                             "gdn_rec3_q8",
                             "tab_copy",
+                            "tab_copy_wait",
                             "route_resolve",
                             "miss_doorbell",
                             "tab_patch",
