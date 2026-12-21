@@ -570,7 +570,7 @@ impl ReadPool {
                         let mut ok = false;
                         if t.fpos.0 >= 0 {
                             if let Some(f) = files.get(t.fpos.0 as usize) {
-                                use std::os::windows::fs::FileExt;
+                                use crate::posread::SeekRead;
                                 let dstd = std::slice::from_raw_parts_mut(t.dst, t.len);
                                 ok = f.seek_read(dstd, t.fpos.1).is_ok();
                             }
@@ -672,7 +672,7 @@ unsafe fn upload_piece(
         let mut direct = false;
         if fpos.0 >= 0 && !quant::needs_q8_requant(dtype) {
             if let Some(f) = shard_files.get(fpos.0 as usize) {
-                use std::os::windows::fs::FileExt;
+                use crate::posread::SeekRead;
                 let dst = std::slice::from_raw_parts_mut(slot, eff_len);
                 if f.seek_read(dst, fpos.1).is_ok() {
                     direct = true;
@@ -810,7 +810,7 @@ unsafe fn upload_expert_pipelined(
                     }
                     if !direct && fpos.0 >= 0 {
                         if let Some(f) = shard_files.get(fpos.0 as usize) {
-                            use std::os::windows::fs::FileExt;
+                            use crate::posread::SeekRead;
                             let dstd = std::slice::from_raw_parts_mut(region, src_len);
                             if f.seek_read(dstd, fpos.1).is_ok() {
                                 direct = true;
@@ -4398,7 +4398,7 @@ impl Q4Exp {
                 let path = path.clone();
                 let bases: Vec<usize> = arenas.iter().map(|(_, ar, _)| crate::tier::arena_base(ar)).collect();
                 handles.push(std::thread::spawn(move || {
-                    use std::os::windows::fs::FileExt;
+                    use crate::posread::SeekRead;
                     let f = match std::fs::File::open(&path) { Ok(f) => f, Err(_) => return };
                     loop {
                         let job = jobs.lock().unwrap().pop();
@@ -4515,7 +4515,7 @@ impl Q4Exp {
                     let path = path.clone();
                     let bases: Vec<usize> = arenas.iter().map(|(_, ar, _)| crate::tier::arena_base(ar)).collect();
                     handles.push(std::thread::spawn(move || {
-                        use std::os::windows::fs::FileExt;
+                        use crate::posread::SeekRead;
                         let f = match std::fs::File::open(&path) { Ok(f) => f, Err(_) => return };
                         loop {
                             let job = jobs.lock().unwrap().pop();

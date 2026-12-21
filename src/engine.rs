@@ -2017,7 +2017,7 @@ fn warm_miss_pages(
                             let n = buf.len().min((end - off) as usize);
                             #[cfg(windows)]
                             {
-                                use std::os::windows::fs::FileExt;
+                                use crate::posread::SeekRead;
                                 if file.seek_read(&mut buf[..n], off).is_err() {
                                     break;
                                 }
