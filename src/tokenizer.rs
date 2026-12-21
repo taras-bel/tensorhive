@@ -676,6 +676,7 @@ mod tests {
             stop: Vec::new(),
             add_bos: true,
             ignore_merges: false,
+            gemma4_bpe: false,
         }
     }
 
@@ -711,6 +712,7 @@ mod tests {
             stop: Vec::new(),
             add_bos: true,
             ignore_merges: false,
+            gemma4_bpe: false,
         };
         assert_eq!(t.encode("ab"), vec![3]); // ▁ab wins on score
         assert_eq!(t.decode(&[3]), " ab");
@@ -774,6 +776,7 @@ mod tests {
             stop: vec![7],
             add_bos: true,
             ignore_merges: false,
+            gemma4_bpe: false,
         }
     }
 
@@ -854,6 +857,7 @@ mod tests {
             stop: vec![3],
             add_bos: true,
             ignore_merges: false,
+            gemma4_bpe: false,
         }
     }
 
