@@ -35,6 +35,8 @@ pub const GGML_TYPE_IQ2_S: u32 = 22;
 pub const GGML_TYPE_IQ4_XS: u32 = 23;
 pub const GGML_TYPE_IQ1_M: u32 = 29;
 pub const GGML_TYPE_BF16: u32 = 30;
+pub const GGML_TYPE_TQ1_0: u32 = 34;
+pub const GGML_TYPE_TQ2_0: u32 = 35;
 pub const GGML_TYPE_Q2_0: u32 = 42;
 
 pub fn needs_q8_requant(t: u32) -> bool {
@@ -49,6 +51,8 @@ pub fn needs_q8_requant(t: u32) -> bool {
             | GGML_TYPE_IQ2_S
             | GGML_TYPE_IQ4_XS
             | GGML_TYPE_IQ1_M
+            | GGML_TYPE_TQ1_0
+            | GGML_TYPE_TQ2_0
             | GGML_TYPE_Q2_0
     )
 }
@@ -79,6 +83,8 @@ pub fn type_name(t: u32) -> &'static str {
         GGML_TYPE_IQ4_XS => "IQ4_XS",
         GGML_TYPE_IQ1_M => "IQ1_M",
         GGML_TYPE_BF16 => "BF16",
+        GGML_TYPE_TQ1_0 => "TQ1_0",
+        GGML_TYPE_TQ2_0 => "TQ2_0",
         GGML_TYPE_Q2_0 => "Q2_0",
         _ => "unsupported",
     }
@@ -92,7 +98,7 @@ pub fn block_size(t: u32) -> Option<usize> {
         GGML_TYPE_Q2_K | GGML_TYPE_Q3_K | GGML_TYPE_Q4_K | GGML_TYPE_Q5_K
         | GGML_TYPE_Q6_K | GGML_TYPE_Q8_K | GGML_TYPE_IQ2_XXS | GGML_TYPE_IQ2_XS
         | GGML_TYPE_IQ3_XXS | GGML_TYPE_IQ1_S | GGML_TYPE_IQ3_S | GGML_TYPE_IQ2_S
-        | GGML_TYPE_IQ1_M => 256,
+        | GGML_TYPE_IQ1_M | GGML_TYPE_TQ1_0 | GGML_TYPE_TQ2_0 => 256,
         GGML_TYPE_Q2_0 => 64,
         GGML_TYPE_IQ4_NL => 32,
         GGML_TYPE_IQ4_XS => 256,
@@ -127,6 +133,8 @@ pub fn type_size(t: u32) -> Option<usize> {
         GGML_TYPE_IQ4_NL => 18,
         GGML_TYPE_IQ4_XS => 136,
         GGML_TYPE_BF16 => 2,
+        GGML_TYPE_TQ1_0 => 54,
+        GGML_TYPE_TQ2_0 => 66,
         GGML_TYPE_Q2_0 => 18,
         _ => return None,
     })
@@ -619,6 +627,53 @@ fn dequant_block(t: u32, b: &[u8], out: &mut [f32]) {
                     let dl = if l < 2 { dl1 } else { dl2 };
                     for j in 0..8 {
                         out[ib * 32 + l * 8 + j] = dl * ((grid[j] as i8) as f32 + delta[l]);
+                    }
+                }
+            }
+        }
+        GGML_TYPE_TQ1_0 => {
+            const POW3: [u8; 5] = [1, 3, 9, 27, 81];
+            let d = f16_at(b, 52);
+            let qs = &b[0..48];
+            let qh = &b[48..52];
+            let mut pos = 0usize;
+            for j in (0..32).step_by(32) {
+                for n in 0..5 {
+                    for m in 0..32 {
+                        let q = qs[j + m].wrapping_mul(POW3[n]);
+                        let xi = ((q as u16 * 3) >> 8) as i32;
+                        out[pos] = (xi - 1) as f32 * d;
+                        pos += 1;
+                    }
+                }
+            }
+            for n in 0..5 {
+                for m in 0..16 {
+                    let q = qs[32 + m].wrapping_mul(POW3[n]);
+                    let xi = ((q as u16 * 3) >> 8) as i32;
+                    out[pos] = (xi - 1) as f32 * d;
+                    pos += 1;
+                }
+            }
+            for n in 0..4 {
+                for j in 0..4 {
+                    let q = qh[j].wrapping_mul(POW3[n]);
+                    let xi = ((q as u16 * 3) >> 8) as i32;
+                    out[pos] = (xi - 1) as f32 * d;
+                    pos += 1;
+                }
+            }
+        }
+        GGML_TYPE_TQ2_0 => {
+            let d = f16_at(b, 64);
+            let qs = &b[0..64];
+            let mut pos = 0usize;
+            for j in (0..64).step_by(32) {
+                for l in 0..4 {
+                    for m in 0..32 {
+                        let q = (qs[j + m] >> (l * 2)) & 3;
+                        out[pos] = (q as i32 - 1) as f32 * d;
+                        pos += 1;
                     }
                 }
             }
