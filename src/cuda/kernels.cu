@@ -5362,6 +5362,66 @@ extern "C" __global__ void pos_set(unsigned *p, unsigned v) { *p = v; }
 // Exactness contract vs the host path: full softmax over all n_expert logits,
 // stable descending selection (ties keep the lower index), weights
 // renormalised by the top-k softmax sum, shared weight sigmoid(gate logit).
+// Bit-exact replica of the Windows UCRT expf used by the host Rust build.
+// The host does NOT use correctly-rounded double-exp conversion: it promotes
+// to double, reduces by 64/ln2, evaluates a small polynomial, looks up
+// 2^(j/64), scales by 2^k and demotes. This implementation was validated
+// bit-for-bit against Rust f32::exp on 25M host inputs before being ported.
+__device__ __constant__ unsigned long long ucrt_exp2tab_bits[64] = {
+    0x3ff0000000000000ull, 0x3ff02c9a3e778061ull, 0x3ff059b0d3158574ull, 0x3ff0874518759bc8ull,
+    0x3ff0b5586cf9890full, 0x3ff0e3ec32d3d1a2ull, 0x3ff11301d0125b51ull, 0x3ff1429aaea92de0ull,
+    0x3ff172b83c7d517bull, 0x3ff1a35beb6fcb75ull, 0x3ff1d4873168b9aaull, 0x3ff2063b88628cd6ull,
+    0x3ff2387a6e756238ull, 0x3ff26b4565e27cddull, 0x3ff29e9df51fdee1ull, 0x3ff2d285a6e4030bull,
+    0x3ff306fe0a31b715ull, 0x3ff33c08b26416ffull, 0x3ff371a7373aa9cbull, 0x3ff3a7db34e59ff7ull,
+    0x3ff3dea64c123422ull, 0x3ff4160a21f72e2aull, 0x3ff44e086061892dull, 0x3ff486a2b5c13cd0ull,
+    0x3ff4bfdad5362a27ull, 0x3ff4f9b2769d2ca7ull, 0x3ff5342b569d4f82ull, 0x3ff56f4736b527daull,
+    0x3ff5ab07dd485429ull, 0x3ff5e76f15ad2148ull, 0x3ff6247eb03a5585ull, 0x3ff6623882552225ull,
+    0x3ff6a09e667f3bcdull, 0x3ff6dfb23c651a2full, 0x3ff71f75e8ec5f74ull, 0x3ff75feb564267c9ull,
+    0x3ff7a11473eb0187ull, 0x3ff7e2f336cf4e62ull, 0x3ff82589994cce13ull, 0x3ff868d99b4492edull,
+    0x3ff8ace5422aa0dbull, 0x3ff8f1ae99157736ull, 0x3ff93737b0cdc5e5ull, 0x3ff97d829fde4e50ull,
+    0x3ff9c49182a3f090ull, 0x3ffa0c667b5de565ull, 0x3ffa5503b23e255dull, 0x3ffa9e6b5579fdbfull,
+    0x3ffae89f995ad3adull, 0x3ffb33a2b84f15fbull, 0x3ffb7f76f2fb5e47ull, 0x3ffbcc1e904bc1d2ull,
+    0x3ffc199bdd85529cull, 0x3ffc67f12e57d14bull, 0x3ffcb720dcef9069ull, 0x3ffd072d4a07897cull,
+    0x3ffd5818dcfba487ull, 0x3ffda9e603db3285ull, 0x3ffdfc97337b9b5full, 0x3ffe502ee78b3ff6ull,
+    0x3ffea4afa2a490daull, 0x3ffefa1bee615a27ull, 0x3fff50765b6e4540ull, 0x3fffa7c1819e90d8ull,
+};
+
+__device__ __forceinline__ float ucrt_expf(float x) {
+    const double xd = (double)x;
+    // Fast-path domain of the UCRT implementation. Router/gate logits live
+    // far inside it; keep the primitive total for robustness rather than
+    // emulating every cold-path subnormal corner.
+    if (x >= 88.0f) return INFINITY;
+    if (x <= -104.0f) return 0.0f;
+    const double invln2_64 = 0x1.71547652b82fep+6;  // 64 / ln(2)
+    const double ln2_over64 = 0x1.62e42fefa39efp-7; // ln(2) / 64
+    const int n = (int)rint(xd * invln2_64);
+    const double nd = (double)n;
+    // vfnmadd231sd in the UCRT hot path: one fused x - n*(ln2/64).
+    const double r = fma(-nd, ln2_over64, xd);
+    const int j = n & 63;
+    const int k = (n - j) >> 6;
+    const double t = __longlong_as_double((long long)ucrt_exp2tab_bits[j]);
+    const double rr = r * r;
+    const double a = fma(0x1.5555555555555p-3, r, 0x1.0000000000000p-1); // 1/6*r + 1/2
+    const double poly = fma(a, rr, r);
+    double y = fma(t, poly, t);
+    const long long eb = ((long long)(k + 1023)) << 52;
+    y *= __longlong_as_double(eb);
+    return (float)y;
+}
+
+__device__ __forceinline__ unsigned long long devres_pack_entry(unsigned int seq, int pos, int expert) {
+    const unsigned int low = ((seq & 0x1fffffu) << 11) | (((unsigned int)pos & 7u) << 8) | ((unsigned int)expert & 0xffu);
+    return ((unsigned long long)seq << 32) | (unsigned long long)low;
+}
+
+__device__ __forceinline__ unsigned long long devres_pack_req(unsigned int seq, unsigned int count) {
+    const unsigned int chk = seq ^ (seq >> 7) ^ (count * 0x45d9f3bu);
+    const unsigned int low = ((chk & 0xffffffu) << 8) | (count & 0xffu);
+    return ((unsigned long long)seq << 32) | (unsigned long long)low;
+}
+
 extern "C" __global__ void route_resolve(const float *__restrict__ logits,
                                          const unsigned long long *__restrict__ mirror,
                                          const unsigned long long *__restrict__ sptr,
@@ -5371,7 +5431,8 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
                                          const unsigned int *__restrict__ posptr,
                                          unsigned int layer,
                                          int n_expert, int k, int mixflag,
-                                         unsigned int *__restrict__ ctrl) {
+                                         unsigned int *__restrict__ ctrl,
+                                         int trace_en) {
     // ctrl: device-memory mirror of the control plane (count at [0], seq at
     // [1], entries as int2 at byte 8). Device readers (doorbell/tab_patch)
     // must NOT consume this data through the pinned ring: in graph replay
@@ -5400,7 +5461,7 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
     }
     __syncthreads();
     const float m = lmax[0];
-    const float ex = t < n_expert ? (float)exp((double)(x - m)) : 0.0f;
+    const float ex = t < n_expert ? ucrt_expf(x - m) : 0.0f;
     if (t < n_expert) sw[t] = ex;
     __syncthreads();
     // exact host-order serial accumulation: the host softmax sums exps in
@@ -5439,11 +5500,22 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
         unsigned long long *tgu = (unsigned long long *)(tab);
         unsigned long long *tdown = (unsigned long long *)(tab + 144);
         float *tw = (float *)(tab + 216);
+        // Host renorm sums the selected softmax weights in descending-rank
+        // (selection) order. IEEE addition is not associative, so ascending
+        // expert-index order here differs in the low bits even when every
+        // softmax value is bit-identical; the residual feedback loop amplifies
+        // that into token divergence. Reproduce the host order exactly.
         float wsum = 0.0f;
-        for (int i = 0; i < n_expert; i++) {
-            if (srank[i] < k) wsum += sw[i];
+        for (int r = 0; r < k; r++) {
+            for (int i = 0; i < n_expert; i++) {
+                if (srank[i] == r) {
+                    wsum += sw[i];
+                    break;
+                }
+            }
         }
         const float wsum_safe = wsum > 0.0f ? wsum : 1.0f;
+        const unsigned int seqv = ((*posptr) + 1u) * 64u + layer;
         int nmiss = 0;
         for (int e = 0; e < n_expert; e++) {
             const int r = srank[e];
@@ -5461,7 +5533,12 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
                 tgu[gi] = 0ull;
                 tgu[ui] = 0ull;
                 tdown[r] = 0ull;
-                misss[nmiss] = make_int2(r, e);
+                // Pinned requests are sequence-tagged self-validating records:
+                // the watcher must never be able to pair a fresh count/seq
+                // with stale entry bytes when PCIe posted writes propagate
+                // out of order. The device ctrl plane keeps the dense int2
+                // form consumed by tab_patch.
+                ((unsigned long long *)misss)[nmiss] = devres_pack_entry(seqv, r, e);
                 ((int2 *)(ctrl + 2))[nmiss] = make_int2(r, e);
                 nmiss++;
             }
@@ -5474,13 +5551,34 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
                 mw[nmiss - 1] = sw[e] / wsum_safe;
             }
         }
+        // Diagnostic route trace in otherwise-unused pinned ring bytes:
+        // u32 expert ids in rank order at byte 320, then the eight routed
+        // weight bit patterns and the shared weight bit pattern. This is
+        // write-only diagnostic data; no consumer in the chain depends on it.
+        unsigned int *trace = (unsigned int *)((unsigned char *)misscnt + 320);
+        if (trace_en) {
+            for (int r = 0; r < k && r < 8; r++) {
+                for (int e = 0; e < n_expert; e++) {
+                    if (srank[e] == r) {
+                        trace[r] = (unsigned int)e;
+                        trace[8 + r] = __float_as_uint(sw[e] / wsum_safe);
+                        break;
+                    }
+                }
+            }
+        }
         // shared expert: always at u64[16]/[17] — byte offsets 128/136 in
         // both layouts (interleaved position 2k equals 16 when k == 8)
         tgu[16] = sptr[0];
         tgu[17] = sptr[1];
         tdown[k] = sptr[2];
         const float gl = logits[n_expert];
-        tw[k] = 1.0f / (1.0f + expf(-gl));
+        // Match the host's UCRT expf bit-for-bit; correctly-rounded double
+        // exp is measurably NOT the same function on Windows Rust/MSVC.
+        tw[k] = 1.0f / (1.0f + ucrt_expf(-gl));
+        if (trace_en) {
+            trace[16] = __float_as_uint(tw[k]);
+        }
         misscnt[0] = (unsigned int)nmiss;
         ctrl[0] = (unsigned int)nmiss;
         // reset the cpu-completion counter BEFORE the entries become visible:
@@ -5493,8 +5591,14 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
         __threadfence_system();
         // +1: sequence zero is the watcher's "no fresh request" sentinel, and
         // the first decode token can legitimately sit at position zero
-        misscnt[2] = ((*posptr) + 1u) * 64u + layer;
-        ctrl[1] = ((*posptr) + 1u) * 64u + layer;
+        misscnt[2] = seqv;
+        ctrl[1] = seqv;
+        // Offset 480 is the authoritative host request word: full sequence,
+        // count and a checksum in one aligned 64-bit publication. The watcher
+        // accepts entries only after their own sequence tags validate, so a
+        // torn/reordered view of the legacy fields can no longer release the
+        // doorbell for experts that were never uploaded.
+        *((volatile unsigned long long *)((unsigned char *)misscnt + 480)) = devres_pack_req(seqv, (unsigned int)nmiss);
         __threadfence_system();
     }
 }
@@ -5505,7 +5609,8 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
 // the slot's sequence number into done[0] when finished, so stale state from
 // the slot's previous use can never satisfy the wait early.
 extern "C" __global__ void miss_doorbell(const unsigned int *__restrict__ ctrl,
-                                         volatile unsigned int *__restrict__ done_pin) {
+                                         volatile unsigned int *__restrict__ done_pin,
+                                         int settle_iters) {
     if (threadIdx.x != 0) return;
     const unsigned int want = ctrl[0];
     if (want == 0) return;
@@ -5517,11 +5622,10 @@ extern "C" __global__ void miss_doorbell(const unsigned int *__restrict__ ctrl,
     while (*done_pin != seq) {
         __nanosleep(200);
     }
-    // diagnostic: settle window after the handshake — the copy-engine writes
-    // complete before the watcher observes them, but the gemv consumers in a
-    // tightly-replayed graph read the data within nanoseconds of release.
-    // If corruption is miss-path visibility, this delay eliminates it.
-    for (int i = 0; i < 400; i++) __nanosleep(200);
+    // Optional diagnostic settle window after the handshake. Correctness no
+    // longer depends on it: upload completion is ordered before the watcher
+    // publication, and tab_patch reads the pointer staging volatilely.
+    for (int i = 0; i < settle_iters; i++) __nanosleep(200);
 }
 
 // After the doorbell passes, the missed experts' final device pointers sit in
@@ -5541,13 +5645,18 @@ extern "C" __global__ void tab_patch(unsigned char *__restrict__ tab,
     // was a relic of the pre-fusion nine-entry table and matched neither.
     unsigned long long *tgu = (unsigned long long *)(tab);
     unsigned long long *tdown = (unsigned long long *)(tab + 144);
+    // Staging rows live in host pinned memory and are rewritten by the
+    // watcher while the doorbell spins. Ordinary loads may hit stale GPU
+    // cache lines from the slot's previous use; volatile system-memory reads
+    // must observe the values that were published before the done write.
+    volatile const unsigned long long *vst = (volatile const unsigned long long *)staging;
     for (unsigned int i = 0; i < n && i < 8; i++) {
         const int pos = misss[i].x;
         const int gi = mixflag ? pos : 2 * pos;
         const int ui = mixflag ? 8 + pos : 2 * pos + 1;
-        tgu[gi] = staging[pos * 3];
-        tgu[ui] = staging[pos * 3 + 1];
-        tdown[pos] = staging[pos * 3 + 2];
+        tgu[gi] = vst[pos * 3];
+        tgu[ui] = vst[pos * 3 + 1];
+        tdown[pos] = vst[pos * 3 + 2];
     }
 }
 

@@ -1889,6 +1889,20 @@ impl Cuda {
         }
     }
 
+    /// Raw device allocation with ownership/lifetime management but without
+    /// the global cache-budget accounting of `alloc_buf`: the expert cache is
+    /// budgeted separately in qwen4exp and must not consume the dense-tensor
+    /// budget as well.
+    pub fn alloc_raw_owned(&self, bytes: usize) -> Option<DevBuf> {
+        let ptr = self.alloc_raw(bytes)?;
+        Some(DevBuf {
+            ptr,
+            bytes,
+            free: self.free,
+            used: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
+    }
+
     pub fn upload_raw(&self, bytes: &[u8]) -> Option<*mut c_void> {
         let need = bytes.len();
         if CUDA_CAPTURING.load(Ordering::Relaxed) {
@@ -2810,6 +2824,12 @@ impl Cuda {
         if let Some(q) = self.stream_query {
             unsafe { q(self.stream) };
         }
+    }
+
+    /// Main ordered compute stream. Exposed for rare in-stream memcpys that
+    /// must capture into the same CUDA graph as the surrounding kernels.
+    pub fn compute_stream(&self) -> *mut c_void {
+        self.stream
     }
 
     /// Same flush kick for an arbitrary stream (the split-compute copy
@@ -4140,6 +4160,20 @@ pub fn gemv_batch_dp4a_raw(
     ) -> bool {
         let Some(f) = self.memcpy_async else { return false };
         unsafe { f(dst, src, bytes, CUDA_MEMCPY_HOST_TO_DEVICE, stream) == 0 }
+    }
+
+    /// Async device-to-host copy on an explicit stream. When the destination
+    /// is pinned memory this is capture-safe and is ordered with the surrounding
+    /// kernels by the stream, unlike device writes posted directly over PCIe.
+    pub fn memcpy_async_dtoh(
+        &self,
+        dst: *mut c_void,
+        src: *const c_void,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> bool {
+        let Some(f) = self.memcpy_async else { return false };
+        unsafe { f(dst, src, bytes, CUDA_MEMCPY_DEVICE_TO_HOST, stream) == 0 }
     }
 
     /// Wait for a single stream, not the whole device: the admission worker
