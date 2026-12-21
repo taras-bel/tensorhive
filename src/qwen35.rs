@@ -1,0 +1,601 @@
+//! qwen35 dense hybrid engine: gated DeltaNet recurrent layers plus periodic
+//! full-attention layers. This is the small dense Qwen3.5 trunk, not the MoE
+//! variant and not qwen4exp's hyper-connected/QSA graph. The first implementation
+//! is a correctness-oriented host path; it reuses the quantized row kernels and
+//! the GDN recurrence shape already validated in qwen4exp.
+
+use anyhow::{bail, Result};
+use rayon::prelude::*;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::gguf::{Gguf, MetaValue, TensorInfo};
+use crate::quant;
+
+#[derive(Debug, Clone)]
+pub struct Q35Config {
+    pub n_layer: usize,
+    pub n_embd: usize,
+    pub n_ff: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub rope_dim: usize,
+    pub recurrent: Vec<bool>,
+    pub ssm_d_conv: usize,
+    pub ssm_d_state: usize,
+    pub ssm_n_group: usize,
+    pub ssm_dt_rank: usize,
+    pub ssm_d_inner: usize,
+}
+
+impl Q35Config {
+    pub fn from_gguf(g: &Gguf) -> Result<Self> {
+        let arch = g.get_str("general.architecture").unwrap_or("");
+        if arch != "qwen35" {
+            bail!("not a qwen35 gguf (arch {arch})");
+        }
+        let get = |k: &str| g.get_u64(&format!("qwen35.{k}"));
+        let total_layers = get("block_count").unwrap_or(0) as usize;
+        let nextn = get("nextn_predict_layers").unwrap_or(0) as usize;
+        let n_layer = total_layers.saturating_sub(nextn);
+        if n_layer == 0 {
+            bail!("qwen35: invalid block_count {total_layers}");
+        }
+        let n_head = get("attention.head_count").unwrap_or(0) as usize;
+        let n_head_kv = get("attention.head_count_kv").unwrap_or(n_head as u64) as usize;
+        let head_dim = get("attention.key_length")
+            .or_else(|| get("attention.value_length"))
+            .unwrap_or(0) as usize;
+        if n_head == 0 || n_head_kv == 0 || head_dim == 0 || n_head % n_head_kv != 0 {
+            bail!("qwen35: invalid attention geometry heads={n_head} kv={n_head_kv} hd={head_dim}");
+        }
+        let interval = get("full_attention_interval").unwrap_or(4).max(1) as usize;
+        let mut recurrent = vec![false; n_layer];
+        let mut have_arr = false;
+        if let Some(arr) = g.get_array("qwen35.attention.recurrent_layers") {
+            have_arr = true;
+            for (i, v) in arr.iter().take(n_layer).enumerate() {
+                recurrent[i] = matches!(v, MetaValue::Bool(true));
+            }
+        }
+        if !have_arr {
+            for (i, r) in recurrent.iter_mut().enumerate() {
+                *r = (i + 1) % interval != 0;
+            }
+        }
+        let rope_dim = get("rope.dimension_count").unwrap_or(head_dim as u64) as usize;
+        Ok(Self {
+            n_layer,
+            n_embd: get("embedding_length").unwrap_or(0) as usize,
+            n_ff: get("feed_forward_length").unwrap_or(0) as usize,
+            n_head,
+            n_head_kv,
+            head_dim,
+            eps: g.get_f32("qwen35.attention.layer_norm_rms_epsilon").unwrap_or(1e-6),
+            rope_base: g.get_f32("qwen35.rope.freq_base").unwrap_or(10_000_000.0),
+            rope_dim,
+            recurrent,
+            ssm_d_conv: get("ssm.conv_kernel").unwrap_or(4) as usize,
+            ssm_d_state: get("ssm.state_size").unwrap_or(128) as usize,
+            ssm_n_group: get("ssm.group_count").unwrap_or(16) as usize,
+            ssm_dt_rank: get("ssm.time_step_rank").unwrap_or(0) as usize,
+            ssm_d_inner: get("ssm.inner_size").unwrap_or(0) as usize,
+        })
+    }
+}
+
+pub struct Q35Weights {
+    pub g: Gguf,
+    pub cuda: Option<Arc<crate::cuda::Cuda>>,
+}
+
+impl Q35Weights {
+    pub fn t(&self, name: &str) -> Result<&TensorInfo> {
+        self.g.tensors.iter().find(|t| t.name == name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))
+    }
+
+    pub fn matvec(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
+        let t = self.t(name)?;
+        let cols = t.dims[0] as usize;
+        let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+        if x.len() != cols {
+            bail!("{name}: input {} expected {cols}", x.len());
+        }
+        let rb = quant::nbytes(t.dtype, cols)?;
+        let data = self.g.tensor_bytes(t)?;
+        let dtype = t.dtype;
+        let bs = quant::block_size(dtype).unwrap_or(1).max(1);
+        let int_act = if quant::has_int_path(dtype) && x.len() % 32 == 0 {
+            Some(quant::quantize_act(x))
+        } else {
+            None
+        };
+        (0..rows)
+            .into_par_iter()
+            .map_init(
+                || vec![0f32; bs],
+                |buf, r| {
+                    let row = &data[r * rb..(r + 1) * rb];
+                    match &int_act {
+                        Some(act) => quant::dot_q8(dtype, row, act),
+                        None => quant::dot_buf(dtype, row, x, buf),
+                    }
+                },
+            )
+            .collect::<Result<Vec<f32>>>()
+            .map_err(|e| anyhow::anyhow!("{name}: {e}"))
+    }
+
+    pub fn vec_f32(&self, name: &str) -> Result<Vec<f32>> {
+        let t = self.t(name)?;
+        self.g.tensor_f32(t)
+    }
+
+    /// Batched device matvecs sharing one activation. Weight references are
+    /// cached inside Cuda::weight_ref, so only the first use uploads a tensor.
+    /// Any unsupported dtype/kernel falls back to the host path by returning None.
+    pub fn matvec_many(&self, names: &[String], x: &[f32]) -> Option<Vec<Vec<f32>>> {
+        let cu = self.cuda.as_ref()?;
+        let mut reqs: Vec<(&str, usize, usize, u32, &[u8])> = Vec::with_capacity(names.len());
+        for n in names {
+            let t = self.t(n).ok()?;
+            let cols = t.dims[0] as usize;
+            let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+            let bytes = self.g.tensor_bytes(t).ok()?;
+            reqs.push((n.as_str(), rows, cols, t.dtype, bytes));
+        }
+        cu.matvec_batch(&reqs, x)
+    }
+
+    pub fn matvec_auto(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
+        let owned = name.to_string();
+        if let Some(mut outs) = self.matvec_many(std::slice::from_ref(&owned), x) {
+            if outs.len() == 1 {
+                return Ok(outs.remove(0));
+            }
+        }
+        self.matvec(name, x)
+    }
+
+    pub fn embedding_row(&self, tok: u32, n_embd: usize) -> Result<Vec<f32>> {
+        let t = self.t("token_embd.weight")?;
+        let cols = t.dims[0] as usize;
+        if cols != n_embd {
+            bail!("token_embd width {cols} != embedding {n_embd}");
+        }
+        let row = tok as usize;
+        let rows = t.dims[1] as usize;
+        if row >= rows {
+            bail!("token id {tok} outside embedding rows {rows}");
+        }
+        let rb = quant::nbytes(t.dtype, cols)?;
+        let data = self.g.tensor_bytes(t)?;
+        let mut out = vec![0f32; cols];
+        quant::dequant(t.dtype, &data[row * rb..(row + 1) * rb], &mut out)?;
+        Ok(out)
+    }
+}
+
+fn rms_norm_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    let n = x.len();
+    let mut ss = 0f32;
+    for &v in x {
+        ss += v * v;
+    }
+    let scale = 1.0f32 / (ss / n as f32 + eps).sqrt();
+    for i in 0..n {
+        out[i] = x[i] * scale * w[i];
+    }
+}
+
+fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
+    rms_norm_into(x, w, eps, &mut out);
+    out
+}
+
+fn silu(v: f32) -> f32 {
+    v / (1.0 + (-v).exp())
+}
+
+fn sigmoid(v: f32) -> f32 {
+    1.0 / (1.0 + (-v).exp())
+}
+
+fn softplus(v: f32) -> f32 {
+    if v > 20.0 { v } else { (1.0 + v.exp()).ln() }
+}
+
+fn softmax(v: &mut [f32]) {
+    let mx = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0;
+    for x in v.iter_mut() {
+        *x = (*x - mx).exp();
+        sum += *x;
+    }
+    if sum > 0.0 {
+        for x in v.iter_mut() {
+            *x /= sum;
+        }
+    }
+}
+
+/// Text positions are identical in every mrope section, so interleaved MRoPE
+/// degenerates to ordinary NEOX partial rotary on the first n_rot dimensions.
+fn rope_neox_partial(head: &mut [f32], pos: usize, n_rot: usize, base: f32) {
+    if n_rot == 0 {
+        return;
+    }
+    let half = n_rot / 2;
+    for i in 0..half {
+        let freq = base.powf(-2.0 * i as f32 / n_rot as f32);
+        let ang = pos as f32 * freq;
+        let (c, s) = (ang.cos(), ang.sin());
+        let a = head[i];
+        let b = head[i + half];
+        head[i] = a * c - b * s;
+        head[i + half] = a * s + b * c;
+    }
+}
+
+pub struct Q35State {
+    pub pos: usize,
+    kv_k: Vec<Vec<f32>>,
+    kv_v: Vec<Vec<f32>>,
+    gdn_state: Vec<Vec<f32>>,
+    gdn_conv: Vec<Vec<f32>>,
+}
+
+impl Q35State {
+    pub fn new(cfg: &Q35Config) -> Self {
+        let hd = cfg.ssm_d_state;
+        let nvh = cfg.ssm_dt_rank;
+        let conv_ch = cfg.ssm_d_inner + 2 * cfg.ssm_n_group * cfg.ssm_d_state;
+        Self {
+            pos: 0,
+            kv_k: vec![Vec::new(); cfg.n_layer],
+            kv_v: vec![Vec::new(); cfg.n_layer],
+            gdn_state: vec![vec![0.0; nvh * hd * hd]; cfg.n_layer],
+            gdn_conv: vec![vec![0.0; conv_ch * cfg.ssm_d_conv.saturating_sub(1)]; cfg.n_layer],
+        }
+    }
+}
+
+pub struct Q35Exp {
+    pub cfg: Q35Config,
+    pub w: Q35Weights,
+    attn_norm: Vec<Vec<f32>>,
+    post_norm: Vec<Vec<f32>>,
+    attn_q_norm: Vec<Vec<f32>>,
+    attn_k_norm: Vec<Vec<f32>>,
+    ssm_conv: Vec<Vec<f32>>,
+    ssm_dt: Vec<Vec<f32>>,
+    ssm_a: Vec<Vec<f32>>,
+    ssm_norm: Vec<Vec<f32>>,
+    output_norm: Vec<f32>,
+}
+
+impl Q35Exp {
+    pub fn load(path: &Path) -> Result<Self> {
+        let g = Gguf::open(path)?;
+        let cfg = Q35Config::from_gguf(&g)?;
+        if cfg.n_embd == 0 || cfg.n_ff == 0 || cfg.ssm_dt_rank == 0 || cfg.ssm_d_inner == 0 {
+            bail!("qwen35: incomplete dimensions in metadata");
+        }
+        let cuda = if std::env::var_os("TENSORHIVE_Q35_NOGPU").is_some() {
+            None
+        } else {
+            crate::cuda::Cuda::load().map(Arc::new)
+        };
+        if cuda.is_some() {
+            eprintln!("[qwen35] CUDA dense offload enabled");
+        }
+        let w = Q35Weights { g, cuda };
+        let mut e = Self {
+            cfg,
+            w,
+            attn_norm: Vec::new(),
+            post_norm: Vec::new(),
+            attn_q_norm: Vec::new(),
+            attn_k_norm: Vec::new(),
+            ssm_conv: Vec::new(),
+            ssm_dt: Vec::new(),
+            ssm_a: Vec::new(),
+            ssm_norm: Vec::new(),
+            output_norm: Vec::new(),
+        };
+        for l in 0..e.cfg.n_layer {
+            e.attn_norm.push(e.w.vec_f32(&format!("blk.{l}.attn_norm.weight"))?);
+            e.post_norm.push(e.w.vec_f32(&format!("blk.{l}.post_attention_norm.weight"))?);
+            if e.cfg.recurrent[l] {
+                e.ssm_conv.push(e.w.vec_f32(&format!("blk.{l}.ssm_conv1d.weight"))?);
+                e.ssm_dt.push(e.w.vec_f32(&format!("blk.{l}.ssm_dt.bias"))?);
+                e.ssm_a.push(e.w.vec_f32(&format!("blk.{l}.ssm_a"))?);
+                e.ssm_norm.push(e.w.vec_f32(&format!("blk.{l}.ssm_norm.weight"))?);
+                e.attn_q_norm.push(Vec::new());
+                e.attn_k_norm.push(Vec::new());
+            } else {
+                e.attn_q_norm.push(e.w.vec_f32(&format!("blk.{l}.attn_q_norm.weight"))?);
+                e.attn_k_norm.push(e.w.vec_f32(&format!("blk.{l}.attn_k_norm.weight"))?);
+                e.ssm_conv.push(Vec::new());
+                e.ssm_dt.push(Vec::new());
+                e.ssm_a.push(Vec::new());
+                e.ssm_norm.push(Vec::new());
+            }
+        }
+        e.output_norm = e.w.vec_f32("output_norm.weight")?;
+        Ok(e)
+    }
+
+    fn add_inplace(dst: &mut [f32], src: &[f32]) {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d += s;
+        }
+    }
+
+    fn gdn_projections(&self, l: usize, x: &[f32], conv_ch: usize, val_dim: usize, nvh: usize) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let qcat_name = format!("blk.{l}.attn_qkv_gate.weight");
+        let q_name = format!("blk.{l}.attn_qkv.weight");
+        let z_name = format!("blk.{l}.attn_gate.weight");
+        let bacat_name = format!("blk.{l}.ssm_beta_alpha.weight");
+        let b_name = format!("blk.{l}.ssm_beta.weight");
+        let a_name = format!("blk.{l}.ssm_alpha.weight");
+        let qcat = self.w.t(&qcat_name).is_ok();
+        let bacat = self.w.t(&bacat_name).is_ok();
+        let mut names = Vec::new();
+        if qcat {
+            names.push(qcat_name.clone());
+        } else {
+            names.extend([q_name.clone(), z_name.clone()]);
+        }
+        if bacat {
+            names.push(bacat_name.clone());
+        } else {
+            names.extend([b_name.clone(), a_name.clone()]);
+        }
+
+        let mut outs = match self.w.matvec_many(&names, x) {
+            Some(o) => o,
+            None => names
+                .iter()
+                .map(|n| self.w.matvec(n, x))
+                .collect::<Result<Vec<_>>>()?,
+        };
+        let mut next = || outs.remove(0);
+        let (qkv, z) = if qcat {
+            let qkvz = next();
+            (qkvz[..conv_ch].to_vec(), qkvz[conv_ch..conv_ch + val_dim].to_vec())
+        } else {
+            (next(), next())
+        };
+        let ba = if bacat {
+            next()
+        } else {
+            let mut b = next();
+            b.extend(next());
+            b
+        };
+        if qkv.len() != conv_ch || z.len() != val_dim || ba.len() != 2 * nvh {
+            bail!("qwen35: bad GDN projection shape l{l}");
+        }
+        Ok((qkv, z, ba))
+    }
+
+    fn gdn_step(&self, st: &mut Q35State, l: usize, x: &[f32]) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let hd = cfg.ssm_d_state;
+        let nkh = cfg.ssm_n_group;
+        let nvh = cfg.ssm_dt_rank;
+        let key_dim = hd * nkh;
+        let val_dim = cfg.ssm_d_inner;
+        let conv_ch = key_dim * 2 + val_dim;
+        let dc = cfg.ssm_d_conv;
+        if val_dim != hd * nvh {
+            bail!("qwen35: unsupported GDN inner geometry inner={val_dim} heads={nvh} hd={hd}");
+        }
+        let (qkv, z, ba) = self.gdn_projections(l, x, conv_ch, val_dim, nvh)?;
+
+        // causal depthwise conv; ggml weight layout is [kernel, channel]
+        let conv_w = &self.ssm_conv[l];
+        let hist = &mut st.gdn_conv[l];
+        let mut conv_out = vec![0f32; conv_ch];
+        for c in 0..conv_ch {
+            let mut acc = 0f32;
+            for k in 0..dc - 1 {
+                acc += conv_w[k + dc * c] * hist[c * (dc - 1) + k];
+            }
+            acc += conv_w[dc - 1 + dc * c] * qkv[c];
+            conv_out[c] = silu(acc);
+        }
+        for c in 0..conv_ch {
+            for k in 0..dc - 2 {
+                hist[c * (dc - 1) + k] = hist[c * (dc - 1) + k + 1];
+            }
+            hist[c * (dc - 1) + dc - 2] = qkv[c];
+        }
+
+        let epsn = cfg.eps;
+        let l2 = |v: &mut [f32]| {
+            for row in v.chunks_mut(hd) {
+                let mut ss = 0f32;
+                for &x in row.iter() {
+                    ss += x * x;
+                }
+                let scale = 1.0 / (ss + epsn).sqrt();
+                for x in row.iter_mut() {
+                    *x *= scale;
+                }
+            }
+        };
+        let mut q = conv_out[..key_dim].to_vec();
+        let mut k = conv_out[key_dim..key_dim * 2].to_vec();
+        let v = &conv_out[key_dim * 2..];
+        l2(&mut q);
+        l2(&mut k);
+
+        let beta_in = &ba[..nvh];
+        let alpha_in = &ba[nvh..];
+        let state = &mut st.gdn_state[l];
+        let scale = 1.0 / (hd as f32).sqrt();
+        let ssm_dt = &self.ssm_dt[l];
+        let ssm_a = &self.ssm_a[l];
+        let head_out: Vec<f32> = state
+            .par_chunks_mut(hd * hd)
+            .enumerate()
+            .flat_map(|(vh, s)| {
+                let beta = sigmoid(beta_in[vh]);
+                let alpha = softplus(alpha_in[vh] + ssm_dt[vh]);
+                let decay = (alpha * ssm_a[vh]).exp();
+                let kh = vh % nkh;
+                let q_h = &q[kh * hd..(kh + 1) * hd];
+                let k_h = &k[kh * hd..(kh + 1) * hd];
+                let v_h = &v[vh * hd..(vh + 1) * hd];
+                for x in s.iter_mut() {
+                    *x *= decay;
+                }
+                let mut delta = vec![0f32; hd];
+                for j in 0..hd {
+                    let row = &s[j * hd..(j + 1) * hd];
+                    delta[j] = (v_h[j] - crate::simd::dot(row, k_h)) * beta;
+                }
+                for j in 0..hd {
+                    let row = &mut s[j * hd..(j + 1) * hd];
+                    let dj = delta[j];
+                    for i in 0..hd {
+                        row[i] += k_h[i] * dj;
+                    }
+                }
+                let mut o = vec![0f32; hd];
+                for j in 0..hd {
+                    let row = &s[j * hd..(j + 1) * hd];
+                    o[j] = crate::simd::dot(row, q_h) * scale;
+                }
+                o
+            })
+            .collect();
+        let mut out = head_out;
+
+        // qwen35's output gate is SiLU(z), unlike qwen4exp's sigmoid(z).
+        let norm_w = &self.ssm_norm[l];
+        for vh in 0..nvh {
+            let row = &mut out[vh * hd..(vh + 1) * hd];
+            let mut ss = 0f32;
+            for &x in row.iter() {
+                ss += x * x;
+            }
+            let rscale = 1.0 / (ss / hd as f32 + epsn).sqrt();
+            for j in 0..hd {
+                let zv = z[vh * hd + j];
+                row[j] = row[j] * rscale * norm_w[j] * silu(zv);
+            }
+        }
+        self.w.matvec_auto(&format!("blk.{l}.ssm_out.weight"), &out)
+    }
+
+    fn attention_step(&self, st: &mut Q35State, l: usize, x: &[f32], pos: usize) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let hd = cfg.head_dim;
+        let nh = cfg.n_head;
+        let nkv = cfg.n_head_kv;
+        let qname = format!("blk.{l}.attn_q.weight");
+        let kname = format!("blk.{l}.attn_k.weight");
+        let vname = format!("blk.{l}.attn_v.weight");
+        let (q_full, mut k_cur, v_cur) = if let Some(mut outs) = self.w.matvec_many(&[qname.clone(), kname.clone(), vname.clone()], x) {
+            (outs.remove(0), outs.remove(0), outs.remove(0))
+        } else {
+            (
+                self.w.matvec(&qname, x)?,
+                self.w.matvec(&kname, x)?,
+                self.w.matvec(&vname, x)?,
+            )
+        };
+        if q_full.len() != nh * hd * 2 || k_cur.len() != nkv * hd || v_cur.len() != nkv * hd {
+            bail!("qwen35: bad attention projection shape l{l}");
+        }
+
+        let mut q_heads = vec![0f32; nh * hd];
+        let mut gates = vec![0f32; nh * hd];
+        for h in 0..nh {
+            let mut normed = vec![0f32; hd];
+            rms_norm_into(&q_full[h * 2 * hd..h * 2 * hd + hd], &self.attn_q_norm[l], cfg.eps, &mut normed);
+            q_heads[h * hd..(h + 1) * hd].copy_from_slice(&normed);
+            gates[h * hd..(h + 1) * hd].copy_from_slice(&q_full[h * 2 * hd + hd..(h + 1) * 2 * hd]);
+        }
+        for h in 0..nkv {
+            let mut normed = vec![0f32; hd];
+            rms_norm_into(&k_cur[h * hd..(h + 1) * hd], &self.attn_k_norm[l], cfg.eps, &mut normed);
+            k_cur[h * hd..(h + 1) * hd].copy_from_slice(&normed);
+        }
+        for h in 0..nh {
+            rope_neox_partial(&mut q_heads[h * hd..(h + 1) * hd], pos, cfg.rope_dim, cfg.rope_base);
+        }
+        for h in 0..nkv {
+            rope_neox_partial(&mut k_cur[h * hd..(h + 1) * hd], pos, cfg.rope_dim, cfg.rope_base);
+        }
+
+        st.kv_k[l].extend_from_slice(&k_cur);
+        st.kv_v[l].extend_from_slice(&v_cur);
+        let npos = pos + 1;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let grp = nh / nkv;
+        let mut out = vec![0f32; nh * hd];
+        for h in 0..nh {
+            let kh = h / grp;
+            let q = &q_heads[h * hd..(h + 1) * hd];
+            let mut att = Vec::with_capacity(npos);
+            for p in 0..npos {
+                let kb = &st.kv_k[l][(p * nkv + kh) * hd..(p * nkv + kh) * hd + hd];
+                att.push(crate::simd::dot(q, kb) * scale);
+            }
+            softmax(&mut att);
+            let oh = &mut out[h * hd..(h + 1) * hd];
+            for (pi, p) in (0..npos).enumerate() {
+                let vb = &st.kv_v[l][(p * nkv + kh) * hd..(p * nkv + kh) * hd + hd];
+                crate::simd::waxpy(oh, att[pi], vb);
+            }
+        }
+        for d in 0..nh * hd {
+            out[d] *= sigmoid(gates[d]);
+        }
+        self.w.matvec_auto(&format!("blk.{l}.attn_output.weight"), &out)
+    }
+
+    pub fn forward(&self, st: &mut Q35State, tok: u32) -> Result<Vec<f32>> {
+        let pos = st.pos;
+        let mut x = self.w.embedding_row(tok, self.cfg.n_embd)?;
+        for l in 0..self.cfg.n_layer {
+            let xn = rms_norm(&x, &self.attn_norm[l], self.cfg.eps);
+            let att = if self.cfg.recurrent[l] {
+                self.gdn_step(st, l, &xn)?
+            } else {
+                self.attention_step(st, l, &xn, pos)?
+            };
+            Self::add_inplace(&mut x, &att);
+
+            let xn = rms_norm(&x, &self.post_norm[l], self.cfg.eps);
+            let gname = format!("blk.{l}.ffn_gate.weight");
+            let uname = format!("blk.{l}.ffn_up.weight");
+            let (gate, up) = if let Some(mut outs) = self.w.matvec_many(&[gname.clone(), uname.clone()], &xn) {
+                (outs.remove(0), outs.remove(0))
+            } else {
+                (self.w.matvec(&gname, &xn)?, self.w.matvec(&uname, &xn)?)
+            };
+            let mut act = vec![0f32; self.cfg.n_ff];
+            for i in 0..self.cfg.n_ff {
+                act[i] = silu(gate[i]) * up[i];
+            }
+            let down = self.w.matvec_auto(&format!("blk.{l}.ffn_down.weight"), &act)?;
+            Self::add_inplace(&mut x, &down);
+        }
+        st.pos += 1;
+        let xn = rms_norm(&x, &self.output_norm, self.cfg.eps);
+        if self.w.t("output.weight").is_ok() {
+            self.w.matvec_auto("output.weight", &xn)
+        } else {
+            self.w.matvec_auto("token_embd.weight", &xn)
+        }
+    }
+}

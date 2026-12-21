@@ -1275,6 +1275,111 @@ fn generate_qwen4exp(
     Ok(())
 }
 
+
+/// qwen35 generation path: dense hybrid GDN/full-attention forward. The
+/// first implementation is host-side correctness rather than a CUDA-specialized
+/// engine; prefill is token-by-token because the recurrent state is sequential.
+#[allow(clippy::too_many_arguments)]
+fn generate_qwen35(
+    path: &PathBuf,
+    prompt: &str,
+    params: GenParams,
+    bos: bool,
+    quiet: bool,
+    chat_template: &str,
+    ids_override: Option<Vec<u32>>,
+) -> Result<()> {
+    use tensorhive::qwen35::{Q35Exp, Q35State};
+    use tensorhive::sample::Sampler;
+
+    let t0 = std::time::Instant::now();
+    let eng = std::sync::Arc::new(Q35Exp::load(path).context("loading qwen35 model")?);
+    let gg = Gguf::open(path)?;
+    let tok = Tokenizer::from_gguf(&gg)?;
+    let ids = match ids_override {
+        Some(v) => v,
+        None => {
+            let segments = wrap_segments(prompt, chat_template);
+            let mut ids = tok.encode_segments(&segments);
+            if bos {
+                if let Some(b) = gg.get_u64("tokenizer.ggml.bos_token_id") {
+                    ids.insert(0, b as u32);
+                }
+            }
+            ids
+        }
+    };
+    if ids.is_empty() {
+        anyhow::bail!("prompt produced no tokens");
+    }
+    eprintln!(
+        "[*] {} | qwen35 reference engine | prompt {} tok | load {:.1}s",
+        path.display(),
+        ids.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    if !quiet {
+        print!("{}", prompt);
+        std::io::stdout().flush().ok();
+    }
+
+    let mut st = Q35State::new(&eng.cfg);
+    let mut sampler = Sampler::new(params.seed);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut recent: Vec<u32> = Vec::new();
+    let t_prefill = std::time::Instant::now();
+    let mut logits = Vec::new();
+    for &t in &ids {
+        logits = eng.forward(&mut st, t)?;
+    }
+    let prefill_ms = t_prefill.elapsed().as_millis();
+
+    let mut generated = 0usize;
+    let mut decode_ms = 0f32;
+    let stop_bytes: Vec<Vec<u8>> = params.stop.iter().map(|s| s.clone().into_bytes()).collect();
+    let mut out_bytes: Vec<u8> = Vec::new();
+    for _ in 0..params.max_tokens {
+        let t_step = std::time::Instant::now();
+        let next = if params.temperature <= 0.0 {
+            tensorhive::sample::greedy(&logits, &params, &recent)
+        } else {
+            sampler.sample(&logits, &params, &recent)
+        };
+        if tok.is_stop(next) {
+            break;
+        }
+        let piece = tok.decode_bytes(&[next]);
+        out_bytes.extend_from_slice(&piece);
+        emit_utf8(&mut pending, &piece);
+        if stop_bytes.iter().any(|s| !s.is_empty() && out_bytes.len() >= s.len() && out_bytes.ends_with(s)) {
+            break;
+        }
+        recent.push(next);
+        generated += 1;
+        if generated >= params.max_tokens {
+            break;
+        }
+        logits = eng.forward(&mut st, next)?;
+        decode_ms += t_step.elapsed().as_secs_f32() * 1000.0;
+    }
+    if !pending.is_empty() {
+        print!("{}", String::from_utf8_lossy(&pending));
+    }
+    std::io::stdout().flush().ok();
+    println!();
+    let decode_toks = generated.saturating_sub(1).max(1) as f64;
+    eprintln!(
+        "[+] {} tokens | prefill {} tok in {:.1}s ({:.2} tok/s) | decode {:.2} tok/s ({:.1} ms/tok)",
+        generated,
+        ids.len(),
+        prefill_ms as f64 / 1000.0,
+        ids.len() as f64 / (prefill_ms as f64 / 1000.0).max(1e-9),
+        decode_toks / (decode_ms as f64 / 1000.0).max(1e-9),
+        decode_ms as f64 / decode_toks
+    );
+    Ok(())
+}
+
 /// qwen4exp teacher-forcing logits dump — identical JSON shape to the
 /// classic engine's dump so refcompare.py consumes both transparently.
 fn logits_qwen4exp(
@@ -1372,8 +1477,10 @@ fn generate(
     chat_template: &str,
     ids_override: Option<Vec<u32>>,
 ) -> Result<()> {
-    if gguf_arch(path).as_deref() == Some("qwen4exp") {
-        return generate_qwen4exp(path, prompt, params, bos, quiet, chat_template, ids_override);
+    match gguf_arch(path).as_deref() {
+        Some("qwen4exp") => return generate_qwen4exp(path, prompt, params, bos, quiet, chat_template, ids_override),
+        Some("qwen35") => return generate_qwen35(path, prompt, params, bos, quiet, chat_template, ids_override),
+        _ => {}
     }
     let dev = tensorhive::gpu::Device::parse(device)?;
     let model = Model::open_device_shares(path, dev, gpu_share, vram_share)
