@@ -351,6 +351,10 @@ pub struct Cuda {
     scratch: Mutex<Scratch>,
     pub device_count: i32,
     pub ptx_ready: bool,
+    /// Recycled pinned-staging pipelines for bulk uploads; checked out per
+    /// upload and returned, so neither preload threads nor the lazy device
+    /// path pay cudaHostAlloc per tensor.
+    staged_pool: Mutex<Vec<StagedUpload>>,
 }
 
 unsafe impl Send for Cuda {}
@@ -522,6 +526,16 @@ fn kernel_name(dtype: u32) -> Option<(&'static str, usize)> {
     })
 }
 
+/// Double-buffered pinned staging for bulk weight uploads: a private copy
+/// stream, two pinned slots and completion events. One per thread — not
+/// thread-safe. Released by `staged_destroy`.
+pub struct StagedUpload {
+    stream: *mut c_void,
+    slots: [*mut c_void; 2],
+    evts: [*mut c_void; 2],
+    chunk: usize,
+}
+
 impl Cuda {
     /// Try to bring up CUDA. Returns None when there is no usable driver/GPU.
     pub fn load() -> Option<Self> {
@@ -687,6 +701,7 @@ impl Cuda {
                         evt_create = drv.get::<CuEventCreate>(b"cuEventCreate_v2\0")
                             .or_else(|_| drv.get::<CuEventCreate>(b"cuEventCreate\0")).ok().map(|f| *f);
                         evt_record = drv.get::<CuEventRecord>(b"cuEventRecord\0").ok().map(|f| *f);
+                        evt_query = drv.get::<CuEventQuery>(b"cuEventQuery\0").ok().map(|f| *f);
                         evt_elapsed = drv.get::<CuEventElapsed>(b"cuEventElapsedTime\0").ok().map(|f| *f);
                         evt_destroy = drv.get::<CuEventDestroy>(b"cuEventDestroy_v2\0")
                             .or_else(|_| drv.get::<CuEventDestroy>(b"cuEventDestroy\0")).ok().map(|f| *f);
@@ -1071,6 +1086,7 @@ impl Cuda {
                 }),
                 device_count: count,
                 ptx_ready,
+                staged_pool: Mutex::new(Vec::new()),
             })
         }
     }
@@ -2075,6 +2091,21 @@ impl Cuda {
         if CUDA_CAPTURING.load(Ordering::Relaxed) {
             eprintln!("[capbug] upload_raw {} bytes DURING CAPTURE", need);
         }
+        // Bulk uploads go through the pinned double-buffered pipeline: the
+        // pageable synchronous copy below measures ~2 GB/s aggregate under
+        // parallel preload (driver bounce-buffer serialization), while the
+        // staged path overlaps the mmap page-in with copy-engine DMA and
+        // scales across threads. Small tensors keep the cheap direct copy —
+        // the pipeline setup only pays at chunk sizes.
+        if need >= (4 << 20) && !CUDA_CAPTURING.load(Ordering::Relaxed) {
+            if let Some(st) = self.staged_acquire() {
+                let r = self.upload_raw_staged(&st, bytes);
+                self.staged_recycle(st);
+                if r.is_some() {
+                    return r;
+                }
+            }
+        }
         if !self.reserve(need) {
             return None;
         }
@@ -2095,6 +2126,172 @@ impl Cuda {
             )
         };
         if rc != 0 {
+            unsafe { (self.free)(ptr) };
+            self.used.fetch_sub(need, Ordering::Relaxed);
+            return None;
+        }
+        Some(ptr)
+    }
+
+    /// Allocate a staged-upload context: private non-blocking stream plus two
+    /// pinned slots of `chunk` bytes. Returns None when any piece is missing;
+    /// callers then fall back to the plain pageable upload.
+    pub fn staged_new(&self, chunk: usize) -> Option<StagedUpload> {
+        if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+            eprintln!("[staged-new] memcpy_async={} evt_record={}",
+                self.memcpy_async.is_some(), self.evt_record.is_some());
+        }
+        self.memcpy_async?;
+        self.evt_record?;
+        let stream = match self.create_stream() {
+            Some(s) => s,
+            None => {
+                if dbg_flag("TENSORHIVE_GPU_DEBUG") { eprintln!("[staged-new] create_stream failed"); }
+                return None;
+            }
+        };
+        let s0 = self.pinned_alloc(chunk);
+        let s1 = self.pinned_alloc(chunk);
+        if s0.is_null() || s1.is_null() {
+            if dbg_flag("TENSORHIVE_GPU_DEBUG") { eprintln!("[staged-new] pinned_alloc failed s0={} s1={}", s0.is_null(), s1.is_null()); }
+            self.pinned_free(s0);
+            self.pinned_free(s1);
+            return None;
+        }
+        let e0 = self.evt_new();
+        let e1 = self.evt_new();
+        if e0.is_null() || e1.is_null() {
+            if dbg_flag("TENSORHIVE_GPU_DEBUG") { eprintln!("[staged-new] evt_new failed"); }
+            self.pinned_free(s0);
+            self.pinned_free(s1);
+            return None;
+        }
+        Some(StagedUpload { stream, slots: [s0, s1], evts: [e0, e1], chunk })
+    }
+
+    /// Release the pinned slots and events of a staging context. The stream
+    /// is left to the context teardown at process exit — cuStreamDestroy is
+    /// not in the loaded symbol set.
+    pub fn staged_destroy(&self, st: StagedUpload) {
+        self.pinned_free(st.slots[0]);
+        self.pinned_free(st.slots[1]);
+        if let Some(f) = self.evt_destroy {
+            for e in st.evts {
+                if !e.is_null() {
+                    unsafe { f(e) };
+                }
+            }
+        }
+    }
+
+    /// Check out a staging pipeline from the recycle pool, creating one when
+    /// empty. Pooled instances are thread-confined by construction: only the
+    /// holder touches its slots.
+    pub fn staged_acquire(&self) -> Option<StagedUpload> {
+        if let Ok(mut pool) = self.staged_pool.lock() {
+            if let Some(st) = pool.pop() {
+                return Some(st);
+            }
+        }
+        self.staged_new(8 << 20)
+    }
+
+    /// Return a staging pipeline to the pool; excess instances are destroyed
+    /// so pinned memory stays bounded.
+    pub fn staged_recycle(&self, st: StagedUpload) {
+        let mut destroy = false;
+        match self.staged_pool.lock() {
+            Ok(mut pool) => {
+                if pool.len() < 6 {
+                    pool.push(st);
+                    return;
+                }
+                destroy = true;
+            }
+            Err(_) => destroy = true,
+        }
+        if destroy {
+            self.staged_destroy(st);
+        }
+    }
+
+    /// Upload through the pinned staging pipeline: the CPU copies a chunk
+    /// into one pinned slot while the copy engine DMAs the other. Pageable
+    /// synchronous copies aggregate ~2 GB/s under parallel preload (driver
+    /// bounce-buffer serialization); the staged path overlaps the mmap
+    /// page-in with gen5 DMA and scales with the preload threads.
+    pub fn upload_raw_staged(&self, st: &StagedUpload, bytes: &[u8]) -> Option<*mut c_void> {
+        let need = bytes.len();
+        if CUDA_CAPTURING.load(Ordering::Relaxed) {
+            eprintln!("[capbug] upload_raw_staged {} bytes DURING CAPTURE", need);
+        }
+        if !self.reserve(need) {
+            return None;
+        }
+        let ta = std::time::Instant::now();
+        let ptr = match self.alloc_raw(need) {
+            Some(p) => p,
+            None => {
+                self.used.fetch_sub(need, Ordering::Relaxed);
+                return None;
+            }
+        };
+        if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+            eprintln!("[staged] alloc {} MB took {:.1} ms", need >> 20, ta.elapsed().as_nanos() as f64 / 1e6);
+        }
+        let mut ok = true;
+        let prof = dbg_flag("TENSORHIVE_GPU_DEBUG");
+        let mut t_alloc = std::time::Instant::now();
+        let _ = &mut t_alloc;
+        let mut nchunks_copy = 0u128;
+        let mut nchunks_wait = 0u128;
+        let mut nchunks_dma = 0u128;
+        let nchunks = need.div_ceil(st.chunk);
+        for i in 0..nchunks {
+            let off = i * st.chunk;
+            let len = st.chunk.min(need - off);
+            let slot = i & 1;
+            let tw = std::time::Instant::now();
+            if i >= 2 {
+                if std::env::var("TENSORHIVE_STAGED_SYNC").is_ok() {
+                    if !self.sync_stream(st.stream) {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    while !self.evt_query(st.evts[slot]) {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+            nchunks_wait += tw.elapsed().as_nanos();
+            let tc = std::time::Instant::now();
+            // SAFETY: the slot is `chunk` bytes, len <= chunk, and the slot is
+            // idle per the event wait above. Source slice outlives the copy.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().add(off), st.slots[slot] as *mut u8, len) };
+            nchunks_copy += tc.elapsed().as_nanos();
+            let dst = (ptr as usize + off) as *mut c_void;
+            let td = std::time::Instant::now();
+            if !self.memcpy_async_htod(dst, st.slots[slot] as *const c_void, len, st.stream) {
+                ok = false;
+                break;
+            }
+            if let Some(f) = self.evt_record {
+                unsafe { f(st.evts[slot], st.stream) };
+            }
+            nchunks_dma += td.elapsed().as_nanos();
+        }
+        let ts = std::time::Instant::now();
+        if ok {
+            ok = self.sync_stream(st.stream);
+        }
+        if prof {
+            eprintln!("[staged] {} MB: cpu-copy {:.1} ms wait {:.1} ms dma-enq {:.1} ms final-sync {:.1} ms",
+                need >> 20,
+                nchunks_copy as f64 / 1e6, nchunks_wait as f64 / 1e6,
+                nchunks_dma as f64 / 1e6, ts.elapsed().as_nanos() as f64 / 1e6);
+        }
+        if !ok {
             unsafe { (self.free)(ptr) };
             self.used.fetch_sub(need, Ordering::Relaxed);
             return None;
@@ -4424,6 +4621,17 @@ pub fn gemv_batch_dp4a_raw(
     /// A second stream for copy-engine work (non-blocking: never synchronizes
     /// with the legacy default stream implicitly).
     pub fn create_stream(&self) -> Option<*mut c_void> {
+        // Runtime API first: it lazily makes the primary context current on
+        // the calling thread, while a bare driver-API call on a worker thread
+        // that never touched cudart has no current context and fails.
+        type CudaStreamCreateWithFlags = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+        if let Ok(f) = unsafe { self._cudart_lib.get::<CudaStreamCreateWithFlags>(b"cudaStreamCreateWithFlags\0") } {
+            let mut s: *mut c_void = std::ptr::null_mut();
+            // cudaStreamNonBlocking = 0x1
+            if unsafe { f(&mut s as *mut *mut c_void as *mut c_void, 1) } == 0 && !s.is_null() {
+                return Some(s);
+            }
+        }
         let drv = self._cuda_lib.as_ref()?;
         let f = unsafe { drv.get::<CuStreamCreate>(b"cuStreamCreate\0").ok()? };
         let mut s: *mut c_void = std::ptr::null_mut();
@@ -6298,6 +6506,31 @@ pub fn gemv_batch_dp4a_raw(
         dtype: u32,
         bytes: &[u8],
     ) -> bool {
+        self.preload_quant_weight_impl(None, name, rows, cols, dtype, bytes)
+    }
+
+    /// preload_quant_weight through the pinned staging pipeline.
+    pub fn preload_quant_weight_staged(
+        &self,
+        st: &StagedUpload,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+    ) -> bool {
+        self.preload_quant_weight_impl(Some(st), name, rows, cols, dtype, bytes)
+    }
+
+    fn preload_quant_weight_impl(
+        &self,
+        st: Option<&StagedUpload>,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+    ) -> bool {
         {
             let cache = match self.tensors.lock() {
                 Ok(c) => c,
@@ -6317,7 +6550,11 @@ pub fn gemv_batch_dp4a_raw(
             (Ok(n), Some(ts)) if ts > 0 => n / ts,
             _ => return false,
         };
-        let ptr = match self.upload_raw(bytes) {
+        let ptr = match st {
+            Some(st) => self.upload_raw_staged(st, bytes),
+            None => self.upload_raw(bytes),
+        };
+        let ptr = match ptr {
             Some(p) => p,
             None => return false,
         };

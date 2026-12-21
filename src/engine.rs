@@ -102,11 +102,13 @@ impl FwdState {
         for t in &model.gguf.tensors {
             let n: u64 = t.dims.iter().product();
             if t.dims.len() >= 2 && n >= (1 << 20) && !cu.supports_dtype(t.dtype) {
+                eprintln!("[fwd-gate] no device kernel for dtype {} ({})", t.dtype, t.name);
                 return None;
             }
         }
         // Head sizes beyond the int8 scratch bound are handled by the CPU path.
         if cfg.value_len.unwrap_or(hd) != hd {
+            eprintln!("[fwd-gate] value_len {:?} != head_dim {}", cfg.value_len, hd);
             return None;
         }
         let alloc = |n: usize| cu.alloc_buf(n * 4);
@@ -137,6 +139,7 @@ impl FwdState {
         for l in 0..cfg.n_layer {
             for suffix in ["ffn_gate.bias", "ffn_up.bias", "ffn_down.bias", "attn_output.bias"] {
                 if model.has(&format!("blk.{l}.{suffix}")) {
+                    eprintln!("[fwd-gate] unsupported bias blk.{l}.{suffix}");
                     return None;
                 }
             }
@@ -153,10 +156,22 @@ impl FwdState {
             Some(())
         };
         for l in 0..cfg.n_layer {
-            let an = model.small(&format!("blk.{l}.attn_norm.weight"))?;
+            let an = match model.small(&format!("blk.{l}.attn_norm.weight")) {
+                Some(v) => v,
+                None => {
+                    eprintln!("[fwd-gate] missing/unreadable blk.{l}.attn_norm.weight");
+                    return None;
+                }
+            };
             attn_norm.push(cu.alloc_buf(an.len() * 4)?);
             cu.upload(attn_norm.last()?, an).then_some(())?;
-            let fn_ = model.small(&format!("blk.{l}.ffn_norm.weight"))?;
+            let fn_ = match model.small(&format!("blk.{l}.ffn_norm.weight")) {
+                Some(v) => v,
+                None => {
+                    eprintln!("[fwd-gate] missing/unreadable blk.{l}.ffn_norm.weight");
+                    return None;
+                }
+            };
             ffn_norm.push(cu.alloc_buf(fn_.len() * 4)?);
             cu.upload(ffn_norm.last()?, fn_).then_some(())?;
             let qn = model.small(&format!("blk.{l}.attn_q_norm.weight"));
@@ -183,7 +198,13 @@ impl FwdState {
             upload_opt(format!("blk.{l}.post_attention_norm.weight"), &mut post_attn_norm)?;
             upload_opt(format!("blk.{l}.post_ffw_norm.weight"), &mut post_ffw_norm)?;
         }
-        let on = model.small("output_norm.weight")?;
+        let on = match model.small("output_norm.weight") {
+            Some(v) => v,
+            None => {
+                eprintln!("[fwd-gate] missing/unreadable output_norm.weight");
+                return None;
+            }
+        };
         let out_norm = cu.alloc_buf(on.len() * 4)?;
         cu.upload(&out_norm, on).then_some(())?;
         let kv_bytes = if int8_kv {
@@ -2764,14 +2785,27 @@ impl Engine {
                         names.push(format!("blk.{l}.attn_k.weight"));
                         names.push(format!("blk.{l}.attn_v.weight"));
                         names.push(format!("blk.{l}.attn_output.weight"));
+                        // Dense FFN projections are the bulk of the bytes of a
+                        // dense model; leaving them to the lazy path serializes
+                        // their pageable copies inside the first prefill.
+                        for ffn in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+                            let n = format!("blk.{l}.{ffn}");
+                            if model.has(&n) {
+                                names.push(n);
+                            }
+                        }
                     }
                     if model.has("output.weight") {
                         names.push("output.weight".to_string());
+                    } else if model.has("token_embd.weight") {
+                        // Tied LM head: the vocab projection reads the
+                        // embedding table every decode step.
+                        names.push("token_embd.weight".to_string());
                     }
                     if !matches!(model.gpu.as_ref(), Some(Gpu::Cuda(_))) {
                         return;
                     }
-                    let nthr = 4usize;
+                    let nthr = 8usize;
                     let mut handles = Vec::with_capacity(nthr);
                     let shared_names = std::sync::Arc::new(names);
                     for part in 0..nthr {
@@ -2781,6 +2815,10 @@ impl Engine {
                             let Some(Gpu::Cuda(cu)) = model.gpu.as_ref() else {
                                 return 0;
                             };
+                            // One pinned-staging pipeline per thread: uploads
+                            // overlap the mmap page-in with copy-engine DMA
+                            // instead of serializing in the pageable driver
+                            // bounce path (~2 GB/s aggregate measured).
                             let mut done = 0usize;
                             let mut idx = part;
                             while idx < names.len() {
