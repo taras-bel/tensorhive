@@ -3060,6 +3060,7 @@ impl Q4Exp {
         let skipq = *SKIPQ.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPQKVZ").is_some());
         static SKIPQKVZ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let skipqkvz = *SKIPQKVZ.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPQKVZ").is_some());
+        let mut qconv_done = false;
         let merged_qb = !skipq && !skipqkvz && q8ok
             && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
             && qt.dtype == quant::GGML_TYPE_Q8_0
@@ -3068,11 +3069,25 @@ impl Q4Exp {
             && q_cols % 32 == 0
             && q_cols <= 8192
             && match quant::nbytes(quant::GGML_TYPE_Q8_0, q_cols) {
-                Ok(rb) => cu.gemv2_q8_0_q8_ptr(
-                    qwptr, bwptr, ws.q8v.ptr(), ws.q8s.ptr(),
-                    ws.proj.ptr(), ws.proj2.ptr(),
-                    q_rows, b_rows, q_cols, rb, rb / 34,
-                ),
+                Ok(rb) => {
+                    if std::env::var_os("TENSORHIVE_Q4_NOCONVFUSE").is_none()
+                        && cu.has_kernel("gemv2_q8_0_q8_conv")
+                        && conv_ch <= q_rows
+                    {
+                        qconv_done = Self::gemv2_q8_conv_launch(
+                            cu, qwptr, bwptr, ws.q8v.ptr(), ws.q8s.ptr(),
+                            ws.proj.ptr(), ws.proj2.ptr(), q_rows, b_rows, q_cols, rb,
+                            gd.convw.ptr(), gd.hist.ptr(), ws.convout.ptr(), conv_ch,
+                        );
+                        qconv_done
+                    } else {
+                        cu.gemv2_q8_0_q8_ptr(
+                            qwptr, bwptr, ws.q8v.ptr(), ws.q8s.ptr(),
+                            ws.proj.ptr(), ws.proj2.ptr(),
+                            q_rows, b_rows, q_cols, rb, rb / 34,
+                        )
+                    }
+                }
                 Err(_) => false,
             };
         if !merged_qb {
@@ -3096,8 +3111,8 @@ impl Q4Exp {
         }
         }
 
-        // conv + silu + history shift
-        {
+        // conv + silu + history shift (absent when the projection epilogue did it)
+        if !qconv_done {
             let mut a_x = ws.proj.ptr();
             let mut a_w = gd.convw.ptr();
             let mut a_h = gd.hist.ptr();
@@ -3114,6 +3129,24 @@ impl Q4Exp {
                 return None;
             }
         }
+        // ssm_out geometry is needed before the recurrence: when the shape is
+        // the exact decode layout, gdn_rec3_q8 folds the activation quantization
+        // into the recurrence epilogue and removes one serialization boundary.
+        let sn = format!("blk.{l}.ssm_out.weight");
+        let st = self.w.t(&sn).ok()?;
+        let sb = self.w.g.tensor_bytes(st).ok()?;
+        let s_cols = st.dims[0] as usize;
+        let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
+        let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st.dtype, sb)?;
+        if std::env::var_os("TENSORHIVE_Q4_DTDBG").is_some() && l < 3 {
+            eprintln!("[dtdbg] ssm_out dtype {} rows {s_rows} cols {s_cols} bytes {}", st.dtype, sb.len());
+        }
+        let recq8 = Self::dp4a_enabled()
+            && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
+            && std::env::var_os("TENSORHIVE_Q4_NORECQ8FUSE").is_none()
+            && cu.has_kernel("gdn_rec3_q8")
+            && s_cols == nvh * hd
+            && s_cols % 32 == 0;
         // recurrence: one block per value head
         static SKIPREC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let skiprec = *SKIPREC.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPREC").is_some());
@@ -3130,7 +3163,9 @@ impl Q4Exp {
             let mut a_o = ws.recout.ptr();
             let mut a_nkh = nkh as i32;
             let mut a_eps = cfg.eps;
-            let mut args = [
+            let mut a_q8v = ws.q8v.ptr();
+            let mut a_q8s = ws.q8s.ptr();
+            let mut args = vec![
                 crate::cuda::Cuda::arg_ptr(&mut a_c),
                 crate::cuda::Cuda::arg_ptr(&mut a_z),
                 crate::cuda::Cuda::arg_ptr(&mut a_ba),
@@ -3142,22 +3177,19 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_i32(&mut a_nkh),
                 crate::cuda::Cuda::arg_f32(&mut a_eps),
             ];
-            if !cu.launch("gdn_rec3", nvh as u32, 1024, 0, &mut args) {
+            if recq8 {
+                args.push(crate::cuda::Cuda::arg_ptr(&mut a_q8v));
+                args.push(crate::cuda::Cuda::arg_ptr(&mut a_q8s));
+            }
+            let kern = if recq8 { "gdn_rec3_q8" } else { "gdn_rec3" };
+            if !cu.launch(kern, nvh as u32, 1024, 0, &mut args) {
                 return None;
             }
         }
         }
         // output projection on device
-        let sn = format!("blk.{l}.ssm_out.weight");
-        let st = self.w.t(&sn).ok()?;
-        let sb = self.w.g.tensor_bytes(st).ok()?;
-        let s_cols = st.dims[0] as usize;
-        let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
-        let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st.dtype, sb)?;
-        if std::env::var_os("TENSORHIVE_Q4_DTDBG").is_some() && l < 3 {
-            eprintln!("[dtdbg] ssm_out dtype {} rows {s_rows} cols {s_cols} bytes {}", st.dtype, sb.len());
-        }
-        let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.recout.ptr(), s_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let q8ok = Self::dp4a_enabled()
+            && (recq8 || cu.quantize_q8_ptr(ws.recout.ptr(), s_cols, ws.q8v.ptr(), ws.q8s.ptr()));
         let done_s = if q8ok {
             Self::gemv_chain_q8(cu, ws, swptr, s_rows, s_cols, st.dtype, ws.recout.ptr(), ws.attnout.ptr())
         } else {
@@ -3232,28 +3264,16 @@ impl Q4Exp {
     /// combine of the attention output (already in attnout), then the ffn hc
     /// mixing chain, the router projection and the shared-expert gate logit —
     /// logits land in proj2[0..n_expert], the gate logit in proj2[n_expert].
-    fn ffn_combine_tail(&self, l: usize, devres_consumer: bool) -> Option<()> {
+    fn ffn_combine_tail(&self, l: usize, devres_consumer: bool, combine_done: bool) -> Option<()> {
         let ws = self.hcws.as_ref()?;
         let cu = self.w.cuda.as_ref()?;
         let cfg = &self.cfg;
         let inv = 1.0 / cfg.hc as f32;
-        // when the ssm_out gemv fused the combine epilogue (same static
-        // predicate), the standalone combine node disappears from the chain.
-        let sn = format!("blk.{l}.ssm_out.weight");
-        let epilog = Self::ssm_epilogue_enabled()
-            && cu.has_kernel("gemv_q8_0_q8_combine")
-            && Self::dp4a_enabled()
-            && match self.w.t(&sn) {
-                Ok(st) => {
-                    let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
-                    st.dtype == quant::GGML_TYPE_Q8_0
-                        && s_rows == cfg.n_embd
-                        && st.dims[0] as usize % 32 == 0
-                        && (st.dims[0] as usize) <= 8192
-                }
-                Err(_) => false,
-            };
-        if !epilog && !Self::combine_launch(ws, cu, &ws.attnout, cfg.n_embd, cfg.hc, cfg.hc_lr, inv) {
+        // The attention-output projection tells us whether its epilogue already
+        // folded the residual combine. Threading the actual launch result (not
+        // a re-evaluated static predicate) prevents a fallback launch from
+        // silently losing the combine node.
+        if !combine_done && !Self::combine_launch(ws, cu, &ws.attnout, cfg.n_embd, cfg.hc, cfg.hc_lr, inv) {
             return None;
         }
         self.hc_chain_kernels(
@@ -3333,7 +3353,7 @@ impl Q4Exp {
 
     /// The attention half of a GDN layer (everything up to and including the
     /// ssm_out projection), device-resident throughout.
-    fn gdn_attn_part(&self, l: usize, conv_ch: usize, nvh: usize, hd: usize, nkh: usize) -> Option<()> {
+    fn gdn_attn_part(&self, l: usize, conv_ch: usize, nvh: usize, hd: usize, nkh: usize) -> Option<bool> {
         let ws = self.hcws.as_ref()?;
         let cu = self.w.cuda.as_ref()?;
         let cfg = &self.cfg;
@@ -3369,6 +3389,7 @@ impl Q4Exp {
         }
         // dense fusion: qkv_gate and beta_alpha are independent projections of
         // the same q8 input — one launch when both are q8_0 with equal cols.
+        let mut qconv_done = false;
         let merged_qb = q8ok
             && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
             && qt.dtype == quant::GGML_TYPE_Q8_0
@@ -3377,11 +3398,25 @@ impl Q4Exp {
             && q_cols % 32 == 0
             && q_cols <= 8192
             && match quant::nbytes(quant::GGML_TYPE_Q8_0, q_cols) {
-                Ok(rb) => cu.gemv2_q8_0_q8_ptr(
-                    qwptr, bwptr, ws.q8v.ptr(), ws.q8s.ptr(),
-                    ws.proj.ptr(), ws.proj2.ptr(),
-                    q_rows, b_rows, q_cols, rb, rb / 34,
-                ),
+                Ok(rb) => {
+                    if std::env::var_os("TENSORHIVE_Q4_NOCONVFUSE").is_none()
+                        && cu.has_kernel("gemv2_q8_0_q8_conv")
+                        && conv_ch <= q_rows
+                    {
+                        qconv_done = Self::gemv2_q8_conv_launch(
+                            cu, qwptr, bwptr, ws.q8v.ptr(), ws.q8s.ptr(),
+                            ws.proj.ptr(), ws.proj2.ptr(), q_rows, b_rows, q_cols, rb,
+                            gd.convw.ptr(), gd.hist.ptr(), ws.convout.ptr(), conv_ch,
+                        );
+                        qconv_done
+                    } else {
+                        cu.gemv2_q8_0_q8_ptr(
+                            qwptr, bwptr, ws.q8v.ptr(), ws.q8s.ptr(),
+                            ws.proj.ptr(), ws.proj2.ptr(),
+                            q_rows, b_rows, q_cols, rb, rb / 34,
+                        )
+                    }
+                }
                 Err(_) => false,
             };
         if !merged_qb {
@@ -3402,8 +3437,8 @@ impl Q4Exp {
                 return None;
             }
         }
-        // conv + silu + history shift
-        {
+        // conv + silu + history shift (absent when the projection epilogue did it)
+        if !qconv_done {
             let mut a_x = ws.proj.ptr();
             let mut a_w = gd.convw.ptr();
             let mut a_h = gd.hist.ptr();
@@ -3425,6 +3460,18 @@ impl Q4Exp {
             Self::windbg1(cu, ws.proj2.ptr(), 64, "betaalpha", 0);
             Self::windbg1(cu, ws.convout.ptr(), conv_ch, "convout", 0);
         }
+        let sn = format!("blk.{l}.ssm_out.weight");
+        let st = self.w.t(&sn).ok()?;
+        let sb = self.w.g.tensor_bytes(st).ok()?;
+        let s_cols = st.dims[0] as usize;
+        let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
+        let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st.dtype, sb)?;
+        let recq8 = Self::dp4a_enabled()
+            && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
+            && std::env::var_os("TENSORHIVE_Q4_NORECQ8FUSE").is_none()
+            && cu.has_kernel("gdn_rec3_q8")
+            && s_cols == nvh * hd
+            && s_cols % 32 == 0;
         // recurrence: one block per value head
         {
             let zptr = unsafe { (ws.proj.ptr() as *mut u8).add(conv_ch * 4) as *mut std::ffi::c_void };
@@ -3438,7 +3485,9 @@ impl Q4Exp {
             let mut a_o = ws.recout.ptr();
             let mut a_nkh = nkh as i32;
             let mut a_eps = cfg.eps;
-            let mut args = [
+            let mut a_q8v = ws.q8v.ptr();
+            let mut a_q8s = ws.q8s.ptr();
+            let mut args = vec![
                 crate::cuda::Cuda::arg_ptr(&mut a_c),
                 crate::cuda::Cuda::arg_ptr(&mut a_z),
                 crate::cuda::Cuda::arg_ptr(&mut a_ba),
@@ -3450,23 +3499,23 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_i32(&mut a_nkh),
                 crate::cuda::Cuda::arg_f32(&mut a_eps),
             ];
-            if !cu.launch("gdn_rec3", nvh as u32, 1024, 0, &mut args) {
+            if recq8 {
+                args.push(crate::cuda::Cuda::arg_ptr(&mut a_q8v));
+                args.push(crate::cuda::Cuda::arg_ptr(&mut a_q8s));
+            }
+            let kern = if recq8 { "gdn_rec3_q8" } else { "gdn_rec3" };
+            if !cu.launch(kern, nvh as u32, 1024, 0, &mut args) {
                 return None;
             }
         }
         if l == 0 {
             Self::windbg1(cu, ws.recout.ptr(), 4096, "recout", 0);
         }
-        let sn = format!("blk.{l}.ssm_out.weight");
-        let st = self.w.t(&sn).ok()?;
-        let sb = self.w.g.tensor_bytes(st).ok()?;
-        let s_cols = st.dims[0] as usize;
-        let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
-        let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st.dtype, sb)?;
-        let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.recout.ptr(), s_cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let q8ok = Self::dp4a_enabled()
+            && (recq8 || cu.quantize_q8_ptr(ws.recout.ptr(), s_cols, ws.q8v.ptr(), ws.q8s.ptr()));
         // dense fusion: fold the hc residual-combine into the gemv epilogue.
-        // The skip decision in ffn_combine_tail uses this same static predicate
-        // set, so capture-time recording stays consistent either way.
+        // The actual epilog result is returned to gdn_merged_tail, which skips
+        // the standalone combine only when this launch really happened.
         let epilog = q8ok
             && Self::ssm_epilogue_enabled()
             && st.dtype == quant::GGML_TYPE_Q8_0
@@ -3496,12 +3545,12 @@ impl Q4Exp {
         if !done_s {
             return None;
         }
-        Some(())
+        Some(epilog)
     }
 
-    /// Static half of the ssm_out-combine epilogue fusion predicate: env gate
-    /// plus dp4a availability. Both the gemv launch site and the combine-skip
-    /// site evaluate the same deterministic conditions within a capture pass.
+    /// Static env half of the attention-output combine epilogue fusion
+    /// predicate. The caller threads the actual launch result through to the
+    /// combine skip, so a capture-time launch fallback cannot lose the combine.
     fn ssm_epilogue_enabled() -> bool {
         static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ONCE.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none())
@@ -3549,8 +3598,32 @@ impl Q4Exp {
         let cols = t.dims[0] as usize;
         let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
         let wptr = cu.quant_weight_ptr(&n, rows, cols, t.dtype, b)?;
+        let cfg = &self.cfg;
         let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.proj.ptr(), cols, ws.q8v.ptr(), ws.q8s.ptr());
-        let done = if q8ok {
+        // Same combine epilogue as the GDN ssm_out projection: attn_output is
+        // the QSA attention-output projection with identical rows=embd shape.
+        let epilog = q8ok
+            && Self::ssm_epilogue_enabled()
+            && t.dtype == quant::GGML_TYPE_Q8_0
+            && rows == cfg.n_embd
+            && cols % 32 == 0
+            && cols <= 8192
+            && cu.has_kernel("gemv_q8_0_q8_combine")
+            && match quant::nbytes(quant::GGML_TYPE_Q8_0, cols) {
+                Ok(rb) => {
+                    let inv = 1.0 / cfg.hc as f32;
+                    let inj = unsafe { (ws.lo_inj.ptr() as *mut u8).add(cfg.hc_lr * 4) as *mut std::ffi::c_void };
+                    cu.gemv_q8_0_q8_combine_ptr(
+                        wptr, ws.q8v.ptr(), ws.q8s.ptr(), ws.attnout.ptr(),
+                        ws.res.ptr(), inj, rows, cols, rb, rb / 34,
+                        cfg.n_embd, cfg.hc, inv,
+                    )
+                }
+                Err(_) => false,
+            };
+        let done = if epilog {
+            true
+        } else if q8ok {
             Self::gemv_chain_q8(cu, ws, wptr, rows, cols, t.dtype, ws.proj.ptr(), ws.attnout.ptr())
         } else {
             cu.gemv_dev_raw_float_ptr(wptr, rows, cols, t.dtype, ws.proj.ptr(), ws.attnout.ptr())
@@ -3558,7 +3631,7 @@ impl Q4Exp {
         if !done {
             return None;
         }
-        self.ffn_combine_tail(l, devres_consumer)
+        self.ffn_combine_tail(l, devres_consumer, epilog)
     }
 
     /// QSA attention-side capturable sequence: hc mixing chain plus the five
@@ -3586,6 +3659,7 @@ impl Q4Exp {
         // quantize the shared input once for every dp4a-eligible projection
         let embd = self.cfg.n_embd;
         let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.mixed.ptr(), embd, ws.q8v.ptr(), ws.q8s.ptr());
+        let mut meta: Vec<(usize, usize, u32, *mut std::ffi::c_void)> = Vec::with_capacity(5);
         for n in &names {
             let t = self.w.t(n).ok()?;
             let b = self.w.g.tensor_bytes(t).ok()?;
@@ -3600,17 +3674,75 @@ impl Q4Exp {
             } else {
                 (cu.quant_weight_ptr(n, rows, cols, t.dtype, b)?, t.dtype)
             };
-            if devdbg { eprintln!("[devdbg] qsa proj {} wptr ok", n); }
-            let yout = unsafe { (ws.proj.ptr() as *mut u8).add(off * 4) as *mut std::ffi::c_void };
-            let done = if q8ok {
-                Self::gemv_chain_q8(cu, ws, wptr, rows, cols, eff_dt, ws.mixed.ptr(), yout)
-            } else {
-                cu.gemv_dev_raw_float_ptr(wptr, rows, cols, eff_dt, ws.mixed.ptr(), yout)
-            };
-            if !done {
-                return None;
+            meta.push((rows, cols, eff_dt, wptr));
+            off += rows;
+        }
+
+        // q/k/v are three independent q8_0 projections of the same quantized
+        // input; the two indexer projections are independent f32 projections.
+        // Merging them removes three serialization nodes while preserving the
+        // exact per-row reduction order of the separate launches.
+        static NOQSAFUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let nofuse = *NOQSAFUSE.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOQSAFUSE").is_some());
+        let yout_at = |off_rows: usize| unsafe {
+            (ws.proj.ptr() as *mut u8).add(off_rows * 4) as *mut std::ffi::c_void
+        };
+        let mut qkv_done = false;
+        let mut idx_done = false;
+        if !nofuse && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none() && meta.len() == 5 {
+            let (rq, cq, dtq, wq) = meta[0];
+            let (rk, ck, dtk, wk) = meta[1];
+            let (rv, cv, dtv, wv) = meta[2];
+            let (riq, ciq, dtiq, wiq) = meta[3];
+            let (rik, cik, dtik, wik) = meta[4];
+            if q8ok
+                && cu.has_kernel("gemv3_q8_0_q8")
+                && dtq == quant::GGML_TYPE_Q8_0
+                && dtk == quant::GGML_TYPE_Q8_0
+                && dtv == quant::GGML_TYPE_Q8_0
+                && cq == embd && ck == embd && cv == embd
+                && cq % 32 == 0
+                && cq <= 8192
+            {
+                if let Ok(rb) = quant::nbytes(quant::GGML_TYPE_Q8_0, cq) {
+                    qkv_done = cu.gemv3_q8_0_q8_ptr(
+                        wq, wk, wv, ws.q8v.ptr(), ws.q8s.ptr(),
+                        yout_at(0), yout_at(rq), yout_at(rq + rk),
+                        rq, rk, rv, cq, rb, rb / 34,
+                    );
+                }
             }
-            if devdbg { eprintln!("[devdbg] qsa proj {} launched", n); }
+            if cu.has_kernel("gemv2_f32")
+                && dtiq == quant::GGML_TYPE_F32
+                && dtik == quant::GGML_TYPE_F32
+                && ciq == embd && cik == embd
+            {
+                idx_done = cu.gemv2_f32_ptr(
+                    wiq, wik, ws.mixed.ptr(),
+                    yout_at(rq + rk + rv), yout_at(rq + rk + rv + riq),
+                    riq, rik, ciq, ciq * 4,
+                );
+            }
+        }
+        if devdbg && (qkv_done || idx_done) {
+            eprintln!("[devdbg] qsa fused projections qkv={qkv_done} idx={idx_done}");
+        }
+
+        let mut off = 0usize;
+        for (i, (rows, cols, eff_dt, wptr)) in meta.iter().copied().enumerate() {
+            let skip = (i < 3 && qkv_done) || (i >= 3 && idx_done);
+            if !skip {
+                let yout = yout_at(off);
+                let done = if q8ok {
+                    Self::gemv_chain_q8(cu, ws, wptr, rows, cols, eff_dt, ws.mixed.ptr(), yout)
+                } else {
+                    cu.gemv_dev_raw_float_ptr(wptr, rows, cols, eff_dt, ws.mixed.ptr(), yout)
+                };
+                if !done {
+                    return None;
+                }
+            }
+            if devdbg { eprintln!("[devdbg] qsa proj {} launched (skip={skip})", names[i]); }
             off += rows;
         }
 
@@ -3799,6 +3931,70 @@ impl Q4Exp {
         cu.gemv_dev_q8x_ptr(wptr, rb, rb / bb, rows, cols, dtype, ws.q8v.ptr(), ws.q8s.ptr(), y)
     }
 
+    /// qkv/beta merged projection with the causal depthwise-conv epilogue.
+    /// The kernel keeps the raw qkvz projection in proj[] exactly like the
+    /// unfused path, while rows below conv_ch additionally write convout[] and
+    /// advance their own conv-history channel. One row block owns one channel,
+    /// so the in-place history shift is race-free inside a single launch.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv2_q8_conv_launch(
+        cu: &crate::cuda::Cuda,
+        qwptr: *mut std::ffi::c_void,
+        bwptr: *mut std::ffi::c_void,
+        q8: *mut std::ffi::c_void,
+        q8s: *mut std::ffi::c_void,
+        proj: *mut std::ffi::c_void,
+        proj2: *mut std::ffi::c_void,
+        q_rows: usize,
+        b_rows: usize,
+        q_cols: usize,
+        row_bytes: usize,
+        convw: *mut std::ffi::c_void,
+        hist: *mut std::ffi::c_void,
+        convout: *mut std::ffi::c_void,
+        conv_ch: usize,
+    ) -> bool {
+        let mut a_w1 = qwptr;
+        let mut a_w2 = bwptr;
+        let mut a_q8 = q8;
+        let mut a_q8d = q8s;
+        let mut a_y1 = proj;
+        let mut a_y2 = proj2;
+        let mut a_rows1 = q_rows as i32;
+        let mut a_rows2 = b_rows as i32;
+        let mut a_cols = q_cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = (row_bytes / 34) as i32;
+        let mut a_cw = convw;
+        let mut a_h = hist;
+        let mut a_o = convout;
+        let mut a_cc = conv_ch as i32;
+        let mut args = [
+            crate::cuda::Cuda::arg_ptr(&mut a_w1),
+            crate::cuda::Cuda::arg_ptr(&mut a_w2),
+            crate::cuda::Cuda::arg_ptr(&mut a_q8),
+            crate::cuda::Cuda::arg_ptr(&mut a_q8d),
+            crate::cuda::Cuda::arg_ptr(&mut a_y1),
+            crate::cuda::Cuda::arg_ptr(&mut a_y2),
+            crate::cuda::Cuda::arg_i32(&mut a_rows1),
+            crate::cuda::Cuda::arg_i32(&mut a_rows2),
+            crate::cuda::Cuda::arg_i32(&mut a_cols),
+            crate::cuda::Cuda::arg_i32(&mut a_rb),
+            crate::cuda::Cuda::arg_i32(&mut a_nb),
+            crate::cuda::Cuda::arg_ptr(&mut a_cw),
+            crate::cuda::Cuda::arg_ptr(&mut a_h),
+            crate::cuda::Cuda::arg_ptr(&mut a_o),
+            crate::cuda::Cuda::arg_i32(&mut a_cc),
+        ];
+        cu.launch(
+            "gemv2_q8_0_q8_conv",
+            (q_rows + b_rows).max(1) as u32,
+            128,
+            0,
+            &mut args,
+        )
+    }
+
     /// Row layout of the qsa projection slab: (rows of q, k, v, idxq, idxk).
     fn qsa_proj_layout(&self, l: usize) -> Option<[usize; 5]> {
         let mut out = [0usize; 5];
@@ -3828,8 +4024,8 @@ impl Q4Exp {
         let key_dim = hd * nkh;
         let val_dim = hd * nvh;
         let conv_ch = key_dim * 2 + val_dim;
-        self.gdn_attn_part(l, conv_ch, nvh, hd, nkh)?;
-        self.ffn_combine_tail(l, devres_consumer)
+        let combine_done = self.gdn_attn_part(l, conv_ch, nvh, hd, nkh)?;
+        self.ffn_combine_tail(l, devres_consumer, combine_done)
     }
 
     /// Tri-state per layer: None = virgin (run imperatively, warming the

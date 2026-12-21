@@ -1633,6 +1633,141 @@ extern "C" __global__ void gemv2_q8_0_q8(const unsigned char *__restrict__ w1,
     }
 }
 
+// gemv3_q8_0_q8 = three independent q8_0 projections of one q8 activation in
+// a single launch. The row-selection branch only chooses the matrix/output;
+// the per-row lane split, dp4a order, warp reduction and cross-warp serial sum
+// are verbatim gemv_q8_0_q8/gemv2_q8_0_q8, so every output row is bitwise
+// identical to the three separate launches.
+extern "C" __global__ void gemv3_q8_0_q8(const unsigned char *__restrict__ w1,
+                                         const unsigned char *__restrict__ w2,
+                                         const unsigned char *__restrict__ w3,
+                                         const signed char *__restrict__ q8,
+                                         const float *__restrict__ q8d,
+                                         float *__restrict__ y1, float *__restrict__ y2,
+                                         float *__restrict__ y3,
+                                         int rows1, int rows2, int rows3,
+                                         int cols, int row_bytes, int nblocks) {
+    __shared__ float sk_red[32];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    const unsigned char *w;
+    float *y;
+    long rrow;
+    if (row < rows1) {
+        w = w1; y = y1; rrow = row;
+    } else {
+        rrow = row - rows1;
+        if (rrow < rows2) {
+            w = w2; y = y2;
+        } else {
+            rrow -= rows2;
+            if (rrow >= rows3) return;
+            w = w3; y = y3;
+        }
+    }
+    const unsigned char *rp = w + rrow * (long)row_bytes;
+    float acc = 0.0f;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_g = lane >> 3;
+    const int first = (nblocks * warp) / nwarps;
+    const int last = (nblocks * (warp + 1)) / nwarps;
+    for (int b = first + lane_g; b < last; b += 4) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+        const signed char *q4 = q8 + (long)b * 32 + lane_b;
+        const int ip = __dp4a(load_i32_2(w4), load_q8_i32(q4), 0);
+        acc = __fadd_rn(acc, __fmul_rn(__fmul_rn(d, q8d[b]), (float)ip));
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) sk_red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        for (int i = 0; i < nwarps; ++i) total += sk_red[i];
+        y[rrow] = total;
+    }
+}
+
+// gemv2_q8_0_q8_conv = the qkv/beta merged projection with the depthwise
+// causal-conv epilogue folded into the owning row block. Rows in [0,conv_ch)
+// produce both the raw qkv output (same as the unfused kernel) and the silu'd
+// conv output/history update; z and beta rows take the original path exactly.
+// Eliminates the standalone gdn_conv serialization node without changing the
+// projection reduction order.
+extern "C" __global__ void gemv2_q8_0_q8_conv(const unsigned char *__restrict__ w1,
+                                         const unsigned char *__restrict__ w2,
+                                         const signed char *__restrict__ q8,
+                                         const float *__restrict__ q8d,
+                                         float *__restrict__ y1, float *__restrict__ y2,
+                                         int rows1, int rows2, int cols,
+                                         int row_bytes, int nblocks,
+                                         const float *__restrict__ convw,
+                                         float *__restrict__ hist,
+                                         float *__restrict__ convout,
+                                         int conv_ch) {
+    __shared__ float sk_red[32];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    const unsigned char *w;
+    float *y;
+    long rrow;
+    if (row < rows1) {
+        w = w1; y = y1; rrow = row;
+    } else {
+        rrow = row - rows1;
+        if (rrow >= rows2) return;
+        w = w2; y = y2;
+    }
+    const unsigned char *rp = w + rrow * (long)row_bytes;
+    float acc = 0.0f;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_g = lane >> 3;
+    const int first = (nblocks * warp) / nwarps;
+    const int last = (nblocks * (warp + 1)) / nwarps;
+    for (int b = first + lane_g; b < last; b += 4) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+        const signed char *q4 = q8 + (long)b * 32 + lane_b;
+        const int ip = __dp4a(load_i32_2(w4), load_q8_i32(q4), 0);
+        acc = __fadd_rn(acc, __fmul_rn(__fmul_rn(d, q8d[b]), (float)ip));
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) sk_red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        for (int i = 0; i < nwarps; ++i) total += sk_red[i];
+        y[rrow] = total;
+        // gdn_conv epilogue for qkv rows that are convolved channels. One
+        // block owns one channel/row, so the history shift is race-free even
+        // though blocks run concurrently. The raw projection is still stored
+        // above: z rows and diagnostic/windowed consumers expect proj[] to
+        // keep the unconvolved qkvz bytes. The tap expression and sigmoid are
+        // verbatim gdn_conv; xv is the same float the unfused kernel would
+        // have read back from y1.
+        if (row < rows1 && rrow < conv_ch) {
+            const int c = (int)rrow;
+            const float *wc = convw + 4 * c;
+            float *h = hist + 3 * c;
+            const float h0 = h[0];
+            const float h1 = h[1];
+            const float h2 = h[2];
+            const float xv = total;
+            const float acc2 = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * xv;
+            convout[c] = acc2 / (1.0f + expf(-acc2));
+            h[0] = h1;
+            h[1] = h2;
+            h[2] = xv;
+        }
+    }
+}
+
 extern "C" __global__ void gemv2_f32(const unsigned char *__restrict__ w1,
                                      const unsigned char *__restrict__ w2,
                                      const float *__restrict__ x,
@@ -4590,6 +4725,138 @@ extern "C" __global__ void gdn_rec3(const float *__restrict__ convout,
     if (tid < hd) {
         const float zz = sz[tid];
         out[vh * hd + tid] = so[tid] * rscale * gamma[tid] / (1.0f + expf(-zz));
+    }
+}
+
+// gdn_rec3_q8 = gdn_rec3 with the following activation quantization folded
+// into the producing warps. Removes one serialization boundary before the
+// ssm_out q8 gemv while preserving bit-exact q8 bytes/scales: each value head
+// is 128 floats = four aligned quant groups, and lanes within each group map
+// exactly as they do in the standalone quantize_q8 launch.
+extern "C" __global__ void gdn_rec3_q8(const float *__restrict__ convout,
+                                    const float *__restrict__ zslab,
+                                    const float *__restrict__ ba,
+                                    const float *__restrict__ dtv,
+                                    const float *__restrict__ av,
+                                    const float *__restrict__ gamma,
+                                    float *__restrict__ S,
+                                    float *__restrict__ out, int nkh,
+                                    float eps,
+                                    signed char *__restrict__ q8,
+                                    float *__restrict__ q8d) {
+    const int hd = 128;
+    const int vh = blockIdx.x;
+    const int kh = vh % nkh;
+    const int tid = threadIdx.x;
+
+    __shared__ float sk[128], sq[128], sv[128], sz[128], so[128];
+    __shared__ float red[32];
+
+    const float beta_in = ba[vh];
+    const float alpha_in = ba[32 + vh];
+    const float beta = 1.0f / (1.0f + expf(-beta_in));
+    const float ap = alpha_in + dtv[vh];
+    const float alpha = ap > 20.0f ? ap : logf(1.0f + expf(ap));
+    const float decay = expf(alpha * av[vh]);
+
+    const float *qh = convout + kh * hd;
+    const float *khp = convout + 2048 + kh * hd;
+    const float *vhp = convout + 4096 + vh * hd;
+    const float *zh = zslab + vh * hd;
+    if (tid < hd) {
+        sq[tid] = qh[tid];
+        sk[tid] = khp[tid];
+        sv[tid] = vhp[tid];
+        sz[tid] = zh[tid];
+    }
+    __syncthreads();
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (tid < hd) {
+        float pq = sq[tid] * sq[tid];
+        float pk = sk[tid] * sk[tid];
+        for (int off = 16; off > 0; off >>= 1) {
+            pq += __shfl_down_sync(0xffffffffu, pq, off);
+            pk += __shfl_down_sync(0xffffffffu, pk, off);
+        }
+        if (lane == 0) {
+            red[warp] = pq;
+            red[16 + warp] = pk;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        red[0] = red[0] + red[1] + red[2] + red[3];
+        red[16] = red[16] + red[17] + red[18] + red[19];
+    }
+    __syncthreads();
+    const float qscale = rsqrtf(red[0] + eps);
+    const float kscale = rsqrtf(red[16] + eps);
+    if (tid < hd) {
+        sq[tid] *= qscale;
+        sk[tid] *= kscale;
+    }
+    __syncthreads();
+
+    float4 sk4 = *reinterpret_cast<const float4 *>(sk + lane * 4);
+    float4 sq4 = *reinterpret_cast<const float4 *>(sq + lane * 4);
+
+    float *shead = S + (long)vh * hd * hd;
+    const int nwarp = blockDim.x >> 5;
+    for (int row = warp; row < hd; row += nwarp) {
+        float4 *rowp = reinterpret_cast<float4 *>(shead + (long)row * hd);
+        float4 r = rowp[lane];
+        float d0 = decay * r.x, d1 = decay * r.y, d2 = decay * r.z, d3 = decay * r.w;
+        float acc = d0 * sk4.x + d1 * sk4.y + d2 * sk4.z + d3 * sk4.w;
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        acc = __shfl_sync(0xffffffffu, acc, 0);
+        const float dv = (sv[row] - acc) * beta;
+        r.x = d0 + sk4.x * dv;
+        r.y = d1 + sk4.y * dv;
+        r.z = d2 + sk4.z * dv;
+        r.w = d3 + sk4.w * dv;
+        rowp[lane] = r;
+        float acco = r.x * sq4.x + r.y * sq4.y + r.z * sq4.z + r.w * sq4.w;
+        for (int off = 16; off > 0; off >>= 1) acco += __shfl_down_sync(0xffffffffu, acco, off);
+        if (lane == 0) so[row] = acco * rsqrtf((float)hd);
+    }
+    __syncthreads();
+
+    if (tid < hd) {
+        float v = so[tid] * so[tid];
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (lane == 0) {
+            red[warp] = v;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        red[0] = red[0] + red[1] + red[2] + red[3];
+    }
+    __syncthreads();
+    const float rscale = rsqrtf(red[0] / (float)hd + eps);
+    if (tid < hd) {
+        const float zz = sz[tid];
+        const float ov = so[tid] * rscale * gamma[tid] / (1.0f + expf(-zz));
+        out[vh * hd + tid] = ov;
+        // quantize_q8 epilogue. hd=128 makes every recurrence block cover four
+        // exactly-aligned 32-value quantization groups, and the first four
+        // warps are the lanes that produced those values. The max/broadcast,
+        // scale, nearest-int clamp and scale-store sequence is verbatim
+        // quantize_q8; the integer activation-sum is omitted because the dp4a
+        // gemv family recomputes zero-point sums on the fly and never reads it.
+        const float mx_raw = warp_max_f32(fabsf(ov));
+        const float mx = __shfl_sync(0xffffffffu, mx_raw, 0);
+        const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
+        int q = __float2int_rn(ov / scale);
+        q = max(-127, min(127, q));
+        q8[vh * hd + tid] = (signed char)q;
+        if (lane == 0) {
+            q8d[vh * (hd / 32) + warp] = scale;
+        }
     }
 }
 

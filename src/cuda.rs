@@ -868,6 +868,8 @@ impl Cuda {
                             "exp_downcomb_q6k",
                             "exp_phasea_q4k",
                             "gemv2_q8_0_q8",
+                            "gemv3_q8_0_q8",
+                            "gemv2_q8_0_q8_conv",
                             "gemv_q8_0_q8_combine",
                             "gemv2_f32",
                             "silu_mul_multi",
@@ -881,6 +883,7 @@ impl Cuda {
                             "gdn_rec",
                             "gdn_rec2",
                             "gdn_rec3",
+                            "gdn_rec3_q8",
                             "tab_copy",
                             "route_resolve",
                             "miss_doorbell",
@@ -3235,6 +3238,72 @@ impl Cuda {
         }
     }
 
+    /// Merged three-matrix q8_0 gemv against one q8-quantized input. Used by
+    /// the QSA attention chain for q/k/v; bitwise per-row identical to three
+    /// back-to-back gemv_q8_0_q8 launches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemv3_q8_0_q8_ptr(
+        &self,
+        w1: *mut c_void,
+        w2: *mut c_void,
+        w3: *mut c_void,
+        q8: *mut c_void,
+        q8d: *mut c_void,
+        y1: *mut c_void,
+        y2: *mut c_void,
+        y3: *mut c_void,
+        rows1: usize,
+        rows2: usize,
+        rows3: usize,
+        cols: usize,
+        row_bytes: usize,
+        nblocks: usize,
+    ) -> bool {
+        let func = match self.kernels.get("gemv3_q8_0_q8") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut a_w1 = w1;
+        let mut a_w2 = w2;
+        let mut a_w3 = w3;
+        let mut a_q8 = q8;
+        let mut a_q8d = q8d;
+        let mut a_y1 = y1;
+        let mut a_y2 = y2;
+        let mut a_y3 = y3;
+        let mut a_rows1 = rows1 as i32;
+        let mut a_rows2 = rows2 as i32;
+        let mut a_rows3 = rows3 as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_w1),
+            Self::arg_ptr(&mut a_w2),
+            Self::arg_ptr(&mut a_w3),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_ptr(&mut a_y1),
+            Self::arg_ptr(&mut a_y2),
+            Self::arg_ptr(&mut a_y3),
+            Self::arg_i32(&mut a_rows1),
+            Self::arg_i32(&mut a_rows2),
+            Self::arg_i32(&mut a_rows3),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+        ];
+        unsafe {
+            cu_launch(
+                func, (rows1 + rows2 + rows3).max(1) as u32, 1, 1, 128, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
 
     /// ssm_out gemv with hc residual-combine epilogue (dense chain fusion):
     /// bitwise-replicated gemv_q8_0_q8 plus res[s*E+row] += total*w(s) per
@@ -3344,8 +3413,13 @@ impl Cuda {
             Self::arg_i32(&mut a_rb),
         ];
         unsafe {
+            // gemv2_f32 is warp-per-row: one 128-thread block covers four rows.
+            // Launching rows-total blocks triples the grid with immediately
+            // retiring empty blocks; the row index mapping is unchanged by the
+            // smaller exact-cover grid, so numerics are unaffected.
+            let grid = ((rows1 + rows2 + 3) / 4).max(1) as u32;
             cu_launch(
-                func, (rows1 + rows2).max(1) as u32, 1, 1, 128, 1, 1, 0,
+                func, grid, 1, 1, 128, 1, 1, 0,
                 self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
             ) == 0
         }
