@@ -1,6 +1,6 @@
 //! Chat templates per architecture and the streaming completion client.
-//! The engine serves `--chat-template plain` — rendering is client-side,
-//! identical to the web shell's templates.
+//! Legacy architectures render client-side into raw completions; Muse uses
+//! the structured chat endpoint because its control tokens are not raw text.
 
 use serde::{Deserialize, Serialize};
 
@@ -122,21 +122,60 @@ pub fn stream_completion(
     port: u16,
     prompt: &str,
     stop: &[String],
+    max_tokens: usize,
     abort: &std::sync::Mutex<Option<std::net::TcpStream>>,
     on_token: &mut dyn FnMut(&str),
     on_reasoning: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
-    use std::io::{BufRead, BufReader, Read, Write};
-
     let body = serde_json::json!({
         "prompt": prompt,
         "stream": true,
-        "max_tokens": 512,
+        "max_tokens": max_tokens,
         "temperature": 0.7,
         "top_p": 0.9,
         "stop": stop,
     })
     .to_string();
+    stream_sse(port, "/v1/completions", &body, abort, on_token, on_reasoning)
+}
+
+/// Structured chat streaming. Muse control tokens cannot round-trip through a
+/// raw completion prompt (raw text must stay literal), so the server renders
+/// the architecture-native template itself for this endpoint.
+pub fn stream_chat_completion(
+    port: u16,
+    messages: &[Msg],
+    stop: &[String],
+    max_tokens: usize,
+    abort: &std::sync::Mutex<Option<std::net::TcpStream>>,
+    on_token: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    let msgs: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| serde_json::json!({"role": m.role, "content": m.content}))
+        .collect();
+    let body = serde_json::json!({
+        "messages": msgs,
+        "stream": true,
+        "max_tokens": max_tokens,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "stop": stop,
+    })
+    .to_string();
+    stream_sse(port, "/v1/chat/completions", &body, abort, on_token, on_reasoning)
+}
+
+fn stream_sse(
+    port: u16,
+    path: &str,
+    body: &str,
+    abort: &std::sync::Mutex<Option<std::net::TcpStream>>,
+    on_token: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Read, Write};
 
     let mut sock = std::net::TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("engine connect: {e}"))?;
@@ -144,7 +183,8 @@ pub fn stream_completion(
         *g = sock.try_clone().ok();
     }
     let req = format!(
-        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path,
         body.len(),
         body
     );
@@ -254,6 +294,7 @@ pub fn stream_completion(
                     // uses reasoning_content, kimi reports reasoning.
                     let reasoning = delta
                         .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
+                        .or_else(|| ch.and_then(|c| c.get("reasoning_content")))
                         .and_then(|t| t.as_str())
                         .unwrap_or("");
                     if !reasoning.is_empty() {
@@ -299,4 +340,5 @@ mod tests {
         let (p, _) = render_chat("mistral", &[m("user", "hi"), m("assistant", "yo")]);
         assert_eq!(p, "[INST] hi [/INST] yo </s>");
     }
+
 }

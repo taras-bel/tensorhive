@@ -258,23 +258,45 @@ impl HiveApp {
         self.generating = true;
         self.scroll_needed = true;
 
-        // Render without the empty assistant placeholder.
-        let (prompt, stop) =
-            chat::render_chat(&tmpl, &convo.messages[..convo.messages.len() - 1]);
+        // Render without the empty assistant placeholder. Muse must use the
+        // structured endpoint: its control tokens are not valid raw prompt text.
+        let use_structured_chat = tmpl == "muse";
+        let (prompt, stop) = if use_structured_chat {
+            (String::new(), vec![])
+        } else {
+            chat::render_chat(&tmpl, &convo.messages[..convo.messages.len() - 1])
+        };
+        let chat_messages = convo.messages[..convo.messages.len() - 1].to_vec();
         let abort = self.abort_sock.clone();
+        let max_tokens = if use_structured_chat { 1024 } else { 512 };
         self.spawn(move |tx| {
-            let res = chat::stream_completion(
-                port,
-                &prompt,
-                &stop,
-                &abort,
-                &mut |t| {
-                    let _ = tx.send(Event::Token(t.to_string()));
-                },
-                &mut |r| {
-                    let _ = tx.send(Event::Reasoning(r.to_string()));
-                },
-            );
+            let mut on_token = |t: &str| {
+                let _ = tx.send(Event::Token(t.to_string()));
+            };
+            let mut on_reasoning = |r: &str| {
+                let _ = tx.send(Event::Reasoning(r.to_string()));
+            };
+            let res = if use_structured_chat {
+                chat::stream_chat_completion(
+                    port,
+                    &chat_messages,
+                    &stop,
+                    max_tokens,
+                    &abort,
+                    &mut on_token,
+                    &mut on_reasoning,
+                )
+            } else {
+                chat::stream_completion(
+                    port,
+                    &prompt,
+                    &stop,
+                    max_tokens,
+                    &abort,
+                    &mut on_token,
+                    &mut on_reasoning,
+                )
+            };
             let _ = tx.send(Event::GenDone(res));
         });
     }

@@ -458,6 +458,128 @@ impl Tokenizer {
     }
 }
 
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MuseFilterState {
+    Header,
+    Content,
+    ExpectStart,
+    Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MuseChannel {
+    Hidden,
+    Reasoning,
+    Commentary,
+    User,
+}
+
+/// Bytes of one generated token split by Muse output channel.
+pub struct MusePiece {
+    pub content: Vec<u8>,
+    pub reasoning: Vec<u8>,
+}
+
+/// Streaming extractor for Muse Glimmer assistant messages. The model emits
+/// recipient headers (`to=self`, `to=user`, tool names) around control tokens.
+/// `self` is the reasoning channel, `user` is the final answer, tool output is
+/// structural. Control tokens carry no bytes, so the filter needs token ids
+/// rather than a post-decode string.
+pub struct MuseOutputFilter {
+    start: u32,
+    message: u32,
+    eom: u32,
+    eot: u32,
+    state: MuseFilterState,
+    header: Vec<u8>,
+    channel: MuseChannel,
+}
+
+impl MuseOutputFilter {
+    pub fn new(tok: &Tokenizer) -> Self {
+        let find = |name: &str| tok.tokens.iter().position(|t| t == name).map(|i| i as u32).unwrap_or(u32::MAX);
+        Self {
+            start: find("<|start|>"),
+            message: find("<|message|>"),
+            eom: find("<|eom|>"),
+            eot: find("<|eot|>"),
+            state: MuseFilterState::Header,
+            header: Vec::new(),
+            channel: MuseChannel::Hidden,
+        }
+    }
+
+    /// Consume one generated token and split it into user-visible content and
+    /// reasoning bytes. Hidden-channel bytes are dropped whole; channel
+    /// boundaries are control tokens, so this cannot split UTF-8.
+    pub fn push_tagged(&mut self, id: u32, piece: &[u8]) -> MusePiece {
+        let mut out = MusePiece { content: Vec::new(), reasoning: Vec::new() };
+        if self.state == MuseFilterState::Done {
+            return out;
+        }
+        if id == self.message {
+            if self.state == MuseFilterState::Header {
+                let h = String::from_utf8_lossy(&self.header);
+                self.channel = if h.contains("to=self") {
+                    MuseChannel::Reasoning
+                } else if h.contains("to=commentary") {
+                    MuseChannel::Commentary
+                } else if h.contains("to=user") {
+                    MuseChannel::User
+                } else {
+                    MuseChannel::Hidden
+                };
+                self.header.clear();
+                self.state = MuseFilterState::Content;
+            }
+            return out;
+        }
+        if id == self.eom {
+            self.state = MuseFilterState::ExpectStart;
+            self.header.clear();
+            self.channel = MuseChannel::Hidden;
+            return out;
+        }
+        if id == self.eot {
+            self.state = MuseFilterState::Done;
+            return out;
+        }
+        if id == self.start {
+            if self.state == MuseFilterState::ExpectStart {
+                self.state = MuseFilterState::Header;
+                self.header.clear();
+            }
+            return out;
+        }
+        match self.state {
+            MuseFilterState::Header => {
+                if self.header.len() < 512 {
+                    self.header.extend_from_slice(piece);
+                }
+            }
+            MuseFilterState::Content => match self.channel {
+                MuseChannel::User | MuseChannel::Commentary => out.content.extend_from_slice(piece),
+                MuseChannel::Reasoning => out.reasoning.extend_from_slice(piece),
+                MuseChannel::Hidden => {}
+            },
+            MuseFilterState::ExpectStart => {
+                // Be forgiving if a model omits the start token after EOM:
+                // ordinary header text still identifies the next recipient.
+                self.state = MuseFilterState::Header;
+                self.header.extend_from_slice(piece);
+            }
+            MuseFilterState::Done => {}
+        }
+        out
+    }
+
+    /// Content-only compatibility view for plain CLI output.
+    pub fn push(&mut self, id: u32, piece: &[u8]) -> Vec<u8> {
+        self.push_tagged(id, piece).content
+    }
+}
+
 impl Tokenizer {
     pub fn decode(&self, ids: &[u32]) -> String {
         String::from_utf8_lossy(&self.decode_bytes(ids)).to_string()
@@ -504,6 +626,7 @@ mod tests {
             specials: Vec::new(),
             stop: Vec::new(),
             add_bos: true,
+            ignore_merges: false,
         }
     }
 
@@ -538,6 +661,7 @@ mod tests {
             specials: Vec::new(),
             stop: Vec::new(),
             add_bos: true,
+            ignore_merges: false,
         };
         assert_eq!(t.encode("ab"), vec![3]); // ▁ab wins on score
         assert_eq!(t.decode(&[3]), " ab");
@@ -600,6 +724,7 @@ mod tests {
             specials,
             stop: vec![7],
             add_bos: true,
+            ignore_merges: false,
         }
     }
 
@@ -647,5 +772,65 @@ mod tests {
         let t = chatty();
         // Control tokens decode to nothing.
         assert_eq!(t.decode(&[6, 0, 7]), "a");
+    }
+
+    fn muse_tok() -> Tokenizer {
+        let tokens: Vec<String> = [
+            "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "hdr", "think", "answer",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let types = vec![3u8, 3, 3, 3, 1, 1, 1];
+        let mut tok_to_id = HashMap::new();
+        for (i, t) in tokens.iter().enumerate() {
+            tok_to_id.insert(t.clone(), i as u32);
+        }
+        let (byte_fwd, byte_rev) = byte_to_unicode();
+        Tokenizer {
+            tokens,
+            merges: HashMap::new(),
+            scores: Vec::new(),
+            spm: false,
+            add_space_prefix: true,
+            bos: None,
+            eos: Some(3),
+            tok_to_id,
+            byte_tok: HashMap::new(),
+            byte_fwd,
+            byte_rev,
+            pre: Regex::new(r".+").unwrap(),
+            token_types: types,
+            specials: vec![],
+            stop: vec![3],
+            add_bos: true,
+            ignore_merges: false,
+        }
+    }
+
+    #[test]
+    fn muse_filter_splits_reasoning_and_final_channels() {
+        let t = muse_tok();
+        let mut f = MuseOutputFilter::new(&t);
+        let mut content = Vec::new();
+        let mut reasoning = Vec::new();
+        let seq: &[(u32, &[u8])] = &[
+            (4, b"assistant to=self"),
+            (1, b""),
+            (5, b"private"),
+            (2, b""),
+            (0, b""),
+            (4, b"assistant to=user"),
+            (1, b""),
+            (6, b"public"),
+            (3, b""),
+        ];
+        for &(id, piece) in seq {
+            let out = f.push_tagged(id, piece);
+            content.extend_from_slice(&out.content);
+            reasoning.extend_from_slice(&out.reasoning);
+        }
+        assert_eq!(content, b"public");
+        assert_eq!(reasoning, b"private");
     }
 }

@@ -50,7 +50,7 @@ pub struct LocalModel {
     pub size_bytes: u64,
     pub arch: String,
     /// Chat template family detected from the embedded jinja (falling back
-    /// to arch/filename heuristics): chatml | llama3 | gemma | mistral | plain
+    /// to arch/filename heuristics): chatml | llama3 | gemma | mistral | muse | plain
     pub template: String,
     /// Set when this is the first part of a split GGUF whose sibling parts
     /// are missing from the directory ("2/6 parts") — loading it would make
@@ -63,6 +63,9 @@ pub struct LocalModel {
 /// is authoritative — every family carries distinctive markers.
 pub fn template_hint(jinja: Option<&str>, arch: &str, filename: &str) -> String {
     if let Some(j) = jinja {
+        if j.contains("atem:function_calls") || j.contains("render_valid_recipients") {
+            return "muse".into();
+        }
         if j.contains("<|im_start|>") {
             return "chatml".into();
         }
@@ -79,6 +82,9 @@ pub fn template_hint(jinja: Option<&str>, arch: &str, filename: &str) -> String 
     let f = filename.to_lowercase();
     if f.contains("mixtral") || f.contains("mistral") {
         return "mistral".into();
+    }
+    if arch == "muse-glimmer" {
+        return "muse".into();
     }
     if arch.starts_with("qwen") {
         return "chatml".into();

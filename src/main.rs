@@ -114,7 +114,7 @@ enum Cmd {
         /// the identical id sequence to every engine)
         #[arg(long)]
         ids: Option<String>,
-        /// Chat template: plain, chatml/qwen, llama2
+        /// Chat template: plain, chatml/qwen, llama2, muse
         #[arg(long = "chat-template", default_value = "plain")]
         chat_template: String,
         /// Print only the completion (no prompt echo)
@@ -160,7 +160,7 @@ enum Cmd {
         /// Disable speculative decoding
         #[arg(long = "no-speculative")]
         no_speculative: bool,
-        /// Chat template: plain, chatml/qwen, llama2
+        /// Chat template: plain, chatml/qwen, llama2, muse
         #[arg(long = "chat-template", default_value = "plain")]
         chat_template: String,
         #[arg(long = "draft-n", default_value_t = 4)]
@@ -235,7 +235,7 @@ enum Cmd {
         /// Number of concurrent engines (separate KV caches, shared page cache)
         #[arg(long, default_value_t = 1)]
         parallel: usize,
-        /// Prompt template: plain, chatml, llama2 (qwen is an alias of chatml)
+        /// Prompt template: plain, chatml, llama2, muse (qwen is an alias of chatml)
         #[arg(long, default_value = "plain")]
         chat_template: String,
         /// Compute device: auto, cpu, cuda, opencl
@@ -298,7 +298,7 @@ enum Cmd {
         /// Cache sizes to try, in MB (default: 0,256,512,1024,2048,4096)
         #[arg(long = "sizes", value_delimiter = ',')]
         sizes: Vec<usize>,
-        /// Chat template: plain, chatml/qwen, llama2
+        /// Chat template: plain, chatml/qwen, llama2, muse
         #[arg(long = "chat-template", default_value = "plain")]
         chat_template: String,
         #[arg(long)]
@@ -325,6 +325,120 @@ enum Cmd {
     },
 }
 
+fn muse_escape(s: &str) -> String {
+    s.replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+fn current_date_iso() -> String {
+    #[cfg(windows)]
+    {
+        unsafe {
+            let mut st = std::mem::zeroed::<windows_sys::Win32::Foundation::SYSTEMTIME>();
+            windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+            return format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay);
+        }
+    }
+    #[cfg(unix)]
+    {
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut tm = std::mem::zeroed::<libc::tm>();
+            if !libc::localtime_r(&now, &mut tm).is_null() {
+                return format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+            }
+        }
+    }
+    #[allow(unreachable_code)]
+    {
+        let days = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.as_secs() / 86400) as i64)
+            .unwrap_or(0);
+        // Howard Hinnant's civil-from-days conversion.
+        let z = days + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 456) / 153;
+        let d = doy - (153 * mp + 457) / 5 + 1;
+        let m = mp + if mp < 10 { 3 } else { -9 };
+        let y = y + if m <= 2 { 1 } else { 0 };
+        format!("{y:04}-{m:02}-{d:02}")
+    }
+}
+
+fn muse_system_segments(system: &str, reasoning_effort: Option<&str>) -> (String, bool) {
+    let instructions = muse_escape(system)
+        .replace("Reasoning effort", "Reasoning strength")
+        .replace("Reasoning Effort", "Reasoning Strength")
+        .replace("reasoning effort", "reasoning strength")
+        .replace("REASONING EFFORT", "REASONING STRENGTH");
+    let mut parts = vec![
+        "You are an open source large language model trained by Meta Superintelligence Labs".to_string(),
+        "Knowledge cutoff: 2026-02-28.".to_string(),
+        format!("Current date: {}.", current_date_iso()),
+    ];
+    if !instructions.is_empty() {
+        parts.push(instructions.clone());
+    }
+    if !instructions.to_lowercase().contains("reasoning strength:") {
+        let strength = match reasoning_effort.unwrap_or("xhigh") {
+            "low" => 8,
+            "medium" => 32,
+            "high" => 256,
+            _ => 512,
+        };
+        parts.push(format!("Reasoning strength: {strength}."));
+    }
+    parts.push("Use the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"user\".".to_string());
+    (parts.join("\n\n"), false)
+}
+
+fn muse_segments(system: &str, turns: &[(String, String)], reasoning_effort: Option<&str>) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut push = |text: String, markup: bool| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(last) = out.last_mut() {
+            if last.1 == markup {
+                last.0.push_str(&text);
+                return;
+            }
+        }
+        out.push((text, markup));
+    };
+    push("<|start|>system<|message|>".to_string(), true);
+    let sys = muse_system_segments(system, reasoning_effort);
+    push(sys.0, sys.1);
+    push("<|eot|>".to_string(), true);
+    for (role, content) in turns {
+        match role.as_str() {
+            "assistant" => {
+                push("<|start|>assistant to=user<|message|>".to_string(), true);
+                push(muse_escape(content), false);
+                push("<|eot|>".to_string(), true);
+            }
+            "system" | "developer" => {
+                push(format!("<|start|>{role}<|message|>"), true);
+                push(muse_escape(content), false);
+                push("<|eot|>".to_string(), true);
+            }
+            _ => {
+                push("<|start|>user<|message|>".to_string(), true);
+                push(muse_escape(content), false);
+                push("<|eot|>".to_string(), true);
+            }
+        }
+    }
+    push("<|start|>assistant".to_string(), true);
+    out
+}
+
 /// Wrap a single user message in a chat template. `plain` leaves it untouched.
 /// Segmented chat-template wrapping: template markup parses control tokens,
 /// the user prompt stays literal (A06). Plain template passes bytes through.
@@ -340,6 +454,7 @@ fn wrap_segments(prompt: &str, template: &str) -> Vec<(String, bool)> {
             (prompt.to_string(), false),
             (" [/INST]".to_string(), true),
         ],
+        "muse" | "muse-glimmer" => muse_segments("", &[("user".to_string(), prompt.to_string())], None),
         _ => vec![(prompt.to_string(), false)],
     }
 }
@@ -1295,13 +1410,26 @@ fn generate(
         std::io::stdout().flush().ok();
     }
     let mut pending: Vec<u8> = Vec::new();
+    let muse_filter = matches!(chat_template.to_lowercase().as_str(), "muse" | "muse-glimmer")
+        .then(|| tensorhive::tokenizer::MuseOutputFilter::new(&eng.model.tok));
+    let mut muse_filter = muse_filter;
     let stats = if params.speculative && params.temperature <= 0.0 {
-        eng.generate_speculative(&ids, &params, params.draft_n, params.draft_k, |_, piece| {
-            emit_utf8(&mut pending, piece);
+        eng.generate_speculative(&ids, &params, params.draft_n, params.draft_k, |tokid, piece| {
+            if let Some(f) = muse_filter.as_mut() {
+                let out = f.push(tokid, piece);
+                emit_utf8(&mut pending, &out);
+            } else {
+                emit_utf8(&mut pending, piece);
+            }
         })?
     } else {
-        eng.generate(&ids, &params, |_, piece| {
-            emit_utf8(&mut pending, piece);
+        eng.generate(&ids, &params, |tokid, piece| {
+            if let Some(f) = muse_filter.as_mut() {
+                let out = f.push(tokid, piece);
+                emit_utf8(&mut pending, &out);
+            } else {
+                emit_utf8(&mut pending, piece);
+            }
         })?
     };
     if !pending.is_empty() {
@@ -1862,6 +1990,11 @@ async fn serve(
     let model = std::sync::Arc::new(
         Model::open_device_shares(path, dev, gpu_share, vram_share).context("loading model")?,
     );
+    let template = if template == "plain" && model.cfg.arch == "muse-glimmer" {
+        "muse"
+    } else {
+        template
+    };
     let slots = parallel.max(1);
     let engine = Engine::new_batched(model.clone(), ctx, slots, kv_int8, expert_cache_mb)?;
     println!("[+] device: {}", model.device_description());
@@ -1953,14 +2086,14 @@ async fn chat_completions(
         Err(resp) => return resp,
     };
     match complete(state, ids, params).await {
-        Ok((text, pt, ct, finish)) => axum::Json(serde_json::json!({
+        Ok((text, reasoning, pt, ct, finish)) => axum::Json(serde_json::json!({
             "id": unique_id("chatcmpl"),
             "object": "chat.completion",
             "created": now_secs(),
             "model": model_id,
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": text},
+                "message": {"role": "assistant", "content": text, "reasoning_content": reasoning},
                 "finish_reason": finish
             }],
             "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
@@ -1990,7 +2123,7 @@ async fn completions(
         Err(resp) => return resp,
     };
     match complete(state, ids, params).await {
-        Ok((text, pt, ct, finish)) => axum::Json(serde_json::json!({
+        Ok((text, _reasoning, pt, ct, finish)) => axum::Json(serde_json::json!({
             "id": unique_id("cmpl"),
             "object": "text_completion",
             "created": now_secs(),
@@ -2146,8 +2279,9 @@ fn render_segments(body: &serde_json::Value, template: &str) -> Vec<(String, boo
     }
     let mut system = String::new();
     let mut turns: Vec<(String, String)> = Vec::new();
+    let t = template.to_lowercase();
     if let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) {
-        for m in msgs {
+        for (idx, m) in msgs.iter().enumerate() {
             let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
             let content = m
                 .get("content")
@@ -2156,14 +2290,15 @@ fn render_segments(body: &serde_json::Value, template: &str) -> Vec<(String, boo
                     other => other.to_string(),
                 })
                 .unwrap_or_default();
-            if role == "system" {
+            if (t == "muse" || t == "muse-glimmer") && idx == 0 && (role == "system" || role == "developer") {
+                system = content;
+            } else if role == "system" && t != "muse" && t != "muse-glimmer" {
                 system = content;
             } else {
                 turns.push((role.to_string(), content));
             }
         }
     }
-    let t = template.to_lowercase();
     let mut out: Vec<(String, bool)> = Vec::new();
     let mut push = |text: String, markup: bool| {
         if text.is_empty() {
@@ -2177,6 +2312,10 @@ fn render_segments(body: &serde_json::Value, template: &str) -> Vec<(String, boo
         }
         out.push((text, markup));
     };
+    if t == "muse" || t == "muse-glimmer" {
+        let reasoning_effort = body.get("reasoning_effort").and_then(|v| v.as_str());
+        return muse_segments(&system, &turns, reasoning_effort);
+    }
     if t == "chatml" || t == "qwen" {
         if !system.is_empty() {
             push("<|im_start|>system\n".to_string(), true);
@@ -2237,7 +2376,7 @@ async fn complete(
     state: ServerState,
     ids: Vec<u32>,
     params: GenParams,
-) -> Result<(String, usize, usize, &'static str)> {
+) -> Result<(String, String, usize, usize, &'static str)> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _guard = CancelOnDrop(cancel.clone());
     let mut params = params;
@@ -2256,14 +2395,26 @@ async fn complete(
         anyhow::bail!("scheduler is not running");
     }
     let mut out = Vec::new();
+    let mut reasoning = Vec::new();
+    let muse_filter = matches!(state.template.to_lowercase().as_str(), "muse" | "muse-glimmer")
+        .then(|| tensorhive::tokenizer::MuseOutputFilter::new(&state.model.tok));
+    let mut muse_filter = muse_filter;
     loop {
         match ev_rx.recv().await {
-            Some(ContEvent::Token(_, bytes)) => out.extend_from_slice(&bytes),
+            Some(ContEvent::Token(tokid, bytes)) => {
+                if let Some(f) = muse_filter.as_mut() {
+                    let tagged = f.push_tagged(tokid, &bytes);
+                    out.extend_from_slice(&tagged.content);
+                    reasoning.extend_from_slice(&tagged.reasoning);
+                } else {
+                    out.extend_from_slice(&bytes);
+                }
+            }
             Some(ContEvent::Done { prompt_tokens, generated, error, finish }) => {
                 if let Some(e) = error {
                     anyhow::bail!("{e}");
                 }
-                return Ok((String::from_utf8_lossy(&out).to_string(), prompt_tokens, generated, finish));
+                return Ok((String::from_utf8_lossy(&out).to_string(), String::from_utf8_lossy(&reasoning).to_string(), prompt_tokens, generated, finish));
             }
             None => anyhow::bail!("scheduler stopped"),
         }
@@ -2275,17 +2426,18 @@ async fn complete(
 /// the end-of-stream marker.
 enum StreamMsg {
     Text(String),
+    Reasoning(String),
     Finish(&'static str),
     Err(String),
     End,
 }
 
 /// StreamMsg variant of flush_utf8 for the reworked SSE path.
-async fn flush_utf8_stream(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<StreamMsg>) -> bool {
+async fn flush_utf8_stream(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender<StreamMsg>, reasoning: bool) -> bool {
     loop {
         match std::str::from_utf8(pending) {
             Ok(s) => {
-                if !s.is_empty() && tx.send(StreamMsg::Text(s.to_string())).await.is_err() {
+                if !s.is_empty() && tx.send((if reasoning { StreamMsg::Reasoning(s.to_string()) } else { StreamMsg::Text(s.to_string()) })).await.is_err() {
                     return false;
                 }
                 pending.clear();
@@ -2295,7 +2447,7 @@ async fn flush_utf8_stream(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender
                 let valid = e.valid_up_to();
                 if valid > 0 {
                     if let Ok(s) = std::str::from_utf8(&pending[..valid]) {
-                        if tx.send(StreamMsg::Text(s.to_string())).await.is_err() {
+                        if tx.send((if reasoning { StreamMsg::Reasoning(s.to_string()) } else { StreamMsg::Text(s.to_string()) })).await.is_err() {
                             return false;
                         }
                     }
@@ -2304,7 +2456,7 @@ async fn flush_utf8_stream(pending: &mut Vec<u8>, tx: &tokio::sync::mpsc::Sender
                 match e.error_len() {
                     Some(n) => {
                         pending.drain(..n);
-                        if tx.send(StreamMsg::Text("\u{FFFD}".to_string())).await.is_err() {
+                        if tx.send((if reasoning { StreamMsg::Reasoning("\u{FFFD}".to_string()) } else { StreamMsg::Text("\u{FFFD}".to_string()) })).await.is_err() {
                             return false;
                         }
                     }
@@ -2363,19 +2515,34 @@ fn stream_completion(
         return error_json("generation failed: scheduler is not running").into_response();
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamMsg>(64);
+    let muse_filter = matches!(state.template.to_lowercase().as_str(), "muse" | "muse-glimmer")
+        .then(|| tensorhive::tokenizer::MuseOutputFilter::new(&state.model.tok));
+    let mut muse_filter = muse_filter;
     tokio::spawn(async move {
         let mut pending: Vec<u8> = Vec::new();
+        let mut pending_reasoning: Vec<u8> = Vec::new();
         loop {
             match ev_rx.recv().await {
-                Some(ContEvent::Token(_, bytes)) => {
-                    pending.extend_from_slice(&bytes);
-                    if !flush_utf8_stream(&mut pending, &tx).await {
+                Some(ContEvent::Token(tokid, bytes)) => {
+                    if let Some(f) = muse_filter.as_mut() {
+                        let tagged = f.push_tagged(tokid, &bytes);
+                        pending.extend_from_slice(&tagged.content);
+                        pending_reasoning.extend_from_slice(&tagged.reasoning);
+                    } else {
+                        pending.extend_from_slice(&bytes);
+                    }
+                    if !flush_utf8_stream(&mut pending_reasoning, &tx, true).await
+                        || !flush_utf8_stream(&mut pending, &tx, false).await
+                    {
                         // Client disconnected: ask the scheduler to stop this
                         // sequence instead of generating into the void.
                         cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
                 Some(ContEvent::Done { error, finish, .. }) => {
+                    if !pending_reasoning.is_empty() {
+                        let _ = tx.send(StreamMsg::Reasoning(String::from_utf8_lossy(&pending_reasoning).to_string())).await;
+                    }
                     if !pending.is_empty() {
                         let _ = tx.send(StreamMsg::Text(String::from_utf8_lossy(&pending).to_string())).await;
                     }
@@ -2397,6 +2564,16 @@ fn stream_completion(
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |msg| {
         let event = match msg {
             StreamMsg::End => axum::response::sse::Event::default().data("[DONE]"),
+            StreamMsg::Reasoning(chunk) => {
+                let payload = if chat {
+                    serde_json::json!({
+                        "choices": [{"index": 0, "delta": {"reasoning_content": chunk}, "finish_reason": null}]
+                    })
+                } else {
+                    serde_json::json!({"choices": [{"index": 0, "text": "", "reasoning_content": chunk, "finish_reason": null}]})
+                };
+                axum::response::sse::Event::default().data(payload.to_string())
+            }
             StreamMsg::Finish(finish) => {
                 // Terminal frame carries the factual reason (A11); content
                 // frames before it always report null.

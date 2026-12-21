@@ -7548,7 +7548,7 @@ impl Engine {
             }
             let piece = self.model.tok.decode_bytes(&[next]);
             let out = stopf.push(&piece);
-            if !out.is_empty() {
+            if !out.is_empty() || self.model.tok.is_control(next) {
                 on_token(next, &out);
             }
             stats.generated += 1;
@@ -7738,7 +7738,7 @@ impl Engine {
                     stats.generated += 1;
                     let piece = self.model.tok.decode_bytes(&[t]);
                     let out = stopf.push(&piece);
-                    if !out.is_empty() {
+                    if !out.is_empty() || self.model.tok.is_control(t) {
                         on_token(t, &out);
                     }
                     if Some(t) == eos || stopf.hit() || self.model.tok.is_stop(t) {

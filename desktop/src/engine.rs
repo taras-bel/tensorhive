@@ -157,7 +157,7 @@ pub fn load(
             &port.to_string(),
             "--ctx",
             "4096",
-            // Templates render client-side; the server passes prompts through.
+            // Most templates render client-side; muse-glimmer auto-selects server-side.
             "--chat-template",
             "plain",
         ])

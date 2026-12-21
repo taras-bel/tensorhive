@@ -27,7 +27,7 @@ in competitor engines:
 | int8 KV cache | yes | yes | yes | yes | yes |
 | OpenAI API | yes (streaming + parallel) | yes | yes | yes | yes |
 | Speculative | n-gram prompt lookup | MTP/DFlash | yes | yes | optional |
-| Continuous batching | no | yes | yes | no | yes |
+| Continuous batching | yes | yes | yes | no | yes |
 
 ## Features
 
@@ -36,11 +36,11 @@ in competitor engines:
   IQ4_NL and the K-quant family Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_K. Other IQ-quants
   are rejected with a clear error instead of silent corruption.
 - **Architectures**: Llama / Qwen2-style dense transformers and MoE blocks
-  (`ffn_gate_inp` + 3-D `ffn_*_exps`), GQA, RoPE, RMSNorm, SwiGLU, tied output.
-  Qwen4 (`qwen4exp`) GGUFs can be inspected (`info`, `tokens`) but not executed
-  yet: its hybrid SSM/GDN layers, QSA compressed attention, hyper-connections
-  and PLE n-gram embeddings are not implemented, and the engine says exactly
-  that instead of producing garbage.
+  (`ffn_gate_inp` + 3-D `ffn_*_exps`), GQA, RoPE, RMSNorm, SwiGLU, tied output,
+  plus specialized CUDA paths for Qwen4 (`qwen4exp` hybrid GDN/QSA) and Muse
+  Glimmer 1.5 (`muse-glimmer`). Muse is numerically validated against llama.cpp
+  across the 2048-token sliding-window boundary and has tensor-core Q4_K MMQ
+  prefill; the remaining large performance gap is flash/batched attention.
 - **Tokenizer**: GPT-2 byte-level BPE and Llama SentencePiece (score-based
   merges, byte fallback), including Cyrillic/UTF-8 round-trips. Verified
   token-for-token against the original Qwen4 tokenizer files.
@@ -240,7 +240,7 @@ layer instead of being copied into RAM as f32.
   OpenAI API; matched across token boundaries with streaming holdback, and the
   stop text itself is never emitted.
 - **HTTP server**: `/v1/models`, `/v1/chat/completions`, `/v1/completions`,
-  `/health`; chat templates `plain`, `chatml`/`qwen`, `llama2`.
+  `/health`; chat templates `plain`, `chatml`/`qwen`, `llama2`, `muse` (auto-selected for `muse-glimmer` models).
   - **Streaming** (`stream: true`) with SSE deltas and `[DONE]`.
   - **Continuous batching** (`--parallel N`): N paged-KV slots in one engine;
     concurrent requests decode together as one batched forward per step, and

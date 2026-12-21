@@ -427,7 +427,7 @@ impl ContEngine {
             a.last_id = next;
             let piece = self.engine.model.tok.decode_bytes(&[next]);
             let out = a.stopf.push(&piece);
-            if !out.is_empty() {
+            if !out.is_empty() || self.engine.model.tok.is_control(next) {
                 (a.sink)(ContEvent::Token(next, out));
             }
             let eot = Some(next) == a.eos
@@ -472,7 +472,7 @@ impl ContEngine {
                 a.last_id = next;
                 let piece = self.engine.model.tok.decode_bytes(&[next]);
                 let out = a.stopf.push(&piece);
-                if !out.is_empty() {
+                if !out.is_empty() || self.engine.model.tok.is_control(next) {
                     (a.sink)(ContEvent::Token(next, out));
                 }
                 let eot = Some(next) == a.eos
