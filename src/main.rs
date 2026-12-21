@@ -58,6 +58,19 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// One-time large-pages setup: grant 'Lock pages in memory' through an
+    /// elevated (UAC) PowerShell, then reboot. Large pages roughly double the
+    /// memory streaming bandwidth at multi-GB expert-tier footprints — the
+    /// single biggest free speedup on Windows hosts without it.
+    #[command(name = "setup-large-pages")]
+    SetupLargePages {
+        /// Only report the current state, do not elevate
+        #[arg(long)]
+        check: bool,
+        /// Re-run the elevation even if it was already launched before
+        #[arg(long)]
+        force: bool,
+    },
     /// Generate text from a prompt
     Generate {
         #[arg(short, long)]
@@ -486,9 +499,45 @@ fn init_threads(threads: usize) {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Large pages are the single biggest free speedup on Windows expert-tier
+    // hosts; the fallback is no longer silent — model-running commands print
+    // the one-time setup hint at most once per process.
+    if matches!(cli.cmd, Cmd::Generate { .. } | Cmd::Bench { .. } | Cmd::Serve { .. }) {
+        tensorhive::tier::hint_if_unavailable();
+    }
     match cli.cmd {
         Cmd::Info { model, json } => info(&model, json),
         Cmd::Passport { model, scan, repo, json } => passport_cmd(model, scan, repo, json),
+        Cmd::SetupLargePages { check, force } => {
+            use tensorhive::tier::{large_pages_status, setup_large_pages_elevated, LargePagesStatus};
+            let st = large_pages_status();
+            match st {
+                LargePagesStatus::Active => {
+                    println!("large pages: ACTIVE — nothing to do, the RAM tier already uses them");
+                    Ok(())
+                }
+                LargePagesStatus::Unsupported => {
+                    println!("large pages: auto-setup is Windows-only; on Linux configure hugepages instead");
+                    Ok(())
+                }
+                LargePagesStatus::GrantLaunchedRebootPending if !force => {
+                    println!("large pages: grant already launched earlier but not yet active.");
+                    println!("If the UAC prompt was completed — reboot (or sign out/in), the right enters the token at logon.");
+                    println!("If it was cancelled — rerun with --force.");
+                    Ok(())
+                }
+                _ if check => {
+                    println!("large pages: NOT GRANTED — run `tensorhive setup-large-pages` (no --check) to elevate and grant, then reboot.");
+                    println!("benefit: up to 2x memory streaming bandwidth at multi-GB expert-tier footprints");
+                    Ok(())
+                }
+                _ => {
+                    let msg = setup_large_pages_elevated()?;
+                    println!("{msg}");
+                    Ok(())
+                }
+            }
+        }
         Cmd::Convert { src, out } => {
             let rep = tensorhive::convert::convert_dir(&src, &out)?;
             println!(
@@ -1276,6 +1325,110 @@ fn generate_qwen4exp(
 }
 
 
+/// gemma4 dense generation path: alternating SWA/full attention dense forward. The
+/// first implementation is host-side correctness rather than a CUDA-specialized
+/// engine; prefill is token-by-token because the recurrent state is sequential.
+#[allow(clippy::too_many_arguments)]
+fn generate_gemma4(
+    path: &PathBuf,
+    prompt: &str,
+    params: GenParams,
+    bos: bool,
+    quiet: bool,
+    chat_template: &str,
+    ids_override: Option<Vec<u32>>,
+) -> Result<()> {
+    use tensorhive::gemma4::{G4Exp, G4State};
+    use tensorhive::sample::Sampler;
+
+    let t0 = std::time::Instant::now();
+    let eng = std::sync::Arc::new(G4Exp::load(path).context("loading gemma4 model")?);
+    let gg = Gguf::open(path)?;
+    let tok = Tokenizer::from_gguf(&gg)?;
+    let ids = match ids_override {
+        Some(v) => v,
+        None => {
+            let segments = wrap_segments(prompt, chat_template);
+            let mut ids = tok.encode_segments(&segments);
+            if bos {
+                if let Some(b) = gg.get_u64("tokenizer.ggml.bos_token_id") {
+                    ids.insert(0, b as u32);
+                }
+            }
+            ids
+        }
+    };
+    if ids.is_empty() {
+        anyhow::bail!("prompt produced no tokens");
+    }
+    eprintln!(
+        "[*] {} | gemma4 reference engine | prompt {} tok | load {:.1}s",
+        path.display(),
+        ids.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    if !quiet {
+        print!("{}", prompt);
+        std::io::stdout().flush().ok();
+    }
+
+    let mut st = G4State::new(&eng.cfg);
+    let mut sampler = Sampler::new(params.seed);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut recent: Vec<u32> = Vec::new();
+    let t_prefill = std::time::Instant::now();
+    let mut logits = Vec::new();
+    for &t in &ids {
+        logits = eng.forward(&mut st, t)?;
+    }
+    let prefill_ms = t_prefill.elapsed().as_millis();
+
+    let mut generated = 0usize;
+    let mut decode_ms = 0f32;
+    let stop_bytes: Vec<Vec<u8>> = params.stop.iter().map(|s| s.clone().into_bytes()).collect();
+    let mut out_bytes: Vec<u8> = Vec::new();
+    for _ in 0..params.max_tokens {
+        let t_step = std::time::Instant::now();
+        let next = if params.temperature <= 0.0 {
+            tensorhive::sample::greedy(&logits, &params, &recent)
+        } else {
+            sampler.sample(&logits, &params, &recent)
+        };
+        if tok.is_stop(next) {
+            break;
+        }
+        let piece = tok.decode_bytes(&[next]);
+        out_bytes.extend_from_slice(&piece);
+        emit_utf8(&mut pending, &piece);
+        if stop_bytes.iter().any(|s| !s.is_empty() && out_bytes.len() >= s.len() && out_bytes.ends_with(s)) {
+            break;
+        }
+        recent.push(next);
+        generated += 1;
+        if generated >= params.max_tokens {
+            break;
+        }
+        logits = eng.forward(&mut st, next)?;
+        decode_ms += t_step.elapsed().as_secs_f32() * 1000.0;
+    }
+    if !pending.is_empty() {
+        print!("{}", String::from_utf8_lossy(&pending));
+    }
+    std::io::stdout().flush().ok();
+    println!();
+    let decode_toks = generated.saturating_sub(1).max(1) as f64;
+    eprintln!(
+        "[+] {} tokens | prefill {} tok in {:.1}s ({:.2} tok/s) | decode {:.2} tok/s ({:.1} ms/tok)",
+        generated,
+        ids.len(),
+        prefill_ms as f64 / 1000.0,
+        ids.len() as f64 / (prefill_ms as f64 / 1000.0).max(1e-9),
+        decode_toks / (decode_ms as f64 / 1000.0).max(1e-9),
+        decode_ms as f64 / decode_toks
+    );
+    Ok(())
+}
+
 /// qwen35 generation path: dense hybrid GDN/full-attention forward. The
 /// first implementation is host-side correctness rather than a CUDA-specialized
 /// engine; prefill is token-by-token because the recurrent state is sequential.
@@ -1480,6 +1633,7 @@ fn generate(
     match gguf_arch(path).as_deref() {
         Some("qwen4exp") => return generate_qwen4exp(path, prompt, params, bos, quiet, chat_template, ids_override),
         Some("qwen35") => return generate_qwen35(path, prompt, params, bos, quiet, chat_template, ids_override),
+        Some("gemma4") => return generate_gemma4(path, prompt, params, bos, quiet, chat_template, ids_override),
         _ => {}
     }
     let dev = tensorhive::gpu::Device::parse(device)?;

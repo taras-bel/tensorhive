@@ -229,6 +229,160 @@ pub fn large_pages_available() -> bool {
     false
 }
 
+// ---- user-facing large-pages setup (Windows) --------------------------------
+//
+// The runtime probe above silently falls back when SeLockMemoryPrivilege is
+// missing; the functions below implement the active path: report the precise
+// state and perform the one-time elevated grant flow on request. The PowerShell
+// grant script is embedded into the binary so installed end users do not need
+// the repo checkout.
+
+#[cfg(windows)]
+const GRANT_SCRIPT: &str = include_str!("../tools/grant-large-pages.ps1");
+
+/// Where tensorhive keeps per-machine state files (the grant marker and the
+/// extracted script). Not user configuration — safe to delete.
+#[cfg(windows)]
+pub fn state_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("tensorhive")
+}
+
+#[cfg(windows)]
+fn grant_marker_path() -> std::path::PathBuf {
+    state_dir().join("large-pages-granted.txt")
+}
+
+/// Coarse large-pages state for user-facing reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LargePagesStatus {
+    /// Probe succeeded — large pages are usable right now.
+    Active,
+    /// Probe failed and no grant was ever launched from this machine.
+    NotGranted,
+    /// The elevated grant flow was launched earlier but the privilege is
+    /// still absent from the token — the logon-time right only enters the
+    /// token at the next sign-in, so a reboot/sign-out is the missing step
+    /// (or the user cancelled the UAC prompt; `--force` re-runs the flow).
+    GrantLaunchedRebootPending,
+    /// Not a Windows host — this flow does not apply.
+    Unsupported,
+}
+
+pub fn large_pages_status() -> LargePagesStatus {
+    #[cfg(not(windows))]
+    {
+        return LargePagesStatus::Unsupported;
+    }
+    #[cfg(windows)]
+    {
+        if large_pages_available() {
+            return LargePagesStatus::Active;
+        }
+        if grant_marker_path().exists() {
+            return LargePagesStatus::GrantLaunchedRebootPending;
+        }
+        LargePagesStatus::NotGranted
+    }
+}
+
+/// One-line stderr hint, printed at most once per process, when the probe
+/// fails. This replaces the silent fallback: users should learn that a
+/// one-time administrator action buys up to 2x memory bandwidth.
+#[cfg(windows)]
+pub fn hint_if_unavailable() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if std::env::var("TENSORHIVE_LARGE_PAGES").map(|v| v == "0").unwrap_or(false) {
+            return;
+        }
+        match large_pages_status() {
+            LargePagesStatus::Active | LargePagesStatus::Unsupported => {}
+            LargePagesStatus::NotGranted => eprintln!(
+                "[tier] large pages unavailable — run `tensorhive setup-large-pages` once                  (asks for administrator rights) then reboot: up to 2x memory bandwidth"
+            ),
+            LargePagesStatus::GrantLaunchedRebootPending => eprintln!(
+                "[tier] large pages grant already applied — reboot (or sign out/in) to activate"
+            ),
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn hint_if_unavailable() {}
+
+/// Extract the embedded grant script, launch it elevated through the UAC
+/// consent prompt, and record that the flow was started. Returns a
+/// human-readable description of what happened and what the user must do
+/// next. The elevation is asynchronous by design: ShellExecuteW returns once
+/// the process is launched; the grant itself completes inside the elevated
+/// PowerShell window.
+#[cfg(windows)]
+pub fn setup_large_pages_elevated() -> Result<String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let dir = state_dir();
+    std::fs::create_dir_all(&dir)?;
+    let script_path = dir.join("grant-large-pages.ps1");
+    let log_path = dir.join("grant-large-pages.log");
+    // Wrap the embedded script: transcript for support diagnostics and a
+    // final Read-Host so the elevated window stays open with the result.
+    let wrapped = format!(
+        "Start-Transcript -Path '{}' -Force | Out-Null
+{}
+Stop-Transcript | Out-Null
+Write-Host ''
+Write-Host 'Press Enter to close this window'
+Read-Host | Out-Null
+",
+        log_path.display(),
+        GRANT_SCRIPT
+    );
+    std::fs::write(&script_path, wrapped)?;
+
+    let lp_file: Vec<u16> = "powershell.exe".encode_utf16().chain(std::iter::once(0u16)).collect();
+    let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0u16)).collect();
+    let params = format!("-NoProfile -ExecutionPolicy Bypass -File \"{}\"", script_path.display());
+    let lp_params: Vec<u16> = params.encode_utf16().chain(std::iter::once(0u16)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            lp_file.as_ptr(),
+            lp_params.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL as i32,
+        )
+    };
+    // ShellExecuteW returns a value > 32 on success; anything <= 32 is an
+    // error code (notably 5 = access denied when the user cancels UAC).
+    if (rc as usize) <= 32 {
+        anyhow::bail!(
+            "elevation launch failed (ShellExecuteW code {}) — the UAC prompt was              cancelled or powershell.exe is unavailable; no changes were made",
+            rc as usize
+        );
+    }
+    let stamp = format!(
+        "elevation launched; script: {}; log: {}
+",
+        script_path.display(),
+        log_path.display()
+    );
+    std::fs::write(grant_marker_path(), &stamp).ok();
+    Ok(format!(
+        "UAC prompt accepted — the elevated window is applying the 'Lock pages in memory'          right to your account. When it finishes: REBOOT (or sign out and back in), the          right only enters the token at logon. Verify afterwards with          `tensorhive setup-large-pages --check`."
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn setup_large_pages_elevated() -> Result<String> {
+    anyhow::bail!("large-pages auto-setup is Windows-only; on Linux configure hugepages/vm.nr_hugepages instead")
+}
+
 impl AlignedBytes {
     /// Total allocation size for a matrix of `len` bytes.
     pub fn alloc_total(len: usize) -> usize {
