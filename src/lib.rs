@@ -1,3 +1,4 @@
+pub mod autotune;
 pub mod capreg;
 pub mod cuda;
 pub mod cont;

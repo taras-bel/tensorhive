@@ -556,10 +556,11 @@ impl ReadPool {
     fn spawn(shard_files: Vec<std::sync::Arc<std::fs::File>>) -> std::sync::Arc<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<ReadTask>();
         let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-        let nreaders: usize = std::env::var("TENSORHIVE_Q4_READERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(6);
+        let nreaders: usize = crate::autotune::pick(
+            "TENSORHIVE_Q4_READERS",
+            crate::autotune::tuned().read_workers,
+            6,
+        );
         for _ in 0..nreaders {
             let rx = rx.clone();
             let files = shard_files.clone();
@@ -940,10 +941,11 @@ impl ExpVram {
         // and concurrent copies overlap through independent driver staging
         let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
         let rx_spec = std::sync::Arc::new(std::sync::Mutex::new(rx_spec));
-        let nworkers: usize = std::env::var("TENSORHIVE_Q4_WORKERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10);
+        let nworkers: usize = crate::autotune::pick(
+            "TENSORHIVE_Q4_WORKERS",
+            crate::autotune::tuned().upload_workers,
+            10,
+        );
         let read_pool = ReadPool::spawn(shard_files.clone());
         for _ in 0..nworkers {
             let rx = rx.clone();
@@ -1978,6 +1980,10 @@ pub struct Q4Exp {
 
 impl Q4Exp {
     pub fn load(path: &Path) -> Result<Self> {
+        // C04 first-run machine profiling: measures the model drive once,
+        // caches per machine, zero cost on subsequent loads. Must run before
+        // any worker pool reads its sizing.
+        crate::autotune::init(&path.to_string_lossy());
         let g = Gguf::open(path)?;
         let mut cfg = Q4Config::from_gguf(&g)?;
         let embd_t = g.tensor("token_embd.weight")
@@ -2226,8 +2232,11 @@ impl Q4Exp {
                                     std::sync::Mutex::new(std::collections::VecDeque::new()),
                                     std::sync::Condvar::new(),
                                 ));
-                                let nworkers = std::env::var("TENSORHIVE_Q4_CPUWORKERS")
-                                    .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8);
+                                let nworkers = crate::autotune::pick(
+                                    "TENSORHIVE_Q4_CPUWORKERS",
+                                    crate::autotune::tuned().cpu_miss_workers,
+                                    8,
+                                );
                                 for wi in 0..nworkers {
                                     let qc = cpuq.clone();
                                     std::thread::Builder::new()
@@ -4339,7 +4348,25 @@ impl Q4Exp {
         if EXPERT_ARENAS.get().is_some() {
             return;
         }
+        // C04 machine adaptation: the slabs mirror every expert tensor in RAM,
+        // which is the whole speed design on a 64GB box and a thrashing death
+        // sentence on a 16/32GB machine. Cap total coverage by what the machine
+        // can actually spare RIGHT NOW (dense weights and workspace are already
+        // resident, hence already absent from the free figure); uncovered
+        // tensors transparently fall back to the disk path per arena_translate.
+        // Decode touches every layer once per token, so partial coverage by
+        // layer order spreads the RAM hit rate evenly over the traffic.
+        let reserve_mb: u64 = std::env::var("TENSORHIVE_Q4_SLABRESERVE_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4096);
+        let budget: u64 = match crate::hwprobe::free_ram_bytes() {
+            Some(free) => free.saturating_sub(reserve_mb << 20),
+            None => u64::MAX, // unknown machine — historical behavior
+        };
         let t0 = std::time::Instant::now();
+        let mut spent: u64 = 0;
+        let mut skipped: u64 = 0;
         let mut arenas: Vec<(u64, std::sync::Arc<crate::tier::ArenaInner>, usize)> = Vec::new();
         let mut fill: Vec<(usize, u64, usize)> = Vec::new();
         for l in 0..self.cfg.n_layer {
@@ -4350,6 +4377,11 @@ impl Q4Exp {
                 let len = len as usize;
                 let (shard, fpos) = self.w.g.tensor_file_pos(t);
                 if shard != 0 { continue; }
+                if spent + len as u64 > budget {
+                    skipped += len as u64;
+                    continue;
+                }
+                spent += len as u64;
                 let ar = crate::tier::AlignedBytes::arena(len + (1 << 20));
                 let base = crate::tier::arena_base(&ar);
                 if base == 0 { continue; }
@@ -4412,9 +4444,14 @@ impl Q4Exp {
         index.sort_by_key(|e| e.0);
         let gb: f64 = arenas.iter().map(|(_, _, l)| *l as f64).sum::<f64>() / 1e9;
         eprintln!(
-            "[qwen4exp] expert host slabs: {gb:.1} GB in {:.1}s, {} arenas, {nreg} dma-registered",
+            "[qwen4exp] expert host slabs: {gb:.1} GB in {:.1}s, {} arenas, {nreg} dma-registered{}",
             t0.elapsed().as_secs_f32(),
-            arenas.len()
+            arenas.len(),
+            if skipped > 0 {
+                format!(", RAM-capped: {:.1} GB left on disk path", skipped as f64 / 1e9)
+            } else {
+                String::new()
+            }
         );
         let _ = ARENA_INDEX.set(index);
         let _ = EXPERT_ARENAS.set(arenas);
