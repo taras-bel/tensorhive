@@ -1,0 +1,91 @@
+name: release
+
+# Cut a release by pushing a tag:  git tag v0.1.0 && git push --tags
+# or run manually from the Actions tab (workflow_dispatch). Tests are
+# deliberately NOT in this pipeline — they are hardware-sensitive and
+# owned by ci.yml; this pipeline's only job is portable binaries.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: tensorhive-x86_64-windows.zip
+            exe_suffix: .exe
+          - os: ubuntu-latest
+            asset: tensorhive-x86_64-linux.tar.gz
+            exe_suffix: ""
+          - os: macos-latest
+            asset: tensorhive-aarch64-macos.tar.gz
+            exe_suffix: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # Same windowing/GL surface opaline's CI documented — cpui needs
+      # these headers on linux or the GUI crate does not compile.
+      - name: Linux windowing/GL headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+            libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev
+
+      - name: Build engine
+        run: cargo build --release
+
+      - name: Build GUI
+        run: cargo build --release --manifest-path desktop/Cargo.toml
+
+      - name: Package (windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir stage
+          cp "target/release/tensorhive${{ matrix.exe_suffix }}" stage/
+          cp "desktop/target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/ 2>/dev/null || \
+          cp "target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/
+          # CUDA runtime redistributable: users without the toolkit still get
+          # the full GPU path (driver's nvcuda.dll JITs the embedded PTX).
+          # cublas is deliberately NOT shipped — 550MB of cublasLt buys prefill
+          # GEMM acceleration only, while decode never touches it; the engine
+          # degrades gracefully when the dlls are absent.
+          cp redist/cudart64_13.dll stage/ 2>/dev/null || true
+          cd stage && 7z a "../${{ matrix.asset }}" ./*
+
+      - name: Package (unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir stage
+          cp "target/release/tensorhive${{ matrix.exe_suffix }}" stage/
+          cp "desktop/target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/ 2>/dev/null || \
+          cp "target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/
+          chmod +x stage/*
+          tar -czf "${{ matrix.asset }}" -C stage .
+
+      # gh CLI is preinstalled on every GitHub runner — one less
+      # third-party action in the supply chain. The release is created
+      # as a PRERELEASE: the engine is still being polished, and the
+      # honest marking costs nothing.
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME:-manual-dev}"
+          gh release create "$TAG" "${{ matrix.asset }}" \
+            --title "$TAG" --prerelease --generate-notes 2>/dev/null || \
+          gh release upload "$TAG" "${{ matrix.asset }}" --clobber

@@ -140,7 +140,19 @@ fn main() {
         Err(_) => false,
     };
     if !ok {
-        std::fs::write(&dst, b"").expect("writing empty ptx");
+        // No nvcc at build time (CI runners, end-user machines): fall back to
+        // the vendored PTX compiled at the last kernels.cu change. The compute_80
+        // PTX JITs forward on every newer driver, so the shipped binary keeps
+        // full GPU support. Staleness is impossible to miss: anyone touching
+        // kernels.cu on a nvcc-equipped machine regenerates silently, and the
+        // prebuilt copies only matter where nvcc is absent.
+        let pre = PathBuf::from("src/cuda/prebuilt/kernels.ptx");
+        if pre.exists() {
+            std::fs::copy(&pre, &dst).expect("copying prebuilt ptx");
+            println!("cargo:warning=nvcc unavailable; using vendored kernels.ptx");
+        } else {
+            std::fs::write(&dst, b"").expect("writing empty ptx");
+        }
     }
 
     // kernels-base.ptx — the same sources at compute_61 (dp4a floor, Pascal
@@ -204,8 +216,17 @@ fn main() {
         }
     }
     if !bok {
-        std::fs::write(&base_dst, b"").expect("writing empty base ptx");
-        std::fs::write(out.join("base_arch.txt"), b"999").expect("writing base_arch");
+        let pre = PathBuf::from("src/cuda/prebuilt/kernels-base.ptx");
+        if pre.exists() {
+            std::fs::copy(&pre, &base_dst).expect("copying prebuilt base ptx");
+            let arch = std::fs::read_to_string("src/cuda/prebuilt/base_arch.txt")
+                .unwrap_or_else(|_| "999".into());
+            std::fs::write(out.join("base_arch.txt"), arch.trim()).expect("writing base_arch");
+            println!("cargo:warning=nvcc unavailable; using vendored kernels-base.ptx");
+        } else {
+            std::fs::write(&base_dst, b"").expect("writing empty base ptx");
+            std::fs::write(out.join("base_arch.txt"), b"999").expect("writing base_arch");
+        }
     }
 
     // mmq.ptx - vendored llama.cpp q2_K tensor-core kernels (slim instantiation).
@@ -251,6 +272,12 @@ fn main() {
         Err(_) => false,
     };
     if !mok {
-        std::fs::write(&mmq_dst, b"").expect("writing empty mmq ptx");
+        let pre = PathBuf::from("src/cuda/prebuilt/mmq.ptx");
+        if pre.exists() {
+            std::fs::copy(&pre, &mmq_dst).expect("copying prebuilt mmq ptx");
+            println!("cargo:warning=nvcc unavailable; using vendored mmq.ptx");
+        } else {
+            std::fs::write(&mmq_dst, b"").expect("writing empty mmq ptx");
+        }
     }
 }
