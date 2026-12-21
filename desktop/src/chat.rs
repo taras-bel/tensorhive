@@ -8,14 +8,18 @@ use serde::{Deserialize, Serialize};
 pub struct Msg {
     pub role: String, // "user" | "assistant" | "system"
     pub content: String,
+    /// Reasoning/thinking channel — kept out of the rendered prompt and
+    /// shown collapsed in the UI. `default` keeps old convos loading.
+    #[serde(default)]
+    pub reasoning: String,
 }
 
 impl Msg {
     pub fn user(s: impl Into<String>) -> Self {
-        Msg { role: "user".into(), content: s.into() }
+        Msg { role: "user".into(), content: s.into(), reasoning: String::new() }
     }
     pub fn assistant(s: impl Into<String>) -> Self {
-        Msg { role: "assistant".into(), content: s.into() }
+        Msg { role: "assistant".into(), content: s.into(), reasoning: String::new() }
     }
 }
 
@@ -120,6 +124,7 @@ pub fn stream_completion(
     stop: &[String],
     abort: &std::sync::Mutex<Option<std::net::TcpStream>>,
     on_token: &mut dyn FnMut(&str),
+    on_reasoning: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Read, Write};
 
@@ -232,18 +237,27 @@ pub fn stream_completion(
                     return Ok(());
                 }
                 if let Ok(j) = serde_json::from_str::<serde_json::Value>(data) {
-                    let text = j
-                        .get("choices")
-                        .and_then(|c| c.get(0))
+                    let ch = j.get("choices").and_then(|c| c.get(0));
+                    let delta = ch.and_then(|c| c.get("delta"));
+                    let text = ch
                         .map(|c| {
                             c.get("text")
-                                .or_else(|| c.get("delta").and_then(|d| d.get("content")))
+                                .or_else(|| delta.and_then(|d| d.get("content")))
                                 .and_then(|t| t.as_str())
                                 .unwrap_or("")
                         })
                         .unwrap_or("");
                     if !text.is_empty() {
                         on_token(text);
+                    }
+                    // Thinking channels travel beside content: llama.cpp
+                    // uses reasoning_content, kimi reports reasoning.
+                    let reasoning = delta
+                        .and_then(|d| d.get("reasoning_content").or_else(|| d.get("reasoning")))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("");
+                    if !reasoning.is_empty() {
+                        on_reasoning(reasoning);
                     }
                 }
             }
@@ -261,7 +275,7 @@ mod tests {
     use super::*;
 
     fn m(role: &str, content: &str) -> Msg {
-        Msg { role: role.into(), content: content.into() }
+        Msg { role: role.into(), content: content.into(), reasoning: String::new() }
     }
 
     #[test]

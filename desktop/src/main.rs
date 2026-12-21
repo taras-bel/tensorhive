@@ -3,6 +3,7 @@
 mod app;
 mod chat;
 mod engine;
+mod markdown;
 #[path = "../../mobile/src-tauri/src/models.rs"]
 mod models;
 mod theme;

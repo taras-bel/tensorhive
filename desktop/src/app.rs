@@ -3,7 +3,7 @@
 //! All async work lives on threads and reports through one channel; the UI
 //! applies intents after declaration closures, cpui-style.
 
-use crate::{chat, engine, models, theme, widgets};
+use crate::{chat, engine, markdown, models, theme, widgets};
 use cpui::{App, IconName, Ui, Waker};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -20,6 +20,8 @@ enum Event {
     Download(models::DownloadProgress),
     /// A completion token fragment for the generation in flight.
     Token(String),
+    /// A reasoning/thinking fragment — a separate channel from tokens.
+    Reasoning(String),
     /// Generation finished — `Err(msg)` on transport failure.
     GenDone(Result<(), String>),
 }
@@ -43,6 +45,9 @@ pub struct HiveApp {
     active: usize,
     input: String,
     generating: bool,
+    /// Messages typed while a generation runs — Enter queues them, they go
+    /// out in order when the current turn ends.
+    queued: Vec<String>,
     /// The convo id the in-flight generation belongs to — tokens must land
     /// there even if the user switched chats meanwhile.
     gen_convo: String,
@@ -78,6 +83,7 @@ impl HiveApp {
             active: 0,
             input: String::new(),
             generating: false,
+            queued: vec![],
             gen_convo: String::new(),
             abort_sock: Arc::new(Mutex::new(None)),
             local_models: vec![],
@@ -138,6 +144,7 @@ impl HiveApp {
     }
 
     fn drain_events(&mut self) {
+        let mut send_after: Option<String> = None;
         let Some(rx) = &self.rx else { return };
         while let Ok(ev) = rx.try_recv() {
             match ev {
@@ -160,6 +167,16 @@ impl HiveApp {
                     }
                     self.scroll_needed = true;
                 }
+                Event::Reasoning(r) => {
+                    if let Some(c) = self.convos.iter_mut().find(|c| c.id == self.gen_convo) {
+                        if let Some(last) = c.messages.last_mut() {
+                            if last.role == "assistant" {
+                                last.reasoning.push_str(&r);
+                            }
+                        }
+                    }
+                    self.scroll_needed = true;
+                }
                 Event::GenDone(res) => {
                     self.generating = false;
                     if let Err(e) = res {
@@ -174,8 +191,16 @@ impl HiveApp {
                     if self.persist {
                         save_convos(&self.convos);
                     }
+                    // The queue drains itself: next message out as soon as
+                    // the turn ended.
+                    if !self.queued.is_empty() && self.engine.state == "ready" {
+                        send_after = Some(self.queued.remove(0));
+                    }
                 }
             }
+        }
+        if let Some(text) = send_after {
+            self.send_now(text);
         }
     }
 
@@ -193,12 +218,27 @@ impl HiveApp {
         let _ = engine::load(self.engine_state.clone(), bin, m.path.clone(), arch);
     }
 
-    fn send(&mut self) {
+    /// Enter and the primary button both land here. Mid-generation input
+    /// is never lost and never interrupts — it queues and goes after the
+    /// turn, the chat idiom.
+    fn submit(&mut self) {
         let text = self.input.trim().to_string();
-        if text.is_empty() || self.generating || self.engine.state != "ready" {
+        if text.is_empty() {
+            return;
+        }
+        if self.generating {
+            self.queued.push(text);
+            self.input.clear();
+            return;
+        }
+        if self.engine.state != "ready" {
             return;
         }
         self.input.clear();
+        self.send_now(text);
+    }
+
+    fn send_now(&mut self, text: String) {
         let convo = &mut self.convos[self.active];
         if convo.messages.is_empty() {
             convo.title = text.chars().take(40).collect();
@@ -223,9 +263,18 @@ impl HiveApp {
             chat::render_chat(&tmpl, &convo.messages[..convo.messages.len() - 1]);
         let abort = self.abort_sock.clone();
         self.spawn(move |tx| {
-            let res = chat::stream_completion(port, &prompt, &stop, &abort, &mut |t| {
-                let _ = tx.send(Event::Token(t.to_string()));
-            });
+            let res = chat::stream_completion(
+                port,
+                &prompt,
+                &stop,
+                &abort,
+                &mut |t| {
+                    let _ = tx.send(Event::Token(t.to_string()));
+                },
+                &mut |r| {
+                    let _ = tx.send(Event::Reasoning(r.to_string()));
+                },
+            );
             let _ = tx.send(Event::GenDone(res));
         });
     }
@@ -238,6 +287,7 @@ impl HiveApp {
             }
         }
         self.generating = false;
+        self.queued.clear();
     }
 
     fn new_chat(&mut self) {
@@ -394,7 +444,7 @@ impl App for HiveApp {
             }
         }
         if it.send {
-            self.send();
+            self.submit();
         }
         if it.stop {
             self.stop_gen();
@@ -697,112 +747,219 @@ fn render_main(ui: &mut Ui<'_>, app: &mut HiveApp, it: &mut Intents) {
             .get(app.active)
             .map(|c| c.id == app.gen_convo)
             .unwrap_or(false);
-        ui.scroll().w_fill().h_fill().stick_to_end().children(|ui| {
-            if convo_empty {
-                ui.column()
-                    .w_fill()
-                    .h_fill()
-                    .items_center()
-                    .justify_center()
-                    .gap(10)
-                    .children(|ui| {
-                        widgets::logo(ui, 44.0);
-                        ui.text("TensorHive").text_size(22).font_bold();
-                        ui.text(if app.engine.state == "ready" {
-                            "модель загружена — спрашивайте"
-                        } else {
-                            "выберите модель слева, чтобы загрузить её, или скачайте из каталога HuggingFace"
-                        })
-                        .text_size(13)
-                        .text_color(tk.faint);
-                    });
-            } else {
-                ui.row().w_fill().justify_center().children(|ui| {
-                    ui.column()
-                        .w_fill()
-                        .max_w(theme::CONTENT_MAX_W)
-                        .px(24)
-                        .py(20)
-                        .gap(14)
-                        .children(|ui| {
-                            if let Some(c) = app.convos.get(app.active) {
-                                for m in &c.messages {
-                                    ui.column().w_fill().gap(3).children(|ui| {
-                                        ui.text(if m.role == "user" { "ВЫ" } else { "TENSORHIVE" })
-                                            .text_size(11)
-                                            .font_semibold()
-                                            .letter_spacing(0.5)
-                                            .text_color(if m.role == "user" {
-                                                tk.accent
-                                            } else {
-                                                tk.faint
-                                            });
-                                        if m.role == "user" {
-                                            ui.row()
-                                                .px(12)
-                                                .py(8)
-                                                .rounded(8)
-                                                .bg(tk.bubble)
-                                                .children(|ui| {
-                                                    ui.text(&m.content)
-                                                        .text_size(14)
-                                                        .line_height(22);
-                                                });
-                                        } else {
-                                            ui.text(if m.content.is_empty()
-                                                && app.generating
-                                                && gen_convo_active
-                                            {
-                                                "…"
-                                            } else {
-                                                m.content.as_str()
-                                            })
-                                            .text_size(14)
-                                            .line_height(22);
-                                        }
-                                    });
-                                }
-                            }
-                        });
+        if convo_empty {
+            ui.column()
+                .w_fill()
+                .h_fill()
+                .items_center()
+                .justify_center()
+                .gap(10)
+                .children(|ui| {
+                    widgets::logo(ui, 44.0);
+                    ui.text("TensorHive").text_size(22).font_bold();
+                    ui.text(if app.engine.state == "ready" {
+                        "модель загружена — спрашивайте"
+                    } else {
+                        "выберите модель слева, чтобы загрузить её, или скачайте из каталога HuggingFace"
+                    })
+                    .text_size(13)
+                    .text_color(tk.faint);
                 });
+        } else {
+            {
+                // Virtual transcript like opaline's: only rows near the
+                // viewport are built, whatever the conversation length.
+                let n = app.convos.get(app.active).map(|c| c.messages.len()).unwrap_or(0);
+                let count = n + 2;
+                let list = ui
+                    .list(count)
+                    .estimated_row_height(72)
+                    .fill()
+                    .stick_to_end()
+                    .show(|ui, row| {
+                        ui.row().w_fill().justify_center().px(24).children(|ui| {
+                            ui.column()
+                                .w_fill()
+                                .max_w(theme::CONTENT_MAX_W)
+                                .py(5)
+                                .children(|ui| {
+                                    if row == 0 {
+                                        ui.column().h(10).children(|_| {});
+                                    } else if row <= n {
+                                        if let Some(m) = app
+                                            .convos
+                                            .get(app.active)
+                                            .and_then(|c| c.messages.get(row - 1))
+                                        {
+                                            message_row(ui, m, app.generating && gen_convo_active);
+                                        }
+                                    } else {
+                                        ui.column().h(12).children(|_| {});
+                                    }
+                                });
+                        });
+                    });
+                if app.scroll_needed {
+                    ui.scroll_to_row(&list, count - 1);
+                    app.scroll_needed = false;
+                }
             }
-        });
+        }
 
-        // ── Composer ──
+        // ── Composer — opaline's card: surface, strong border that turns
+        // accent on focus, unframed textarea, queue chips above it.
         ui.row().w_fill().h(1).bg(t.border).children(|_| {});
         ui.row().w_fill().px(24).py(12).justify_center().children(|ui| {
-            ui.row().w_fill().max_w(theme::CONTENT_MAX_W).gap(8).items_end().children(|ui| {
+            ui.column().w_fill().max_w(theme::CONTENT_MAX_W).gap(8).children(|ui| {
                 let ready = app.engine.state == "ready";
-                let submitted = ui
-                    .textarea(&mut app.input)
-                    .placeholder(if ready {
-                        "сообщение…  (Enter — отправить)"
-                    } else {
-                        "сначала загрузите модель"
-                    })
-                    .multiline(2)
-                    .max_rows(8)
+                if !app.queued.is_empty() {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        for (i, q) in app.queued.iter().enumerate() {
+                            ui.row()
+                                .w_fill()
+                                .gap(8)
+                                .px(8)
+                                .py(4)
+                                .rounded(8)
+                                .bg(tk.accent_soft)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text(format!("в очереди {}", i + 1))
+                                        .text_size(11)
+                                        .font_medium()
+                                        .text_color(tk.accent);
+                                    ui.text(truncate_str(q, 120)).text_size(12).truncate();
+                                });
+                        }
+                    });
+                }
+                ui.column()
                     .w_fill()
-                    .disabled(!ready)
-                    .submitted();
-                if submitted {
-                    it.send = true;
-                }
-                if app.generating {
-                    if ui.button("стоп").danger().clicked() {
-                        it.stop = true;
-                    }
-                } else if ui
-                    .button("отправить")
-                    .primary()
-                    .disabled(!ready || app.input.trim().is_empty())
-                    .clicked()
-                {
-                    it.send = true;
-                }
+                    .px(12)
+                    .pt(10)
+                    .pb(8)
+                    .gap(6)
+                    .rounded(16)
+                    .bg(t.surface)
+                    .border(1, t.border_strong)
+                    .focus_within(|s| s.border(1, tk.accent.alpha(0.7)))
+                    .children(|ui| {
+                        let submitted = ui
+                            .textarea(&mut app.input)
+                            .placeholder(if app.generating {
+                                "допишите — встанет в очередь…"
+                            } else if ready {
+                                "сообщение…"
+                            } else {
+                                "сначала загрузите модель"
+                            })
+                            .multiline(2)
+                            .max_rows(8)
+                            .unframed()
+                            .w_fill()
+                            .disabled(!ready)
+                            .submitted();
+                        if submitted {
+                            it.send = true;
+                        }
+                        ui.row().w_fill().gap(6).items_end().children(|ui| {
+                            ui.text("Enter — отправить · Shift+Enter — новая строка")
+                                .text_size(11)
+                                .text_color(tk.faint);
+                            ui.spacer();
+                            if app.generating {
+                                if ui
+                                    .button("стоп")
+                                    .icon(IconName::Stop)
+                                    .icon_only()
+                                    .danger()
+                                    .small()
+                                    .tooltip("Остановить")
+                                    .clicked()
+                                {
+                                    it.stop = true;
+                                }
+                                if ui
+                                    .button("в очередь")
+                                    .icon(IconName::ArrowUp)
+                                    .small()
+                                    .primary()
+                                    .tooltip("Отправить после текущего ответа")
+                                    .clicked()
+                                {
+                                    it.send = true;
+                                }
+                            } else if ui
+                                .button("отправить")
+                                .icon(IconName::ArrowUp)
+                                .icon_only()
+                                .primary()
+                                .disabled(!ready || app.input.trim().is_empty())
+                                .tooltip("Отправить · Enter")
+                                .clicked()
+                            {
+                                it.send = true;
+                            }
+                        });
+                    });
             });
         });
     });
+}
+
+/// One transcript row — opaline's idiom: mine right in a soft bubble,
+/// the model's answer as markdown straight on the canvas.
+fn message_row(ui: &mut Ui<'_>, m: &chat::Msg, streaming: bool) {
+    let t = ui.theme();
+    let tk = theme::tokens(ui);
+    if m.role == "user" {
+        ui.row().w_fill().justify_end().pt(10).children(|ui| {
+            ui.column()
+                .max_w(600)
+                .px(14)
+                .py(10)
+                .bg(tk.bubble)
+                .rounded(16)
+                .children(|ui| {
+                    ui.text(&m.content).line_height(22).selectable();
+                });
+        });
+    } else {
+        ui.column().w_fill().pt(4).children(|ui| {
+            // Thinking is structure, not answer: collapsed, dimmed, behind
+            // a left bar — never blended into the reply.
+            if !m.reasoning.is_empty() {
+                ui.column().w_fill().pb(6).children(|ui| {
+                    ui.collapsible("Размышления").children(|ui| {
+                        ui.row().w_fill().gap(10).children(|ui| {
+                            ui.column().w(2).h_fill().bg(t.border_strong).rounded(1).children(|_| {});
+                            ui.text(&m.reasoning)
+                                .text_sm()
+                                .text_color(t.muted_foreground)
+                                .line_height(20)
+                                .selectable();
+                        });
+                    });
+                });
+            }
+            if m.content.is_empty() && streaming {
+                ui.row().gap(10).py(6).items_center().children(|ui| {
+                    ui.spinner().size(14);
+                    ui.text("Пишу…").text_sm().text_color(tk.faint);
+                });
+            } else if let Some(url) = markdown::render(ui, &m.content) {
+                markdown::open_url(&url);
+            }
+        });
+    }
+}
+
+fn truncate_str(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    }
 }
 
 fn short_name(p: &str) -> &str {
@@ -886,6 +1043,9 @@ mod tests {
             chat::Msg::user("what did large pages buy?"),
             chat::Msg::assistant(
                 "Streaming bandwidth went 28→58 GB/s on a 30GB footprint — TLB pressure was the wall, not DRAM.",
+            ),
+            chat::Msg::assistant(
+                "Bottleneck ladder:\n\n- **TLB misses** dominated below 2MB pages\n- DRAM sat at 40% the whole time\n\n```rust\nlet pages = if large_pages { 2 << 20 } else { 4 << 10 };\n```\n\n| policy | tok/s |\n|---|---|\n| LRU | 1.2 |\n| pinned-set | 1.6 |",
             ),
         ];
         app.downloads.insert(
