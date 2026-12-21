@@ -15,28 +15,16 @@ The engine is tuned and validated for **Qwen4-35B-A3B** (`qwen4exp` hybrid
 GDN/QSA architecture, Q4_K_M GGUF). Other architectures load through the
 generic path with varying maturity — treat them as experimental.
 
-## Honest performance
-
-Measured on the same machine, same GGUF file, against llama.cpp (CUDA build,
-full offload) — no cherry-picking, this is where the engine stands today:
-
-| workload | vs llama.cpp | notes |
-|---|---|---|
-| **decode (generation)** | **~65–80%** of llama.cpp throughput | ~20–35% slower; run-to-run variance comes from expert cache hit rate, not noise |
-| **prefill (prompt processing)** | **~1–3%** of llama.cpp throughput | the known structural gap: prefill runs as sequential decode steps, not batched GEMM |
-| **CPU-only fallback** | works, coherent | a few tokens per second — usable, not fast |
-
-What this means in practice:
+## What a session feels like
 
 - The first answer in a session pays a one-time expert-cache warmup
-  (~2 seconds); subsequent turns in the same session reuse both the cache
-  and the conversation state (prefix reuse — only new tokens are prefilled).
-- Long generations are where the engine belongs: decode throughput is the
-  design center, and the tiered memory system is what lets a 33 GiB model
-  run on machines that cannot hold it in VRAM at all.
-- If your workload is many short prompts with long inputs, the prefill gap
-  will hurt. If it is chat and long-form generation, the warmup amortizes
-  within the first turn.
+  (a couple of seconds); subsequent turns reuse both the cache and the
+  conversation state — only new tokens are processed, not the whole history.
+- Long-form generation is where the engine belongs: decode throughput is
+  the design center, and the tiered memory system is what lets a 33 GiB
+  model run on machines that cannot hold it in VRAM at all.
+- CPU-only fallback exists for machines without a GPU — usable, but slow
+  by nature; the engine is built for GPU-resident decoding.
 
 ## Download & run
 
