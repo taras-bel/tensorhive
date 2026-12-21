@@ -1366,6 +1366,7 @@ unsafe fn dot_q4k_q8k_vnni_impl(bytes: &[u8], act: &Q8ActK) -> f32 {
 }
 
 /// q4_K x Q8ActK dispatch with feature detection.
+#[cfg(target_arch = "x86_64")]
 pub fn dot_q4k_q8k(bytes: &[u8], act: &Q8ActK) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
@@ -1447,6 +1448,7 @@ unsafe fn dot_q6k_q8k_avx2_impl(bytes: &[u8], act: &Q8ActK) -> f32 {
     accf
 }
 
+#[cfg(target_arch = "x86_64")]
 pub fn dot_q6k_q8k(bytes: &[u8], act: &Q8ActK) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
@@ -1547,6 +1549,7 @@ unsafe fn dot_q5k_q8k_avx2_impl(bytes: &[u8], act: &Q8ActK) -> f32 {
     accf
 }
 
+#[cfg(target_arch = "x86_64")]
 pub fn dot_q5k_q8k(bytes: &[u8], act: &Q8ActK) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
