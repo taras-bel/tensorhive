@@ -5370,7 +5370,16 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
                                          unsigned int *__restrict__ misscnt,
                                          const unsigned int *__restrict__ posptr,
                                          unsigned int layer,
-                                         int n_expert, int k, int mixflag) {
+                                         int n_expert, int k, int mixflag,
+                                         unsigned int *__restrict__ ctrl) {
+    // ctrl: device-memory mirror of the control plane (count at [0], seq at
+    // [1], entries as int2 at byte 8). Device readers (doorbell/tab_patch)
+    // must NOT consume this data through the pinned ring: in graph replay
+    // the kernels run back-to-back and a PCIe read can bypass the still
+    // in-flight posted write of the producing kernel — a race the host-side
+    // launch latency masked in imperative mode. Device-memory writes are
+    // visible at kernel boundaries by the CUDA stream model, so the mirror
+    // makes the control flow race-free by construction.
     // single block, 256 threads; n_expert == 256 in practice
     const int t = threadIdx.x;
     __shared__ float smax[32];
@@ -5453,6 +5462,7 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
                 tgu[ui] = 0ull;
                 tdown[r] = 0ull;
                 misss[nmiss] = make_int2(r, e);
+                ((int2 *)(ctrl + 2))[nmiss] = make_int2(r, e);
                 nmiss++;
             }
             tw[r] = sw[e] / wsum_safe;
@@ -5472,6 +5482,7 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
         const float gl = logits[n_expert];
         tw[k] = 1.0f / (1.0f + expf(-gl));
         misscnt[0] = (unsigned int)nmiss;
+        ctrl[0] = (unsigned int)nmiss;
         // reset the cpu-completion counter BEFORE the entries become visible:
         // the merge kernel spins on it reaching nmiss, and the slot's previous
         // use left it at the old count
@@ -5483,6 +5494,7 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
         // +1: sequence zero is the watcher's "no fresh request" sentinel, and
         // the first decode token can legitimately sit at position zero
         misscnt[2] = ((*posptr) + 1u) * 64u + layer;
+        ctrl[1] = ((*posptr) + 1u) * 64u + layer;
         __threadfence_system();
     }
 }
@@ -5492,12 +5504,12 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
 // layers exit at once. The handshake is sequence-based: the watcher writes
 // the slot's sequence number into done[0] when finished, so stale state from
 // the slot's previous use can never satisfy the wait early.
-extern "C" __global__ void miss_doorbell(const unsigned int *__restrict__ misscnt,
+extern "C" __global__ void miss_doorbell(const unsigned int *__restrict__ ctrl,
                                          volatile unsigned int *__restrict__ done_pin) {
     if (threadIdx.x != 0) return;
-    const unsigned int want = misscnt[0];
+    const unsigned int want = ctrl[0];
     if (want == 0) return;
-    const unsigned int seq = misscnt[2];
+    const unsigned int seq = ctrl[1];
     // unbounded wait: the watcher services misses through the copy engine
     // (~500us-class) and the chain must not proceed on unpatched entries —
     // a bounded bail here was a probe-build diagnostic and produces
@@ -5505,6 +5517,11 @@ extern "C" __global__ void miss_doorbell(const unsigned int *__restrict__ misscn
     while (*done_pin != seq) {
         __nanosleep(200);
     }
+    // diagnostic: settle window after the handshake — the copy-engine writes
+    // complete before the watcher observes them, but the gemv consumers in a
+    // tightly-replayed graph read the data within nanoseconds of release.
+    // If corruption is miss-path visibility, this delay eliminates it.
+    for (int i = 0; i < 400; i++) __nanosleep(200);
 }
 
 // After the doorbell passes, the missed experts' final device pointers sit in
@@ -5512,12 +5529,12 @@ extern "C" __global__ void miss_doorbell(const unsigned int *__restrict__ misscn
 // miss entry's position. This kernel patches exactly those table slots —
 // hit entries were already written by route_resolve and stay untouched.
 extern "C" __global__ void tab_patch(unsigned char *__restrict__ tab,
-                                     const int2 *__restrict__ misss,
+                                     const unsigned int *__restrict__ ctrl,
                                      const unsigned long long *__restrict__ staging,
-                                     const unsigned int *__restrict__ misscnt_pin,
                                      int mixflag) {
     if (threadIdx.x != 0) return;
-    const unsigned int n = misscnt_pin[0];
+    const unsigned int n = ctrl[0];
+    const int2 *const misss = (const int2 *)(ctrl + 2);
     // same per-layer layout contract as route_resolve: interleaved pairs
     // (2pos/2pos+1) for same-dtype layers, contiguous spans (pos / 8+pos)
     // for mixed-dtype ones. The previous contiguous [0..72)/[72..144) form

@@ -1514,6 +1514,7 @@ impl Drop for Q4Exp {
 struct DevRes {
     mirror: crate::cuda::DevBuf,   // n_layer*257*3 u64 — residency mirror
     tabs: crate::cuda::DevBuf,     // 64*256 bytes — per-layer indirection tables
+    ctrl: crate::cuda::DevBuf,     // 64*256 bytes — device control-plane mirror (count/seq/entries)
     pinring: *mut std::ffi::c_void, // 64 x 512 bytes pinned handshake ring
     pindata: *mut std::ffi::c_void, // 64 slots x (xin + 8 outs) pinned cpu-miss arena
     pindata_stride: usize,
@@ -1766,6 +1767,12 @@ pub struct Q4Exp {
     ffn_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     layer_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     expert_graphs: std::sync::Mutex<Vec<Option<usize>>>,
+    /// devres expert-chain graphs: MUST be a store disjoint from expert_graphs —
+    /// host-mode prefill tails capture under (l%64)*4+pos_slot keys, so devres
+    /// keys ekey/+1/+2 collide with them in a shared store and decode replays
+    /// stale host-mode prefill graphs (tab_copy + ws.table) instead of the
+    /// devres chain — the root cause of the graphed-devres corruption.
+    devres_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     bf16sh: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     prev_experts: std::sync::Mutex<Vec<Vec<usize>>>,
     qsa1_graphs: std::sync::Mutex<Vec<Option<usize>>>,
@@ -1848,6 +1855,7 @@ impl Q4Exp {
             ffn_graphs: std::sync::Mutex::new(Vec::new()),
             layer_graphs: std::sync::Mutex::new(Vec::new()),
             expert_graphs: std::sync::Mutex::new(Vec::new()),
+            devres_graphs: std::sync::Mutex::new(Vec::new()),
             bf16sh: std::sync::Mutex::new(std::collections::HashMap::new()),
             prev_experts: std::sync::Mutex::new(Vec::new()),
             qsa1_graphs: std::sync::Mutex::new(Vec::new()),
@@ -1988,13 +1996,14 @@ impl Q4Exp {
                         let nl = e.cfg.n_layer;
                         let mir = cu.alloc_buf(nl * 257 * 3 * 8);
                         let tabs = cu.alloc_buf(64 * 256);
+                        let ctrl = cu.alloc_buf(64 * 256);
                         let pinring = cu.pinned_alloc(64 * 512);
                         // per-layer-slot cpu-miss arena: the layer's expert
                         // input followed by eight embd-sized out slots, one
                         // per possible miss position
                         let pd_stride = 9 * e.cfg.n_embd * 4;
                         let pindata = cu.pinned_alloc(64 * pd_stride);
-                        if let (Some(mir), Some(tabs)) = (mir, tabs) {
+                        if let (Some(mir), Some(tabs), Some(ctrl)) = (mir, tabs, ctrl) {
                             if !pinring.is_null() && !pindata.is_null() {
                                 unsafe { std::ptr::write_bytes(pinring, 0, 64 * 512) };
                                 unsafe { std::ptr::write_bytes(pindata, 0, 64 * pd_stride) };
@@ -2014,6 +2023,7 @@ impl Q4Exp {
                                 e.devres = Some(std::sync::Arc::new(DevRes {
                                     mirror: mir,
                                     tabs,
+                                    ctrl,
                                     pinring,
                                     pindata,
                                     pindata_stride: pd_stride,
@@ -3826,9 +3836,11 @@ impl Q4Exp {
             drop(evg);
             // captured graphs embed the devres resolution topology; force
             // re-capture in host mode (graph memory leaks, a one-time cost)
-            if let Ok(mut store) = self.expert_graphs.lock() {
-                for s in store.iter_mut() {
-                    *s = None;
+            for st in [&self.expert_graphs, &self.devres_graphs] {
+                if let Ok(mut store) = st.lock() {
+                    for s in store.iter_mut() {
+                        *s = None;
+                    }
                 }
             }
             return;
@@ -4432,6 +4444,7 @@ impl Q4Exp {
         let staging = unsafe { ring.add(80) } as *mut std::ffi::c_void;
         let mirror_l = unsafe { dr.mirror.ptr().add(l * 257 * 3 * 8) };
         let sptr_l = unsafe { mirror_l.add(256 * 3 * 8) };
+        let ctrl_l = unsafe { dr.ctrl.ptr().add(slot * 256) };
 
         // 1. routing resolution on device
         {
@@ -4456,6 +4469,7 @@ impl Q4Exp {
             let mut a_nexp: i32 = 256;
             let mut a_k: i32 = (nexp - 1) as i32;
             let mut a_mix: i32 = mix as i32;
+            let mut a_ctrl = ctrl_l;
             let mut args = [
                 crate::cuda::Cuda::arg_ptr(&mut a_logits),
                 crate::cuda::Cuda::arg_ptr(&mut a_mirror),
@@ -4468,6 +4482,7 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_i32(&mut a_nexp),
                 crate::cuda::Cuda::arg_i32(&mut a_k),
                 crate::cuda::Cuda::arg_i32(&mut a_mix),
+                crate::cuda::Cuda::arg_ptr(&mut a_ctrl),
             ];
             if !cu.launch("route_resolve", 1, 256, 0, &mut args) {
                 eprintln!("[devres] route_resolve launch failed l{l}");
@@ -4494,10 +4509,10 @@ impl Q4Exp {
         // expert is therefore gpu-computed in fixed table order — bitwise
         // identical to host-mode resolution regardless of hit timing.
         {
-            let mut a_misscnt = misscnt;
+            let mut a_ctrl2 = ctrl_l;
             let mut a_done = done_pin;
             let mut dargs = [
-                crate::cuda::Cuda::arg_ptr(&mut a_misscnt),
+                crate::cuda::Cuda::arg_ptr(&mut a_ctrl2),
                 crate::cuda::Cuda::arg_ptr(&mut a_done),
             ];
             if !cu.launch("miss_doorbell", 1, 32, 0, &mut dargs) {
@@ -4505,15 +4520,13 @@ impl Q4Exp {
                 return None;
             }
             let mut a_tab2 = tab_ptr;
-            let mut a_misss2 = misss;
+            let mut a_ctrl3 = ctrl_l;
             let mut a_staging = staging;
-            let mut a_misscnt2 = misscnt;
             let mut a_mix2: i32 = mix as i32;
             let mut pargs = [
                 crate::cuda::Cuda::arg_ptr(&mut a_tab2),
-                crate::cuda::Cuda::arg_ptr(&mut a_misss2),
+                crate::cuda::Cuda::arg_ptr(&mut a_ctrl3),
                 crate::cuda::Cuda::arg_ptr(&mut a_staging),
-                crate::cuda::Cuda::arg_ptr(&mut a_misscnt2),
                 crate::cuda::Cuda::arg_i32(&mut a_mix2),
             ];
             if !cu.launch("tab_patch", 1, 32, 0, &mut pargs) {
@@ -4574,6 +4587,9 @@ impl Q4Exp {
                 match v.get(l) {
                     Some(Some(g)) if *g != WARMED && *g != DISABLED => {
                         GRAPH_REPLAY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if std::env::var_os("TENSORHIVE_Q4_GRAPHDBG").is_some() {
+                            eprintln!("[graphdbg] key{l} REPLAY");
+                        }
                         return cu.launch_graph(*g);
                     }
                     Some(Some(g)) if *g == DISABLED => {
@@ -4592,6 +4608,9 @@ impl Q4Exp {
                 match v[l] {
                     None => {
                         v[l] = Some(WARMED);
+                        if std::env::var_os("TENSORHIVE_Q4_GRAPHDBG").is_some() {
+                            eprintln!("[graphdbg] key{l} first-use warmup imperative");
+                        }
                         return kernels(self).is_some();
                     }
                     Some(WARMED) => {
@@ -4606,6 +4625,9 @@ impl Q4Exp {
         }
         // second use: weights are resident — capture records only kernel
         // launches, then replay produces this pass's real output.
+        if std::env::var_os("TENSORHIVE_Q4_GRAPHDBG").is_some() {
+            eprintln!("[graphdbg] key{l} CAPTURE");
+        }
         let _guard = cu.capture_lock();
         if !cu.begin_capture() {
             if let Ok(mut v) = store.lock() {
@@ -7362,6 +7384,17 @@ impl Q4Exp {
                     Some(m) if noexg => self.expert_chain_devres_direct(l, pos, m, nexp, ff_d, embd_d),
                     Some(m) if nog_res => {
                         let res = self.expert_chain_devres_res(l, pos, m.0.0 != m.1.0, nexp);
+                        // in-flight race discriminator: a full device sync
+                        // (covers the copy-engine inline_stream, not just the
+                        // compute stream) plus a host sleep lets any DMA the
+                        // doorbell released early actually land — if gu
+                        // converges to the imperative-mode values under this,
+                        // the corruption is a completion-ordering race, not
+                        // byte-level content corruption
+                        if std::env::var_os("TENSORHIVE_Q4_PRESYNC").is_some() {
+                            cu.sync_dev();
+                            std::thread::sleep(std::time::Duration::from_millis(3));
+                        }
                         // NOG_QUANT bisect: quantize runs imperatively, the
                         // graph holds only the gemv sequence
                         let qok = if std::env::var_os("TENSORHIVE_Q4_NOG_QUANT").is_some() {
@@ -7374,17 +7407,17 @@ impl Q4Exp {
                                 } else { false }
                             } else { false }
                         } else { true };
-                        res.is_some() && qok && self.run_maybe_graphed(&self.expert_graphs, ekey + 1, cu, |eng| {
+                        res.is_some() && qok && self.run_maybe_graphed(&self.devres_graphs, ekey + 1, cu, |eng| {
                             eng.expert_chain_devres_kern(l, m.0, m.1, m.2, m.3, m.4, m.5, nexp, ff_d, embd_d)
                         })
                     }
                     Some(m) if nog_kern => {
-                        let g = self.run_maybe_graphed(&self.expert_graphs, ekey + 2, cu, |eng| {
+                        let g = self.run_maybe_graphed(&self.devres_graphs, ekey + 2, cu, |eng| {
                             eng.expert_chain_devres_res(l, pos, m.0.0 != m.1.0, nexp)
                         });
                         g && self.expert_chain_devres_kern(l, m.0, m.1, m.2, m.3, m.4, m.5, nexp, ff_d, embd_d).is_some()
                     }
-                    Some(m) => self.run_maybe_graphed(&self.expert_graphs, ekey, cu, |eng| {
+                    Some(m) => self.run_maybe_graphed(&self.devres_graphs, ekey, cu, |eng| {
                         eng.expert_chain_devres(l, pos, m.0, m.1, m.2, m.3, m.4, m.5, nexp, ff_d, embd_d)
                     }),
                     None => false,
@@ -7399,16 +7432,62 @@ impl Q4Exp {
                 if std::env::var_os("TENSORHIVE_Q4_SYNCEXPERT").is_some() {
                     cu.sync_dev();
                 }
-                // numeric probe: layer-0 expert output fingerprint — compares
-                // the ff accumulator across modes at the same token position
-                if l == 0 && std::env::var_os("TENSORHIVE_Q4_FFDUMP").is_some() {
-                    if let Some(ws) = self.expws.as_ref() {
+                // numeric probe: layer-0 chain-state fingerprint — dumps every
+                // intermediate scratch of the expert chain OUTSIDE the graph
+                // closure (a probe inside the closure would break capture with
+                // its sync). First divergent buffer between graphed and
+                // imperative modes localises the corrupting node.
+                let ffdump_on = std::env::var_os("TENSORHIVE_Q4_FFDUMP").is_some();
+                let ffdump_all = std::env::var("TENSORHIVE_Q4_FFDUMP").map(|v| v == "all").unwrap_or(false);
+                if ffdump_on && (l == 0 || ffdump_all) {
+                    if let (Some(ws), Some(hcws)) = (self.expws.as_ref(), self.hcws.as_ref()) {
                         cu.flush_stream();
                         cu.sync_dev();
-                        let mut raw = [0u8; 32];
-                        let okd = cu.download_ptr(ws.ff.ptr(), &mut raw);
-                        let img: [f32; 8] = unsafe { std::mem::transmute::<[u8; 32], [f32; 8]>(raw) };
-                        eprintln!("[ffdump] l0 pos{pos} ff={:.6?} dl={}", img, okd);
+                        let dl32 = |p: *mut std::ffi::c_void, n: usize| -> Vec<u8> {
+                            let mut b = vec![0u8; n];
+                            if !cu.download_ptr(p, &mut b) { b.fill(0xee); }
+                            b
+                        };
+                        let f32s = |b: &[u8]| -> Vec<f32> {
+                            b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+                        };
+                        let fnv = |b: &[u8]| -> u64 {
+                            let mut h = 0xcbf29ce484222325u64;
+                            for &x in b { h ^= x as u64; h = h.wrapping_mul(0x100000001b3); }
+                            h
+                        };
+                        let mx = f32s(&dl32(hcws.mixed.ptr(), 16));
+                        let mxh = fnv(&dl32(hcws.mixed.ptr(), embd_d * 4));
+                        let qx = dl32(ws.q8x.ptr(), 8);
+                        let qsc_off = (embd_d + 15) & !15;
+                        let qxh = fnv(&dl32(ws.q8x.ptr(), qsc_off + (embd_d / 32) * 4));
+                        let qxs = f32s(&dl32(unsafe { ws.q8x.ptr().add(qsc_off) }, 8));
+                        let gu = f32s(&dl32(ws.gu.ptr(), 16));
+                        let qa = dl32(ws.q8act.ptr(), 8);
+                        let ffv = f32s(&dl32(ws.ff.ptr(), 16));
+                        // dereference the indirection table and the weight
+                        // content behind its first gate entry — the decisive
+                        // split: same pointers but different bytes = upload
+                        // corruption; same bytes but different gu = gemv/input
+                        let (tabh, wg) = if let Some(dr) = self.devres.as_ref() {
+                            let tp = unsafe { dr.tabs.ptr().add((l % 64) * 256) };
+                            let tab = dl32(tp, 252);
+                            // hash 64 bytes of weight content behind EVERY
+                            // routed gate entry (interleaved positions 0,2,4..14)
+                            // — catches corruption in any expert, not just rank0
+                            let mut allw = Vec::new();
+                            for ei in 0..8 {
+                                let off = ei * 16;
+                                let gp = u64::from_le_bytes(tab[off..off + 8].try_into().unwrap()) as usize;
+                                if gp != 0 {
+                                    allw.extend_from_slice(&dl32(gp as *mut std::ffi::c_void, 64));
+                                } else {
+                                    allw.extend_from_slice(&[0u8; 64]);
+                                }
+                            }
+                            (fnv(&tab), fnv(&allw))
+                        } else { (0, 0) };
+                        eprintln!("[cprobe] l{l} pos{pos} mx={mx:.6?} mxh={mxh:016x} qx={qx:02x?} qxh={qxh:016x} qxs={qxs:.6?} gu={gu:.6?} qa={qa:02x?} ff={ffv:.6?} tabh={tabh:016x} wgh={wg:016x}");
                     }
                 }
             }
