@@ -4321,11 +4321,12 @@ impl Engine {
             .small("output_norm.weight")
             .ok_or_else(|| anyhow::anyhow!("missing output_norm.weight"))?;
         let h = rmsnorm(x, out_norm, cfg.eps);
-        if self.model.has("output.weight") {
-            self.model.matvec("output.weight", &h)
+        let logits = if self.model.has("output.weight") {
+            self.model.matvec("output.weight", &h)?
         } else {
-            self.model.matvec("token_embd.weight", &h)
-        }
+            self.model.matvec("token_embd.weight", &h)?
+        };
+        Ok(apply_logit_transform(cfg, logits))
     }
 
     /// Transformer layers on the CPU without the output head; used when a
@@ -4343,12 +4344,7 @@ impl Engine {
         };
         let cfg = self.model.cfg.clone();
         let hd = cfg.head_dim();
-        let mut x = self.model.embedding(token)?;
-        if cfg.embedding_scale != 1.0 {
-            for v in x.iter_mut() {
-                *v *= cfg.embedding_scale;
-            }
-        }
+        let mut x = prepare_embedding(&cfg, self.model.embedding(token)?);
         let scale = 1.0 / (hd as f32).sqrt();
         let skip = crate::slice::skip_layers();
         let slice_dump = crate::slice::dump_on();
@@ -4422,10 +4418,12 @@ impl Engine {
             } else {
                 (cfg.rope_scale_type.as_str(), cfg.rope_factor)
             };
-            rope_full(&mut q, cfg.n_head, hd, pos, theta, cfg.rope_neox,
-                      stype, sfactor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
-            rope_full(&mut k, cfg.n_head_kv, hd, pos, theta, cfg.rope_neox,
-                      stype, sfactor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
+            if cfg.has_rope(l) {
+                rope_full(&mut q, cfg.n_head, hd, pos, theta, cfg.rope_neox,
+                          stype, sfactor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
+                rope_full(&mut k, cfg.n_head_kv, hd, pos, theta, cfg.rope_neox,
+                          stype, sfactor, cfg.rope_low_freq, cfg.rope_high_freq, cfg.rope_orig_len);
+            }
             self.kv[l].put(phys(pos), &k, &v);
 
             let mut attn = vec![0f32; cfg.n_head * hd];
@@ -4455,12 +4453,18 @@ impl Engine {
                     kv.add_v(phys(pstart + i), kvh, *w, out);
                 }
             });
+            if cfg.attn_output_gate {
+                let gate = self.model.matvec(&format!("blk.{l}.attn_gate.weight"), &norm)?;
+                for (a, g) in attn.iter_mut().zip(gate.iter()) {
+                    *a *= 1.0 / (1.0 + (-*g).exp());
+                }
+            }
             let mut o = self.model.matvec(&format!("blk.{l}.attn_output.weight"), &attn)?;
-            // Gemma sandwich norm: the attention output is normed BEFORE the
+            // Gemma/Muse sandwich norm: the attention output is normed BEFORE the
             // residual add (post_attention_norm), unlike llama-family archs
             // where the residual is added raw.
             if let Some(pn) = self.model.small(&format!("blk.{l}.post_attention_norm.weight")) {
-                o = rmsnorm(&o, pn, cfg.eps);
+                o = rmsnorm(&o, pn, cfg.post_norm_eps);
             }
             for i in 0..cfg.n_embd {
                 x[i] += o[i];
@@ -4477,7 +4481,7 @@ impl Engine {
                 self.dense_ffn(l, &h)?
             };
             if let Some(pn) = self.model.small(&format!("blk.{l}.post_ffw_norm.weight")) {
-                ff = rmsnorm(&ff, pn, cfg.eps);
+                ff = rmsnorm(&ff, pn, cfg.post_norm_eps);
             }
             for i in 0..cfg.n_embd {
                 x[i] += ff[i];
@@ -4540,12 +4544,7 @@ impl Engine {
             if !cu.upload_bytes(&f.pos, &(self.pos as i32).to_le_bytes()) {
                 bail!("pos upload failed");
             }
-            let mut emb = model.embedding(token)?;
-            if cfg.embedding_scale != 1.0 {
-                for v in emb.iter_mut() {
-                    *v *= cfg.embedding_scale;
-                }
-            }
+            let emb = prepare_embedding(&cfg, model.embedding(token)?);
             if !cu.upload(&f.x, &emb) {
                 bail!("GPU upload of the token embedding failed");
             }
@@ -4643,7 +4642,8 @@ impl Engine {
                         bail!("qk-norm kernel failed at layer {l}");
                     }
                 }
-                if !cu.rope_dev(&f.q, &f.k, &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta_layer(l), cfg.rope_neox, rope_scaling_args_layer(&cfg, l))
+                if cfg.has_rope(l)
+                    && !cu.rope_dev(&f.q, &f.k, &f.pos, cfg.n_head, cfg.n_head_kv, hd, cfg.rope_theta_layer(l), cfg.rope_neox, rope_scaling_args_layer(&cfg, l))
                 {
                     bail!("rope kernel failed at layer {l}");
                 }
@@ -4683,13 +4683,20 @@ impl Engine {
                     }
                 }
                 if !abl.contains("nogemv") {
+                    if cfg.attn_output_gate {
+                        // q is dead after attention; reuse it for the gate projection.
+                        self.dev_gemv(cu, &format!("blk.{l}.attn_gate.weight"), &f.norm, &f.q)?;
+                        if !cu.sigmoid_mul_dev(&f.q, &f.attn, &f.attn, cfg.n_head * hd) {
+                            bail!("attention gate kernel failed at layer {l}");
+                        }
+                    }
                     self.dev_gemv(cu, &format!("blk.{l}.attn_output.weight"), &f.attn, &f.o)?;
                 }
-                // Gemma sandwich norm: the attention output is normed BEFORE
+                // Gemma/Muse sandwich norm: the attention output is normed BEFORE
                 // the residual add. scr holds the normed output; the fused
                 // residual+norm kernel then consumes scr instead of o.
                 let residual_src = if let Some(pn) = &f.post_attn_norm[l] {
-                    if !cu.rmsnorm_dev(&f.o, pn, &f.scr, cfg.n_embd, cfg.eps) {
+                    if !cu.rmsnorm_dev(&f.o, pn, &f.scr, cfg.n_embd, cfg.post_norm_eps) {
                         bail!("post-attention norm failed at layer {l}");
                     }
                     &f.scr
@@ -4787,7 +4794,7 @@ impl Engine {
                     }
                     self.dev_gemv(cu, &format!("blk.{l}.ffn_down.weight"), &f.act, &f.ff)?;
                     if let Some(pn) = &f.post_ffw_norm[l] {
-                        if !cu.rmsnorm_dev(&f.ff, pn, &f.scr, cfg.n_embd, cfg.eps) {
+                        if !cu.rmsnorm_dev(&f.ff, pn, &f.scr, cfg.n_embd, cfg.post_norm_eps) {
                             bail!("post-ffw norm failed at layer {l}");
                         }
                         if !cu.add_dev(&f.x, &f.scr, cfg.n_embd) {
@@ -4829,6 +4836,11 @@ impl Engine {
                 "token_embd.weight"
             };
             self.dev_gemv(cu, head, &f.norm, &f.logits)?;
+            if (cfg.logit_scale != 1.0 || cfg.final_logit_softcapping != 0.0)
+                && !cu.logit_transform_dev(&f.logits, cfg.vocab, cfg.logit_scale, cfg.final_logit_softcapping)
+            {
+                bail!("logit transform kernel failed");
+            }
             Ok(())
             })();
             if let Err(e) = step_res {
@@ -6777,14 +6789,8 @@ impl Engine {
         let result = (|| -> Result<Vec<Vec<f32>>> {
             // Embeddings -> x[batch, n_embd].
             for (t, r) in rows.iter().enumerate() {
-                let emb = model.embedding(r.token)?;
-                if cfg.embedding_scale != 1.0 {
-                    // gemma scales embeddings by sqrt(n_embd) at runtime.
-                    let scaled: Vec<f32> = emb.iter().map(|v| v * cfg.embedding_scale).collect();
-                    if !cu.upload(&FwdBatch::at(&b.x, t, es), &scaled) {
-                        bail!("GPU upload of the token embedding failed");
-                    }
-                } else if !cu.upload(&FwdBatch::at(&b.x, t, es), &emb) {
+                let emb = prepare_embedding(&cfg, model.embedding(r.token)?);
+                if !cu.upload(&FwdBatch::at(&b.x, t, es), &emb) {
                     bail!("GPU upload of the token embedding failed");
                 }
             }
@@ -6999,8 +7005,9 @@ impl Engine {
                     }
                 }
                                 { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", format!("layer {l} rope"), st); capbad = true; } } }
-                if !cu.rope_batch_pos(&b.q, &b.k, &f.pos_multi, cfg.n_head, cfg.n_head_kv,
-                                      hd, cfg.rope_theta_layer(l), batch, cfg.rope_neox, rope_scaling_args_layer(&cfg, l)) {
+                if cfg.has_rope(l)
+                    && !cu.rope_batch_pos(&b.q, &b.k, &f.pos_multi, cfg.n_head, cfg.n_head_kv,
+                                          hd, cfg.rope_theta_layer(l), batch, cfg.rope_neox, rope_scaling_args_layer(&cfg, l)) {
                     bail!("rope_batch_pos failed at layer {l}");
                 }
                 if int8_kv {
@@ -7177,10 +7184,17 @@ impl Engine {
                     cu.evt_mark(b.phase_evts[idx] as *mut std::ffi::c_void);
                     b.phase_log.push((idx, "attn"));
                 }
+                if cfg.attn_output_gate {
+                    // q is dead once attention has completed; reuse it for the gate projection.
+                    self.dev_gemv_batch(cu, &format!("blk.{l}.attn_gate.weight"), &b.norm, &b.q, batch)?;
+                    if !cu.sigmoid_mul_batch(&b.q, &b.attn, &b.attn, nhd, batch) {
+                        bail!("attention gate batch kernel failed at layer {l}");
+                    }
+                }
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_output.weight"), &b.attn, &b.o, batch)?;
                 if let Some(pn) = &f.post_attn_norm[l] {
-                    // gemma sandwich: the sublayer output is normed before the residual.
-                    if !cu.rmsnorm_batch(&b.o, pn, &b.o, es, batch, cfg.eps) {
+                    // gemma/Muse sandwich: the sublayer output is normed before the residual.
+                    if !cu.rmsnorm_batch(&b.o, pn, &b.o, es, batch, cfg.post_norm_eps) {
                         bail!("post-attn norm failed at layer {l}");
                     }
                 }
@@ -7286,7 +7300,7 @@ impl Engine {
                     }
                 }
                 if let Some(pn) = &f.post_ffw_norm[l] {
-                    if !cu.rmsnorm_batch(&b.ff, pn, &b.ff, es, batch, cfg.eps) {
+                    if !cu.rmsnorm_batch(&b.ff, pn, &b.ff, es, batch, cfg.post_norm_eps) {
                         bail!("post-ffw norm failed at layer {l}");
                     }
                 }
@@ -7384,6 +7398,11 @@ impl Engine {
                                 { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", "head gemv".to_string(), st); capbad = true; } } }
                 if !cu.gemv_dev_batch(head, rows_h, cols, tt.dtype, data, &xl, &yl, n) {
                     bail!("head GEMV failed");
+                }
+                if (cfg.logit_scale != 1.0 || cfg.final_logit_softcapping != 0.0)
+                    && !cu.logit_transform_dev(&yl, n * vocab, cfg.logit_scale, cfg.final_logit_softcapping)
+                {
+                    bail!("batch logit transform kernel failed");
                 }
                 if phase {
                     let idx = b.phase_log.len();
@@ -7941,6 +7960,42 @@ fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let sum = crate::simd::sum_sq(x);
     let scale = 1.0 / ((sum / n as f32) + eps).sqrt();
     x.iter().enumerate().map(|(i, v)| v * scale * w[i]).collect()
+}
+
+fn rmsnorm_unweighted(x: &[f32], eps: f32) -> Vec<f32> {
+    let n = x.len();
+    let sum = crate::simd::sum_sq(x);
+    let scale = 1.0 / ((sum / n as f32) + eps).sqrt();
+    x.iter().map(|v| v * scale).collect()
+}
+
+fn prepare_embedding(cfg: &crate::model::Config, mut emb: Vec<f32>) -> Vec<f32> {
+    if cfg.embedding_scale != 1.0 {
+        for v in emb.iter_mut() {
+            *v *= cfg.embedding_scale;
+        }
+    }
+    if cfg.embedding_norm {
+        emb = rmsnorm_unweighted(&emb, cfg.eps);
+    }
+    emb
+}
+
+/// LM-head output transform shared by every CPU fallback. Order is exact:
+/// raw output projection, logit_scale, then tanh softcap around zero.
+fn apply_logit_transform(cfg: &crate::model::Config, mut logits: Vec<f32>) -> Vec<f32> {
+    if cfg.logit_scale != 1.0 {
+        for v in logits.iter_mut() {
+            *v *= cfg.logit_scale;
+        }
+    }
+    let cap = cfg.final_logit_softcapping;
+    if cap != 0.0 {
+        for v in logits.iter_mut() {
+            *v = (*v / cap).tanh() * cap;
+        }
+    }
+    logits
 }
 
 fn rope(v: &mut [f32], heads: usize, hd: usize, pos: usize, theta: f32) {

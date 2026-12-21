@@ -3110,6 +3110,17 @@ extern "C" __global__ void fill_zero(float *__restrict__ y, int n) {
     if (i < n) y[i] = 0.0f;
 }
 
+// LM-head output transform: scale first, then tanh softcap around zero.
+extern "C" __global__ void logit_transform(float *__restrict__ x, int n,
+                                           float scale, float cap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = x[i] * scale;
+        if (cap != 0.0f) v = tanhf(v / cap) * cap;
+        x[i] = v;
+    }
+}
+
 extern "C" __global__ void silu_mul_batch(const float *__restrict__ g,
                                           const float *__restrict__ u,
                                           float *__restrict__ o, int n) {
@@ -3117,6 +3128,16 @@ extern "C" __global__ void silu_mul_batch(const float *__restrict__ g,
     if (i < (long)(blockIdx.y + 1) * n) {
         const float v = g[i];
         o[i] = (v / (1.0f + expf(-v))) * u[i];
+    }
+}
+
+extern "C" __global__ void sigmoid_mul_batch(const float *__restrict__ g,
+                                             const float *__restrict__ x,
+                                             float *__restrict__ o, int n) {
+    const long i = (long)blockIdx.y * n + (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (long)(blockIdx.y + 1) * n) {
+        const float v = g[i];
+        o[i] = x[i] / (1.0f + expf(-v));
     }
 }
 
@@ -3524,6 +3545,17 @@ extern "C" __global__ void silu_mul(const float *__restrict__ gate,
     if (i < n) {
         const float g = gate[i];
         out[i] = (g / (1.0f + expf(-g))) * up[i];
+    }
+}
+
+// out = sigmoid(gate) * x — Muse/afmoe attention output gate.
+extern "C" __global__ void sigmoid_mul(const float *__restrict__ gate,
+                                      const float *__restrict__ x,
+                                      float *__restrict__ out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float g = gate[i];
+        out[i] = x[i] / (1.0f + expf(-g));
     }
 }
 

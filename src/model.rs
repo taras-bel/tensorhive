@@ -66,6 +66,26 @@ pub struct Config {
     /// Multiplier applied to token embeddings at lookup: gemma scales by
     /// sqrt(n_embd) at runtime (NOT folded into the GGUF weights); 1.0 elsewhere.
     pub embedding_scale: f32,
+    /// Per-layer sliding-window mask for archs whose GGUF stores
+    /// attention.sliding_window_pattern as a bool array (Muse, Inkling).
+    /// Empty means the numeric `swa_pattern` rule is used instead.
+    pub swa_layer_mask: Vec<bool>,
+    /// Apply rope only on local/SWA layers. Muse Glimmer has global attention
+    /// layers without positional rotation (`rope_pattern = is_swa` in llama.cpp).
+    pub rope_swa_only: bool,
+    /// Apply an unweighted RMS norm to the token embedding before layer 0.
+    pub embedding_norm: bool,
+    /// Epsilon of post-attention/post-FFN sandwich norms. Muse hardcodes a
+    /// tighter 1e-8 there while ordinary norms use attention.layer_norm_rms_epsilon.
+    pub post_norm_eps: f32,
+    /// Muse/afmoe-style attention output gate: sigmoid(attn_gate @ norm) is
+    /// multiplied elementwise into SDPA output before attn_output projection.
+    pub attn_output_gate: bool,
+    /// Multiplier applied immediately after the LM head matvec.
+    pub logit_scale: f32,
+    /// Final tanh softcapping strength (0 disables): logits become
+    /// tanh(raw * logit_scale / cap) * cap, in this exact order.
+    pub final_logit_softcapping: f32,
 }
 
 impl Config {
@@ -161,8 +181,28 @@ impl Config {
             .get_f32(&format!("{arch}.expert_weights_scale"))
             .unwrap_or(1.0);
         let sliding_window = get("attention.sliding_window").unwrap_or(0) as usize;
+        let swa_layer_mask: Vec<bool> = g
+            .get(&format!("{arch}.attention.sliding_window_pattern"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .map(|v| match v {
+                        crate::gguf::MetaValue::Bool(b) => *b,
+                        other => other.as_u64().unwrap_or(0) != 0,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let swa_pattern = get("attention.sliding_window_pattern")
-            .unwrap_or(if sliding_window > 0 && arch.starts_with("gemma") { 6 } else { 0 }) as usize;
+            .unwrap_or(if sliding_window > 0 && arch.starts_with("gemma") {
+                6
+            } else if sliding_window > 0 && arch == "muse-glimmer" {
+                // Muse stores the pattern as a bool array [true,true,true,false]
+                // rather than the scalar used by gemma; the semantic period is 4.
+                4
+            } else {
+                0
+            }) as usize;
         // Local layers of hybrid-SWA archs use a different rope base than the
         // global ones (gemma3: 10k local / 1M global). The GGUF key is often
         // absent — llama.cpp hardcodes the same 10k default.
@@ -175,12 +215,27 @@ impl Config {
         } else {
             1.0
         };
+        let logit_scale = g
+            .get_f32(&format!("{arch}.logit_scale"))
+            .unwrap_or(1.0);
+        let final_logit_softcapping = g
+            .get_f32(&format!("{arch}.final_logit_softcapping"))
+            .or_else(|| g.get_f32(&format!("{arch}.attention.final_logit_softcapping")))
+            .unwrap_or(0.0);
+        let muse = arch == "muse-glimmer";
         Ok(Self {
             sliding_window,
             swa_pattern,
             rope_theta_swa,
             activation,
             embedding_scale,
+            swa_layer_mask,
+            rope_swa_only: muse,
+            embedding_norm: muse,
+            post_norm_eps: if muse { 1e-8 } else { eps },
+            attn_output_gate: muse,
+            logit_scale,
+            final_logit_softcapping,
             arch,
             rope_neox: if std::env::var("TENSORHIVE_ROPE_LLAMA").is_ok() { false } else if std::env::var("TENSORHIVE_ROPE_NEOX").is_ok() { true } else { rope_neox },
             rope_scale_type,
@@ -216,9 +271,18 @@ impl Config {
     /// llama.cpp: `il % pattern < pattern - 1` is local; layers where
     /// `il % pattern == pattern - 1` are global full-attention.
     pub fn is_swa(&self, l: usize) -> bool {
+        if let Some(local) = self.swa_layer_mask.get(l) {
+            return self.sliding_window > 0 && *local;
+        }
         self.sliding_window > 0
             && self.swa_pattern > 0
             && l % self.swa_pattern < self.swa_pattern - 1
+    }
+
+    /// Whether rope is applied on this layer at all. Most archs rotate every
+    /// attention layer; Muse rotates only the local/SWA layers.
+    pub fn has_rope(&self, l: usize) -> bool {
+        !self.rope_swa_only || self.is_swa(l)
     }
     /// rope theta for a layer — split for hybrid-SWA archs.
     pub fn rope_theta_layer(&self, l: usize) -> f32 {
@@ -359,15 +423,18 @@ impl Model {
         let mut dtypes: Vec<DType> = Vec::new();
         for t in &self.gguf.tensors {
             let n = &t.name;
+            let norm_vector = n.contains("attn_q_norm") || n.contains("attn_k_norm");
             let is_matmul_weight = (n.contains("attn_q")
                 || n.contains("attn_k")
                 || n.contains("attn_v")
                 || n.contains("attn_output")
+                || n.contains("attn_gate")
                 || n.contains("ffn_gate")
                 || n.contains("ffn_up")
                 || n.contains("ffn_down")
                 || n == "output.weight")
-                && n.ends_with(".weight");
+                && n.ends_with(".weight")
+                && !norm_vector;
             if !is_matmul_weight {
                 continue;
             }

@@ -148,7 +148,15 @@ pub fn compile(head: &dyn HeadMeta) -> Recipe {
         .unwrap_or(10_000.0);
     let sliding_window = get("attention.sliding_window").unwrap_or(0) as usize;
     let swa_pattern = get("attention.sliding_window_pattern")
-        .unwrap_or(if sliding_window > 0 && arch.starts_with("gemma") { 6 } else { 0 }) as usize;
+        .unwrap_or(if sliding_window > 0 && arch.starts_with("gemma") {
+            6
+        } else if sliding_window > 0 && arch == "muse-glimmer" {
+            // Muse stores the repeating local/global assignment as a bool
+            // array; the scalar fallback is the semantic period.
+            4
+        } else {
+            0
+        }) as usize;
     let rope_theta_swa = head
         .get_f32(&format!("{arch}.rope.freq_base_swa"))
         .unwrap_or(10_000.0);
@@ -179,15 +187,18 @@ pub fn compile(head: &dyn HeadMeta) -> Recipe {
         if name == "blk.0.attn_v.weight" {
             v_dims = Some(dims.clone());
         }
+        let norm_vector = name.contains("attn_q_norm") || name.contains("attn_k_norm");
         let is_matmul_weight = (name.contains("attn_q")
             || name.contains("attn_k")
             || name.contains("attn_v")
             || name.contains("attn_output")
+            || name.contains("attn_gate")
             || name.contains("ffn_gate")
             || name.contains("ffn_up")
             || name.contains("ffn_down")
             || name == "output.weight")
-            && name.ends_with(".weight");
+            && name.ends_with(".weight")
+            && !norm_vector;
         if is_matmul_weight {
             matmul_dtypes.insert(*dtype);
         }
@@ -222,7 +233,10 @@ pub fn compile(head: &dyn HeadMeta) -> Recipe {
         Family::Dense
     };
 
-    let softcap_keys: Vec<String> = ["attention.logit_softcapping", "attention.final_logit_softcapping"]
+    // Final-logit softcapping is implemented in the shared forward paths.
+    // Attention-score softcapping is a different operator and remains outside
+    // the validated surface, so only that key is a semantic blocker here.
+    let softcap_keys: Vec<String> = ["attention.logit_softcapping"]
         .iter()
         .map(|key| format!("{arch}.{key}"))
         .filter(|full| {
@@ -267,7 +281,7 @@ pub const KNOWN_ARCHS: &[&str] = &[
     "llama", "mistral", "mixtral", "qwen2", "qwen2moe", "qwen2vl", "qwen3",
     "qwen3moe", "gemma", "gemma2", "gemma3", "gptneox", "gptj", "gpt2",
     "falcon", "phi", "phi2", "phi3", "stablelm", "openelm", "olmo", "olmo2",
-    "grok", "deepseek2",
+    "grok", "deepseek2", "muse-glimmer",
 ];
 
 /// ggml dtype ids the operator plan can lower to a registry dtype. Mirror
@@ -351,6 +365,24 @@ pub fn validate(r: &Recipe) -> CompatReport {
                 rep.structural.push(format!(
                     "layer {l} is missing blk.{l}.{required}: hybrid or nonstandard architecture"
                 ));
+            }
+        }
+        if r.arch == "muse-glimmer" {
+            // These tensors are not optional decoration in Muse: omitting any
+            // one changes the graph semantics (QK norm, output gate, or the
+            // sandwich norms), so a partial inventory is structural corruption.
+            for required in [
+                "attn_gate.weight",
+                "attn_q_norm.weight",
+                "attn_k_norm.weight",
+                "post_attention_norm.weight",
+                "post_ffw_norm.weight",
+            ] {
+                if !r.has(&format!("blk.{l}.{required}")) {
+                    rep.structural.push(format!(
+                        "layer {l} is missing blk.{l}.{required}: incomplete Muse Glimmer layer"
+                    ));
+                }
             }
         }
         // FFN contract per layer: EITHER a complete dense gated FFN OR a

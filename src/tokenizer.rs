@@ -57,6 +57,9 @@ pub struct Tokenizer {
     stop: Vec<u32>,
     /// tokenizer.ggml.add_bos_token (default true when absent).
     pub add_bos: bool,
+    /// llama.cpp ignore_merges mode: if a whole pretokenized word is already
+    /// in the vocabulary, emit it directly instead of re-running pairwise BPE.
+    ignore_merges: bool,
 }
 
 impl Tokenizer {
@@ -169,6 +172,13 @@ impl Tokenizer {
 ]*|\s*[
 ]+|\s+(?!\S)|\s+"
             }
+            "inkling2" => {
+                // llama.cpp GPT4O/tekken words: ASCII case splits the two
+                // word shapes, while non-ASCII letters/marks can satisfy both
+                // sides. Expressed with per-char negative lookahead because
+                // fancy_regex has no Unicode set subtraction.
+                r"[^\r\n\p{L}\p{N}]?(?:(?![a-z])[\p{L}\p{M}])*(?:(?![A-Z])[\p{L}\p{M}])+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?(?:(?![a-z])[\p{L}\p{M}])+(?:(?![A-Z])[\p{L}\p{M}])*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+            }
             "gpt2" | "gpt-2" | "mpt" | "olmo" | "jais" | "refact" | "starcoder" => {
                 r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
             }
@@ -198,6 +208,7 @@ impl Tokenizer {
             specials,
             stop,
             add_bos,
+            ignore_merges: pre_name == "inkling2",
         })
     }
 
@@ -251,6 +262,12 @@ impl Tokenizer {
                 .iter()
                 .map(|b| self.byte_fwd[*b as usize])
                 .collect();
+            if self.ignore_merges {
+                if let Some(&id) = self.tok_to_id.get(&encoded) {
+                    ids.push(id);
+                    continue;
+                }
+            }
             for sym in self.bpe(&encoded) {
                 if let Some(&id) = self.tok_to_id.get(&sym) {
                     ids.push(id);

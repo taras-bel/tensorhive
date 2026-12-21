@@ -932,6 +932,9 @@ impl Cuda {
                             "attn_softmax_f16",
                             "add_inplace",
                             "silu_mul",
+                            "sigmoid_mul",
+                            "sigmoid_mul_batch",
+                            "logit_transform",
                             "gelu_mul",
                             "gelu_mul_batch",
                         ] {
@@ -5050,6 +5053,30 @@ pub fn gemv_batch_dp4a_raw(
         self.launch("silu_mul", ((n + 255) / 256) as u32, 256, 0, &mut args)
     }
 
+    /// sigmoid(gate) * x — Muse/afmoe attention output gate.
+    pub fn sigmoid_mul_dev(&self, gate: &DevBuf, x: &DevBuf, out: &DevBuf, n: usize) -> bool {
+        let (mut a_g, mut a_x, mut a_o, mut a_n) = (gate.ptr(), x.ptr(), out.ptr(), n as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_g),
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_n),
+        ];
+        self.launch("sigmoid_mul", ((n + 255) / 256) as u32, 256, 0, &mut args)
+    }
+
+    /// LM-head output transform: scale first, then tanh softcap around zero.
+    pub fn logit_transform_dev(&self, x: &DevBuf, n: usize, scale: f32, cap: f32) -> bool {
+        let (mut a_x, mut a_n, mut a_scale, mut a_cap) = (x.ptr(), n as i32, scale, cap);
+        let mut args = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_i32(&mut a_n),
+            Self::arg_f32(&mut a_scale),
+            Self::arg_f32(&mut a_cap),
+        ];
+        self.launch("logit_transform", ((n + 255) / 256) as u32, 256, 0, &mut args)
+    }
+
     /// Exact-erf gelu x up — gemma-family FFN activation (ggml_gelu semantics).
     pub fn gelu_mul_dev(&self, gate: &DevBuf, up: &DevBuf, out: &DevBuf, n: usize) -> bool {
         let (mut a_g, mut a_u, mut a_o, mut a_n) = (gate.ptr(), up.ptr(), out.ptr(), n as i32);
@@ -5100,6 +5127,17 @@ pub fn gemv_batch_dp4a_raw(
         ];
         self.launch_2d("silu_mul_batch", ((n + 255) / 256) as u32, batch as u32, 256, &mut args)
     }
+
+    /// Batched sigmoid(gate) * x — Muse/afmoe attention output gate.
+    pub fn sigmoid_mul_batch(&self, g: &DevBuf, x: &DevBuf, o: &DevBuf, n: usize, batch: usize) -> bool {
+        let (mut a_g, mut a_x, mut a_o, mut a_n) = (g.ptr(), x.ptr(), o.ptr(), n as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_g), Self::arg_ptr(&mut a_x), Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_n),
+        ];
+        self.launch_2d("sigmoid_mul_batch", ((n + 255) / 256) as u32, batch as u32, 256, &mut args)
+    }
+
     /// Batched gelu(exact-erf) multiply for gemma-family FFNs.
     pub fn gelu_mul_batch(&self, g: &DevBuf, u: &DevBuf, o: &DevBuf, n: usize, batch: usize) -> bool {
         let (mut a_g, mut a_u, mut a_o, mut a_n) = (g.ptr(), u.ptr(), o.ptr(), n as i32);
