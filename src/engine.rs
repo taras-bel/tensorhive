@@ -6992,16 +6992,14 @@ impl Engine {
                 if let Some(bias) = &f.q_bias[l] { cu.add_bias_batch(&b.q, bias, nhd, batch); }
                 if let Some(bias) = &f.k_bias[l] { cu.add_bias_batch(&b.k, bias, nkd, batch); }
                 if let Some(bias) = &f.v_bias[l] { cu.add_bias_batch(&b.v, bias, nkd, batch); }
-                if f.q_norm[l].is_some() || f.k_norm[l].is_some() {
-                    for t in 0..batch {
-                        let qv = FwdBatch::at(&b.q, t, nhd);
-                        let kv = FwdBatch::at(&b.k, t, nkd);
-                        if let Some(qn) = &f.q_norm[l] {
-                            cu.rmsnorm_heads_dev(&qv, qn, cfg.n_head, hd, cfg.eps);
-                        }
-                        if let Some(kn) = &f.k_norm[l] {
-                            cu.rmsnorm_heads_dev(&kv, kn, cfg.n_head_kv, hd, cfg.eps);
-                        }
+                if let Some(qn) = &f.q_norm[l] {
+                    if !cu.rmsnorm_heads_batch(&b.q, qn, cfg.n_head, hd, batch, cfg.eps) {
+                        bail!("q rmsnorm batch failed at layer {l}");
+                    }
+                }
+                if let Some(kn) = &f.k_norm[l] {
+                    if !cu.rmsnorm_heads_batch(&b.k, kn, cfg.n_head_kv, hd, batch, cfg.eps) {
+                        bail!("k rmsnorm batch failed at layer {l}");
                     }
                 }
                                 { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", format!("layer {l} rope"), st); capbad = true; } } }
@@ -7326,6 +7324,16 @@ impl Engine {
                 let tt = PF_MOE_TOTAL_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
                 let ne = PF_MOE_EXPERTS.swap(0, std::sync::atomic::Ordering::Relaxed);
                 PF_MOE_COMPUTE_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+                {
+                    use std::sync::atomic::Ordering::Relaxed as R;
+                    let cv = crate::cuda::AC_CONV_NS.swap(0, R) as f64 / 1e6;
+                    let qk = crate::cuda::AC_QK_NS.swap(0, R) as f64 / 1e6;
+                    let sm = crate::cuda::AC_SOFTMAX_NS.swap(0, R) as f64 / 1e6;
+                    let pv = crate::cuda::AC_PV_NS.swap(0, R) as f64 / 1e6;
+                    if cv + qk + sm + pv > 0.0 {
+                        eprintln!("[ac-prof] convert {cv:.0} ms qk {qk:.0} ms softmax {sm:.0} ms pv {pv:.0} ms");
+                    }
+                }
                 eprintln!("[prefill-moe] total {:.0} ms resolve {:.0} ms compute-ish {:.0} ms, {} expert-loads", tt, rs, tt - rs, ne);
                 {
                     use std::sync::atomic::Ordering::Relaxed as R;

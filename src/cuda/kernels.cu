@@ -3634,7 +3634,7 @@ extern "C" __global__ void rmsnorm_heads(float *__restrict__ x,
     __shared__ float red[32];
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
-    float *xh = x + h * hd;
+    float *xh = x + (long)blockIdx.y * gridDim.x * hd + h * hd;
     float ss = 0.0f;
     for (int i = tid; i < hd; i += blockDim.x) ss += xh[i] * xh[i];
     ss = warp_reduce(ss);

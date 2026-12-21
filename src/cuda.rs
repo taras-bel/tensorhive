@@ -134,6 +134,10 @@ const CUBLAS_GEMM_DEFAULT: i32 = -1;
 const MIN_ELEMS: usize = 1 << 20;
 
 pub static ATTN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static AC_CONV_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static AC_QK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static AC_SOFTMAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static AC_PV_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ELEM_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static CONV_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static CONV_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5013,6 +5017,19 @@ pub fn gemv_batch_dp4a_raw(
         self.launch("rmsnorm_heads", n_heads as u32, 128, 0, &mut args)
     }
 
+    /// Per-head RMSNorm in place for a [batch, n_heads, hd] activation plane.
+    pub fn rmsnorm_heads_batch(&self, x: &DevBuf, w: &DevBuf, n_heads: usize, hd: usize, batch: usize, eps: f32) -> bool {
+        let (mut a_x, mut a_w) = (x.ptr(), w.ptr());
+        let (mut a_hd, mut a_eps) = (hd as i32, eps);
+        let mut args = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_w),
+            Self::arg_i32(&mut a_hd),
+            Self::arg_f32(&mut a_eps),
+        ];
+        self.launch_2d("rmsnorm_heads", n_heads as u32, batch as u32, 128, &mut args)
+    }
+
     /// In-place RoPE on q and k.
     #[allow(clippy::too_many_arguments)]
     pub fn rope_dev(
@@ -5798,6 +5815,7 @@ pub fn gemv_batch_dp4a_raw(
         let q16 = DevBuf::view(s.aq16, batch * nhd * 2);
         let k16 = DevBuf::view(s.ak16, p_len * nkd * 2);
         let v16 = DevBuf::view(s.av16, p_len * nkd * 2);
+        let t_conv = std::time::Instant::now();
         // Convert the batch of queries and the live KV range to f16.
         for (src, dst, n) in [
             (q, &q16, batch * nhd),
@@ -5825,7 +5843,11 @@ pub fn gemv_batch_dp4a_raw(
             }
         }
         let timing = std::env::var("T_AC_TIME").is_ok();
-        if timing { unsafe { (self.sync)() }; }
+        if timing {
+            unsafe { (self.sync)() };
+            AC_CONV_NS.fetch_add(t_conv.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let t_qk = std::time::Instant::now();
         // S = K^T Q: C[P, B] = K^T[P, hd] x Q[hd, B]. Query heads that share a
         // KV head reuse the same K matrix, so one strided call per KV group.
         let heads_per_kv = n_head / n_kv;
@@ -5840,6 +5862,11 @@ pub fn gemv_batch_dp4a_raw(
                 return false;
             }
         }
+        if timing {
+            unsafe { (self.sync)() };
+            AC_QK_NS.fetch_add(t_qk.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let t_sm = std::time::Instant::now();
         // Causal softmax for every (head, token) in one launch.
         let mut a_sc = scores.ptr();
         let mut a_p = probs.ptr();
@@ -5867,6 +5894,11 @@ pub fn gemv_batch_dp4a_raw(
                 return false;
             }
         }
+        if timing {
+            unsafe { (self.sync)() };
+            AC_SOFTMAX_NS.fetch_add(t_sm.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        let t_pv = std::time::Instant::now();
         // O = V^T P: C[hd, B] = V^T[hd, P] x P[P, B], again one call per KV
         // group (V is shared, the probability and output blocks are strided).
         let mut ok = true;
@@ -5879,6 +5911,10 @@ pub fn gemv_batch_dp4a_raw(
                     a, b, c, hd, batch, p_len, nkd, p_pad, nhd,
                     0, batch * p_pad, hd, false, heads_per_kv,
                 );
+        }
+        if timing {
+            unsafe { (self.sync)() };
+            AC_PV_NS.fetch_add(t_pv.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         ok
     }
