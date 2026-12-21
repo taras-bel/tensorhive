@@ -23,3 +23,8 @@ WORKLOG.md
 q4cmp-out/
 target/
 dist/
+
+# Project documentation is internal working material, not published
+*.md
+!README.md
+!src/cuda/mmq/ATTRIBUTION.md
