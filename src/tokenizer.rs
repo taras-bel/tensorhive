@@ -482,9 +482,19 @@ impl Tokenizer {
             // nothing — but ordinary tokens that merely LOOK like `<...>`
             // markup are real text and must survive (A09). Without the type
             // array the conservative fallback keeps the old bracket heuristic.
-            let non_text = match self.token_types.get(id as usize) {
-                Some(&t) => matches!(t, 2 | 3 | 4 | 5),
-                None => tok.starts_with("<|") && tok.ends_with("|>"),
+            // Exception: qwen-style `<think>`/`</think>` are control-typed but
+            // semantically content structure — reasoning models emit the close
+            // tag as this exact token id, and dropping it makes the think
+            // boundary invisible to clients (the generation then appears to
+            // be one endless reasoning blob with no answer).
+            let think_text = tok == "<think>" || tok == "</think>";
+            let non_text = if think_text {
+                false
+            } else {
+                match self.token_types.get(id as usize) {
+                    Some(&t) => matches!(t, 2 | 3 | 4 | 5),
+                    None => tok.starts_with("<|") && tok.ends_with("|>"),
+                }
             };
             if non_text {
                 continue;

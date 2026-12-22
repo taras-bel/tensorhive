@@ -2,6 +2,7 @@ pub mod autotune;
 pub mod capreg;
 pub mod cuda;
 pub mod cont;
+pub mod crashtrace;
 pub mod engine;
 pub mod gemma4;
 pub mod gguf;

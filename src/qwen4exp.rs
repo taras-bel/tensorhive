@@ -6578,10 +6578,18 @@ impl Q4Exp {
         // drain cap: default unbounded (the loop stops at the end of the
         // popularity order, whose length is budget-derived by construction);
         // env override for A/B archaeology
+        // 2026-12-22 wedge fix: the upfront burst enqueues ~17GB of expert
+        // uploads into the same FIFO copy stream that demand resolution uses.
+        // Drain is disk-bound (minutes cold), so every demand copy of the
+        // first generations waits behind the entire burst: prefill of a
+        // 12-token prompt produced zero output for 4+ minutes while the copy
+        // engine saturated the GPU. Trickling a few per token bounds the
+        // demand-miss FIFO delay to ~10MB of copies while still warming the
+        // full order over the first ~2000 decode tokens.
         let per_token: usize = std::env::var("TENSORHIVE_Q4_PREWARM")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(usize::MAX);
+            .unwrap_or(4);
         // default ON as an upfront burst: the first tick drains the entire
         // popularity order, so first-touch misses inside the head never
         // serialize into spin at all. Measured interleaved A/B: decode 57.5

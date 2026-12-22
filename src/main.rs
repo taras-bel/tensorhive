@@ -21,6 +21,9 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    /// Hidden crash-handler self-test
+    #[command(hide = true)]
+    CrashTest,
     /// Show model metadata, tensors and quantization types
     Info {
         #[arg(short, long)]
@@ -515,7 +518,18 @@ fn main() -> Result<()> {
     if matches!(cli.cmd, Cmd::Generate { .. } | Cmd::Bench { .. } | Cmd::Serve { .. }) {
         tensorhive::tier::hint_if_unavailable();
     }
+    #[cfg(windows)]
+    if matches!(cli.cmd, Cmd::Serve { .. } | Cmd::CrashTest) {
+        tensorhive::crashtrace::install();
+    }
     match cli.cmd {
+        Cmd::CrashTest => {
+            println!("crashtest: writing wild pointer in 1s");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            unsafe { std::ptr::write_volatile(0x1usize as *mut u8, 42) };
+            println!("crashtest: unexpectedly survived");
+            Ok(())
+        }
         Cmd::Info { model, json } => info(&model, json),
         Cmd::Passport { model, scan, repo, json } => passport_cmd(model, scan, repo, json),
         Cmd::SetupLargePages { check, force } => {
@@ -2503,11 +2517,20 @@ fn q4_drive(
     };
     let reused = delta_start;
 
+    let t_drive = std::time::Instant::now();
+    let nprefill = ids.len() - delta_start;
+    eprintln!("[q4job] start: ids={} reused={} prefill={} lcp={} processed={}", ids.len(), reused, nprefill, lcp, sess.processed.len());
     let mut logits = Vec::new();
+    let mut pf = 0usize;
     for &t in &ids[delta_start..] {
         logits = eng.forward(&mut sess.st, t)?;
         sess.processed.push(t);
+        pf += 1;
+        if pf % 32 == 0 {
+            eprintln!("[q4job] prefill {pf}/{nprefill} at {:.1}s", t_drive.elapsed().as_secs_f64());
+        }
     }
+    eprintln!("[q4job] prefill done in {:.1}s", t_drive.elapsed().as_secs_f64());
     if ids.is_empty() {
         anyhow::bail!("empty prompt");
     }
@@ -2562,11 +2585,15 @@ fn q4_drive(
         }
         logits = eng.forward(&mut sess.st, next)?;
         sess.processed.push(next);
+        if generated % 32 == 0 {
+            eprintln!("[q4job] decode {generated} at {:.1}s", t_drive.elapsed().as_secs_f64());
+        }
     }
     if !pending.is_empty() {
         let rest = pending.clone();
         sink(&rest);
     }
+    eprintln!("[q4job] done: finish={finish} generated={generated} in {:.1}s", t_drive.elapsed().as_secs_f64());
     Ok((reused + (ids.len() - delta_start), generated, finish))
 }
 

@@ -69,6 +69,12 @@ pub fn template_hint(jinja: Option<&str>, arch: &str, filename: &str) -> String 
             return "muse".into();
         }
         if j.contains("<|im_start|>") {
+            // qwen4-style reasoning jinja (think scaffolding in the assistant
+            // turn) needs the qwen4 renderer — bare chatml mis-structures the
+            // generation prompt and degenerates into unbounded reasoning.
+            if j.contains("<think>") || j.contains("render_reasoning") {
+                return "qwen4".into();
+            }
             return "chatml".into();
         }
         if j.contains("<start_of_turn>") {
@@ -87,6 +93,9 @@ pub fn template_hint(jinja: Option<&str>, arch: &str, filename: &str) -> String 
     }
     if arch == "muse-glimmer" {
         return "muse".into();
+    }
+    if arch == "qwen4exp" {
+        return "qwen4".into();
     }
     if arch.starts_with("qwen") {
         return "chatml".into();
