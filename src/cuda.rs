@@ -7565,8 +7565,124 @@ mod tests {
         }
     }
 
+    /// Microbench: q2k/q5k/q6k v2 gemv bandwidth calibration.
+    #[test]
+    #[ignore = "calibration bench: run explicitly with --ignored"]
+    fn gemv_v2_bench() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        for &(dtype, rbs, tag) in &[
+            (quant::GGML_TYPE_Q2_K, 84usize, "q2k"),
+            (quant::GGML_TYPE_Q5_K, 176, "q5k"),
+            (quant::GGML_TYPE_Q6_K, 210, "q6k"),
+        ] {
+            let (rows, cols) = (19968usize, 6656usize);
+            let nblk = cols / 256;
+            let row_bytes = nblk * rbs;
+            let total = rows * row_bytes;
+            let w = vec![0u8; total];
+            let x = vec![1.0f32; cols];
+            let d_w = cu.alloc_buf(total).unwrap();
+            let d_x = cu.alloc_buf(cols * 4).unwrap();
+            let d_y = cu.alloc_buf(rows * 4).unwrap();
+            assert!(cu.upload_bytes_raw(d_w.ptr(), &w));
+            assert!(cu.upload(&d_x, &x));
+            let reps = 30;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                assert!(cu.gemv_dev_dp4a(match dtype { quant::GGML_TYPE_Q2_K => "benchv2", quant::GGML_TYPE_Q5_K => "benchv5", _ => "benchv6" }, rows, cols, dtype, &w, &d_x, &d_y));
+            }
+            assert!(cu.sync_dev());
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+            eprintln!("DBG gemv {tag} rows{rows} cols{cols}: {ms:.3}ms {:.0}GB/s", total as f64 / (ms * 1e6));
+        }
+    }
+
+    /// Microbench: q8_0 gemv bandwidth calibration vs q4k.
+    #[test]
+    #[ignore = "calibration bench: run explicitly with --ignored"]
+    fn gemv_q8_bench() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        for &(rows, cols) in &[(6656usize, 19968usize), (19968, 6656)] {
+            let nblk = cols / 32;
+            let row_bytes = nblk * 34;
+            let total = rows * row_bytes;
+            let mut w = vec![0u8; total];
+            for r in 0..rows.min(4) {
+                for blk in 0..nblk {
+                    let off = r * row_bytes + blk * 34;
+                    w[off] = 0x20; w[off + 1] = 0x28;
+                    for q in 0..32 { w[off + 2 + q] = 1; }
+                }
+            }
+            let x = vec![1.0f32; cols];
+            let d_w = cu.alloc_buf(total).unwrap();
+            let d_x = cu.alloc_buf(cols * 4).unwrap();
+            let d_y = cu.alloc_buf(rows * 4).unwrap();
+            assert!(cu.upload_bytes_raw(d_w.ptr(), &w));
+            assert!(cu.upload(&d_x, &x));
+            let reps = 30;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                assert!(cu.gemv_dev_dp4a(if rows == 6656 { "bench8a" } else { "bench8b" }, rows, cols, quant::GGML_TYPE_Q8_0, &w, &d_x, &d_y));
+            }
+            assert!(cu.sync_dev());
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+            eprintln!("DBG gemv q8_0 rows{rows} cols{cols}: {ms:.3}ms {:.0}GB/s", total as f64 / (ms * 1e6));
+        }
+    }
+
+    /// Microbench: q4k gemv bandwidth at muse ffn shapes (decode decode-critical).
+    #[test]
+    #[ignore = "calibration bench: run explicitly with --ignored"]
+    fn gemv_q4k_bench() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        // muse ffn_down: rows 6656 cols 19968; ffn_gate rows 19968 cols 6656
+        for &(rows, cols) in &[(6656usize, 19968usize), (19968, 6656), (4096, 6656)] {
+            let nblk = cols / 256;
+            let row_bytes = nblk * 144;
+            let total = rows * row_bytes;
+            let mut w = vec![0u8; total];
+            let mut seed = 5u32;
+            for b in w.iter_mut().step_by(997) {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = seed as u8;
+            }
+            // make scales non-zero so results are finite: patch each block header
+            for r in 0..rows.min(4) {
+                let base = r * row_bytes;
+                for blk in 0..nblk {
+                    let off = base + blk * 144;
+                    w[off] = 0x20; w[off + 1] = 0x28; // d ~ small positive fp16
+                    w[off + 2] = 0x00; w[off + 3] = 0x00;
+                    for s in 0..12 { w[off + 4 + s] = 0x11; }
+                }
+            }
+            let x = vec![1.0f32; cols];
+            let mut y = vec![0f32; rows];
+            let d_w = cu.alloc_buf(total).unwrap();
+            let d_x = cu.alloc_buf(cols * 4).unwrap();
+            let d_y = cu.alloc_buf(rows * 4).unwrap();
+            assert!(cu.upload_bytes_raw(d_w.ptr(), &w));
+            assert!(cu.upload(&d_x, &x));
+            let reps = 30;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                assert!(cu.gemv_dev_dp4a(if rows == 6656 { "bench4a" } else if rows == 19968 { "bench4b" } else { "bench4c" }, rows, cols, quant::GGML_TYPE_Q4_K, &w, &d_x, &d_y));
+            }
+            assert!(cu.sync_dev());
+            let ms = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+            let gbs = total as f64 / (ms * 1e6);
+            eprintln!("DBG gemv q4k rows{rows} cols{cols}: {ms:.3}ms {gbs:.0}GB/s");
+            assert!(cu.download(&d_y, &mut y));
+        }
+    }
+
     /// Microbench: old single-block vs split-K paged attention at decode shape.
     #[test]
+    #[ignore = "calibration bench: run explicitly with --ignored"]
     fn attn_paged_sk_bench() {
         let Some(cu) = Cuda::load() else { return; };
         if !cu.device_ready() { return; }
