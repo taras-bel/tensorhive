@@ -1483,6 +1483,7 @@ struct QsaDev {
     idxk: crate::cuda::DevBuf,  // cap * idx_dim f32 — raw (pre-norm) indexer keys
     qn: crate::cuda::DevBuf,    // hd f32 — q norm gamma
     kn: crate::cuda::DevBuf,    // hd f32 — k norm gamma
+    part: crate::cuda::DevBuf,  // nh*16*(hd+2) f32 — split-K attention partials
 }
 
 /// Device-resident workspace for the hyper-connection chain: norm, both
@@ -2425,6 +2426,7 @@ impl Q4Exp {
                                 idxk: cu.alloc_buf(cap * cfg.idx_dim * 4)?,
                                 qn: mk(&e.attn_q_norm[ai])?,
                                 kn: mk(&e.attn_k_norm[ai])?,
+                                part: cu.alloc_buf(cfg.n_head * 16 * (cfg.head_dim + 2) * 4)?,
                             })
                         })();
                         if st.is_none() {
@@ -3891,8 +3893,61 @@ impl Q4Exp {
                     crate::cuda::Cuda::arg_i32(&mut a_phases),
                 ];
                 let smem = (2048 + hd + 32 + 8 * hd) * 4;
-                if !cu.launch("qsa_attn_dense", nh as u32, 256, smem as u32, &mut args) {
-                    return None;
+                static ATTNOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let attn_old = *ATTNOLD.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_ATTNOLD").is_some());
+                if attn_old {
+                    if !cu.launch("qsa_attn_dense", nh as u32, 256, smem as u32, &mut args) {
+                        return None;
+                    }
+                } else {
+                    // split-K flash-decode: positions-parallel partials over a
+                    // fixed (nh, 16) tile grid — graph-safe shape, blocks past
+                    // the live tile count exit inside — then per-head combine.
+                    let mut p_qin = ws.qout.ptr();
+                    let mut p_kvk = qd.kvk.ptr();
+                    let mut p_kvv = qd.kvv.ptr();
+                    let mut p_pos = ws.posd.ptr();
+                    let mut p_part = qd.part.ptr();
+                    let mut p_nh = nh as i32;
+                    let mut p_nkv = nkv as i32;
+                    let mut p_hd = hd as i32;
+                    let mut p_scale = scale;
+                    let mut p_cap = cap;
+                    let mut pargs = [
+                        crate::cuda::Cuda::arg_ptr(&mut p_qin),
+                        crate::cuda::Cuda::arg_ptr(&mut p_kvk),
+                        crate::cuda::Cuda::arg_ptr(&mut p_kvv),
+                        crate::cuda::Cuda::arg_ptr(&mut p_pos),
+                        crate::cuda::Cuda::arg_ptr(&mut p_part),
+                        crate::cuda::Cuda::arg_i32(&mut p_nh),
+                        crate::cuda::Cuda::arg_i32(&mut p_nkv),
+                        crate::cuda::Cuda::arg_i32(&mut p_hd),
+                        crate::cuda::Cuda::arg_f32(&mut p_scale),
+                        crate::cuda::Cuda::arg_i32(&mut p_cap),
+                    ];
+                    let psmem = (128 + hd + 32 + 8 * hd) * 4;
+                    if !cu.launch_xy("qsa_attn_part", nh as u32, 16, 256, psmem as u32, &mut pargs) {
+                        return None;
+                    }
+                    let mut c_part = qd.part.ptr();
+                    let mut c_gates = ws.gout.ptr();
+                    let mut c_pos = ws.posd.ptr();
+                    let mut c_out = ws.proj.ptr();
+                    let mut c_nh = nh as i32;
+                    let mut c_hd = hd as i32;
+                    let mut c_cap = cap;
+                    let mut cargs = [
+                        crate::cuda::Cuda::arg_ptr(&mut c_part),
+                        crate::cuda::Cuda::arg_ptr(&mut c_gates),
+                        crate::cuda::Cuda::arg_ptr(&mut c_pos),
+                        crate::cuda::Cuda::arg_ptr(&mut c_out),
+                        crate::cuda::Cuda::arg_i32(&mut c_nh),
+                        crate::cuda::Cuda::arg_i32(&mut c_hd),
+                        crate::cuda::Cuda::arg_i32(&mut c_cap),
+                    ];
+                    if !cu.launch("qsa_attn_comb", nh as u32, 256, 0, &mut cargs) {
+                        return None;
+                    }
                 }
             }
         }

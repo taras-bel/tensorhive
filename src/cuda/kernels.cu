@@ -5690,6 +5690,151 @@ extern "C" __global__ void qsa_attn_dense(const float *__restrict__ qin,
         }
     }
 }
+
+// ---- split-K flash-decode attention (positions-parallel across blocks) ----
+// qsa_attn_part: grid (nh, 16), tile = 128 positions per block. The dense
+// single-block-per-head design exposed full memory latency serially on every
+// position iteration with only 16 blocks in flight (~2% occupancy), which is
+// why dense attention cost scaled ~0.8us per position per layer. Partials are
+// combined by qsa_attn_comb with exact flash-style rescaling.
+#define QSA_ATTN_TILE 128
+#define QSA_ATTN_MAXT 16
+
+extern "C" __global__ void qsa_attn_part(const float *__restrict__ qin,
+                                         const float *__restrict__ kvk,
+                                         const float *__restrict__ kvv,
+                                         const unsigned *__restrict__ posptr,
+                                         float *__restrict__ part,
+                                         int nh, int nkv, int hd,
+                                         float scale, int cap) {
+    extern __shared__ float sm[]; // sc[TILE] + qs[hd] + red[32] + warppart[8*hd]
+    float *sc = sm;
+    float *qs = sm + QSA_ATTN_TILE;
+    float *red = qs + hd;
+    float *wpart = red + 32;
+    const int t = threadIdx.x;
+    const int h = blockIdx.x;
+    const int tile = blockIdx.y;
+    const int grp = nh / nkv;
+    const int kh = h / grp;
+    const int pos = (int)(*posptr);
+    const int npos = pos + 1;
+    if (npos > cap) return;
+    const int p0 = tile * QSA_ATTN_TILE;
+    if (p0 >= npos) return; // combine never reads these rows
+    const int p1 = min(p0 + QSA_ATTN_TILE, npos);
+
+    if (t < (unsigned)hd) qs[t] = qin[h * hd + t];
+    __syncthreads();
+
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int nwarp = 256 / 32;
+    const int ch_per_lane = hd / 32;
+    for (int p = p0 + warp; p < p1; p += nwarp) {
+        const float *krow = kvk + ((long long)p * nkv + kh) * hd;
+        float acc = 0.0f;
+        for (int c = lane * ch_per_lane; c < (lane + 1) * ch_per_lane; c++) {
+            acc += qs[c] * krow[c];
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) sc[p - p0] = acc * scale;
+    }
+    __syncthreads();
+
+    const int cnt = p1 - p0;
+    if (warp == 0) {
+        float mx = -1e30f;
+        for (int p = lane; p < cnt; p += 32) mx = fmaxf(mx, sc[p]);
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+        if (lane == 0) red[0] = mx;
+    }
+    __syncthreads();
+    const float mx = red[0];
+    if (warp == 0) {
+        float sum = 0.0f;
+        for (int p = lane; p < cnt; p += 32) {
+            const float e = expf(sc[p] - mx);
+            sc[p] = e;
+            sum += e;
+        }
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) red[1] = sum;
+    }
+    __syncthreads();
+
+    // weighted-V partial in exp(s - mx) units; lane covers hd/32 consecutive
+    // channels, warp-strided positions, cross-warp reduction through smem
+    const int cpl = hd / 32;
+    float *prow = part + ((long long)(h * QSA_ATTN_MAXT + tile)) * (hd + 2);
+    if (cpl >= 1 && cpl <= 8 && hd % 32 == 0) {
+        float acc[8];
+        for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+        for (int p = p0 + warp; p < p1; p += nwarp) {
+            const float w = sc[p - p0];
+            const float *vrow = kvv + ((long long)p * nkv + kh) * hd + lane * cpl;
+            for (int c = 0; c < cpl; c++) acc[c] += w * vrow[c];
+        }
+        for (int c = 0; c < cpl; c++) wpart[warp * hd + lane * cpl + c] = acc[c];
+        __syncthreads();
+        if (t < (unsigned)hd) {
+            float a = 0.0f;
+            for (int w = 0; w < nwarp; w++) a += wpart[w * hd + t];
+            prow[t] = a;
+        }
+    } else {
+        if (t < (unsigned)hd) {
+            float acc = 0.0f;
+            for (int p = p0; p < p1; p++) {
+                acc += sc[p - p0] * kvv[((long long)p * nkv + kh) * hd + t];
+            }
+            prow[t] = acc;
+        }
+    }
+    if (t == 0) {
+        prow[hd] = mx;
+        prow[hd + 1] = red[1];
+    }
+}
+
+extern "C" __global__ void qsa_attn_comb(const float *__restrict__ part,
+                                         const float *__restrict__ gates,
+                                         const unsigned *__restrict__ posptr,
+                                         float *__restrict__ out,
+                                         int nh, int hd, int cap) {
+    const int t = threadIdx.x;
+    const int h = blockIdx.x;
+    const int pos = (int)(*posptr);
+    const int npos = pos + 1;
+    if (npos > cap) return;
+    const int ntiles = (npos + QSA_ATTN_TILE - 1) / QSA_ATTN_TILE;
+    __shared__ float redsh[2];
+    if (t == 0) {
+        const float *base = part + (long long)(h * QSA_ATTN_MAXT) * (hd + 2);
+        float m = -1e30f;
+        for (int i = 0; i < ntiles; i++) m = fmaxf(m, base[(long long)i * (hd + 2) + hd]);
+        float s = 0.0f;
+        for (int i = 0; i < ntiles; i++) {
+            const float mi = base[(long long)i * (hd + 2) + hd];
+            s += base[(long long)i * (hd + 2) + hd + 1] * expf(mi - m);
+        }
+        redsh[0] = m;
+        redsh[1] = s;
+    }
+    __syncthreads();
+    const float m = redsh[0];
+    const float inv = redsh[1] > 0.0f ? 1.0f / redsh[1] : 0.0f;
+    if (t < (unsigned)hd) {
+        const float *base = part + (long long)(h * QSA_ATTN_MAXT) * (hd + 2);
+        float acc = 0.0f;
+        for (int i = 0; i < ntiles; i++) {
+            const float *prow = base + (long long)i * (hd + 2);
+            acc += prow[t] * expf(prow[hd] - m);
+        }
+        const float g = gates[h * hd + t];
+        out[h * hd + t] = acc * inv / (1.0f + expf(-g));
+    }
+}
 // single-thread position store — stream-ordered, no host sync
 extern "C" __global__ void pos_set(unsigned *p, unsigned v) { *p = v; }
 
