@@ -3869,6 +3869,13 @@ impl Q4Exp {
                 let mut a_hd = hd as i32;
                 let mut a_scale = scale;
                 let mut a_cap = cap;
+                static PHASES: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+                let mut a_phases = *PHASES.get_or_init(|| {
+                    std::env::var("TENSORHIVE_Q4_ATTNPHASES")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(3)
+                });
                 let mut args = [
                     crate::cuda::Cuda::arg_ptr(&mut a_qin),
                     crate::cuda::Cuda::arg_ptr(&mut a_gates),
@@ -3881,8 +3888,9 @@ impl Q4Exp {
                     crate::cuda::Cuda::arg_i32(&mut a_hd),
                     crate::cuda::Cuda::arg_f32(&mut a_scale),
                     crate::cuda::Cuda::arg_i32(&mut a_cap),
+                    crate::cuda::Cuda::arg_i32(&mut a_phases),
                 ];
-                let smem = (2048 + hd + 32) * 4;
+                let smem = (2048 + hd + 32 + 8 * hd) * 4;
                 if !cu.launch("qsa_attn_dense", nh as u32, 256, smem as u32, &mut args) {
                     return None;
                 }
@@ -5976,22 +5984,24 @@ impl Q4Exp {
         // score complete blocks: sum over heads relu(dot) / sqrt(idx_dim)
         let n_blocks = (pos + 1) / ratio.max(1);
         let max_blocks = cfg.idx_top_k / ratio.max(1);
-        let mut scores: Vec<(usize, f32)> = Vec::with_capacity(n_blocks);
         let iscale = 1.0 / (idx_dim as f32).sqrt();
-        for b in 0..n_blocks {
-            if let Some(Some(pk)) = st.idx_pooled[l].get(b) {
-                let mut s = 0f32;
-                for h in 0..cfg.idx_heads {
-                    let q = &q_idx[h * idx_dim..(h + 1) * idx_dim];
-                    let mut dot = 0f32;
-                    for d in 0..idx_dim {
-                        dot += q[d] * pk[d];
+        let idxp_l = &st.idx_pooled[l];
+        let q_idx_ref = &q_idx;
+        let mut scores: Vec<(usize, f32)> = (0..n_blocks)
+            .into_par_iter()
+            .filter_map(|b| {
+                if let Some(Some(pk)) = idxp_l.get(b) {
+                    let mut s = 0f32;
+                    for h in 0..cfg.idx_heads {
+                        let q = &q_idx_ref[h * idx_dim..(h + 1) * idx_dim];
+                        s += crate::simd::dot(q, pk).max(0.0);
                     }
-                    s += dot.max(0.0);
+                    Some((b, s * iscale))
+                } else {
+                    None
                 }
-                scores.push((b, s * iscale));
-            }
-        }
+            })
+            .collect();
         scores.sort_by(|a, b| {
             b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0))
         });
@@ -6016,24 +6026,38 @@ impl Q4Exp {
         positions.sort_unstable();
         positions.dedup();
 
-        // attention over the selection; kv head = h / (nh/nkv)
+        // attention over the selection; kv head = h / (nh/nkv).
+        // Heads are fully independent — parallelize across them: at idx_top_k
+        // positions the serial scan costs ~16.8M MACs per layer per token in
+        // one thread, which was the decode collapse past the dense horizon.
         let mut out = vec![0f32; nh * hd];
         let scale = 1.0 / (hd as f32).sqrt();
         let grp = nh / nkv;
+        let kvk_l = &st.kv_k[l];
+        let kvv_l = &st.kv_v[l];
+        let positions_ref = &positions;
+        let q_heads_ref = &q_heads;
+        let head_outs: Vec<Vec<f32>> = (0..nh)
+            .into_par_iter()
+            .map(|h| {
+                let kh = h / grp;
+                let q = &q_heads_ref[h * hd..(h + 1) * hd];
+                let mut att = Vec::with_capacity(positions_ref.len());
+                for &p in positions_ref {
+                    let kb = &kvk_l[(p * nkv + kh) * hd..(p * nkv + kh) * hd + hd];
+                    att.push(crate::simd::dot(q, kb) * scale);
+                }
+                softmax(&mut att);
+                let mut oh = vec![0f32; hd];
+                for (pi, &p) in positions_ref.iter().enumerate() {
+                    let vb = &kvv_l[(p * nkv + kh) * hd..(p * nkv + kh) * hd + hd];
+                    crate::simd::waxpy(&mut oh, att[pi], vb);
+                }
+                oh
+            })
+            .collect();
         for h in 0..nh {
-            let kh = h / grp;
-            let q = &q_heads[h * hd..(h + 1) * hd];
-            let mut att = Vec::with_capacity(positions.len());
-            for &p in &positions {
-                let kb = &st.kv_k[l][(p * nkv + kh) * hd..(p * nkv + kh) * hd + hd];
-                att.push(crate::simd::dot(q, kb) * scale);
-            }
-            softmax(&mut att);
-            let oh = &mut out[h * hd..(h + 1) * hd];
-            for (pi, &p) in positions.iter().enumerate() {
-                let vb = &st.kv_v[l][(p * nkv + kh) * hd..(p * nkv + kh) * hd + hd];
-                crate::simd::waxpy(oh, att[pi], vb);
-            }
+            out[h * hd..(h + 1) * hd].copy_from_slice(&head_outs[h]);
         }
 
         // output gate; the projection itself is applied by the caller — the

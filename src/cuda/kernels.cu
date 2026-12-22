@@ -5595,7 +5595,7 @@ extern "C" __global__ void qsa_attn_dense(const float *__restrict__ qin,
                                           const unsigned *__restrict__ posptr,
                                           float *__restrict__ out,
                                           int nh, int nkv, int hd,
-                                          float scale, int cap) {
+                                          float scale, int cap, int phases) {
     extern __shared__ float sm[]; // [0,2048) scores, then hd q values, then 32 reduction
     float *sc = sm;
     float *qs = sm + 2048;
@@ -5616,6 +5616,7 @@ extern "C" __global__ void qsa_attn_dense(const float *__restrict__ qin,
     const int warp = t >> 5;
     const int nwarp = 256 / 32;
     const int ch_per_lane = hd / 32; // 8 for hd 256
+    if (phases & 1) {
     for (int p = warp; p < npos; p += nwarp) {
         const float *krow = kvk + ((long long)p * nkv + kh) * hd;
         float acc = 0.0f;
@@ -5624,6 +5625,7 @@ extern "C" __global__ void qsa_attn_dense(const float *__restrict__ qin,
         }
         for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
         if (lane == 0) sc[p] = acc * scale;
+    }
     }
     __syncthreads();
 
@@ -5649,14 +5651,43 @@ extern "C" __global__ void qsa_attn_dense(const float *__restrict__ qin,
     __syncthreads();
     const float inv = red[1] > 0.0f ? 1.0f / red[1] : 0.0f;
 
-    // accumulate: thread per output channel
-    if (t < (unsigned)hd) {
-        float acc = 0.0f;
-        for (int p = 0; p < npos; p++) {
-            acc += sc[p] * inv * kvv[((long long)p * nkv + kh) * hd + t];
+    // accumulate: warp-parallel over positions. Lane covers hd/32 consecutive
+    // channels; warp w takes positions w, w+nwarp, ... and partials reduce
+    // across warps through shared memory. With a serial-per-thread scan the
+    // position loop exposes full memory latency on every iteration (only 16
+    // blocks fly, one per head — there is no occupancy to hide it), which is
+    // what made attention cost scale linearly with context length.
+    // NOTE: the cross-warp reduction order differs from the old serial scan —
+    // fp-level reordering, validated by output quality rather than bit-identity.
+    const int cpl = hd / 32; // channels per lane, 8 for hd 256
+    if ((phases & 2) && cpl >= 1 && cpl <= 8 && hd % 32 == 0) {
+        float acc[8];
+        for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+        for (int p = warp; p < npos; p += nwarp) {
+            const float w = sc[p] * inv;
+            const float *vrow = kvv + ((long long)p * nkv + kh) * hd + lane * cpl;
+            for (int c = 0; c < cpl; c++) acc[c] += w * vrow[c];
         }
-        const float g = gates[h * hd + t];
-        out[h * hd + t] = acc / (1.0f + expf(-g));
+        // cross-warp partials: part[warp][channel]
+        float *part = red + 32;
+        for (int c = 0; c < cpl; c++) part[warp * hd + lane * cpl + c] = acc[c];
+        __syncthreads();
+        if (t < (unsigned)hd) {
+            float a = 0.0f;
+            for (int w = 0; w < nwarp; w++) a += part[w * hd + t];
+            const float g = gates[h * hd + t];
+            out[h * hd + t] = a / (1.0f + expf(-g));
+        }
+    } else {
+        // generic fallback for head dims that do not split across a warp
+        if (t < (unsigned)hd) {
+            float acc = 0.0f;
+            for (int p = 0; p < npos; p++) {
+                acc += sc[p] * inv * kvv[((long long)p * nkv + kh) * hd + t];
+            }
+            const float g = gates[h * hd + t];
+            out[h * hd + t] = acc / (1.0f + expf(-g));
+        }
     }
 }
 // single-thread position store — stream-ordered, no host sync
