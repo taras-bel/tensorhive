@@ -449,6 +449,12 @@ pub static MORE_TOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub static MORE_PRED: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<usize>>>> = std::sync::OnceLock::new();
 pub static INLINE_ADMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static INLINE_FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// outstanding speculative-upload bytes (queued in tx_spec plus in-service at
+/// workers). The copy engine is serial hardware: an unbounded speculative
+/// backlog makes every demand copy wait behind it (the burst wedge). Pacing
+/// speculative submissions by this depth bounds the demand-miss FIFO delay
+/// while still warming at full engine speed whenever demand is idle.
+pub static SPEC_INFLIGHT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// (pos << 8) | layer of the last launched lookahead gemv — the consumption
 /// site lives in a different function scope than the launch
 pub static MORE_LAUNCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -612,6 +618,9 @@ struct UploadJob {
     cu: Arc<crate::cuda::Cuda>,
     flag: std::sync::Arc<std::sync::atomic::AtomicU8>,
     enq: std::time::Instant,
+    // speculative-depth accounting: nonzero only for tx_spec jobs — the worker
+    // subtracts this from SPEC_INFLIGHT_BYTES on completion
+    spec_bytes: u64,
 }
 
 /// Length a piece occupies in VRAM after the upload-time conversion.
@@ -1016,6 +1025,18 @@ impl ExpVram {
                             j.enq.elapsed().as_secs_f32() * 1000.0);
                     }
                     j.flag.store(if ok { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
+                    if j.spec_bytes != 0 {
+                        // saturating subtract: accounting must never underflow
+                        // even if a future path drops a job mid-channel
+                        let mut cur = SPEC_INFLIGHT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+                        loop {
+                            let next = cur.saturating_sub(j.spec_bytes);
+                            match SPEC_INFLIGHT_BYTES.compare_exchange_weak(cur, next, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed) {
+                                Ok(_) => break,
+                                Err(c) => cur = c,
+                            }
+                        }
+                    }
                 }
             }
             });
@@ -1398,6 +1419,7 @@ impl ExpVram {
             cu: self.cu.clone(),
             flag: flag.clone(),
             enq: std::time::Instant::now(),
+            spec_bytes: if speculative { bytes as u64 } else { 0 },
         };
         let txc = if speculative { &self.tx_spec } else { &self.tx };
         if txc.send(job).is_err() {
@@ -1405,6 +1427,9 @@ impl ExpVram {
             self.pool_free(u, ulen);
             self.pool_free(d, dlen);
             return None;
+        }
+        if speculative {
+            SPEC_INFLIGHT_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
         }
         self.map.insert(key, ExpEnt { gate: g, up: u, down: d, glen, ulen, dlen, bytes, hot: true });
         self.pending.insert(key, flag.clone());
@@ -5091,6 +5116,7 @@ impl Q4Exp {
                                 cu: cu_w.clone(),
                                 flag: flag.clone(),
                                 enq: std::time::Instant::now(),
+                                spec_bytes: 0,
                             };
                             if ctx.ev.lock().unwrap().tx.send(job).is_ok() {
                                 scratch_pending.push((pos, seq, Some(flag), ptrs));
@@ -7030,7 +7056,33 @@ impl Q4Exp {
             Ok(p) => p,
             Err(_) => return,
         };
-        while issued < per_token && pw.pos < pw.order.len() {
+        // depth-capped pacing: submit speculative uploads whenever the
+        // outstanding speculative byte depth is below the cap. The copy
+        // engine is serial hardware, so an unbounded backlog makes every
+        // demand copy wait behind it (the burst wedge); a bounded depth
+        // caps the worst-case demand delay at roughly cap/engine-speed
+        // (~1ms at 48MB/50GBs) while draining the popularity order at full
+        // engine speed whenever demand leaves idle capacity — orders of
+        // magnitude faster warmup than the per-token trickle, without the
+        // wedge. Explicit TENSORHIVE_Q4_PREWARM restores the legacy count
+        // pacing for A/B archaeology.
+        let legacy_count = std::env::var("TENSORHIVE_Q4_PREWARM").is_ok();
+        let cap_bytes: u64 = std::env::var("TENSORHIVE_Q4_SPEC_CAP_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(48)
+            .saturating_mul(1 << 20);
+        loop {
+            if pw.pos >= pw.order.len() {
+                break;
+            }
+            if legacy_count {
+                if issued >= per_token {
+                    break;
+                }
+            } else if SPEC_INFLIGHT_BYTES.load(std::sync::atomic::Ordering::Relaxed) >= cap_bytes {
+                break;
+            }
             // The pressure guard must apply inside the burst as well as before
             // it: the first tick drains the whole popularity order, and a
             // single outer check otherwise lets speculative admissions consume
@@ -7060,7 +7112,17 @@ impl Q4Exp {
             Some(e) => e.lock().unwrap(),
             None => return,
         };
+        let cap_bytes: u64 = std::env::var("TENSORHIVE_Q4_SPEC_CAP_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(48)
+            .saturating_mul(1 << 20);
         for &e in &prev {
+            // temporal speculation is opportunistic: never let it inflate the
+            // speculative backlog past the same cap the prewarm observes
+            if SPEC_INFLIGHT_BYTES.load(std::sync::atomic::Ordering::Relaxed) >= cap_bytes {
+                break;
+            }
             self.enqueue_expert(&mut ev, l, e);
         }
     }
