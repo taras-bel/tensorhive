@@ -41,6 +41,8 @@ struct FwdState {
     ff: DevBuf,
     logits: DevBuf,
     scores: DevBuf,
+    /// Split-K flash-decode partials: slots*n_head*32 tiles of (hd+2) floats.
+    attnpart: DevBuf,
     kv: Vec<(DevBuf, DevBuf)>,
     kv8: Vec<(DevBuf, DevBuf)>,
     kv_scale: Vec<(DevBuf, DevBuf)>,
@@ -230,6 +232,7 @@ impl FwdState {
             ff: alloc(cfg.n_embd)?,
             logits: alloc(cfg.vocab)?,
             scores: alloc(cfg.n_head * ctx)?,
+            attnpart: alloc(slots.max(1) * cfg.n_head * 32 * (hd + 2))?,
             kv,
             kv8,
             kv_scale,
@@ -4711,10 +4714,16 @@ impl Engine {
                     ) {
                         bail!("kv_store kernel failed at layer {l}");
                     }
-                    if !cu.attn_paged_batch(
+                    let win = if cfg.is_swa(l) { cfg.sliding_window } else { 0 };
+                    let sk = cu.attn_paged_sk(
+                        &f.q, &f.kv[l].0, &f.kv[l].1, &f.attnpart, &f.attn, &f.pos,
+                        &f.table_dev, 0, cfg.n_head, cfg.n_head_kv, hd, scale, 1,
+                        KV_SHIFT, win, self.ctx,
+                    );
+                    if !sk && !cu.attn_paged_batch(
                         &f.q, &f.kv[l].0, &f.kv[l].1, &f.attn, &f.scores, &f.pos,
                         &f.table_dev, 0, cfg.n_head, cfg.n_head_kv, hd, scale, 1, self.ctx,
-                        KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
+                        KV_SHIFT, win,
                     ) {
                         bail!("attention kernel failed at layer {l}");
                     }
@@ -7088,11 +7097,18 @@ impl Engine {
                             cfg.n_head, cfg.n_head_kv, hd, scale, n, ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
                         )
                     } else {
-                        cu.attn_paged_batch(
-                            &qv, &f.kv[l].0, &f.kv[l].1, &ov, &b.scores,
-                            &posv, &tdv, table_stride, cfg.n_head,
-                            cfg.n_head_kv, hd, scale, n, ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
-                        )
+                        {
+                            let win = if cfg.is_swa(l) { cfg.sliding_window } else { 0 };
+                            cu.attn_paged_sk(
+                                &qv, &f.kv[l].0, &f.kv[l].1, &f.attnpart, &ov,
+                                &posv, &tdv, table_stride, cfg.n_head,
+                                cfg.n_head_kv, hd, scale, n, KV_SHIFT, win, ctx,
+                            ) || cu.attn_paged_batch(
+                                &qv, &f.kv[l].0, &f.kv[l].1, &ov, &b.scores,
+                                &posv, &tdv, table_stride, cfg.n_head,
+                                cfg.n_head_kv, hd, scale, n, ctx, KV_SHIFT, win,
+                            )
+                        }
                     };
                         c0 += n;
                     }
@@ -7121,10 +7137,17 @@ impl Engine {
                                 cfg.n_head, cfg.n_head_kv, hd, scale, 1, ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
                             )
                         } else {
-                            cu.attn_paged_batch(
-                                &qv, &f.kv[l].0, &f.kv[l].1, &ov, &sv, &posv, &tdv, 0,
-                                cfg.n_head, cfg.n_head_kv, hd, scale, 1, ctx, KV_SHIFT, if cfg.is_swa(l) { cfg.sliding_window } else { 0 },
-                            )
+                            {
+                                let win = if cfg.is_swa(l) { cfg.sliding_window } else { 0 };
+                                cu.attn_paged_sk(
+                                    &qv, &f.kv[l].0, &f.kv[l].1, &f.attnpart, &ov,
+                                    &posv, &tdv, 0, cfg.n_head,
+                                    cfg.n_head_kv, hd, scale, 1, KV_SHIFT, win, ctx,
+                                ) || cu.attn_paged_batch(
+                                    &qv, &f.kv[l].0, &f.kv[l].1, &ov, &sv, &posv, &tdv, 0,
+                                    cfg.n_head, cfg.n_head_kv, hd, scale, 1, ctx, KV_SHIFT, win,
+                                )
+                            }
                         };
                         if !ok {
                             bail!("paged attention failed at layer {l}");

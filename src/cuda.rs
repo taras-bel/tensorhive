@@ -973,6 +973,8 @@ impl Cuda {
                             "axpy_inplace",
                             "fill_zero",
                             "attn_paged_batch",
+                            "attn_paged_sk",
+                            "attn_paged_sk_comb",
                             "attn_paged_int8_batch",
                             "attn_batch",
                             "attn_flash",
@@ -5722,6 +5724,60 @@ pub fn gemv_batch_dp4a_raw(
         r
     }
 
+    /// Split-K flash-decode attention over paged f32 KV: positions split into
+    /// up to 32 tiles computed in parallel blocks, merged with exact flash
+    /// rescaling. Replaces attn_paged_batch for decode shapes — the old kernel
+    /// serialized the position sweep inside each thread at ~2% occupancy.
+    /// Tile geometry derives inside the kernels from device-side positions,
+    /// so the pair is CUDA-graph safe. `part` scratch: batch*n_head*32*(hd+2)
+    /// floats. Guards: hd % 32 == 0, 32 <= hd <= 128.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_paged_sk(&self, q: &DevBuf, kc: &DevBuf, vc: &DevBuf,
+                         part: &DevBuf, out: &DevBuf, positions: &DevBuf,
+                         tables: &DevBuf, table_stride: usize, n_head: usize,
+                         n_kv: usize, hd: usize, scale: f32, batch: usize,
+                         bs_shift: usize, win: usize, ctx: usize) -> bool {
+        if hd % 32 != 0 || hd > 128 || hd < 32 {
+            return false;
+        }
+        if !self.kernels.contains_key("attn_paged_sk") || !self.kernels.contains_key("attn_paged_sk_comb") {
+            return false;
+        }
+        let (mut a_q, mut a_kc, mut a_vc, mut a_p) = (q.ptr(), kc.ptr(), vc.ptr(), part.ptr());
+        let (mut a_pos, mut a_tbl) = (positions.ptr(), tables.ptr());
+        let (mut a_ts, mut a_nh, mut a_nkv, mut a_hd, mut a_sh) =
+            (table_stride as i32, n_head as i32, n_kv as i32, hd as i32, bs_shift as i32);
+        let mut a_scale = scale;
+        let mut a_win = win as i32;
+        let mut pargs = [
+            Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_kc), Self::arg_ptr(&mut a_vc),
+            Self::arg_ptr(&mut a_p), Self::arg_ptr(&mut a_pos), Self::arg_ptr(&mut a_tbl),
+            Self::arg_i32(&mut a_ts), Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_nkv),
+            Self::arg_i32(&mut a_hd), Self::arg_f32(&mut a_scale), Self::arg_i32(&mut a_sh),
+            Self::arg_i32(&mut a_win),
+        ];
+        let t = std::time::Instant::now();
+        let tile_max = ctx.div_ceil(32).max(64);
+        let smem = (hd * 4 + 16 + 8 * hd * 4 + tile_max * 4 + 256) as u32;
+        let gx = (n_head * batch) as u32;
+        let r1 = self.launch_xy("attn_paged_sk", gx, 32, 256, smem, &mut pargs);
+        if !r1 {
+            return false;
+        }
+        let (mut a_p2, mut a_pos2, mut a_o) = (part.ptr(), positions.ptr(), out.ptr());
+        let (mut a_nh2, mut a_hd2, mut a_win2) = (n_head as i32, hd as i32, win as i32);
+        let mut cargs = [
+            Self::arg_ptr(&mut a_p2), Self::arg_ptr(&mut a_pos2), Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_nh2), Self::arg_i32(&mut a_hd2), Self::arg_i32(&mut a_win2),
+        ];
+        let r2 = self.launch_xy("attn_paged_sk_comb", gx, 1, 128, 0, &mut cargs);
+        if crate::cuda::debug_enabled() {
+            eprintln!("[attn-sk] nh{n_head} b{batch} win{win} ok={r2}");
+        }
+        ATTN_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r2
+    }
+
     /// Paged attention over int8 KV codes with per-head scales.
     #[allow(clippy::too_many_arguments)]
     pub fn attn_paged_int8_batch(&self, q: &DevBuf, k8: &DevBuf, v8: &DevBuf,
@@ -7506,6 +7562,124 @@ mod tests {
             }
             eprintln!("DBG gpu-dequant {} ndiff={ndiff}/{n}", quant::type_name(dtype));
             assert_eq!(ndiff, 0, "{} GPU dequant differs from CPU", quant::type_name(dtype));
+        }
+    }
+
+    /// Microbench: old single-block vs split-K paged attention at decode shape.
+    #[test]
+    fn attn_paged_sk_bench() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        let (nh, nkv, hd, ctx) = (32usize, 2usize, 128usize, 4096usize);
+        let bs_shift = 4usize;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let pos = 2400usize;
+        let nblocks = (ctx + 15) / 16;
+        let table: Vec<i32> = (0..nblocks as i32).collect();
+        let kc: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.013).sin()).collect();
+        let vc: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.017).cos()).collect();
+        let q: Vec<f32> = (0..nh * hd).map(|i| (i as f32 * 0.019).sin()).collect();
+        let d_k = cu.alloc_buf(kc.len() * 4).unwrap();
+        let d_v = cu.alloc_buf(vc.len() * 4).unwrap();
+        let d_q = cu.alloc_buf(q.len() * 4).unwrap();
+        let d_o = cu.alloc_buf(q.len() * 4).unwrap();
+        let d_s = cu.alloc_buf(nh * ctx * 4).unwrap();
+        let d_part = cu.alloc_buf(nh * 32 * (hd + 2) * 4).unwrap();
+        let d_pos = cu.alloc_buf(4).unwrap();
+        let d_tbl = cu.alloc_buf(table.len() * 4).unwrap();
+        assert!(cu.upload(&d_k, &kc));
+        assert!(cu.upload(&d_v, &vc));
+        assert!(cu.upload(&d_q, &q));
+        let one = [f32::from_le_bytes((pos as i32).to_le_bytes()); 1];
+        assert!(cu.upload(&d_pos, &one));
+        let raw: Vec<u8> = table.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let floats: Vec<f32> = raw.chunks(4).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect();
+        assert!(cu.upload(&d_tbl, &floats));
+        let reps = 50;
+        // warmup
+        for _ in 0..3 {
+            assert!(cu.attn_paged_batch(&d_q, &d_k, &d_v, &d_o, &d_s, &d_pos, &d_tbl, nblocks, nh, nkv, hd, scale, 1, ctx, bs_shift, 0));
+            assert!(cu.attn_paged_sk(&d_q, &d_k, &d_v, &d_part, &d_o, &d_pos, &d_tbl, nblocks, nh, nkv, hd, scale, 1, bs_shift, 0, ctx));
+        }
+        assert!(cu.sync_dev());
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            assert!(cu.attn_paged_batch(&d_q, &d_k, &d_v, &d_o, &d_s, &d_pos, &d_tbl, nblocks, nh, nkv, hd, scale, 1, ctx, bs_shift, 0));
+        }
+        assert!(cu.sync_dev());
+        let t_old = t0.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        let t1 = std::time::Instant::now();
+        for _ in 0..reps {
+            assert!(cu.attn_paged_sk(&d_q, &d_k, &d_v, &d_part, &d_o, &d_pos, &d_tbl, nblocks, nh, nkv, hd, scale, 1, bs_shift, 0, ctx));
+        }
+        assert!(cu.sync_dev());
+        let t_new = t1.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        eprintln!("DBG attn bench pos{pos}: old {t_old:.3}ms new {t_new:.3}ms speedup {:.1}x", t_old / t_new);
+    }
+
+    /// Split-K paged decode attention must match the reference single-block kernel.
+    #[test]
+    fn attn_paged_sk_matches_batch() {
+        let Some(cu) = Cuda::load() else { return; };
+        if !cu.device_ready() { return; }
+        let (nh, nkv, hd, ctx) = (32usize, 2usize, 128usize, 4096usize);
+        let bs_shift = 4usize; // 16-token blocks
+        let scale = 1.0 / (hd as f32).sqrt();
+        for &(pos, win) in &[(37usize, 0usize), (300, 0), (1500, 0), (2400, 0), (2400, 512), (4095, 0)] {
+            // paged layout: shuffled block table over enough blocks
+            let nblocks = (ctx + 15) / 16;
+            let mut table: Vec<i32> = (0..nblocks as i32).collect();
+            // deterministic shuffle
+            let mut seed = 7u32;
+            for i in (1..nblocks).rev() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let j = (seed as usize) % (i + 1);
+                table.swap(i, j);
+            }
+            let kc: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.013).sin()).collect();
+            let vc: Vec<f32> = (0..ctx * nkv * hd).map(|i| (i as f32 * 0.017).cos()).collect();
+            let q: Vec<f32> = (0..nh * hd).map(|i| (i as f32 * 0.019).sin()).collect();
+            let d_k = cu.alloc_buf(kc.len() * 4).unwrap();
+            let d_v = cu.alloc_buf(vc.len() * 4).unwrap();
+            let d_q = cu.alloc_buf(q.len() * 4).unwrap();
+            let d_o1 = cu.alloc_buf(q.len() * 4).unwrap();
+            let d_o2 = cu.alloc_buf(q.len() * 4).unwrap();
+            let d_s = cu.alloc_buf(nh * ctx * 4).unwrap();
+            let d_part = cu.alloc_buf(nh * 32 * (hd + 2) * 4).unwrap();
+            let d_pos = cu.alloc_buf(4).unwrap();
+            let d_tbl = cu.alloc_buf(table.len() * 4).unwrap();
+            assert!(cu.upload(&d_k, &kc));
+            assert!(cu.upload(&d_v, &vc));
+            assert!(cu.upload(&d_q, &q));
+            assert!(cu.upload(&d_pos, &[pos as f32]));
+            // positions are ints, not floats — write raw
+            assert!(cu.download(&d_pos, &mut vec![0f32;1]) || true);
+            unsafe {
+                let pbytes = (pos as i32).to_le_bytes();
+                let mut one = [0f32; 1];
+                one[0] = f32::from_le_bytes(pbytes);
+                assert!(cu.upload(&d_pos, &one));
+            }
+            assert!(cu.upload(&d_tbl, &table.iter().map(|&x| x as f32).collect::<Vec<_>>()));
+            // table as raw int bytes
+            unsafe {
+                let raw: Vec<u8> = table.iter().flat_map(|x| x.to_le_bytes()).collect();
+                let floats: Vec<f32> = raw.chunks(4).map(|c| f32::from_le_bytes([c[0],c[1],c[2],c[3]])).collect();
+                assert!(cu.upload(&d_tbl, &floats));
+            }
+            assert!(cu.attn_paged_batch(&d_q, &d_k, &d_v, &d_o1, &d_s, &d_pos, &d_tbl, nblocks as usize, nh, nkv, hd, scale, 1, ctx, bs_shift, win));
+            assert!(cu.attn_paged_sk(&d_q, &d_k, &d_v, &d_part, &d_o2, &d_pos, &d_tbl, nblocks as usize, nh, nkv, hd, scale, 1, bs_shift, win, ctx));
+            assert!(cu.sync_dev());
+            let mut o1 = vec![0f32; q.len()];
+            let mut o2 = vec![0f32; q.len()];
+            assert!(cu.download(&d_o1, &mut o1));
+            assert!(cu.download(&d_o2, &mut o2));
+            let mut worst = 0f32;
+            for i in 0..o1.len() {
+                worst = worst.max((o1[i] - o2[i]).abs());
+            }
+            eprintln!("DBG attn_sk pos={pos} win={win} worst={worst:.6}");
+            assert!(worst < 2e-4, "split-K paged attention diverges at pos {pos} win {win}: {worst}");
         }
     }
 

@@ -4087,6 +4087,152 @@ extern "C" __global__ void attn_paged_batch(const float *__restrict__ q,
     }
 }
 
+// attn_paged_sk: split-K flash-decode attention over paged KV. The single
+// block-per-head design (attn_paged_batch) serialized the whole position
+// sweep inside each thread and flew only n_head*rows blocks (~2% occupancy
+// on big parts) — measured 0.9-1.1ms/layer at ctx 2.4k, 40-50x above the
+// bandwidth floor. Here positions split into up to APSK_MAXT tiles, one
+// block per (head, tile) pair computes a partial in exp(s-mx) units, and
+// attn_paged_sk_comb merges tiles with exact flash rescaling. Tile geometry
+// derives deterministically from the row position INSIDE both kernels, so
+// positions can live in device memory and the pair stays CUDA-graph safe.
+#define APSK_MAXT 32
+
+extern "C" __global__ void attn_paged_sk(const float *__restrict__ q,
+                                         const float *__restrict__ kc,
+                                         const float *__restrict__ vc,
+                                         float *__restrict__ part,
+                                         const int *__restrict__ positions,
+                                         const int *__restrict__ tables,
+                                         int table_stride, int n_head,
+                                         int n_kv, int hd, float scale,
+                                         int bs_shift, int win) {
+    extern __shared__ float sm[];
+    float *qs = sm;              // hd
+    float *red = qs + hd;        // 4
+    float *wpart = red + 4;      // 8 * hd
+    float *sc = wpart + 8 * hd;  // tile_sz
+    const int t = threadIdx.x;
+    const int row = blockIdx.x / n_head;
+    const int h = blockIdx.x - row * n_head;
+    const int tile = blockIdx.y;
+    const int grp = n_head / n_kv;
+    const int kh = h / grp;
+    const int pos = positions[row];
+    const int lo = (win > 0 && pos + 1 > win) ? pos + 1 - win : 0;
+    const int span = pos + 1 - lo;
+    int tile_sz = (span + APSK_MAXT - 1) / APSK_MAXT;
+    if (tile_sz < 64) tile_sz = 64;
+    const int p0 = lo + tile * tile_sz;
+    if (p0 > pos) return;
+    const int p1 = min(p0 + tile_sz, pos + 1);
+    if (t < hd) qs[t] = q[((long)row * n_head + h) * hd + t];
+    __syncthreads();
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int nwarp = 8; // 256 threads
+    const int cpl = hd / 32;
+    for (int p = p0 + warp; p < p1; p += nwarp) {
+        const long phys = kv_phys_pos(tables, table_stride, row, p, bs_shift);
+        const float *krow = kc + (phys * n_kv + kh) * hd;
+        float acc = 0.0f;
+        for (int c = lane * cpl; c < (lane + 1) * cpl; c++) acc += qs[c] * krow[c];
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) sc[p - p0] = acc * scale;
+    }
+    __syncthreads();
+    const int cnt = p1 - p0;
+    if (warp == 0) {
+        float mx = -1e30f;
+        for (int p = lane; p < cnt; p += 32) mx = fmaxf(mx, sc[p]);
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+        if (lane == 0) red[0] = mx;
+    }
+    __syncthreads();
+    const float mx = red[0];
+    if (warp == 0) {
+        float sum = 0.0f;
+        for (int p = lane; p < cnt; p += 32) {
+            const float e = expf(sc[p] - mx);
+            sc[p] = e;
+            sum += e;
+        }
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) red[1] = sum;
+    }
+    __syncthreads();
+    float *prow = part + ((long)blockIdx.x * APSK_MAXT + tile) * (hd + 2);
+    if (cpl >= 1 && cpl <= 8 && (hd & 31) == 0) {
+        float acc[8];
+        for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+        for (int p = p0 + warp; p < p1; p += nwarp) {
+            const float w = sc[p - p0];
+            const long phys = kv_phys_pos(tables, table_stride, row, p, bs_shift);
+            const float *vrow = vc + (phys * n_kv + kh) * hd + lane * cpl;
+            for (int c = 0; c < cpl; c++) acc[c] += w * vrow[c];
+        }
+        for (int c = 0; c < cpl; c++) wpart[warp * hd + lane * cpl + c] = acc[c];
+        __syncthreads();
+        if (t < hd) {
+            float a = 0.0f;
+            for (int w = 0; w < nwarp; w++) a += wpart[w * hd + t];
+            prow[t] = a;
+        }
+    } else {
+        if (t < hd) {
+            float acc = 0.0f;
+            for (int p = p0; p < p1; p++) {
+                const long phys = kv_phys_pos(tables, table_stride, row, p, bs_shift);
+                acc += sc[p - p0] * vc[(phys * n_kv + kh) * hd + t];
+            }
+            prow[t] = acc;
+        }
+    }
+    if (t == 0) {
+        prow[hd] = mx;
+        prow[hd + 1] = red[1];
+    }
+}
+
+extern "C" __global__ void attn_paged_sk_comb(const float *__restrict__ part,
+                                              const int *__restrict__ positions,
+                                              float *__restrict__ out,
+                                              int n_head, int hd, int win) {
+    const int t = threadIdx.x;
+    const int row = blockIdx.x / n_head;
+    const int h = blockIdx.x - row * n_head;
+    const int pos = positions[row];
+    const int lo = (win > 0 && pos + 1 > win) ? pos + 1 - win : 0;
+    const int span = pos + 1 - lo;
+    int tile_sz = (span + APSK_MAXT - 1) / APSK_MAXT;
+    if (tile_sz < 64) tile_sz = 64;
+    const int ntiles = (span + tile_sz - 1) / tile_sz;
+    __shared__ float redsh[2];
+    const float *base = part + ((long)blockIdx.x * APSK_MAXT) * (hd + 2);
+    if (t == 0) {
+        float m = -1e30f;
+        for (int i = 0; i < ntiles; i++) m = fmaxf(m, base[(long)i * (hd + 2) + hd]);
+        float s = 0.0f;
+        for (int i = 0; i < ntiles; i++) {
+            const float mi = base[(long)i * (hd + 2) + hd];
+            s += base[(long)i * (hd + 2) + hd + 1] * expf(mi - m);
+        }
+        redsh[0] = m;
+        redsh[1] = s;
+    }
+    __syncthreads();
+    const float m = redsh[0];
+    const float inv = redsh[1] > 0.0f ? 1.0f / redsh[1] : 0.0f;
+    if (t < hd) {
+        float acc = 0.0f;
+        for (int i = 0; i < ntiles; i++) {
+            const float *prow = base + (long)i * (hd + 2);
+            acc += prow[t] * expf(prow[hd] - m);
+        }
+        out[((long)row * n_head + h) * hd + t] = acc * inv;
+    }
+}
+
 extern "C" __global__ void attn_paged_int8_batch(const float *__restrict__ q,
                                                  const signed char *__restrict__ k8,
                                                  const signed char *__restrict__ v8,
