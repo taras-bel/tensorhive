@@ -1590,8 +1590,32 @@ fn logits_qwen4exp(
     }
     let mut st = Q4State::new(&eng.cfg);
     let mut per_pos: Vec<Vec<f32>> = Vec::with_capacity(ids.len());
-    for &t in &ids {
-        per_pos.push(eng.forward(&mut st, t)?);
+    if std::env::var_os("TENSORHIVE_Q4_WIN").is_some() && ids.len() > 1 {
+        // windowed mode: only the last position of each window carries logits
+        // — re-run single-position forwards is NOT what we measure; instead
+        // collect per-window finals at their absolute positions
+        let win_n: usize = std::env::var("TENSORHIVE_Q4_WINN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+            .clamp(1, 4);
+        per_pos = (0..ids.len()).map(|_| Vec::new()).collect();
+        let mut it = ids.as_slice();
+        let mut base = 0usize;
+        while !it.is_empty() {
+            let n = it.len().min(win_n);
+            let (head, tail) = it.split_at(n);
+            let batch = eng.forward_win(&mut st, head)?;
+            if let Some(last) = batch.into_iter().last() {
+                per_pos[base + n - 1] = last;
+            }
+            base += n;
+            it = tail;
+        }
+    } else {
+        for &t in &ids {
+            per_pos.push(eng.forward(&mut st, t)?);
+        }
     }
     let mut positions = Vec::new();
     for (i, row) in per_pos.iter().enumerate() {
@@ -2375,10 +2399,18 @@ async fn models() -> axum::Json<serde_json::Value> {
 struct Q4Session {
     st: tensorhive::qwen4exp::Q4State,
     processed: Vec<u32>,
+    /// Byte-exact text representation of `processed` for prefix alignment:
+    /// the last prompt text plus every generated token's decoded bytes.
+    /// Reuse compares at TEXT level because retokenizing the assistant's
+    /// own output is not id-injective at BPE merge boundaries — the ids
+    /// diverge even when the conversation text is byte-identical, and the
+    /// id-level LCP then throws away a perfectly reusable session.
+    text_form: Vec<u8>,
 }
 
 struct Q4Job {
     ids: Vec<u32>,
+    segments: Vec<(String, bool)>,
     params: tensorhive::sample::GenParams,
     tx: tokio::sync::mpsc::Sender<StreamMsg>,
 }
@@ -2422,12 +2454,13 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
             let mut sess = Q4Session {
                 st: Q4State::new(&eng.cfg),
                 processed: Vec::new(),
+                text_form: Vec::new(),
             };
             eprintln!("[qwen4exp-server] driver ready");
             let gg2 = Gguf::open(&path2).expect("reopening gguf for driver tokenizer");
             let dtok = Tokenizer::from_gguf(&gg2).expect("driver tokenizer");
             while let Ok(job) = job_rx.recv() {
-                let r = q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.params, |bytes| {
+                let r = q4_drive(&eng, &dtok, &mut sess, &job.ids, &job.segments, &job.params, |bytes| {
                     job.tx.blocking_send(StreamMsg::Text(String::from_utf8_lossy(bytes).to_string())).is_ok()
                 });
                 match r {
@@ -2484,6 +2517,28 @@ fn q4_encode(state: &Q4Server, segments: &[(String, bool)]) -> Result<Vec<u32>> 
 
 /// Drive one full generation inside the session lock. Runs on a blocking
 /// thread: forward() is synchronous CPU/GPU work. Token pieces are pushed
+/// Is byte offset `off` strictly inside a `<|...|>` control-token span?
+fn inside_control_token(bytes: &[u8], off: usize) -> bool {
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'|' {
+            let mut j = i + 2;
+            while j + 1 < bytes.len() && !(bytes[j] == b'|' && bytes[j + 1] == b'>') {
+                j += 1;
+            }
+            if j + 1 < bytes.len() {
+                if off > i && off < j + 2 {
+                    return true;
+                }
+                i = j + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// into `sink` as they become valid UTF-8; the return value is the finish
 /// reason plus usage counters. The session's `processed` invariant is
 /// maintained token-for-token with what the state actually consumed.
@@ -2492,37 +2547,125 @@ fn q4_drive(
     tok: &tensorhive::tokenizer::Tokenizer,
     sess: &mut Q4Session,
     ids: &[u32],
+    segments: &[(String, bool)],
     params: &tensorhive::sample::GenParams,
     mut sink: impl FnMut(&[u8]) -> bool,
 ) -> Result<(usize, usize, &'static str)> {
     use tensorhive::sample::Sampler;
 
     // Prefix reuse: the session state is valid for exactly `processed`.
-    // Pure extension -> prefill only the suffix; anything else -> reset.
-    let lcp = ids
-        .iter()
-        .zip(sess.processed.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-    // Pure extension -> prefill only the suffix; anything else -> reset.
-    // An EXACT repeat (delta would be empty) must reset too: with no prompt
-    // token consumed there are no logits to seed sampling from, and the
-    // state-position bookkeeping would desync.
-    let delta_start = if !sess.processed.is_empty() && lcp == sess.processed.len() && lcp < ids.len() {
-        lcp
-    } else {
+    // First try TEXT-level alignment: the reconstruction the client sends
+    // is byte-identical at text level even when BPE retokenization diverges
+    // at merge boundaries, so a text-prefix match means the whole session is
+    // reusable and only the genuinely-new suffix needs tokenizing+prefill.
+    let prompt_text: Vec<u8> = segments.iter().flat_map(|(t, _)| t.as_bytes().iter().copied()).collect();
+    let mut suffix_ids: Option<Vec<u32>> = None;
+    let mut delta_start = 0usize;
+    if !sess.processed.is_empty() && std::env::var_os("TENSORHIVE_REUSEDBG").is_some() {
+        let sw = prompt_text.starts_with(&sess.text_form);
+        let diff = sess.text_form.iter().zip(prompt_text.iter()).position(|(a, b)| a != b);
+        eprintln!("[reusedbg] tf_len={} prompt_len={} starts_with={} first_diff={:?}",
+            sess.text_form.len(), prompt_text.len(), sw, diff);
+        if let Some(d) = diff {
+            let lo = d.saturating_sub(10);
+            eprintln!("[reusedbg] tf_ctx={:?} prompt_ctx={:?}",
+                String::from_utf8_lossy(&sess.text_form[lo..(d + 12).min(sess.text_form.len())]),
+                String::from_utf8_lossy(&prompt_text[lo..(d + 12).min(prompt_text.len())]));
+        }
+    }
+    if !sess.processed.is_empty()
+        && sess.text_form.len() < prompt_text.len()
+        && prompt_text.starts_with(&sess.text_form)
+    {
+        // locate the segment boundary at the aligned length. The assistant
+        // content always ends where template markup resumes, so a proper
+        // boundary exists in the structured chat pattern; raw completion
+        // prompts are a single literal segment — splitting inside one is
+        // sound because literal text carries no control-token structure, and
+        // the regenerated suffix still decodes to exactly the prompt bytes.
+        let want = sess.text_form.len();
+        let mut acc = 0usize;
+        let mut boundary: Option<usize> = None;
+        let mut split: Option<(usize, usize)> = None; // (segment idx, byte offset)
+        for (i, (t, markup)) in segments.iter().enumerate() {
+            if acc == want {
+                boundary = Some(i);
+                break;
+            }
+            if acc + t.len() > want {
+                let off = want - acc;
+                // markup segments may also split: generation ends where the
+                // template markup resumes, so the cut practically never lands
+                // inside control-token text — but verify, since a control
+                // token torn in half would parse as meaningless pieces
+                if t.is_char_boundary(off) && !inside_control_token(t.as_bytes(), off) {
+                    split = Some((i, off));
+                }
+                break;
+            }
+            acc += t.len();
+        }
+        if boundary.is_none() && split.is_none() && acc == want {
+            boundary = Some(segments.len());
+        }
+        let suffix_segs: Vec<(String, bool)> = if let Some(bi) = boundary {
+            segments[bi..].to_vec()
+        } else if let Some((si, off)) = split {
+            let mut v = vec![(segments[si].0[off..].to_string(), segments[si].1)];
+            v.extend_from_slice(&segments[si + 1..]);
+            v
+        } else {
+            Vec::new()
+        };
+        if std::env::var_os("TENSORHIVE_REUSEDBG").is_some() {
+            eprintln!("[reusedbg] boundary={:?} split={:?} segs={}", boundary, split, suffix_segs.len());
+        }
+        if !suffix_segs.is_empty() {
+            let suf = tok.encode_segments(&suffix_segs);
+            if std::env::var_os("TENSORHIVE_REUSEDBG").is_some() {
+                eprintln!("[reusedbg] suffix_ids={}", suf.len());
+            }
+            if !suf.is_empty() {
+                suffix_ids = Some(suf);
+                delta_start = sess.processed.len();
+            }
+        }
+    }
+    if suffix_ids.is_none() {
+        // id-level fallback: pure extension reuse, anything else resets.
+        // An EXACT repeat (delta would be empty) must reset too: with no
+        // prompt token consumed there are no logits to seed sampling from,
+        // and the state-position bookkeeping would desync.
+        let lcp = ids
+            .iter()
+            .zip(sess.processed.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        delta_start = if !sess.processed.is_empty() && lcp == sess.processed.len() && lcp < ids.len() {
+            lcp
+        } else {
+            0
+        };
+    }
+    if delta_start == 0 {
         sess.st = tensorhive::qwen4exp::Q4State::new(&eng.cfg);
         sess.processed.clear();
-        0
-    };
+        sess.text_form.clear();
+    }
     let reused = delta_start;
+    // the token sequence this drive will prefill: normally the tail of the
+    // caller-encoded ids; with text alignment the freshly-encoded suffix
+    let prefill_ids: Vec<u32> = match &suffix_ids {
+        Some(s) => s.clone(),
+        None => ids[delta_start..].to_vec(),
+    };
 
     let t_drive = std::time::Instant::now();
-    let nprefill = ids.len() - delta_start;
-    eprintln!("[q4job] start: ids={} reused={} prefill={} lcp={} processed={}", ids.len(), reused, nprefill, lcp, sess.processed.len());
+    let nprefill = prefill_ids.len();
+    eprintln!("[q4job] start: ids={} reused={} prefill={} processed={} textalign={}", ids.len(), reused, nprefill, sess.processed.len(), suffix_ids.is_some());
     let mut logits = Vec::new();
     let mut pf = 0usize;
-    for &t in &ids[delta_start..] {
+    for &t in &prefill_ids {
         logits = eng.forward(&mut sess.st, t)?;
         sess.processed.push(t);
         pf += 1;
@@ -2531,6 +2674,9 @@ fn q4_drive(
         }
     }
     eprintln!("[q4job] prefill done in {:.1}s", t_drive.elapsed().as_secs_f64());
+    // the consumed prompt stream's text form is exactly the incoming prompt
+    // text — the representation future reconstructions will byte-match against
+    sess.text_form = prompt_text.clone();
     if ids.is_empty() {
         anyhow::bail!("empty prompt");
     }
@@ -2574,19 +2720,24 @@ fn q4_drive(
                 break;
             }
         }
+        // consume every emitted token into the session state immediately —
+        // the processed invariant then covers the whole emitted stream even
+        // when generation ends by length or a byte stop-sequence, which the
+        // text-level reuse alignment depends on for an exact boundary
+        logits = eng.forward(&mut sess.st, next)?;
+        sess.processed.push(next);
+        sess.text_form.extend_from_slice(&piece);
         if stop_bytes.iter().any(|s| !s.is_empty() && out_bytes.len() >= s.len() && out_bytes.ends_with(s)) {
             finish = "stop";
             break;
         }
         recent.push(next);
         generated += 1;
-        if generated >= params.max_tokens {
-            break;
-        }
-        logits = eng.forward(&mut sess.st, next)?;
-        sess.processed.push(next);
         if generated % 32 == 0 {
             eprintln!("[q4job] decode {generated} at {:.1}s", t_drive.elapsed().as_secs_f64());
+        }
+        if generated >= params.max_tokens {
+            break;
         }
     }
     if !pending.is_empty() {
@@ -2594,7 +2745,7 @@ fn q4_drive(
         sink(&rest);
     }
     eprintln!("[q4job] done: finish={finish} generated={generated} in {:.1}s", t_drive.elapsed().as_secs_f64());
-    Ok((reused + (ids.len() - delta_start), generated, finish))
+    Ok((reused + nprefill, generated, finish))
 }
 
 async fn q4_run_request(
@@ -2615,7 +2766,7 @@ async fn q4_run_request(
     // arrival order. 128 chunks of backlog is minutes of generated text —
     // a client slower than that has effectively disconnected anyway.
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamMsg>(128);
-    if state.job_tx.send(Q4Job { ids, params, tx }).is_err() {
+    if state.job_tx.send(Q4Job { ids, segments, params, tx }).is_err() {
         return error_json("generation failed: driver thread is not running").into_response();
     }
     if !stream {
