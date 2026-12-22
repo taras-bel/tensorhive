@@ -3742,6 +3742,61 @@ impl Q4Exp {
         self.ffn_combine_tail(l, devres_consumer, epilog)
     }
 
+    /// Windowed-prefill split variant of qsa_outproj_combine_tail: the
+    /// attention-output projection plus its combine into the residual ONLY —
+    /// no ffn hc chain, no router gemv. The windowed QSA restructure runs the
+    /// batched ffn hc chain + router for all positions at once afterwards
+    /// (shared with the GDN layer tail), so the per-position chain must stop
+    /// right after the attention output has been folded into ws.res.
+    fn qsa_attnout_combine_win(&self, l: usize) -> Option<()> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let n = format!("blk.{l}.attn_output.weight");
+        let t = self.w.t(&n).ok()?;
+        let b = self.w.g.tensor_bytes(t).ok()?;
+        let cols = t.dims[0] as usize;
+        let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+        let wptr = cu.quant_weight_ptr(&n, rows, cols, t.dtype, b)?;
+        let cfg = &self.cfg;
+        let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.proj.ptr(), cols, ws.q8v.ptr(), ws.q8s.ptr());
+        let epilog = q8ok
+            && Self::ssm_epilogue_enabled()
+            && t.dtype == quant::GGML_TYPE_Q8_0
+            && rows == cfg.n_embd
+            && cols % 32 == 0
+            && cols <= 8192
+            && cu.has_kernel("gemv_q8_0_q8_combine")
+            && match quant::nbytes(quant::GGML_TYPE_Q8_0, cols) {
+                Ok(rb) => {
+                    let inv = 1.0 / cfg.hc as f32;
+                    let inj = unsafe { (ws.lo_inj.ptr() as *mut u8).add(cfg.hc_lr * 4) as *mut std::ffi::c_void };
+                    cu.gemv_q8_0_q8_combine_ptr(
+                        wptr, ws.q8v.ptr(), ws.q8s.ptr(), ws.attnout.ptr(),
+                        ws.res.ptr(), inj, rows, cols, rb, rb / 34,
+                        cfg.n_embd, cfg.hc, inv,
+                    )
+                }
+                Err(_) => false,
+            };
+        let done = if epilog {
+            true
+        } else if q8ok {
+            Self::gemv_chain_q8(cu, ws, wptr, rows, cols, t.dtype, ws.proj.ptr(), ws.attnout.ptr())
+        } else {
+            cu.gemv_dev_raw_float_ptr(wptr, rows, cols, t.dtype, ws.proj.ptr(), ws.attnout.ptr())
+        };
+        if !done {
+            return None;
+        }
+        if !epilog {
+            let inv = 1.0 / cfg.hc as f32;
+            if !Self::combine_launch(ws, cu, &ws.attnout, cfg.n_embd, cfg.hc, cfg.hc_lr, inv) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     /// QSA attention-side capturable sequence: hc mixing chain plus the five
     /// projections (q, k, v, indexer q, indexer k) written contiguously into
     /// the proj slab. Returns nothing — the caller downloads the slab after
@@ -9718,10 +9773,146 @@ impl Q4Exp {
                 }
             }
             let nogdn = std::env::var_os("TENSORHIVE_Q4_WINNOGDN").is_some();
-            if cfg.recurrent[l] && !nogdn {
-                // ---------- GDN layer: windowed dense chain ----------
-                let dbg = dbg_first;
-                if dbg { dbg_first = false; }
+            let qsa_win_fast = !cfg.recurrent[l]
+                && self.qsadev.get(l).and_then(|q| q.as_ref()).is_some()
+                && pos0 + npos <= self.qsa_cap();
+            let win_legacy = (cfg.recurrent[l] && nogdn) || (!cfg.recurrent[l] && !qsa_win_fast);
+            let dbg = dbg_first;
+            if dbg { dbg_first = false; }
+            let __tproj = std::time::Instant::now();
+            if win_legacy {
+                // ---------- QSA layer: per-position fallback ----------
+                let __tqsa = std::time::Instant::now();
+                for p in 0..npos {
+                    let pos = pos0 + p;
+                    // copy res slice into the single-pos workspace
+                    {
+                        let srcp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                        let mut a_s = srcp;
+                        let mut a_d = ws.res.ptr();
+                        let mut a_n = hce as i64;
+                        let mut args = [
+                            crate::cuda::Cuda::arg_ptr(&mut a_s),
+                            crate::cuda::Cuda::arg_ptr(&mut a_d),
+                            crate::cuda::Cuda::arg_i64(&mut a_n),
+                        ];
+                        if !cu.launch("dcopy", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
+                            anyhow::bail!("win qsa res copy-in failed l{l}");
+                        }
+                    }
+                    // publish pos
+                    {
+                        let mut a_p = ws.posd.ptr();
+                        let mut a_v = pos as i32;
+                        let mut args = [
+                            crate::cuda::Cuda::arg_ptr(&mut a_p),
+                            crate::cuda::Cuda::arg_i32(&mut a_v),
+                        ];
+                        if !cu.launch("pos_set", 1, 1, 0, &mut args) {
+                            anyhow::bail!("win pos publish failed");
+                        }
+                    }
+                    if cfg.recurrent[l] {
+                        if self.gdn_merged_tail(l, false).is_none() {
+                            anyhow::bail!("win gdn fallback chain failed l{l}");
+                        }
+                    } else if self.qsa_attn_tail(l).is_none() {
+                        anyhow::bail!("win qsa attn chain failed l{l}");
+                    }
+                    let qsa_fast_cap = self.qsa_cap();
+                    let qsa_fast = cfg.recurrent[l] || (pos + 1 <= qsa_fast_cap
+                        && self.qsadev.get(l).and_then(|q| q.as_ref()).is_some());
+                    if !qsa_fast {
+                        if st.kv_len[l] == 0 && pos > 0 {
+                            if let Some(qd) = self.qsadev.get(l).and_then(|q| q.as_ref()) {
+                                self.qsa_reconstruct_host(st, l, qd, cu, pos)?;
+                            }
+                        }
+                        if !cu.sync_dev() {
+                            anyhow::bail!("win qsa sync l{l}");
+                        }
+                        let layout = self.qsa_proj_layout(l).ok_or_else(|| anyhow::anyhow!("qsa layout"))?;
+                        let total: usize = layout.iter().sum();
+                        let mut slab = vec![0f32; total];
+                        if !cu.download_pin(ws.proj.ptr(), slab.as_mut_ptr(), total) {
+                            if !cu.download(&ws.proj, &mut slab) {
+                                anyhow::bail!("win qsa slab download");
+                            }
+                        }
+                        let (rq, rk, rv, riq, rik) = (layout[0], layout[1], layout[2], layout[3], layout[4]);
+                        let q_full = slab[..rq].to_vec();
+                        let k_cur = slab[rq..rq + rk].to_vec();
+                        let v_cur = slab[rq + rk..rq + rk + rv].to_vec();
+                        let q_idx = slab[rq + rk + rv..rq + rk + rv + riq].to_vec();
+                        let k_idx = slab[rq + rk + rv + riq..].to_vec();
+                        let attn_out = self.qsa_core(st, l, q_full, k_cur, v_cur, q_idx, k_idx, pos)?;
+                        let bytes: &[u8] = unsafe {
+                            std::slice::from_raw_parts(attn_out.as_ptr() as *const u8, attn_out.len() * 4)
+                        };
+                        if !cu.upload_bytes(&ws.proj, bytes) {
+                            anyhow::bail!("win attnout upload l{l}");
+                        }
+                    }
+                    if !cfg.recurrent[l] && self.qsa_outproj_combine_tail(l, false).is_none() {
+                        anyhow::bail!("win qsa combine chain failed l{l}");
+                    }
+                    // MoE tail: router was launched inside the combine tail
+                    // writing ws.proj2 — resolve per position through the
+                    // single-pos workspace, combine into ws.res, copy back.
+                    if !cu.sync_dev() {
+                        anyhow::bail!("win qsa router sync l{l}");
+                    }
+                    let mut logits_buf = vec![0f32; nexp_logits];
+                    if !ws.pin.is_null() && nexp_logits <= ws.pin_floats {
+                        let pp = unsafe { (ws.pin as *const u8)
+                            .add(Self::logit_slot_byte_off(ws.pin_floats, l)) as *const f32 };
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(pp, logits_buf.as_mut_ptr(), nexp_logits);
+                        }
+                    } else if !cu.download(&ws.proj2, &mut logits_buf) {
+                        anyhow::bail!("win qsa logits download l{l}");
+                    }
+                    let gate_logit = logits_buf[cfg.n_expert];
+                    let mut router: Vec<f32> = logits_buf[..cfg.n_expert].to_vec();
+                    softmax(&mut router);
+                    let k = cfg.n_expert_used.min(cfg.n_expert);
+                    let mut order: Vec<usize> = (0..router.len()).collect();
+                    order.sort_by(|&a, &b| router[b].partial_cmp(&router[a]).unwrap_or(std::cmp::Ordering::Equal));
+                    order.truncate(k);
+                    if std::env::var_os("TENSORHIVE_Q4_WROUTE").is_some() {
+                        eprintln!("[wroute] l{} w{} p{} pos{} ord {:?}", l, pos0, p, pos, order);
+                    }
+                    let wsum: f32 = order.iter().map(|&e| router[e]).sum();
+                    let renorm = if wsum > 0.0 { wsum } else { 1.0 };
+                    let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm, p, None)?;
+                    if dev.is_none() {
+                        anyhow::bail!("win qsa moe incomplete l{l} p{p}");
+                    }
+                    let ews = self.expws.as_ref().ok_or_else(|| anyhow::anyhow!("no expws"))?;
+                    if !Self::combine_launch(ws, cu, &ews.ff, n_embd, hc, hclr, inv) {
+                        anyhow::bail!("win qsa ffn combine l{l}");
+                    }
+                    if !cu.sync_dev() {
+                        anyhow::bail!("win qsa combine sync l{l}");
+                    }
+                    {
+                        let dstp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                        let mut a_s = ws.res.ptr();
+                        let mut a_d = dstp;
+                        let mut a_n = hce as i64;
+                        let mut args = [
+                            crate::cuda::Cuda::arg_ptr(&mut a_s),
+                            crate::cuda::Cuda::arg_ptr(&mut a_d),
+                            crate::cuda::Cuda::arg_i64(&mut a_n),
+                        ];
+                        if !cu.launch("dcopy", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
+                            anyhow::bail!("win qsa res copy-out failed l{l}");
+                        }
+                    }
+                }
+                WIN_QSA_NS.fetch_add(__tqsa.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                if cfg.recurrent[l] {
                 if session_start {
                     if let Some(gd) = self.gdndev.get(l).and_then(|g| g.as_ref()) {
                         let conv_chz = cfg.ssm_d_state * cfg.ssm_n_group * 2 + cfg.ssm_d_state * cfg.ssm_dt_rank;
@@ -9737,7 +9928,6 @@ impl Q4Exp {
                     anyhow::bail!("win hc attn chain failed l{l}");
                 }
                 WIN_HC_NS.fetch_add(__thc.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                let __tproj = std::time::Instant::now();
                 if dbg { Self::windbg_slab(cu, ww.mixed_w.ptr(), npos, 2048, 2048, "mixed_attn", l); }
                 let gd = self.gdndev.get(l).and_then(|g| g.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("no gdndev l{l}"))?;
@@ -9955,6 +10145,66 @@ impl Q4Exp {
                     }
                 }
                 if dbg { Self::windbg_slab(cu, ww.res_w.ptr(), npos, hce, hce, "res_postattn", l); }
+                } else {
+                // ---------- QSA layer: windowed attention-side ----------
+                // Per-position attention chains launched back-to-back with no
+                // host roundtrips: stream ordering makes position p's kv writes
+                // visible to position p+1 naturally. Each chain ends after the
+                // attention output is combined into ws.res; the post-attention
+                // residual goes back into its res_w slot and the shared batched
+                // tail (ffn hc chain, router, union MoE) takes over — identical
+                // layer-end state to what the per-position fallback produced.
+                let __tqsa = std::time::Instant::now();
+                for p in 0..npos {
+                    let pos = pos0 + p;
+                    {
+                        let srcp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                        let mut a_s = srcp;
+                        let mut a_d = ws.res.ptr();
+                        let mut a_n = hce as i64;
+                        let mut args = [
+                            crate::cuda::Cuda::arg_ptr(&mut a_s),
+                            crate::cuda::Cuda::arg_ptr(&mut a_d),
+                            crate::cuda::Cuda::arg_i64(&mut a_n),
+                        ];
+                        if !cu.launch("dcopy", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
+                            anyhow::bail!("win qsa res copy-in failed l{l}");
+                        }
+                    }
+                    {
+                        let mut a_p = ws.posd.ptr();
+                        let mut a_v = pos as i32;
+                        let mut args = [
+                            crate::cuda::Cuda::arg_ptr(&mut a_p),
+                            crate::cuda::Cuda::arg_i32(&mut a_v),
+                        ];
+                        if !cu.launch("pos_set", 1, 1, 0, &mut args) {
+                            anyhow::bail!("win pos publish failed");
+                        }
+                    }
+                    if self.qsa_attn_tail(l).is_none() {
+                        anyhow::bail!("win qsa attn chain failed l{l}");
+                    }
+                    if self.qsa_attnout_combine_win(l).is_none() {
+                        anyhow::bail!("win qsa outproj combine failed l{l}");
+                    }
+                    {
+                        let dstp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                        let mut a_s = ws.res.ptr();
+                        let mut a_d = dstp;
+                        let mut a_n = hce as i64;
+                        let mut args = [
+                            crate::cuda::Cuda::arg_ptr(&mut a_s),
+                            crate::cuda::Cuda::arg_ptr(&mut a_d),
+                            crate::cuda::Cuda::arg_i64(&mut a_n),
+                        ];
+                        if !cu.launch("dcopy", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
+                            anyhow::bail!("win qsa res copy-out failed l{l}");
+                        }
+                    }
+                }
+                WIN_QSA_NS.fetch_add(__tqsa.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 // ffn hc chain windowed
                 if self.hc_chain_win(ww, l, true,
                         &format!("blk.{l}.hc_ffn_down_inject.weight"),
@@ -10116,137 +10366,6 @@ impl Q4Exp {
                     }
                 }
                 WIN_MOE_NS.fetch_add(__tmoe.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            } else {
-                // ---------- QSA layer: per-position fallback ----------
-                let __tqsa = std::time::Instant::now();
-                for p in 0..npos {
-                    let pos = pos0 + p;
-                    // copy res slice into the single-pos workspace
-                    {
-                        let srcp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
-                        let mut a_s = srcp;
-                        let mut a_d = ws.res.ptr();
-                        let mut a_n = hce as i64;
-                        let mut args = [
-                            crate::cuda::Cuda::arg_ptr(&mut a_s),
-                            crate::cuda::Cuda::arg_ptr(&mut a_d),
-                            crate::cuda::Cuda::arg_i64(&mut a_n),
-                        ];
-                        if !cu.launch("dcopy", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
-                            anyhow::bail!("win qsa res copy-in failed l{l}");
-                        }
-                    }
-                    // publish pos
-                    {
-                        let mut a_p = ws.posd.ptr();
-                        let mut a_v = pos as i32;
-                        let mut args = [
-                            crate::cuda::Cuda::arg_ptr(&mut a_p),
-                            crate::cuda::Cuda::arg_i32(&mut a_v),
-                        ];
-                        if !cu.launch("pos_set", 1, 1, 0, &mut args) {
-                            anyhow::bail!("win pos publish failed");
-                        }
-                    }
-                    if cfg.recurrent[l] {
-                        if self.gdn_merged_tail(l, false).is_none() {
-                            anyhow::bail!("win gdn fallback chain failed l{l}");
-                        }
-                    } else if self.qsa_attn_tail(l).is_none() {
-                        anyhow::bail!("win qsa attn chain failed l{l}");
-                    }
-                    let qsa_fast_cap = self.qsa_cap();
-                    let qsa_fast = cfg.recurrent[l] || (pos + 1 <= qsa_fast_cap
-                        && self.qsadev.get(l).and_then(|q| q.as_ref()).is_some());
-                    if !qsa_fast {
-                        if st.kv_len[l] == 0 && pos > 0 {
-                            if let Some(qd) = self.qsadev.get(l).and_then(|q| q.as_ref()) {
-                                self.qsa_reconstruct_host(st, l, qd, cu, pos)?;
-                            }
-                        }
-                        if !cu.sync_dev() {
-                            anyhow::bail!("win qsa sync l{l}");
-                        }
-                        let layout = self.qsa_proj_layout(l).ok_or_else(|| anyhow::anyhow!("qsa layout"))?;
-                        let total: usize = layout.iter().sum();
-                        let mut slab = vec![0f32; total];
-                        if !cu.download_pin(ws.proj.ptr(), slab.as_mut_ptr(), total) {
-                            if !cu.download(&ws.proj, &mut slab) {
-                                anyhow::bail!("win qsa slab download");
-                            }
-                        }
-                        let (rq, rk, rv, riq, rik) = (layout[0], layout[1], layout[2], layout[3], layout[4]);
-                        let q_full = slab[..rq].to_vec();
-                        let k_cur = slab[rq..rq + rk].to_vec();
-                        let v_cur = slab[rq + rk..rq + rk + rv].to_vec();
-                        let q_idx = slab[rq + rk + rv..rq + rk + rv + riq].to_vec();
-                        let k_idx = slab[rq + rk + rv + riq..].to_vec();
-                        let attn_out = self.qsa_core(st, l, q_full, k_cur, v_cur, q_idx, k_idx, pos)?;
-                        let bytes: &[u8] = unsafe {
-                            std::slice::from_raw_parts(attn_out.as_ptr() as *const u8, attn_out.len() * 4)
-                        };
-                        if !cu.upload_bytes(&ws.proj, bytes) {
-                            anyhow::bail!("win attnout upload l{l}");
-                        }
-                    }
-                    if !cfg.recurrent[l] && self.qsa_outproj_combine_tail(l, false).is_none() {
-                        anyhow::bail!("win qsa combine chain failed l{l}");
-                    }
-                    // MoE tail: router was launched inside the combine tail
-                    // writing ws.proj2 — resolve per position through the
-                    // single-pos workspace, combine into ws.res, copy back.
-                    if !cu.sync_dev() {
-                        anyhow::bail!("win qsa router sync l{l}");
-                    }
-                    let mut logits_buf = vec![0f32; nexp_logits];
-                    if !ws.pin.is_null() && nexp_logits <= ws.pin_floats {
-                        let pp = unsafe { (ws.pin as *const u8)
-                            .add(Self::logit_slot_byte_off(ws.pin_floats, l)) as *const f32 };
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(pp, logits_buf.as_mut_ptr(), nexp_logits);
-                        }
-                    } else if !cu.download(&ws.proj2, &mut logits_buf) {
-                        anyhow::bail!("win qsa logits download l{l}");
-                    }
-                    let gate_logit = logits_buf[cfg.n_expert];
-                    let mut router: Vec<f32> = logits_buf[..cfg.n_expert].to_vec();
-                    softmax(&mut router);
-                    let k = cfg.n_expert_used.min(cfg.n_expert);
-                    let mut order: Vec<usize> = (0..router.len()).collect();
-                    order.sort_by(|&a, &b| router[b].partial_cmp(&router[a]).unwrap_or(std::cmp::Ordering::Equal));
-                    order.truncate(k);
-                    if std::env::var_os("TENSORHIVE_Q4_WROUTE").is_some() {
-                        eprintln!("[wroute] l{} w{} p{} pos{} ord {:?}", l, pos0, p, pos, order);
-                    }
-                    let wsum: f32 = order.iter().map(|&e| router[e]).sum();
-                    let renorm = if wsum > 0.0 { wsum } else { 1.0 };
-                    let dev = self.moe_gpu_multi_devin(&ws.mixed, gate_logit, l, &order, &router, renorm, p, None)?;
-                    if dev.is_none() {
-                        anyhow::bail!("win qsa moe incomplete l{l} p{p}");
-                    }
-                    let ews = self.expws.as_ref().ok_or_else(|| anyhow::anyhow!("no expws"))?;
-                    if !Self::combine_launch(ws, cu, &ews.ff, n_embd, hc, hclr, inv) {
-                        anyhow::bail!("win qsa ffn combine l{l}");
-                    }
-                    if !cu.sync_dev() {
-                        anyhow::bail!("win qsa combine sync l{l}");
-                    }
-                    {
-                        let dstp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
-                        let mut a_s = ws.res.ptr();
-                        let mut a_d = dstp;
-                        let mut a_n = hce as i64;
-                        let mut args = [
-                            crate::cuda::Cuda::arg_ptr(&mut a_s),
-                            crate::cuda::Cuda::arg_ptr(&mut a_d),
-                            crate::cuda::Cuda::arg_i64(&mut a_n),
-                        ];
-                        if !cu.launch("dcopy", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
-                            anyhow::bail!("win qsa res copy-out failed l{l}");
-                        }
-                    }
-                }
-                WIN_QSA_NS.fetch_add(__tqsa.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
         }
         if !ev1.is_null() { cu.evt_mark(ev1); }
