@@ -1304,6 +1304,11 @@ fn generate_qwen4exp(
         let rate = h as f64 / (h + m).max(1) as f64 * 100.0;
         eprintln!("[qwen4exp] expert cache: {h} hits {m} misses ({rate:.1}% hit) resident {mb} MB");
     }
+    {
+        let d = tensorhive::cuda::DEVBUF_DROPS.load(std::sync::atomic::Ordering::Relaxed);
+        let db = tensorhive::cuda::DEVBUF_DROP_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("[cuda] devbuf drops {d} total bytes {} MB", db / 1048576);
+    }
     // benchmark-mode reporting (TENSORHIVE_Q4_BENCH=1): the exact generated
     // id sequence and per-step wall times, printed once after the loop so
     // the decode loop itself is undisturbed. Drives the uniform comparison

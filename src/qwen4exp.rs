@@ -2012,6 +2012,7 @@ pub struct Q4Exp {
     prev_experts: std::sync::Mutex<Vec<Vec<usize>>>,
     qsa1_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     qsa2_graphs: std::sync::Mutex<Vec<Option<usize>>>,
+    win_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     prewarm: std::sync::Mutex<PrewarmState>,
     pop_path: std::path::PathBuf,
     pub w: Weights,
@@ -2101,6 +2102,7 @@ impl Q4Exp {
             prev_experts: std::sync::Mutex::new(Vec::new()),
             qsa1_graphs: std::sync::Mutex::new(Vec::new()),
             qsa2_graphs: std::sync::Mutex::new(Vec::new()),
+            win_graphs: std::sync::Mutex::new(Vec::new()),
             prewarm: std::sync::Mutex::new(PrewarmState { order: Vec::new(), pos: 0, built: false }),
             pop_path: {
                 // benchmark isolation: TENSORHIVE_Q4_POPFILE redirects the
@@ -5789,7 +5791,25 @@ impl Q4Exp {
     /// stream behind the last layer with no intermediate syncs. The host only
     /// syncs once for the logits download. Exact same math as the host path
     /// up to float rounding in the transcendentals; None falls back.
-    fn head_chain_gpu(&self, ws: &HcWorkspace, cu: &crate::cuda::Cuda) -> Option<Vec<f32>> {
+    /// Persistent device logits buffer behind the head chain, allocated once.
+    fn head_logit_devptr(cu: &crate::cuda::Cuda, vocab: usize) -> Option<*mut std::ffi::c_void> {
+        static LOGITDEV: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut lp = LOGITDEV.load(std::sync::atomic::Ordering::Relaxed);
+        if lp == 0 {
+            let p = cu.alloc_raw(vocab * 4)?;
+            match LOGITDEV.compare_exchange(0, p as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
+                Ok(_) => lp = p as usize,
+                Err(v) => lp = v,
+            }
+        }
+        Some(lp as *mut std::ffi::c_void)
+    }
+
+    /// Capturable head kernel sequence: grouped norm, hc down/up mixing,
+    /// gate mix, vocab projection into the persistent device logits buffer.
+    /// Returns the device pointer the logits land in; the caller syncs and
+    /// downloads (outside any graph capture).
+    fn head_chain_kernels(&self, ws: &HcWorkspace, cu: &crate::cuda::Cuda) -> Option<*mut std::ffi::c_void> {
         if std::env::var_os("TENSORHIVE_Q4_NOGPUHEAD").is_some() {
             return None;
         }
@@ -5816,17 +5836,7 @@ impl Q4Exp {
             }
         }
 
-        // logits device buffer, allocated once
-        static LOGITDEV: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let vocab = cfg.vocab;
-        let mut lp = LOGITDEV.load(std::sync::atomic::Ordering::Relaxed);
-        if lp == 0 {
-            let p = cu.alloc_raw(vocab * 4)?;
-            match LOGITDEV.compare_exchange(0, p as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
-                Ok(_) => lp = p as usize,
-                Err(v) => lp = v,
-            }
-        }
+        let lp = Self::head_logit_devptr(cu, cfg.vocab)? as usize;
 
         // 1. grouped rmsnorm with the head gamma
         {
@@ -5912,15 +5922,20 @@ impl Q4Exp {
         if !cu.gemv_dev_raw_float_ptr(hwptr, h_rows, h_cols, ht.dtype, ws.mixed.ptr(), lp as *mut std::ffi::c_void) {
             return None;
         }
-        // single sync + logits download
+        Some(lp as *mut std::ffi::c_void)
+    }
+
+    fn head_chain_gpu(&self, ws: &HcWorkspace, cu: &crate::cuda::Cuda) -> Option<Vec<f32>> {
+        let lp = self.head_chain_kernels(ws, cu)?;
         if !cu.sync_dev() {
             return None;
         }
+        let vocab = self.cfg.vocab;
         let mut logits = vec![0f32; vocab];
         let lbytes: &mut [u8] = unsafe {
             std::slice::from_raw_parts_mut(logits.as_mut_ptr() as *mut u8, vocab * 4)
         };
-        if !cu.download_ptr(lp as *mut std::ffi::c_void, lbytes) {
+        if !cu.download_ptr(lp, lbytes) {
             return None;
         }
         Some(logits)
@@ -8187,6 +8202,216 @@ impl Q4Exp {
     /// sync (the router-logit download), a QSA layer two (the attention core
     /// still runs on the host). Expert execution chains behind the combine
     /// with no tail sync at all, so consecutive layers overlap on the GPU.
+    // ================= window-graph decode (TENSORHIVE_Q4_WG) =================
+    // The whole per-token device sequence — embed, all layers, head — replays
+    // as one or two CUDA graphs. The host only rewrites pinned staging
+    // (position word + embedding row) and re-launches; echo kernels inside the
+    // graph pull the staged values into device memory, so a replay needs no
+    // host-api memory op at all. PLE is the single host interlude: it splits
+    // the window at its layer into part A (embed + layers before it) and part
+    // B (remaining layers + head). Every piece of the recorded sequence is
+    // already capture-proven at per-layer granularity in production; the
+    // window graph only widens the capture scope. Any ineligibility — miss
+    // path required, qsa slow regime, session start, no graphs — falls back
+    // to forward_dev for that token.
+
+    /// Pinned staging for the window graphs, allocated once (process
+    /// lifetime). Layout: [0..4) position u32, [256..256+n_embd*4) embedding
+    /// row f32. The host rewrites these bytes before each replay; the echo
+    /// kernels read them zero-copy over PCIe.
+    fn wg_staging_ptr(cu: &crate::cuda::Cuda) -> usize {
+        static WGSTAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut p = WGSTAGE.load(std::sync::atomic::Ordering::Relaxed);
+        if p == 0 {
+            let q = cu.pinned_alloc(65536);
+            if q.is_null() {
+                return 0;
+            }
+            match WGSTAGE.compare_exchange(0, q as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
+                Ok(_) => p = q as usize,
+                Err(cur) => {
+                    cu.pinned_free(q);
+                    p = cur;
+                }
+            }
+        }
+        p
+    }
+
+    /// One layer's capturable sequence in devres mode: merged attention/gdn
+    /// tail (with the ffn router projection folded in), device-resolved expert
+    /// chain, residual combine. Identical call order to forward_dev's devres
+    /// path — the bitwise contract is inherited from it.
+    fn wg_layer_body(&self, l: usize) -> Option<()> {
+        let cfg = &self.cfg;
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let n_embd = cfg.n_embd;
+        let hc = cfg.hc;
+        let hclr = cfg.hc_lr;
+        let inv = 1.0 / hc as f32;
+        if cfg.recurrent[l] {
+            self.gdn_merged_tail(l, true)?;
+        } else {
+            self.qsa_attn_tail(l)?;
+            self.qsa_outproj_combine_tail(l, true)?;
+        }
+        let m = self.expert_mats(l)?;
+        // pos argument is diagnostics-only inside the devres chain — the
+        // resolution kernels read the position from device memory (posd)
+        self.expert_chain_devres(l, 0, m.0, m.1, m.2, m.3, m.4, m.5, 9, cfg.ff_exp, cfg.n_embd)?;
+        let ews = self.expws.as_ref()?;
+        if !Self::combine_launch(ws, cu, &ews.ff, n_embd, hc, hclr, inv) {
+            return None;
+        }
+        Some(())
+    }
+
+    /// Window part A: position echo + embedding expand from pinned staging,
+    /// then every layer before the PLE split point.
+    fn wg_part_a(&self) -> Option<()> {
+        let cfg = &self.cfg;
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let stage = Self::wg_staging_ptr(cu);
+        if stage == 0 {
+            return None;
+        }
+        {
+            let mut a_pin = stage as *mut std::ffi::c_void;
+            let mut a_posd = ws.posd.ptr();
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_pin),
+                crate::cuda::Cuda::arg_ptr(&mut a_posd),
+            ];
+            if !cu.launch("wg_pos_echo", 1, 1, 0, &mut args) {
+                return None;
+            }
+        }
+        {
+            let total = cfg.n_embd * cfg.hc;
+            let mut a_row = (stage + 256) as *mut std::ffi::c_void;
+            let mut a_res = ws.res.ptr();
+            let mut a_e = cfg.n_embd as i32;
+            let mut a_hc = cfg.hc as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_row),
+                crate::cuda::Cuda::arg_ptr(&mut a_res),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_i32(&mut a_hc),
+            ];
+            if !cu.launch("wg_embed_expand", ((total + 255) / 256) as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        let split = cfg.ple_layer.unwrap_or(0);
+        for l in 0..split {
+            self.wg_layer_body(l)?;
+        }
+        Some(())
+    }
+
+    /// Window part B: layers from the PLE split point to the end, then the
+    /// head kernel sequence writing the persistent device logits buffer.
+    fn wg_part_b(&self) -> Option<()> {
+        let cfg = &self.cfg;
+        let split = cfg.ple_layer.unwrap_or(0);
+        for l in split..cfg.n_layer {
+            self.wg_layer_body(l)?;
+        }
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        self.head_chain_kernels(ws, cu)?;
+        Some(())
+    }
+
+    /// Window-graph decode step. Opt-in via TENSORHIVE_Q4_WG; requires the
+    /// device-resolution machinery (devres) active and every layer in its
+    /// fully-device fast regime. Falls back to forward_dev per token whenever
+    /// a precondition does not hold.
+    fn forward_dev_wg(&self, st: &mut Q4State, token: u32) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let pos = st.pos;
+        let n_embd = cfg.n_embd;
+        let ws = self.hcws.as_ref().ok_or_else(|| anyhow::anyhow!("no hcws"))?;
+        let cu_arc = self.w.cuda.as_ref().ok_or_else(|| anyhow::anyhow!("no cuda"))?.clone();
+        let cu = &*cu_arc;
+
+        // eligibility: the window graph hard-requires the device fast regime
+        // on every layer — a host-resolution fallback mid-window is
+        // impossible inside a replay. session_start zeroing is not part of
+        // the captured sequence, so the first token always runs forward_dev.
+        let qsa_ok = (0..cfg.n_layer).all(|l| {
+            cfg.recurrent[l]
+                || (pos + 1 <= self.qsa_cap() && self.qsadev.get(l).and_then(|q| q.as_ref()).is_some())
+        });
+        let devres_all = self.devres.is_some()
+            && (0..cfg.n_layer).all(|l| self.devres_ready(l) && self.expert_mats(l).is_some());
+        let stage = Self::wg_staging_ptr(cu);
+        if !qsa_ok || !devres_all || st.tokens.is_empty() || stage == 0 || self.expws.is_none() {
+            return self.forward_dev(st, token);
+        }
+
+        // host staging: embedding row + position into the pinned slab. The
+        // position word goes last; both writes are host-memory stores ordered
+        // before the graph launch driver call that follows.
+        let embd_t = self.w.t("token_embd.weight")?;
+        let mut emb = vec![0f32; n_embd];
+        self.w.row_f32(embd_t, token as usize, &mut emb)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(emb.as_ptr(), (stage + 256) as *mut f32, n_embd);
+            std::ptr::write_volatile(stage as *mut u32, pos as u32);
+        }
+
+        self.prewarm_tick();
+        self.devres_watcher_spawn();
+        st.tokens.push(token);
+
+        if !self.run_maybe_graphed(&self.win_graphs, 250, cu, |eng| eng.wg_part_a()) {
+            anyhow::bail!("wg part a failed pos{pos}");
+        }
+
+        // host PLE interlude: same roundtrip as forward_dev — part A is
+        // drained by the sync, the residual streams cross the host once.
+        if let Some(pl) = cfg.ple_layer {
+            if !cu.sync_dev() {
+                anyhow::bail!("wg sync before ple");
+            }
+            let mut rh = vec![0f32; n_embd * cfg.hc];
+            if !cu.download(&ws.res, &mut rh) {
+                anyhow::bail!("wg res download for ple");
+            }
+            self.ple_step(st, pl, &mut rh)?;
+            if Self::hc_upload_res(ws, cu, &rh).is_none() {
+                anyhow::bail!("wg res upload after ple");
+            }
+        }
+
+        if !self.run_maybe_graphed(&self.win_graphs, 251, cu, |eng| eng.wg_part_b()) {
+            anyhow::bail!("wg part b failed pos{pos}");
+        }
+
+        // logits: one drain + one download, same contract as forward_dev
+        let lp = Self::head_logit_devptr(cu, cfg.vocab).ok_or_else(|| anyhow::anyhow!("no logit buf"))?;
+        if !cu.sync_dev() {
+            anyhow::bail!("wg final sync");
+        }
+        let vocab = cfg.vocab;
+        let mut logits = vec![0f32; vocab];
+        let lbytes: &mut [u8] = unsafe {
+            std::slice::from_raw_parts_mut(logits.as_mut_ptr() as *mut u8, vocab * 4)
+        };
+        if !cu.download_ptr(lp, lbytes) {
+            anyhow::bail!("wg logits download");
+        }
+
+        if self.devres.is_some() {
+            self.devres_mirror_update();
+        }
+        st.pos += 1;
+        Ok(logits)
+    }
+
     fn forward_dev(&self, st: &mut Q4State, token: u32) -> Result<Vec<f32>> {
         let t_total = std::time::Instant::now();
         let cfg = &self.cfg;
@@ -10507,6 +10732,16 @@ impl Q4Exp {
     }
 
     pub fn forward(&self, st: &mut Q4State, token: u32) -> Result<Vec<f32>> {
+        if std::env::var_os("TENSORHIVE_Q4_WG").is_some()
+            && std::env::var_os("TENSORHIVE_Q4_NODEVRES").is_none()
+            && self.hcws.is_some()
+            && self.expws.is_some()
+            && self.devres.is_some()
+            && !self.gdndev.is_empty()
+            && self.gdndev.iter().zip(self.cfg.recurrent.iter()).all(|(g, r)| !r || g.is_some())
+        {
+            return self.forward_dev_wg(st, token);
+        }
         if std::env::var_os("TENSORHIVE_Q4_NODEVRES").is_none()
             && self.hcws.is_some()
             && self.expws.is_some()

@@ -6254,6 +6254,24 @@ extern "C" __global__ void qsa_attn_comb_idx(const float *__restrict__ part,
 // single-thread position store — stream-ordered, no host sync
 extern "C" __global__ void pos_set(unsigned *p, unsigned v) { *p = v; }
 
+// window-graph staging: copy the host-written pinned position into the device
+// position cell. The pinned word is rewritten by the host before each window
+// replay; the read must be volatile so the kernel does not cache a stale
+// value across replays (it is re-read from host memory over PCIe every time).
+extern "C" __global__ void wg_pos_echo(const unsigned *pin_pos, unsigned *posd) {
+    *posd = *((volatile const unsigned *)pin_pos);
+}
+
+// window-graph staging: expand the host-written pinned embedding row into the
+// hc replicated residual streams. res layout is stream-major [s][d]; the row
+// is read from pinned host memory zero-copy (8 KiB over PCIe, once per token).
+extern "C" __global__ void wg_embed_expand(const float *pin_row, float *res, int n_embd, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = n_embd * hc;
+    if (i >= total) return;
+    res[i] = *((volatile const float *)pin_row + (i % n_embd));
+}
+
 // ---------------------------------------------------------------------------
 // Device-side expert routing resolution (qwen4exp decode): the whole
 // host-resolution round trip — sync, softmax, top-k selection, cache lookup,

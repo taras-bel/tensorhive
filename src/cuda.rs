@@ -943,6 +943,8 @@ impl Cuda {
                             "qsa_attn_part_idx",
                             "qsa_attn_comb_idx",
                             "pos_set",
+                            "wg_pos_echo",
+                            "wg_embed_expand",
                             "f32_to_f16",
                             "dequant_q4_k_f16",
                             "dequant_q6_k_f16",
@@ -7082,9 +7084,14 @@ unsafe extern "C" fn noop_free(_: *mut c_void) -> i32 {
     0
 }
 
+pub static DEVBUF_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DEVBUF_DROP_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Drop for DevBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            DEVBUF_DROPS.fetch_add(1, Ordering::Relaxed);
+            DEVBUF_DROP_BYTES.fetch_add(self.bytes as u64, Ordering::Relaxed);
             unsafe { (self.free)(self.ptr) };
             self.ptr = std::ptr::null_mut();
             self.used.fetch_sub(self.bytes, Ordering::Relaxed);
