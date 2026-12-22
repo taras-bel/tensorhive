@@ -937,6 +937,8 @@ impl Cuda {
                             "qsa_attn_dense",
                             "qsa_attn_part",
                             "qsa_attn_comb",
+                            "qsa_attn_part_idx",
+                            "qsa_attn_comb_idx",
                             "pos_set",
                             "f32_to_f16",
                             "dequant_q4_k_f16",

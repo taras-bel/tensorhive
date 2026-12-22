@@ -1478,12 +1478,13 @@ struct GdnDev {
 /// attention and these caches freeze — the first fallback token downloads
 /// them once to reconstruct the host-side history.
 struct QsaDev {
-    kvk: crate::cuda::DevBuf,   // cap * nkv*hd f32, position-major
+    kvk: crate::cuda::DevBuf,   // devcap * nkv*hd f32, position-major
     kvv: crate::cuda::DevBuf,
-    idxk: crate::cuda::DevBuf,  // cap * idx_dim f32 — raw (pre-norm) indexer keys
+    idxk: crate::cuda::DevBuf,  // devcap * idx_dim f32 — raw (pre-norm) indexer keys
     qn: crate::cuda::DevBuf,    // hd f32 — q norm gamma
     kn: crate::cuda::DevBuf,    // hd f32 — k norm gamma
-    part: crate::cuda::DevBuf,  // nh*16*(hd+2) f32 — split-K attention partials
+    part: crate::cuda::DevBuf,  // nh*17*(hd+2) f32 — split-K attention partials
+    posidx: crate::cuda::DevBuf, // (1+2176) u32 — sparse selection upload: [0]=count, then positions
 }
 
 /// Device-resident workspace for the hyper-connection chain: norm, both
@@ -2399,6 +2400,15 @@ impl Q4Exp {
                 if e.hcws.is_some() {
                     let cfg = &e.cfg;
                     let cap = cfg.idx_top_k.min(2048);
+                    // extended device capacity: the sparse regime keeps writing
+                    // kv rows on device up to this horizon so attention can run
+                    // as an indexed kernel over host-selected positions instead
+                    // of the host-side scan. Memory cost ~4KB/position/layer.
+                    let devcap = std::env::var("TENSORHIVE_Q4_QSADEVCAP")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(8192)
+                        .max(cap);
                     let kvrow = cfg.n_head_kv * cfg.head_dim;
                     let mut allocs: Vec<Option<QsaDev>> = Vec::new();
                     let mut good = true;
@@ -2421,12 +2431,13 @@ impl Q4Exp {
                         };
                         let st = (|| {
                             Some(QsaDev {
-                                kvk: cu.alloc_buf(cap * kvrow * 4)?,
-                                kvv: cu.alloc_buf(cap * kvrow * 4)?,
-                                idxk: cu.alloc_buf(cap * cfg.idx_dim * 4)?,
+                                kvk: cu.alloc_buf(devcap * kvrow * 4)?,
+                                kvv: cu.alloc_buf(devcap * kvrow * 4)?,
+                                idxk: cu.alloc_buf(devcap * cfg.idx_dim * 4)?,
                                 qn: mk(&e.attn_q_norm[ai])?,
                                 kn: mk(&e.attn_k_norm[ai])?,
-                                part: cu.alloc_buf(cfg.n_head * 16 * (cfg.head_dim + 2) * 4)?,
+                                part: cu.alloc_buf(cfg.n_head * 17 * (cfg.head_dim + 2) * 4)?,
+                                posidx: cu.alloc_buf((1 + 2176) * 4)?,
                             })
                         })();
                         if st.is_none() {
@@ -2436,7 +2447,7 @@ impl Q4Exp {
                     }
                     if good {
                         let n = allocs.iter().filter(|a| a.is_some()).count();
-                        eprintln!("[qwen4exp] device attention state for {n} QSA layers (cap {cap})");
+                        eprintln!("[qwen4exp] device attention state for {n} QSA layers (cap {cap}, devcap {devcap})");
                         e.qsadev = allocs;
                     }
                 }
@@ -3828,7 +3839,10 @@ impl Q4Exp {
                 let mut a_ikoff = ik_off;
                 let mut a_idxk = qd.idxk.ptr();
                 let mut a_idim = cfg.idx_dim as i32;
-                let mut a_cap = cap;
+                // prep writes cache rows up to the extended device horizon —
+                // the sparse indexed attention reads them there; the dense
+                // attention kernels below keep self-gating at cap as before
+                let mut a_cap = self.qsa_devcap() as i32;
                 let mut args = [
                     crate::cuda::Cuda::arg_ptr(&mut a_proj),
                     crate::cuda::Cuda::arg_i32(&mut a_qoff),
@@ -3954,6 +3968,69 @@ impl Q4Exp {
         Some(())
     }
 
+    /// Sparse-regime device attention: indexed split-K over the host-selected
+    /// positions uploaded into qd.posidx. Writes the gated attention output
+    /// into ws.proj base — exactly where the dense path leaves it — so the
+    /// shared outproj-combine tail consumes it unchanged. Imperative launches:
+    /// the selection upload is host-driven per token, so this never joins a
+    /// captured graph.
+    fn qsa_attn_indexed(&self, l: usize) -> Option<()> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let qd = self.qsadev.get(l).and_then(|q| q.as_ref())?;
+        let cfg = &self.cfg;
+        let hd = cfg.head_dim;
+        let nh = cfg.n_head;
+        let nkv = cfg.n_head_kv;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        {
+            let mut p_qin = ws.qout.ptr();
+            let mut p_kvk = qd.kvk.ptr();
+            let mut p_kvv = qd.kvv.ptr();
+            let mut p_idx = qd.posidx.ptr();
+            let mut p_part = qd.part.ptr();
+            let mut p_nh = nh as i32;
+            let mut p_nkv = nkv as i32;
+            let mut p_hd = hd as i32;
+            let mut p_scale = scale;
+            let mut pargs = [
+                crate::cuda::Cuda::arg_ptr(&mut p_qin),
+                crate::cuda::Cuda::arg_ptr(&mut p_kvk),
+                crate::cuda::Cuda::arg_ptr(&mut p_kvv),
+                crate::cuda::Cuda::arg_ptr(&mut p_idx),
+                crate::cuda::Cuda::arg_ptr(&mut p_part),
+                crate::cuda::Cuda::arg_i32(&mut p_nh),
+                crate::cuda::Cuda::arg_i32(&mut p_nkv),
+                crate::cuda::Cuda::arg_i32(&mut p_hd),
+                crate::cuda::Cuda::arg_f32(&mut p_scale),
+            ];
+            let psmem = (128 + hd + 32 + 8 * hd) * 4;
+            if !cu.launch_xy("qsa_attn_part_idx", nh as u32, 17, 256, psmem as u32, &mut pargs) {
+                return None;
+            }
+        }
+        {
+            let mut c_part = qd.part.ptr();
+            let mut c_gates = ws.gout.ptr();
+            let mut c_idx = qd.posidx.ptr();
+            let mut c_out = ws.proj.ptr();
+            let mut c_nh = nh as i32;
+            let mut c_hd = hd as i32;
+            let mut cargs = [
+                crate::cuda::Cuda::arg_ptr(&mut c_part),
+                crate::cuda::Cuda::arg_ptr(&mut c_gates),
+                crate::cuda::Cuda::arg_ptr(&mut c_idx),
+                crate::cuda::Cuda::arg_ptr(&mut c_out),
+                crate::cuda::Cuda::arg_i32(&mut c_nh),
+                crate::cuda::Cuda::arg_i32(&mut c_hd),
+            ];
+            if !cu.launch("qsa_attn_comb_idx", nh as u32, 256, 0, &mut cargs) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     /// Dense-regime horizon: idx_top_k positions are always fully covered by
     /// the block selection, so attention is exactly dense below this. The
     /// env override exists for crossing-path validation with small values.
@@ -3963,6 +4040,18 @@ impl Q4Exp {
             Ok(v) => v.parse().unwrap_or(base).min(base),
             Err(_) => base,
         }
+    }
+
+    /// Extended device-cache horizon: kv rows keep being appended on device
+    /// up to here so the sparse regime can attend with an indexed kernel.
+    /// Must match the allocation sizing in load().
+    fn qsa_devcap(&self) -> usize {
+        let cap = self.cfg.idx_top_k.min(2048);
+        std::env::var("TENSORHIVE_Q4_QSADEVCAP")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(8192)
+            .max(cap)
     }
 
     /// Chain-projection dispatch: dp4a q8-activation kernels for the dtypes
@@ -5958,45 +6047,120 @@ impl Q4Exp {
         k_idx_raw: Vec<f32>,
         pos: usize,
     ) -> Result<Vec<f32>> {
+        let positions = self.qsa_maintain_select(st, l, k_cur, &v_cur, &q_idx_flat, &k_idx_raw, pos);
+        Ok(self.qsa_host_attention(st, l, &q_full, &positions, pos))
+    }
+
+    /// Host-side sparse attention over a selected position set — the fallback
+    /// for positions beyond the device-cache horizon or when the indexed
+    /// kernels are unavailable. Heads are fully independent — parallelized
+    /// across them (rayon); scoring the selection itself already happened in
+    /// qsa_maintain_select.
+    fn qsa_host_attention(
+        &self,
+        st: &Q4State,
+        l: usize,
+        q_full: &[f32],
+        positions: &[usize],
+        pos: usize,
+    ) -> Vec<f32> {
         let cfg = &self.cfg;
         let hd = cfg.head_dim;          // 256
         let nh = cfg.n_head;            // 16
         let nkv = cfg.n_head_kv;        // 2
         let ai = self.attn_idx(l);
-        let mut k_cur = k_cur;
 
-        // per-head rms norm on q and k; split q and gate
+        // per-head rms norm on q; split q and gate
         let mut q_heads = vec![0f32; nh * hd];
         let mut gates = vec![0f32; nh * hd];
         for h in 0..nh {
             let mut normed = vec![0f32; hd];
-            rms_norm_into(&q_full[h * 2 * hd..h * 2 * hd + hd], &self.attn_q_norm[ai], self.cfg.eps, &mut normed);
+            rms_norm_into(&q_full[h * 2 * hd..h * 2 * hd + hd], &self.attn_q_norm[ai], cfg.eps, &mut normed);
             q_heads[h * hd..(h + 1) * hd].copy_from_slice(&normed);
             gates[h * hd..(h + 1) * hd].copy_from_slice(&q_full[h * 2 * hd + hd..(h + 1) * 2 * hd]);
         }
-        for h in 0..nkv {
-            let mut normed = vec![0f32; hd];
-            rms_norm_into(&k_cur[h * hd..(h + 1) * hd], &self.attn_k_norm[ai], self.cfg.eps, &mut normed);
-            k_cur[h * hd..(h + 1) * hd].copy_from_slice(&normed);
-        }
-
-        // rope: partial neox, first rope_dim dims of each head
         for h in 0..nh {
             rope_neox_partial(&mut q_heads[h * hd..(h + 1) * hd], pos, cfg.rope_dim, cfg.rope_base);
+        }
+
+        let mut out = vec![0f32; nh * hd];
+        let scale = 1.0 / (hd as f32).sqrt();
+        let grp = nh / nkv;
+        let kvk_l = &st.kv_k[l];
+        let kvv_l = &st.kv_v[l];
+        let positions_ref = positions;
+        let q_heads_ref = &q_heads;
+        let head_outs: Vec<Vec<f32>> = (0..nh)
+            .into_par_iter()
+            .map(|h| {
+                let kh = h / grp;
+                let q = &q_heads_ref[h * hd..(h + 1) * hd];
+                let mut att = Vec::with_capacity(positions_ref.len());
+                for &p in positions_ref {
+                    let kb = &kvk_l[(p * nkv + kh) * hd..(p * nkv + kh) * hd + hd];
+                    att.push(crate::simd::dot(q, kb) * scale);
+                }
+                softmax(&mut att);
+                let mut oh = vec![0f32; hd];
+                for (pi, &p) in positions_ref.iter().enumerate() {
+                    let vb = &kvv_l[(p * nkv + kh) * hd..(p * nkv + kh) * hd + hd];
+                    crate::simd::waxpy(&mut oh, att[pi], vb);
+                }
+                oh
+            })
+            .collect();
+        for h in 0..nh {
+            out[h * hd..(h + 1) * hd].copy_from_slice(&head_outs[h]);
+        }
+
+        // output gate; the projection itself is applied by the caller — the
+        // device path chains it, the host path matvecs it
+        for d in 0..nh * hd {
+            out[d] *= sigmoid(gates[d]);
+        }
+        out
+    }
+
+    /// Sparse-regime host maintenance shared by the host-attention fallback
+    /// (qsa_core) and the device indexed-attention path: norms/ropes the
+    /// current key, appends the host-side caches, updates the indexer block
+    /// pool, scores blocks and returns the selected positions for this token.
+    /// The selection itself is cheap and already parallel — the heavy
+    /// attention math is what the device path lifts off the host.
+    fn qsa_maintain_select(
+        &self,
+        st: &mut Q4State,
+        l: usize,
+        mut k_cur: Vec<f32>,
+        v_cur: &[f32],
+        q_idx_flat: &[f32],
+        k_idx_raw: &[f32],
+        pos: usize,
+    ) -> Vec<usize> {
+        let cfg = &self.cfg;
+        let nkv = cfg.n_head_kv;
+        let hd = cfg.head_dim;
+        let ai = self.attn_idx(l);
+
+        for h in 0..nkv {
+            let mut normed = vec![0f32; hd];
+            rms_norm_into(&k_cur[h * hd..(h + 1) * hd], &self.attn_k_norm[ai], cfg.eps, &mut normed);
+            k_cur[h * hd..(h + 1) * hd].copy_from_slice(&normed);
         }
         for h in 0..nkv {
             rope_neox_partial(&mut k_cur[h * hd..(h + 1) * hd], pos, cfg.rope_dim, cfg.rope_base);
         }
 
-        // append to the KV cache
+        // append to the host KV cache — kept current even when attention runs
+        // on device so the fallback path and reconstruction stay consistent
         st.kv_k[l].extend_from_slice(&k_cur);
-        st.kv_v[l].extend_from_slice(&v_cur);
+        st.kv_v[l].extend_from_slice(v_cur);
         st.kv_len[l] += 1;
 
         // ---- indexer ----
         let idx_dim = cfg.idx_dim;
         let ratio = cfg.compress_ratio;
-        st.idx_raw[l].extend_from_slice(&k_idx_raw);
+        st.idx_raw[l].extend_from_slice(k_idx_raw);
 
         // complete a block when (pos+1) % ratio == 0: mean of raw keys,
         // rms-norm, rope at the FIRST member's position
@@ -6014,7 +6178,7 @@ impl Q4Exp {
                 mean[d] /= ratio as f32;
             }
             let mut pooled = vec![0f32; idx_dim];
-            rms_norm_into(&mean, &self.idx_k_norm[ai], self.cfg.eps, &mut pooled);
+            rms_norm_into(&mean, &self.idx_k_norm[ai], cfg.eps, &mut pooled);
             rope_neox_partial(&mut pooled, first, cfg.rope_dim, cfg.rope_base);
             while st.idx_pooled[l].len() <= block {
                 st.idx_pooled[l].push(None);
@@ -6029,7 +6193,7 @@ impl Q4Exp {
             rms_norm_into(
                 &q_idx_flat[h * idx_dim..(h + 1) * idx_dim],
                 &self.idx_q_norm[ai],
-                self.cfg.eps,
+                cfg.eps,
                 &mut normed,
             );
             rope_neox_partial(&mut normed, pos, cfg.rope_dim, cfg.rope_base);
@@ -6080,47 +6244,7 @@ impl Q4Exp {
         }
         positions.sort_unstable();
         positions.dedup();
-
-        // attention over the selection; kv head = h / (nh/nkv).
-        // Heads are fully independent — parallelize across them: at idx_top_k
-        // positions the serial scan costs ~16.8M MACs per layer per token in
-        // one thread, which was the decode collapse past the dense horizon.
-        let mut out = vec![0f32; nh * hd];
-        let scale = 1.0 / (hd as f32).sqrt();
-        let grp = nh / nkv;
-        let kvk_l = &st.kv_k[l];
-        let kvv_l = &st.kv_v[l];
-        let positions_ref = &positions;
-        let q_heads_ref = &q_heads;
-        let head_outs: Vec<Vec<f32>> = (0..nh)
-            .into_par_iter()
-            .map(|h| {
-                let kh = h / grp;
-                let q = &q_heads_ref[h * hd..(h + 1) * hd];
-                let mut att = Vec::with_capacity(positions_ref.len());
-                for &p in positions_ref {
-                    let kb = &kvk_l[(p * nkv + kh) * hd..(p * nkv + kh) * hd + hd];
-                    att.push(crate::simd::dot(q, kb) * scale);
-                }
-                softmax(&mut att);
-                let mut oh = vec![0f32; hd];
-                for (pi, &p) in positions_ref.iter().enumerate() {
-                    let vb = &kvv_l[(p * nkv + kh) * hd..(p * nkv + kh) * hd + hd];
-                    crate::simd::waxpy(&mut oh, att[pi], vb);
-                }
-                oh
-            })
-            .collect();
-        for h in 0..nh {
-            out[h * hd..(h + 1) * hd].copy_from_slice(&head_outs[h]);
-        }
-
-        // output gate; the projection itself is applied by the caller — the
-        // device path chains it, the host path matvecs it
-        for d in 0..nh * hd {
-            out[d] *= sigmoid(gates[d]);
-        }
-        Ok(out)
+        positions
     }
 
     /// One-time reconstruction of host-side attention caches when a session
@@ -8158,20 +8282,48 @@ impl Q4Exp {
                 let k_idx = slab[rq + rk + rv + riq..].to_vec();
                 if devdbg { eprintln!("[devdbg] l{} slab downloaded, entering core", l); }
                 let tqc = std::time::Instant::now();
-                let attn_out = self.qsa_core(st, l, q_full, k_cur, v_cur, q_idx, k_idx, pos)?;
-                // attn_out is the gated PRE-projection attention vector now
+                // host maintenance runs in either path: the caches stay current
+                // for the fallback and the selection feeds the indexed kernel
+                let positions = self.qsa_maintain_select(st, l, k_cur, &v_cur, &q_idx, &k_idx, pos);
+                static NOIDX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let noidx = *NOIDX.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOIDXATTN").is_some());
+                let devidx = !noidx
+                    && pos + 1 <= self.qsa_devcap()
+                    && positions.len() <= 2176
+                    && self.qsadev.get(l).and_then(|q| q.as_ref()).is_some()
+                    && cu.has_kernel("qsa_attn_part_idx");
+                if devidx {
+                    // indexed device attention: upload the selection, then the
+                    // split-K pair writes the gated output straight into the
+                    // proj slab base — no host attention, no result upload
+                    let qd = self.qsadev.get(l).and_then(|q| q.as_ref()).unwrap();
+                    let mut ibuf: Vec<u32> = Vec::with_capacity(1 + positions.len());
+                    ibuf.push(positions.len() as u32);
+                    ibuf.extend(positions.iter().map(|&p| p as u32));
+                    let ibytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(ibuf.as_ptr() as *const u8, ibuf.len() * 4)
+                    };
+                    if !cu.upload_bytes(&qd.posidx, ibytes) {
+                        anyhow::bail!("posidx upload l{l}");
+                    }
+                    if self.qsa_attn_indexed(l).is_none() {
+                        anyhow::bail!("qsa indexed attn l{l}");
+                    }
+                } else {
+                    let attn_out = self.qsa_host_attention(st, l, &q_full, &positions, pos);
+                    // stage the gated vector in the proj slab, then the chain
+                    // projects it into ws.attnout and runs combine+ffn
+                    let bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(attn_out.as_ptr() as *const u8, attn_out.len() * 4)
+                    };
+                    if !cu.upload_bytes(&ws.proj, bytes) {
+                        anyhow::bail!("attnout upload l{l}");
+                    }
+                }
                 if timing {
                     t_qsa += tqc.elapsed().as_secs_f32() * 1000.0;
                 }
-                if devdbg { eprintln!("[devdbg] l{} core done", l); }
-                // stage the gated vector in the proj slab, then the chain
-                // projects it into ws.attnout and runs combine+ffn
-                let bytes: &[u8] = unsafe {
-                    std::slice::from_raw_parts(attn_out.as_ptr() as *const u8, attn_out.len() * 4)
-                };
-                if !cu.upload_bytes(&ws.proj, bytes) {
-                    anyhow::bail!("attnout upload l{l}");
-                }
+                if devdbg { eprintln!("[devdbg] l{} core done (devidx={devidx})", l); }
                 let ran = self.run_maybe_graphed(&self.qsa2_graphs, l, cu, |eng| {
                     eng.qsa_outproj_combine_tail(l, devres_ok)
                 });

@@ -5835,6 +5835,147 @@ extern "C" __global__ void qsa_attn_comb(const float *__restrict__ part,
         out[h * hd + t] = acc * inv / (1.0f + expf(-g));
     }
 }
+
+// ---- indexed sparse variants: attention over a host-selected position set ----
+// The selection (block scoring + top-k) stays on the host — it is small and
+// already parallel; the heavy attention math runs on device over positions
+// indirected through idxbuf. idxbuf layout: [0]=count, [1..count] positions.
+// Split-K structure identical to the dense flash-decode pair; tiles span the
+// selection index space, not the position space.
+#define QSA_IDX_MAXT 17
+
+extern "C" __global__ void qsa_attn_part_idx(const float *__restrict__ qin,
+                                             const float *__restrict__ kvk,
+                                             const float *__restrict__ kvv,
+                                             const unsigned *__restrict__ idxbuf,
+                                             float *__restrict__ part,
+                                             int nh, int nkv, int hd,
+                                             float scale) {
+    extern __shared__ float sm[]; // sc[TILE] + qs[hd] + red[32] + warppart[8*hd]
+    float *sc = sm;
+    float *qs = sm + QSA_ATTN_TILE;
+    float *red = qs + hd;
+    float *wpart = red + 32;
+    const int t = threadIdx.x;
+    const int h = blockIdx.x;
+    const int tile = blockIdx.y;
+    const int grp = nh / nkv;
+    const int kh = h / grp;
+    const int nsel = (int)idxbuf[0];
+    const int p0 = tile * QSA_ATTN_TILE;
+    if (p0 >= nsel) return;
+    const int p1 = min(p0 + QSA_ATTN_TILE, nsel);
+
+    if (t < (unsigned)hd) qs[t] = qin[h * hd + t];
+    __syncthreads();
+
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int nwarp = 256 / 32;
+    const int ch_per_lane = hd / 32;
+    for (int pi = p0 + warp; pi < p1; pi += nwarp) {
+        const int p = (int)idxbuf[1 + pi];
+        const float *krow = kvk + ((long long)p * nkv + kh) * hd;
+        float acc = 0.0f;
+        for (int c = lane * ch_per_lane; c < (lane + 1) * ch_per_lane; c++) {
+            acc += qs[c] * krow[c];
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) sc[pi - p0] = acc * scale;
+    }
+    __syncthreads();
+
+    const int cnt = p1 - p0;
+    if (warp == 0) {
+        float mx = -1e30f;
+        for (int p = lane; p < cnt; p += 32) mx = fmaxf(mx, sc[p]);
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+        if (lane == 0) red[0] = mx;
+    }
+    __syncthreads();
+    const float mx = red[0];
+    if (warp == 0) {
+        float sum = 0.0f;
+        for (int p = lane; p < cnt; p += 32) {
+            const float e = expf(sc[p] - mx);
+            sc[p] = e;
+            sum += e;
+        }
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) red[1] = sum;
+    }
+    __syncthreads();
+
+    const int cpl = hd / 32;
+    float *prow = part + ((long long)(h * QSA_IDX_MAXT + tile)) * (hd + 2);
+    if (cpl >= 1 && cpl <= 8 && hd % 32 == 0) {
+        float acc[8];
+        for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+        for (int pi = p0 + warp; pi < p1; pi += nwarp) {
+            const int p = (int)idxbuf[1 + pi];
+            const float w = sc[pi - p0];
+            const float *vrow = kvv + ((long long)p * nkv + kh) * hd + lane * cpl;
+            for (int c = 0; c < cpl; c++) acc[c] += w * vrow[c];
+        }
+        for (int c = 0; c < cpl; c++) wpart[warp * hd + lane * cpl + c] = acc[c];
+        __syncthreads();
+        if (t < (unsigned)hd) {
+            float a = 0.0f;
+            for (int w = 0; w < nwarp; w++) a += wpart[w * hd + t];
+            prow[t] = a;
+        }
+    } else {
+        if (t < (unsigned)hd) {
+            float acc = 0.0f;
+            for (int pi = p0; pi < p1; pi++) {
+                const int p = (int)idxbuf[1 + pi];
+                acc += sc[pi - p0] * kvv[((long long)p * nkv + kh) * hd + t];
+            }
+            prow[t] = acc;
+        }
+    }
+    if (t == 0) {
+        prow[hd] = mx;
+        prow[hd + 1] = red[1];
+    }
+}
+
+extern "C" __global__ void qsa_attn_comb_idx(const float *__restrict__ part,
+                                             const float *__restrict__ gates,
+                                             const unsigned *__restrict__ idxbuf,
+                                             float *__restrict__ out,
+                                             int nh, int hd) {
+    const int t = threadIdx.x;
+    const int h = blockIdx.x;
+    const int nsel = (int)idxbuf[0];
+    const int ntiles = (nsel + QSA_ATTN_TILE - 1) / QSA_ATTN_TILE;
+    __shared__ float redsh[2];
+    if (t == 0) {
+        const float *base = part + (long long)(h * QSA_IDX_MAXT) * (hd + 2);
+        float m = -1e30f;
+        for (int i = 0; i < ntiles; i++) m = fmaxf(m, base[(long long)i * (hd + 2) + hd]);
+        float s = 0.0f;
+        for (int i = 0; i < ntiles; i++) {
+            const float mi = base[(long long)i * (hd + 2) + hd];
+            s += base[(long long)i * (hd + 2) + hd + 1] * expf(mi - m);
+        }
+        redsh[0] = m;
+        redsh[1] = s;
+    }
+    __syncthreads();
+    const float m = redsh[0];
+    const float inv = redsh[1] > 0.0f ? 1.0f / redsh[1] : 0.0f;
+    if (t < (unsigned)hd) {
+        const float *base = part + (long long)(h * QSA_IDX_MAXT) * (hd + 2);
+        float acc = 0.0f;
+        for (int i = 0; i < ntiles; i++) {
+            const float *prow = base + (long long)i * (hd + 2);
+            acc += prow[t] * expf(prow[hd] - m);
+        }
+        const float g = gates[h * hd + t];
+        out[h * hd + t] = acc * inv / (1.0f + expf(-g));
+    }
+}
 // single-thread position store — stream-ordered, no host sync
 extern "C" __global__ void pos_set(unsigned *p, unsigned v) { *p = v; }
 
