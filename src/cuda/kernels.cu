@@ -4345,6 +4345,158 @@ extern "C" __global__ void hc_norm(const float *__restrict__ res,
 }
 
 
+// ---- device PLE chain -----------------------------------------------------
+// The whole per-layer-embedding stage runs on device: embedding copy, the two
+// bf16 projection gemvs, norms, the signed-sqrt gate, the depthwise causal
+// conv and the residual axpy. Deterministic per element order; float rounding
+// differs from the host path only in reduction order and transcendentals.
+
+// warp-per-row bf16 gemv: w rows contiguous bf16 [rows][cols], x/y f32.
+extern "C" __global__ void gemv_bf16(const unsigned short *__restrict__ w,
+                                     const float *__restrict__ x,
+                                     float *__restrict__ y, int rows, int cols) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp >= rows) return;
+    const unsigned short *row = w + (long)warp * cols;
+    float acc = 0.0f;
+    if ((cols & 7) == 0) {
+        const int nv = cols >> 3;
+        const uint4 *rv = (const uint4 *)row;
+        for (int v = lane; v < nv; v += 32) {
+            const uint4 pk = rv[v];
+            const unsigned int words[4] = {pk.x, pk.y, pk.z, pk.w};
+            const int base = v * 8;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                acc += __uint_as_float((words[j] & 0xffffu) << 16) * x[base + j * 2];
+                acc += __uint_as_float((words[j] >> 16) << 16) * x[base + j * 2 + 1];
+            }
+        }
+    } else {
+        for (int d = lane; d < cols; d += 32) {
+            acc += __uint_as_float(((unsigned int)row[d]) << 16) * x[d];
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) y[warp] = acc;
+}
+
+// pinned-staged embedding rows (host gathers them by token-id hash) into the
+// device input buffer of the projections.
+extern "C" __global__ void ple_copy_emb(const float *__restrict__ stage,
+                                        float *__restrict__ emb, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) emb[i] = stage[i];
+}
+
+// per-stream signed-sqrt gate: one block per stream, dot of the normed key
+// and query rows, then sigmoid(sign*sqrt(|sc|)) in thread 0.
+extern "C" __global__ void ple_gate(const float *__restrict__ keyn,
+                                    const float *__restrict__ qryn,
+                                    float *__restrict__ gate, int E, float sq) {
+    const int s = blockIdx.x;
+    const float *k = keyn + (long)s * E;
+    const float *q = qryn + (long)s * E;
+    __shared__ float red[32];
+    float acc = 0.0f;
+    for (int d = threadIdx.x; d < E; d += blockDim.x) {
+        acc += k[d] * q[d];
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = (threadIdx.x < (blockDim.x + 31) / 32) ? red[threadIdx.x] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (threadIdx.x == 0) {
+            const float sc = v * sq;
+            const float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
+            const float sgn = sc > 0.0f ? 1.0f : (sc < 0.0f ? -1.0f : 0.0f);
+            const float x = sgn * mag;
+            gate[s] = 1.0f / (1.0f + expf(-x));
+        }
+    }
+}
+
+// value rows broadcast over streams scaled by the gate, then the grouped norm
+// of the gated values: writes both the raw gated row (needed by the final
+// axpy) and its normalized form. One block per stream, hc_norm reduction
+// pattern.
+extern "C" __global__ void ple_gated_norm(const float *__restrict__ val,
+                                          const float *__restrict__ gate,
+                                          const float *__restrict__ gamma,
+                                          float *__restrict__ gated,
+                                          float *__restrict__ outn,
+                                          int E, float eps) {
+    const int s = blockIdx.x;
+    const float g = gate[s];
+    float *gt = gated + (long)s * E;
+    __shared__ float red[32];
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < E; d += blockDim.x) {
+        const float v = val[d] * g;
+        gt[d] = v;
+        ss += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_down_sync(0xffffffffu, ss, off);
+    }
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = (threadIdx.x < (blockDim.x + 31) / 32) ? red[threadIdx.x] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float scale = rsqrtf(red[0] / (float)E + eps);
+    const float *gm = gamma + (long)s * E;
+    float *o = outn + (long)s * E;
+    for (int d = threadIdx.x; d < E; d += blockDim.x) {
+        o[d] = gt[d] * scale * gm[d];
+    }
+}
+
+// depthwise causal conv over the per-channel history, then history shift,
+// silu of the conv output and the residual axpy — one thread per channel so
+// each history row is owned by exactly one thread (no cross-thread race).
+extern "C" __global__ void ple_conv_axpy(const float *__restrict__ convw,
+                                         float *__restrict__ convst,
+                                         const float *__restrict__ normc,
+                                         const float *__restrict__ gated,
+                                         float *__restrict__ res,
+                                         int nch, int hist, int kern, int dil) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= nch) return;
+    float *hst = convst + (long)c * hist;
+    float acc = 0.0f;
+    for (int tap = 0; tap < kern - 1; tap++) {
+        const int back = (kern - 1 - tap) * dil;
+        const int slot = hist - back;
+        if (slot >= 0) {
+            acc += convw[tap + kern * c] * hst[slot];
+        }
+    }
+    acc += convw[kern - 1 + kern * c] * normc[c];
+    for (int k = 0; k + 1 < hist; k++) {
+        hst[k] = hst[k + 1];
+    }
+    if (hist > 0) {
+        hst[hist - 1] = normc[c];
+    }
+    res[c] += gated[c] + acc / (1.0f + expf(-acc));
+}
+
+
 // hc_norm_win = windowed variant of hc_norm: grid (hc, npos) — blockIdx.x
 // stream, blockIdx.y position. Per-(stream, position) reduction and
 // normalize math byte-identical to hc_norm on the position slice. res/xn are
@@ -6383,6 +6535,7 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
     __shared__ float lsum[1];
     __shared__ float sw[256];
     __shared__ int srank[256];
+    __shared__ int spick[256];
     const float x = t < n_expert ? logits[t] : -1e30f;
     float v = x;
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
@@ -6421,6 +6574,7 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
             r += (wj > wi || (wj == wi && j < t)) ? 1 : 0;
         }
         srank[t] = r;
+        if (r < k) spick[r] = t;
     }
     __syncthreads();
     if (t == 0) {
@@ -6440,14 +6594,7 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
         // softmax value is bit-identical; the residual feedback loop amplifies
         // that into token divergence. Reproduce the host order exactly.
         float wsum = 0.0f;
-        for (int r = 0; r < k; r++) {
-            for (int i = 0; i < n_expert; i++) {
-                if (srank[i] == r) {
-                    wsum += sw[i];
-                    break;
-                }
-            }
-        }
+        for (int r = 0; r < k; r++) wsum += sw[spick[r]];
         const float wsum_safe = wsum > 0.0f ? wsum : 1.0f;
         const unsigned int seqv = ((*posptr) + 1u) * 64u + layer;
         int nmiss = 0;

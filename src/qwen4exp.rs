@@ -348,6 +348,16 @@ pub struct Q4State {
     gdn_conv: Vec<Vec<f32>>,  // per layer [channels][d_conv-1] raw qkv history
     // PLE conv history (normalized rows): [hc_dim][hist]
     ple_conv: Vec<f32>,
+    // PLE phase-keeping across host/device implementations: the host count
+    // advances in ple_step, the device count in the device chain. The device
+    // conv state must be reseeded from the host history whenever it falls
+    // behind — prefill always runs the host path, so the first decode token
+    // is the canonical reseed point, but mid-session host excursions are
+    // covered by the same rule. Per-session: a new session restarts both at
+    // zero and the >= comparison seeds the (engine-global) device buffers.
+    ple_host_steps: u64,
+    ple_dev_steps: u64,
+    ple_dev_seeded: bool,
 }
 
 impl Q4State {
@@ -368,6 +378,9 @@ impl Q4State {
             gdn_state: vec![vec![0.0; nvh * hd * hd]; n],
             gdn_conv: vec![vec![0.0; conv_ch * (cfg.ssm_d_conv - 1)]; n],
             ple_conv: vec![0.0; cfg.n_embd * cfg.hc * hist],
+            ple_host_steps: 0,
+            ple_dev_steps: 0,
+            ple_dev_seeded: false,
         }
     }
 }
@@ -526,11 +539,19 @@ pub struct ExpVram {
     evts_idle: Vec<*mut std::ffi::c_void>,
     pub evictions: usize,
     pool: std::collections::HashMap<usize, Vec<*mut std::ffi::c_void>>,
-    /// Devres mode forbids eviction outright: the device residency mirror
-    /// cannot safely describe memory that may be reused while a deep token
-    /// pipeline is in flight. In that mode the cache is backed by one
-    /// process-lifetime bump slab allocated at startup, so cache admission
-    /// never calls cudaMalloc with a spinning doorbell on the compute stream.
+    /// total bytes sitting in the reuse pool — the boundary-eviction headroom
+    /// trigger in devres mode keys on this because the slab exhausts long
+    /// before the logical budget does
+    pool_bytes: usize,
+    /// Devres mode forbids MID-TOKEN eviction outright: the device residency
+    /// mirror cannot safely describe memory that may be reused while a deep
+    /// token pipeline is in flight. Eviction instead runs at the token
+    /// boundary (evict_boundary) where the drained stream makes victim memory
+    /// immediately reusable, and the mirror rebuild in the same critical
+    /// section unpublishes the victims before the next token resolves.
+    /// The cache is backed by one process-lifetime bump slab allocated at
+    /// startup, so cache admission never calls cudaMalloc with a spinning
+    /// doorbell on the compute stream.
     no_evict: bool,
     slab: Option<crate::cuda::DevBuf>,
     slab_off: usize,
@@ -1106,6 +1127,7 @@ impl ExpVram {
             evts_idle: Vec::new(),
             evictions: 0,
             pool: std::collections::HashMap::new(),
+            pool_bytes: 0,
             no_evict,
             slab,
             slab_off: 0,
@@ -1120,34 +1142,132 @@ impl ExpVram {
     /// state costs zero driver calls. Blocks enter the pool only after their
     /// completion event fires, so reuse is exactly as safe as freeing was.
     fn pool_alloc(&mut self, bytes: usize) -> Option<*mut std::ffi::c_void> {
+        // Recycled blocks first: once boundary eviction starts feeding the
+        // pool, steady-state admissions must draw from it instead of growing
+        // the bump slab — otherwise the slab exhausts once and recycling
+        // never engages. Sizes are uniform per model so exact-key reuse
+        // converges.
+        if let Some(v) = self.pool.get_mut(&bytes) {
+            if let Some(p) = v.pop() {
+                self.pool_bytes -= bytes;
+                return Some(p);
+            }
+        }
         if let Some(s) = &self.slab {
             let off = (self.slab_off + 255) & !255;
             if off.checked_add(bytes)? <= s.bytes() {
                 self.slab_off = off + bytes;
                 return Some(unsafe { s.ptr().add(off) });
             }
+            // Slab full: fail rather than falling to the driver — a cudaMalloc
+            // here costs 300-800us on WDDM with the doorbell spinning, while
+            // the scratch fallback serves the miss at DMA speed.
             return None;
-        }
-        if let Some(v) = self.pool.get_mut(&bytes) {
-            if let Some(p) = v.pop() {
-                return Some(p);
-            }
         }
         self.cu.alloc_raw(bytes)
     }
 
     fn pool_free(&mut self, ptr: *mut std::ffi::c_void, bytes: usize) {
-        if let Some(s) = &self.slab {
-            let base = s.ptr() as usize;
-            let p = ptr as usize;
-            if p >= base && p < base + s.bytes() {
-                // Bump-slab memory is never reclaimed piecewise; eviction is
-                // forbidden in devres mode, so this is only a partial-failure
-                // cleanup path and intentionally leaks a few bytes at most.
-                return;
+        // Slab memory is pooled piecewise like everything else: boundary
+        // eviction in devres mode depends on slab blocks coming back. The
+        // bump allocator never rewinds, but exact-size reuse does not need
+        // it to — every block was 256-aligned at carving time and stays so.
+        self.pool_bytes += bytes;
+        self.pool.entry(bytes).or_default().push(ptr);
+    }
+
+    /// Boundary eviction for devres mode: runs at the token boundary where
+    /// the stream is drained, so victim memory returns to the reuse pool
+    /// immediately — no reader can exist once the drain completed, and the
+    /// mirror rebuild in the same critical section unpublishes victims before
+    /// the next token resolves. Victim priority is static popularity: the
+    /// least-popular eligible entries die, shared experts (usize::MAX — the
+    /// resolve kernel trusts sptr unconditionally), popularity-pinned entries
+    /// and in-flight uploads never do. Evicts until pool+slab-free memory
+    /// reaches `headroom` bytes or victims run out.
+    fn evict_boundary(&mut self, headroom: usize) {
+        let Some(s) = &self.slab else { return }; // slab(devres) mode only
+        let avail = |pool_bytes: usize, slab_off: usize, slab_bytes: usize| -> usize {
+            pool_bytes + slab_bytes.saturating_sub((slab_off + 255) & !255)
+        };
+        if avail(self.pool_bytes, self.slab_off, s.bytes()) >= headroom {
+            return;
+        }
+        // One scan per boundary: collect victim candidates from the LRU front
+        // window (oldest admissions first), then evict least-popular-first
+        // until the headroom is met. Per victim cost is the middle-of-deque
+        // removal only — indices stay valid because victims are removed in
+        // descending index order and no other mutation interleaves.
+        let scan_cap = self.lru.len().min(2048);
+        let mut cand: Vec<(u32, usize)> = Vec::new(); // (popcount, lru index)
+        for i in 0..scan_cap {
+            let k = self.lru[i];
+            if k.1 == usize::MAX || self.pin_set.contains(&k) || self.pending.contains_key(&k) {
+                continue;
+            }
+            let idx = k.0 * 512 + k.1.min(511);
+            let c = if idx < POP_COUNT.len() {
+                POP_COUNT[idx].load(std::sync::atomic::Ordering::Relaxed)
+            } else {
+                0
+            };
+            cand.push((c, i));
+        }
+        // least popular first; ties keep scan order (oldest first)
+        cand.sort_unstable();
+        let mut victims: Vec<usize> = Vec::new();
+        let mut need = headroom - avail(self.pool_bytes, self.slab_off, s.bytes());
+        for (_, i) in &cand {
+            if need == 0 {
+                break;
+            }
+            let k = self.lru[*i];
+            let bytes = self.map.get(&k).map(|e| e.bytes).unwrap_or(0);
+            victims.push(*i);
+            need = need.saturating_sub(bytes.max(1));
+        }
+        victims.sort_unstable_by(|a, b| b.cmp(a)); // descending: removals don't shift lower indices
+        for vi in victims {
+            let k = self.lru[vi];
+            if let Some(ent) = self.map.remove(&k) {
+                self.evictions += 1;
+                self.used -= ent.bytes;
+                self.pool_free(ent.gate, ent.glen);
+                self.pool_free(ent.up, ent.ulen);
+                self.pool_free(ent.down, ent.dlen);
+            }
+            self.lru.remove(vi);
+        }
+    }
+
+    /// Fold completed upload flags into plain residency for every pending
+    /// entry. Devres hits never re-enter ensure() — resolution happens on
+    /// device — so without this boundary pass every admitted expert would
+    /// sit in the pending map forever, permanently protected from eviction,
+    /// and the cache would freeze exactly like the no-eviction design did.
+    fn harvest_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut done: Vec<(usize, usize)> = Vec::new();
+        for (k, f) in self.pending.iter() {
+            if f.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                if let Some((addr, seq)) = self.pending_pin.get(k) {
+                    let v = unsafe { std::ptr::read_volatile(*addr as *const u32) };
+                    if v >= *seq {
+                        f.store(1, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+            if f.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                done.push(*k);
             }
         }
-        self.pool.entry(bytes).or_default().push(ptr);
+        for k in done {
+            self.pending.remove(&k);
+            self.pending_seq.remove(&k);
+            self.pending_pin.remove(&k);
+        }
     }
 
     /// Free every deferred block whose completion event has fired. Cheap:
@@ -1510,6 +1630,34 @@ struct QsaDev {
     kn: crate::cuda::DevBuf,    // hd f32 — k norm gamma
     part: crate::cuda::DevBuf,  // nh*17*(hd+2) f32 — split-K attention partials
     posidx: crate::cuda::DevBuf, // (1+2176) u32 — sparse selection upload: [0]=count, then positions
+}
+
+/// Device-resident workspace for the per-layer-embedding (PLE) stage: the
+/// projections, norms, gate, conv state and weights live on the device so the
+/// whole stage is a dependent launch chain (or graph nodes) with zero host
+/// round trips. The host only gathers the token-id-dependent embedding rows
+/// into pinned staging, which the chain copies in.
+struct PleDev {
+    emb: crate::cuda::DevBuf,    // hd*ple_heads f32 — projection input
+    key: crate::cuda::DevBuf,    // hc_dim f32
+    val: crate::cuda::DevBuf,    // n_embd f32
+    keyn: crate::cuda::DevBuf,   // hc_dim f32
+    qryn: crate::cuda::DevBuf,   // hc_dim f32
+    gated: crate::cuda::DevBuf,  // hc_dim f32
+    normc: crate::cuda::DevBuf,  // hc_dim f32
+    gate: crate::cuda::DevBuf,   // hc f32
+    convst: crate::cuda::DevBuf, // hc_dim*hist f32 — depthwise conv history
+    keyw: crate::cuda::DevBuf,   // ple_key.weight raw bf16
+    valw: crate::cuda::DevBuf,   // ple_value.weight raw bf16
+    convw: crate::cuda::DevBuf,  // conv1d weights f32
+    gkey: crate::cuda::DevBuf,   // ple_norm_key gamma f32
+    gqry: crate::cuda::DevBuf,   // ple_norm_query gamma f32
+    gconv: crate::cuda::DevBuf,  // ple_norm_conv gamma f32
+    key_rows: usize,
+    key_cols: usize,
+    val_rows: usize,
+    val_cols: usize,
+    hist: usize,
 }
 
 /// Device-resident workspace for the hyper-connection chain: norm, both
@@ -1986,6 +2134,7 @@ pub struct Q4Exp {
     devres: Option<std::sync::Arc<DevRes>>,
     expws: Option<ExpWorkspace>,
     hcws: Option<HcWorkspace>,
+    pledev: Option<PleDev>,
     winws: Option<WinWorkspace>,
     winmoe: Option<WinMoeWs>,
     gdndev: Vec<Option<GdnDev>>,
@@ -2090,6 +2239,7 @@ impl Q4Exp {
             winws: None,
             winmoe: None,
             hcws: None,
+            pledev: None,
             gdndev: Vec::new(),
             qsadev: Vec::new(),
             gdn_graphs: std::sync::Mutex::new(Vec::new()),
@@ -2525,6 +2675,80 @@ impl Q4Exp {
                         let n = allocs.iter().filter(|a| a.is_some()).count();
                         eprintln!("[qwen4exp] device attention state for {n} QSA layers (cap {cap}, devcap {devcap})");
                         e.qsadev = allocs;
+                    }
+                }
+                // PLE device state: projections, norms and weights resident so
+                // the whole per-layer-embedding stage runs as a device chain
+                // with zero host round trips. Requires bf16 projections (the
+                // gemv kernel decodes bf16) — anything else stays host-side.
+                if e.hcws.is_some() {
+                    if let Some(pl) = e.cfg.ple_layer {
+                        let cfg = &e.cfg;
+                        let hcd = cfg.n_embd * cfg.hc;
+                        let hist = (cfg.ple_conv_kern.max(1) - 1) * cfg.ple_ngram.max(1);
+                        let embd_in = cfg.ple_head_dim * cfg.ple_heads;
+                        let mk = |src: &[f32]| -> Option<crate::cuda::DevBuf> {
+                            let bytes: &[u8] = unsafe {
+                                std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4)
+                            };
+                            let buf = cu.alloc_buf(src.len() * 4)?;
+                            if cu.upload_bytes(&buf, bytes) {
+                                Some(buf)
+                            } else {
+                                None
+                            }
+                        };
+                        let wup = |name: &str| -> Option<(crate::cuda::DevBuf, usize, usize)> {
+                            let t = e.w.t(name).ok()?;
+                            if t.dtype != quant::GGML_TYPE_BF16 {
+                                return None;
+                            }
+                            let cols = t.dims[0] as usize;
+                            let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+                            let data = e.w.g.tensor_bytes(t).ok()?;
+                            let buf = cu.alloc_buf(data.len())?;
+                            if cu.upload_bytes(&buf, data) {
+                                Some((buf, rows, cols))
+                            } else {
+                                None
+                            }
+                        };
+                        let pd = (|| {
+                            let (keyw, key_rows, key_cols) = wup(&format!("blk.{pl}.ple_key.weight"))?;
+                            let (valw, val_rows, val_cols) = wup(&format!("blk.{pl}.ple_value.weight"))?;
+                            Some(PleDev {
+                                emb: cu.alloc_buf(embd_in * 4)?,
+                                key: cu.alloc_buf(hcd * 4)?,
+                                val: cu.alloc_buf(cfg.n_embd * 4)?,
+                                keyn: cu.alloc_buf(hcd * 4)?,
+                                qryn: cu.alloc_buf(hcd * 4)?,
+                                gated: cu.alloc_buf(hcd * 4)?,
+                                normc: cu.alloc_buf(hcd * 4)?,
+                                gate: cu.alloc_buf(cfg.hc * 4)?,
+                                convst: cu.alloc_buf(hcd * hist * 4)?,
+                                keyw,
+                                valw,
+                                convw: mk(&e.ple_conv_w)?,
+                                gkey: mk(&e.ple_norm_key)?,
+                                gqry: mk(&e.ple_norm_query)?,
+                                gconv: mk(&e.ple_norm_conv)?,
+                                key_rows,
+                                key_cols,
+                                val_rows,
+                                val_cols,
+                                hist,
+                            })
+                        })();
+                        if pd.is_some() && std::env::var_os("TENSORHIVE_Q4_NOPLEDEV").is_none() {
+                            eprintln!("[qwen4exp] device PLE chain enabled");
+                            e.pledev = pd;
+                        } else {
+                            if pd.is_some() {
+                                eprintln!("[qwen4exp] device PLE disabled by env — host PLE");
+                            } else {
+                                eprintln!("[qwen4exp] device PLE alloc failed — host PLE fallback");
+                            }
+                        }
                     }
                 }
                 } else {
@@ -4545,10 +4769,11 @@ impl Q4Exp {
         Some(())
     }
 
-    /// Device resolution is usable once the infrastructure exists and no
-    /// eviction has ever fired (eviction frees memory the device mirror can
-    /// still reference inside an in-flight token; the guard is conservative —
-    /// post-prewarm steady state never evicts).
+    /// Device resolution is usable once the infrastructure exists. Eviction
+    /// is safe under device resolution because it only ever runs inside the
+    /// token-boundary critical section below: the stream is drained there, so
+    /// no kernel can still reference victim memory, and the mirror rebuild
+    /// unpublishes victims before the next token's resolution kernels launch.
     fn devres_ready(&self, _l: usize) -> bool {
         match &self.devres {
             Some(dr) => !dr.disabled.load(std::sync::atomic::Ordering::Relaxed),
@@ -4559,26 +4784,26 @@ impl Q4Exp {
     /// Rebuild the residency mirror from the cache state and upload it when
     /// changed. Runs at the token boundary where the stream is drained, so
     /// the update is ordered before the next token's resolution kernels.
+    /// Boundary eviction runs here first: mid-token admissions draw on the
+    /// reuse pool this refills, which is what keeps the hot working set
+    /// resident instead of freezing the first-come occupants forever.
     fn devres_mirror_update(&self) {
         let Some(dr) = &self.devres else { return };
         let Some(ev) = &self.expv else { return };
         let nl = self.cfg.n_layer;
-        let evg = ev.lock().unwrap();
-        let do_disable = evg.evictions > 0 && !dr.disabled.load(std::sync::atomic::Ordering::Relaxed);
-        if do_disable {
-            dr.disabled.store(true, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("[qwen4exp] devres disabled: cache eviction is unsafe under device resolution");
-            drop(evg);
-            // captured graphs embed the devres resolution topology; force
-            // re-capture in host mode (graph memory leaks, a one-time cost)
-            for st in [&self.expert_graphs, &self.devres_graphs] {
-                if let Ok(mut store) = st.lock() {
-                    for s in store.iter_mut() {
-                        *s = None;
-                    }
-                }
-            }
-            return;
+        let mut evg = ev.lock().unwrap();
+        // boundary eviction is OPT-IN: measured ABBA 2026-07-28 — churn adds
+        // ~2000 re-misses per 512 tokens with no wall benefit, because the
+        // prewarm order already places the hot head and the residual miss
+        // count is structural (first-visits plus genuine tail), not placement.
+        if std::env::var_os("TENSORHIVE_Q4_EVICT").is_some() {
+            evg.harvest_pending();
+            let headroom: usize = std::env::var("TENSORHIVE_Q4_EVICT_HR_MB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(128)
+                << 20;
+            evg.evict_boundary(headroom);
         }
         let mut host = dr.mirror_host.lock().unwrap();
         let mut changed = false;
@@ -6562,7 +6787,237 @@ impl Q4Exp {
         for i in 0..hc_dim {
             res_flat[i] += gated[i] + silu(conv_out[i]);
         }
+        st.ple_host_steps += 1;
         Ok(())
+    }
+
+    /// Host gather of the token-id-dependent PLE embedding rows, dequantized
+    /// to f32 — identical math to the gather inside ple_step. Depends only on
+    /// the token window, never on activations, so it can be staged as soon as
+    /// the token is known.
+    fn ple_emb_host(&self, st: &Q4State) -> Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let hd = cfg.ple_head_dim;
+        let rows = self.ple_rows(st);
+        let t = self.w.t("per_layer_token_embd.weight")?;
+        let mut emb = vec![0f32; hd * cfg.ple_heads];
+        let mut rowbuf = vec![0f32; hd];
+        for (h, &r) in rows.iter().enumerate() {
+            self.w.row_f32(t, r as usize, &mut rowbuf)?;
+            emb[h * hd..(h + 1) * hd].copy_from_slice(&rowbuf);
+        }
+        Ok(emb)
+    }
+
+    /// Byte offset of the PLE embedding staging inside the pinned window
+    /// staging slab: pos word at 0, embedding row at 256, PLE rows after it.
+    const PLE_STAGE_OFF: usize = 256 + 8192;
+
+    /// Write the PLE embedding rows for the current token window into pinned
+    /// staging. Must run on the host thread before the chain's first kernel
+    /// is launched; the pinned stores are ordered before the launch driver
+    /// call that publishes them.
+    fn ple_stage_emb(&self, st: &Q4State) -> Result<()> {
+        let cu = self.w.cuda.as_ref().ok_or_else(|| anyhow::anyhow!("no cuda"))?;
+        let stage = Self::wg_staging_ptr(cu);
+        if stage == 0 {
+            anyhow::bail!("no wg staging");
+        }
+        let emb = self.ple_emb_host(st)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                emb.as_ptr(),
+                (stage + Self::PLE_STAGE_OFF) as *mut f32,
+                emb.len(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Device PLE chain: embedding copy, both projections, norms, gate,
+    /// conv and the residual axpy as dependent launches on the compute
+    /// stream — no syncs, uploads or downloads. Capture-safe: every input is
+    /// device or pinned memory; the conv history mutates on device as part of
+    /// the chain semantics. res is read and updated in place.
+    fn ple_dev_chain(&self) -> Option<()> {
+        let cfg = &self.cfg;
+        let pd = self.pledev.as_ref()?;
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let stage = Self::wg_staging_ptr(cu);
+        if stage == 0 {
+            return None;
+        }
+        let n_embd = cfg.n_embd;
+        let hc = cfg.hc;
+        let hcd = n_embd * hc;
+        let embd_in = cfg.ple_head_dim * cfg.ple_heads;
+        let eps = cfg.eps;
+
+        // 1. embedding rows: pinned staging into the device input buffer
+        {
+            let mut a_s = (stage + Self::PLE_STAGE_OFF) as *mut std::ffi::c_void;
+            let mut a_e = pd.emb.ptr();
+            let mut a_n = embd_in as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_s),
+                crate::cuda::Cuda::arg_ptr(&mut a_e),
+                crate::cuda::Cuda::arg_i32(&mut a_n),
+            ];
+            if !cu.launch("ple_copy_emb", ((embd_in + 255) / 256) as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        // 2+3. key/value projections: warp-per-row bf16 gemvs
+        for (w, out, rows, cols) in [
+            (pd.keyw.ptr(), pd.key.ptr(), pd.key_rows, pd.key_cols),
+            (pd.valw.ptr(), pd.val.ptr(), pd.val_rows, pd.val_cols),
+        ] {
+            let mut a_w = w;
+            let mut a_x = pd.emb.ptr();
+            let mut a_y = out;
+            let mut a_rows = rows as i32;
+            let mut a_cols = cols as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_w),
+                crate::cuda::Cuda::arg_ptr(&mut a_x),
+                crate::cuda::Cuda::arg_ptr(&mut a_y),
+                crate::cuda::Cuda::arg_i32(&mut a_rows),
+                crate::cuda::Cuda::arg_i32(&mut a_cols),
+            ];
+            let grid = ((rows as u32) * 32 + 127) / 128;
+            if !cu.launch("gemv_bf16", grid, 128, 0, &mut args) {
+                return None;
+            }
+        }
+        // 4+5. grouped norms of the key and of the residual streams (query)
+        for (inp, gam, out) in [
+            (pd.key.ptr(), pd.gkey.ptr(), pd.keyn.ptr()),
+            (ws.res.ptr(), pd.gqry.ptr(), pd.qryn.ptr()),
+        ] {
+            let mut a_r = inp;
+            let mut a_g = gam;
+            let mut a_xn = out;
+            let mut a_e = n_embd as i32;
+            let mut a_eps = eps;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_r),
+                crate::cuda::Cuda::arg_ptr(&mut a_g),
+                crate::cuda::Cuda::arg_ptr(&mut a_xn),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_f32(&mut a_eps),
+            ];
+            if !cu.launch("hc_norm", hc as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        // 6. per-stream signed-sqrt gate
+        {
+            let mut a_k = pd.keyn.ptr();
+            let mut a_q = pd.qryn.ptr();
+            let mut a_g = pd.gate.ptr();
+            let mut a_e = n_embd as i32;
+            let mut a_sq = 1.0f32 / (n_embd as f32).sqrt();
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_k),
+                crate::cuda::Cuda::arg_ptr(&mut a_q),
+                crate::cuda::Cuda::arg_ptr(&mut a_g),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_f32(&mut a_sq),
+            ];
+            if !cu.launch("ple_gate", hc as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        // 7. gated values and their grouped norm (writes both)
+        {
+            let mut a_v = pd.val.ptr();
+            let mut a_g = pd.gate.ptr();
+            let mut a_gm = pd.gconv.ptr();
+            let mut a_gt = pd.gated.ptr();
+            let mut a_o = pd.normc.ptr();
+            let mut a_e = n_embd as i32;
+            let mut a_eps = eps;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_v),
+                crate::cuda::Cuda::arg_ptr(&mut a_g),
+                crate::cuda::Cuda::arg_ptr(&mut a_gm),
+                crate::cuda::Cuda::arg_ptr(&mut a_gt),
+                crate::cuda::Cuda::arg_ptr(&mut a_o),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_f32(&mut a_eps),
+            ];
+            if !cu.launch("ple_gated_norm", hc as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        // 8. depthwise causal conv + history shift + silu + residual axpy
+        {
+            let kern = cfg.ple_conv_kern.max(1);
+            let dil = cfg.ple_ngram.max(1);
+            let mut a_w = pd.convw.ptr();
+            let mut a_st = pd.convst.ptr();
+            let mut a_n = pd.normc.ptr();
+            let mut a_g = pd.gated.ptr();
+            let mut a_r = ws.res.ptr();
+            let mut a_nch = hcd as i32;
+            let mut a_hist = pd.hist as i32;
+            let mut a_kern = kern as i32;
+            let mut a_dil = dil as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_w),
+                crate::cuda::Cuda::arg_ptr(&mut a_st),
+                crate::cuda::Cuda::arg_ptr(&mut a_n),
+                crate::cuda::Cuda::arg_ptr(&mut a_g),
+                crate::cuda::Cuda::arg_ptr(&mut a_r),
+                crate::cuda::Cuda::arg_i32(&mut a_nch),
+                crate::cuda::Cuda::arg_i32(&mut a_hist),
+                crate::cuda::Cuda::arg_i32(&mut a_kern),
+                crate::cuda::Cuda::arg_i32(&mut a_dil),
+            ];
+            if !cu.launch("ple_conv_axpy", ((hcd + 255) / 256) as u32, 256, 0, &mut args) {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// Phase-keeping reseed of the device conv history, required before the
+    /// device chain whenever the host implementation is ahead: windowed
+    /// prefill runs the host ple_step for every prompt position while the
+    /// device chain only joins at decode time, and the engine-global device
+    /// buffers carry no valid state for a fresh session either. The per-
+    /// session counters make the decision exact: reseed when the device
+    /// state was never initialized or the host count is strictly ahead,
+    /// then adopt the host count so a lockstep sequence (validation mode
+    /// runs both per token) never reseeds again — keeping drift detectable.
+    /// Must run on the host before the chain launch, outside any capture.
+    fn ple_dev_prepare(&self, st: &mut Q4State) -> Option<()> {
+        if !st.ple_dev_seeded || st.ple_host_steps > st.ple_dev_steps {
+            self.ple_dev_seed(st)?;
+            st.ple_dev_steps = st.ple_host_steps;
+            st.ple_dev_seeded = true;
+        }
+        Some(())
+    }
+
+    /// Copy the host conv history into the device state. Correct whenever
+    /// the host history is in phase — see ple_dev_prepare for the decision
+    /// logic. Imperative by design: not part of any captured sequence.
+    fn ple_dev_seed(&self, st: &Q4State) -> Option<()> {
+        let pd = self.pledev.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let cfg = &self.cfg;
+        let n = cfg.n_embd * cfg.hc * pd.hist;
+        if st.ple_conv.len() < n {
+            return None;
+        }
+        let bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(st.ple_conv.as_ptr() as *const u8, n * 4) };
+        if !cu.upload_bytes(&pd.convst, bytes) {
+            return None;
+        }
+        Some(())
     }
 
     // ---- MoE ------------------------------------------------------------------
@@ -8313,9 +8768,15 @@ impl Q4Exp {
 
     /// Window part B: layers from the PLE split point to the end, then the
     /// head kernel sequence writing the persistent device logits buffer.
+    /// The device PLE chain leads the part when available: it belongs after
+    /// the last pre-split layer and before the first post-split one, which is
+    /// exactly this boundary.
     fn wg_part_b(&self) -> Option<()> {
         let cfg = &self.cfg;
         let split = cfg.ple_layer.unwrap_or(0);
+        if cfg.ple_layer.is_some() && self.pledev.is_some() {
+            self.ple_dev_chain()?;
+        }
         for l in split..cfg.n_layer {
             self.wg_layer_body(l)?;
         }
@@ -8363,33 +8824,55 @@ impl Q4Exp {
             std::ptr::write_volatile(stage as *mut u32, pos as u32);
         }
 
+        let wg_timing = std::env::var_os("TENSORHIVE_Q4_TIME").is_some();
+        let wg_t0 = std::time::Instant::now();
         self.prewarm_tick();
         self.devres_watcher_spawn();
         st.tokens.push(token);
+        // PLE staging for the device chain: the rows depend on the token
+        // window, so the write follows the push. The pinned stores are ordered
+        // before the part B graph launch whose first nodes read them. The
+        // conv-state reseed is imperative host work and must stay outside
+        // the captured sequences — it is decided by the step counters.
+        if cfg.ple_layer.is_some() && self.pledev.is_some() {
+            if self.ple_dev_prepare(st).is_none() {
+                anyhow::bail!("ple conv seed failed");
+            }
+            self.ple_stage_emb(st)?;
+        }
 
         if !self.run_maybe_graphed(&self.win_graphs, 250, cu, |eng| eng.wg_part_a()) {
             anyhow::bail!("wg part a failed pos{pos}");
         }
+        let wg_ta = wg_t0.elapsed().as_secs_f32() * 1000.0;
 
-        // host PLE interlude: same roundtrip as forward_dev — part A is
-        // drained by the sync, the residual streams cross the host once.
+        // With the device PLE chain there is no interlude at all: the whole
+        // stage is captured into part B. The host roundtrip remains only as
+        // the fallback when device PLE is unavailable.
         if let Some(pl) = cfg.ple_layer {
-            if !cu.sync_dev() {
-                anyhow::bail!("wg sync before ple");
-            }
-            let mut rh = vec![0f32; n_embd * cfg.hc];
-            if !cu.download(&ws.res, &mut rh) {
-                anyhow::bail!("wg res download for ple");
-            }
-            self.ple_step(st, pl, &mut rh)?;
-            if Self::hc_upload_res(ws, cu, &rh).is_none() {
-                anyhow::bail!("wg res upload after ple");
+            if self.pledev.is_none() {
+                if !cu.sync_dev() {
+                    anyhow::bail!("wg sync before ple");
+                }
+                let mut rh = vec![0f32; n_embd * cfg.hc];
+                if !cu.download(&ws.res, &mut rh) {
+                    anyhow::bail!("wg res download for ple");
+                }
+                self.ple_step(st, pl, &mut rh)?;
+                if Self::hc_upload_res(ws, cu, &rh).is_none() {
+                    anyhow::bail!("wg res upload after ple");
+                }
             }
         }
 
+        let wg_tp = wg_t0.elapsed().as_secs_f32() * 1000.0;
         if !self.run_maybe_graphed(&self.win_graphs, 251, cu, |eng| eng.wg_part_b()) {
             anyhow::bail!("wg part b failed pos{pos}");
         }
+        if cfg.ple_layer.is_some() && self.pledev.is_some() {
+            st.ple_dev_steps += 1;
+        }
+        let wg_tb = wg_t0.elapsed().as_secs_f32() * 1000.0;
 
         // logits: one drain + one download, same contract as forward_dev
         let lp = Self::head_logit_devptr(cu, cfg.vocab).ok_or_else(|| anyhow::anyhow!("no logit buf"))?;
@@ -8409,6 +8892,15 @@ impl Q4Exp {
             self.devres_mirror_update();
         }
         st.pos += 1;
+        if wg_timing && pos % 16 == 0 {
+            let tt = wg_t0.elapsed().as_secs_f32() * 1000.0;
+            eprintln!(
+                "[wgdev] pos{pos} wall {tt:.2} stageA {wg_ta:.2} ple+la {:.2} lb {:.2} drain+dl {:.2}",
+                wg_tp - wg_ta,
+                wg_tb - wg_tp,
+                tt - wg_tb,
+            );
+        }
         Ok(logits)
     }
 
@@ -8575,17 +9067,65 @@ impl Q4Exp {
                 self.speculate_layer(l + spec_k);
             }
             if cfg.ple_layer == Some(l) {
-                // host PLE: roundtrip the residual streams once per token
-                if !cu.sync_dev() {
-                    anyhow::bail!("sync before ple");
-                }
-                let mut rh = vec![0f32; n_embd * hc];
-                if !cu.download(&ws.res, &mut rh) {
-                    anyhow::bail!("res download for ple");
-                }
-                self.ple_step(st, l, &mut rh)?;
-                if Self::hc_upload_res(ws, cu, &rh).is_none() {
-                    anyhow::bail!("res upload after ple");
+                if self.pledev.is_some() {
+                    // device PLE: the host only stages the token-id-dependent
+                    // embedding rows; everything else is stream-ordered device
+                    // work — no sync, no round trip. The conv-state reseed
+                    // decision rides on the per-session step counters.
+                    if self.ple_dev_prepare(st).is_none() {
+                        anyhow::bail!("ple conv seed failed");
+                    }
+                    self.ple_stage_emb(st)?;
+                    let plecmp = std::env::var_os("TENSORHIVE_Q4_PLECMP").is_some();
+                    let mut pre = vec![0f32; n_embd * hc];
+                    if plecmp {
+                        if !cu.sync_dev() || !cu.download(&ws.res, &mut pre) {
+                            anyhow::bail!("plecmp pre download");
+                        }
+                    }
+                    if self.ple_dev_chain().is_none() {
+                        anyhow::bail!("ple dev chain failed");
+                    }
+                    st.ple_dev_steps += 1;
+                    if plecmp {
+                        // validation mode: recompute the stage on the host over
+                        // the same pre-state and compare against the device
+                        // result — the magnitude decides rounding vs bug.
+                        if !cu.sync_dev() {
+                            anyhow::bail!("plecmp sync");
+                        }
+                        let mut post_dev = vec![0f32; n_embd * hc];
+                        if !cu.download(&ws.res, &mut post_dev) {
+                            anyhow::bail!("plecmp post download");
+                        }
+                        self.ple_step(st, l, &mut pre)?;
+                        let mut mx = 0f32;
+                        let mut mxi = 0usize;
+                        let mut scale = 0f32;
+                        for (i, (a, b)) in pre.iter().zip(post_dev.iter()).enumerate() {
+                            let d = (a - b).abs();
+                            if d > mx { mx = d; mxi = i; }
+                            scale = scale.max(a.abs());
+                        }
+                        static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 8 || n % 32 == 0 {
+                            eprintln!("[plecmp] pos{pos} maxdiff {mx:.3e} @ {mxi} scale {scale:.3e} dev {} host {}", post_dev[mxi], pre[mxi]);
+                        }
+                    }
+                } else {
+                    // host PLE: roundtrip the residual streams once per token
+                    if !cu.sync_dev() {
+                        anyhow::bail!("sync before ple");
+                    }
+                    let mut rh = vec![0f32; n_embd * hc];
+                    if !cu.download(&ws.res, &mut rh) {
+                        anyhow::bail!("res download for ple");
+                    }
+                    self.ple_step(st, l, &mut rh)?;
+                    if Self::hc_upload_res(ws, cu, &rh).is_none() {
+                        anyhow::bail!("res upload after ple");
+                    }
                 }
             }
 
