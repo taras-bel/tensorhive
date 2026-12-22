@@ -890,6 +890,9 @@ impl Cuda {
                             "gemv_multi_q5k_rb2",
                             "gemv_multi_q6k_rb2",
                             "gemv_multi_q4k_w",
+                            "gemv_multi_q6k_w",
+                            "silu_quant_multi_w",
+                            "waxpy_win",
                             "gemv_multi_q8_0",
                             "gemv_multi_q8_0_w",
                             "gdn_conv_win",
@@ -3204,6 +3207,15 @@ impl Cuda {
         if let Some(q) = self.stream_query {
             unsafe { q(self.stream) };
         }
+    }
+
+    /// User-mode completion probe for the compute stream: true when every
+    /// enqueued operation has retired. Spinning on this avoids the kernel-mode
+    /// blocking wait that cuStreamSynchronize/cuMemcpy blocking copies imply
+    /// on WDDM — the wait itself is identical but the syscall overhead is not.
+    pub fn query_stream_done(&self) -> Option<bool> {
+        let q = self.stream_query?;
+        Some(unsafe { q(self.stream) } == 0)
     }
 
     /// Main ordered compute stream. Exposed for rare in-stream memcpys that

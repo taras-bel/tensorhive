@@ -5050,6 +5050,135 @@ extern "C" __global__ void gdn_rec_multi(const float *__restrict__ convout,
 // host writes the pinned slot with a plain memcpy and the copy retires
 // inside the graph, so no separate memcpy submission (measured 27us of
 // host time on WDDM) ever happens in the resolution window.
+
+// ---------------------------------------------------------------------------
+// Windowed prefill multi-position MoE kernels (TENSORHIVE_Q4_WIN batch path).
+// Positions batch inside the weight loop: the quantized weight fragment is
+// loaded once per lane and reused across positions. Lane math per position
+// replicates the single-position kernels verbatim — the fp accumulation per
+// position is independent and bitwise identical to running the single-position
+// kernel for that position with the same weights.
+
+// gemv_multi_q6k_w: positions-batched variant of gemv_multi_q6k.
+// q8 activations position-major: position p at q8 + p*act_pos_stride (bytes),
+// scales at q8d + p*d_pos_stride. Output y[p*pos_stride + mat*out_mat_stride + lrow].
+extern "C" __global__ void gemv_multi_q6k_w(const unsigned char *const *__restrict__ wtable,
+                                            const signed char *__restrict__ q8,
+                                            const float *__restrict__ q8d,
+                                            float *__restrict__ y, int rows_per, int cols,
+                                            int row_bytes, int nblocks,
+                                            int act_stride_q8, int act_stride_d, int out_mat_stride,
+                                            int npos, int act_pos_stride, int d_pos_stride, int pos_stride) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int mat = (int)(row / rows_per);
+    const long lrow = row % rows_per;
+    const unsigned char *w = wtable[mat];
+    if (w == 0) {
+        if (lane == 0) {
+            for (int p = 0; p < npos; ++p) y[(long)p * pos_stride + (long)mat * out_mat_stride + lrow] = 0.0f;
+        }
+        return;
+    }
+    const unsigned char *rp = w + lrow * (long)row_bytes;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_s = lane >> 3;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 210;
+        const float d = h2f(blk + 208);
+        const unsigned char *ql = blk;
+        const signed char *sc = reinterpret_cast<const signed char *>(blk + 192);
+#pragma unroll
+        for (int n = 0; n < 256; n += 128) {
+            const unsigned char *ql0 = ql + n / 2 + lane_b;
+            const unsigned char *ql1 = ql0 + 32;
+            const unsigned char *qh0 = blk + 128 + n / 4 + lane_b;
+            const int ql0v = load_i32_2(reinterpret_cast<const signed char *>(ql0));
+            const int ql1v = load_i32_2(reinterpret_cast<const signed char *>(ql1));
+            const int qhv = load_i32_2(reinterpret_cast<const signed char *>(qh0));
+            const int w0 = (ql0v & 0x0F0F0F0F) | ((qhv & 0x03030303) << 4);
+            const int w1 = (ql1v & 0x0F0F0F0F) | (((qhv >> 2) & 0x03030303) << 4);
+            const int w2 = ((ql0v >> 4) & 0x0F0F0F0F) | (((qhv >> 4) & 0x03030303) << 4);
+            const int w3 = ((ql1v >> 4) & 0x0F0F0F0F) | (((qhv >> 6) & 0x03030303) << 4);
+            const int g = lane_s;
+            const int wg = (g == 0) ? w0 : (g == 1) ? w1 : (g == 2) ? w2 : w3;
+            const int sc_idx = n / 16 + 2 * g + (lane_b >= 16 ? 1 : 0);
+            const float dsc = d * (float)sc[sc_idx];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                if (p >= npos) break;
+                const signed char *q8m = q8 + (long)p * act_pos_stride + (long)mat * act_stride_q8;
+                const float *q8dm = q8d + (long)p * d_pos_stride + (long)mat * act_stride_d;
+                const signed char *q4 = q8m + (long)b * 256 + n + g * 32 + lane_b;
+                const int qv = load_q8_i32(q4);
+                const int ip = __dp4a(wg, qv, 0);
+                const int qsum = __dp4a(0x01010101, qv, 0);
+                acc[p] += dsc * q8dm[b * 8 + (n + g * 32) / 32] * (float)(ip - 32 * qsum);
+            }
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        if (p >= npos) break;
+        float a = warp_reduce(acc[p]);
+        if (lane == 0) y[(long)p * pos_stride + (long)mat * out_mat_stride + lrow] = a;
+    }
+}
+
+// silu_quant_multi_w: positions-batched silu(g)*u + q8 quantization.
+// gu layout [pos][mat][ff] with interleaved gate/up pairs per expert slot:
+// gate of slot e at mat 2e, up at mat 2e+1. Output values [pos][e][ff] and
+// scales [pos][e][ff/32], contiguous per position. One warp per 32-group.
+extern "C" __global__ void silu_quant_multi_w(const float *__restrict__ gu,
+                                              signed char *__restrict__ qs,
+                                              float *__restrict__ d,
+                                              int ff, int nexp, int npos) {
+    const int wid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int groups_per = ff >> 5;
+    const int per_pos = nexp * groups_per;
+    if (wid >= npos * per_pos) return;
+    const int p = wid / per_pos;
+    const int rem = wid % per_pos;
+    const int e = rem / groups_per;
+    const int gidx = rem % groups_per;
+    const int i0 = gidx * 32 + lane;
+    const long base = ((long)p * 2 * nexp * ff) + (long)e * 2 * ff;
+    const float g = gu[base + i0];
+    const float u = gu[base + ff + i0];
+    const float x = g / (1.0f + expf(-g)) * u;
+    const float mx_raw = warp_max_f32(fabsf(x));
+    const float mx = __shfl_sync(0xffffffffu, mx_raw, 0);
+    const float scale = mx > 0.0f ? mx / 127.0f : 1.0f;
+    int q = __float2int_rn(x / scale);
+    q = max(-127, min(127, q));
+    const long obase = ((long)p * nexp + e) * ff + (long)gidx * 32;
+    qs[obase + lane] = (signed char)q;
+    if (lane == 0) {
+        d[((long)p * nexp + e) * groups_per + gidx] = scale;
+    }
+}
+
+// waxpy_win: per-position weighted reduction over expert outputs.
+// y [pos][e][embd], w [pos][e] (zero for non-routed slots), out [pos][embd].
+// ascending expert order per position — same accumulation order as waxpy_reduce.
+extern "C" __global__ void waxpy_win(const float *__restrict__ y,
+                                     const float *__restrict__ w,
+                                     float *__restrict__ out, int embd, int nmat, int npos) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)npos * embd) return;
+    const int p = (int)(i / embd);
+    const int c = (int)(i % embd);
+    const float *wp = w + (long)p * nmat;
+    const float *yp = y + (long)p * nmat * embd + c;
+    float acc = 0.0f;
+    for (int e = 0; e < nmat; ++e) {
+        acc += wp[e] * yp[(long)e * embd];
+    }
+    out[i] = acc;
+}
+
 extern "C" __global__ void tab_copy(const unsigned char *__restrict__ src,
                                     unsigned char *__restrict__ dst, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

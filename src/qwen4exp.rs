@@ -1533,6 +1533,24 @@ struct WinWorkspace {
     recout_w: crate::cuda::DevBuf,  // [8][4096]
     attnout_w: crate::cuda::DevBuf, // [8][2048]
     router_w: crate::cuda::DevBuf,  // [8][1024] — router logits per position
+    router_pin: usize,              // pinned host slab [8][1024] f32 for async router download (0 = unavailable)
+}
+
+/// Positions-batched MoE workspace for the windowed prefill path: one set of
+/// expert gemv launches covers all positions of the window against the union
+/// of their routed experts, so every resident expert's weights stream from
+/// DRAM once per window instead of once per position. Sized for npos <= 4
+/// and at most 33 slots (32 distinct routed + shared); strides are runtime
+/// parameters, so smaller unions use the same slabs with tighter strides.
+struct WinMoeWs {
+    q8x: crate::cuda::DevBuf,    // [4][embd] q8 activation values, position-contiguous
+    q8xd: crate::cuda::DevBuf,   // [4][embd/32] f32 activation scales, position-contiguous
+    gu: crate::cuda::DevBuf,     // [4][66][ff] f32 — interleaved gate/up rows per slot
+    q8a: crate::cuda::DevBuf,    // [4][33][ff] q8 silu outputs
+    q8ad: crate::cuda::DevBuf,   // [4][33][ff/32] f32 silu scales
+    down: crate::cuda::DevBuf,   // [4][33][embd] f32 — per-slot down outputs
+    moeout: crate::cuda::DevBuf, // [4][embd] f32 — weighted combination per position
+    table: crate::cuda::DevBuf,  // 2KB — phaseA ptrs [0,528) | down ptrs [528,792) | weights [792,1320)
 }
 
 /// Result of the multi-expert device pipeline: either downloaded to host
@@ -1579,6 +1597,17 @@ pub static CH_DL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub static ATTN_REC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ATTN_OUT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ATTN_MISC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// windowed-prefill per-section host-time attribution (TENSORHIVE_Q4_WTIME):
+// issue-loop decomposition — dense hc chains, projections, router launches,
+// sync+download, host routing, union prewarm, per-position moe loop
+pub static WIN_HC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WIN_PROJ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WIN_ROUT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WIN_SYNC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WIN_HOST_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WIN_PRE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WIN_MOE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WIN_QSA_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Popularity-ordered prewarm driver state: the flat order interleaves
 /// per-layer top experts rank-by-rank, so every layer's hottest experts
@@ -1933,6 +1962,7 @@ pub struct Q4Exp {
     expws: Option<ExpWorkspace>,
     hcws: Option<HcWorkspace>,
     winws: Option<WinWorkspace>,
+    winmoe: Option<WinMoeWs>,
     gdndev: Vec<Option<GdnDev>>,
     qsadev: Vec<Option<QsaDev>>,
     /// Captured per-layer chain graphs: gdn attention side and ffn prologue.
@@ -2032,6 +2062,7 @@ impl Q4Exp {
             devres: None,
             expws: None,
             winws: None,
+            winmoe: None,
             hcws: None,
             gdndev: Vec::new(),
             qsadev: Vec::new(),
@@ -2341,9 +2372,27 @@ impl Q4Exp {
                                 recout_w: cu.alloc_buf(8 * 4096 * 4)?,
                                 attnout_w: cu.alloc_buf(8 * 2048 * 4)?,
                                 router_w: cu.alloc_buf(8 * 1024 * 4)?,
+                                router_pin: cu.alloc_pinned(8 * 1024 * 4).map(|p| p as usize).unwrap_or(0),
                             })
                         })();
                         e.winws = ww;
+                        let ffw = e.cfg.ff_exp;
+                        let embdw = e.cfg.n_embd;
+                        e.winmoe = (|| {
+                            Some(WinMoeWs {
+                                q8x: cu.alloc_buf(4 * embdw)?,
+                                q8xd: cu.alloc_buf(4 * (embdw / 32 + 8) * 4)?,
+                                gu: cu.alloc_buf(4 * 66 * ffw * 4)?,
+                                q8a: cu.alloc_buf(4 * 33 * ffw)?,
+                                q8ad: cu.alloc_buf(4 * 33 * (ffw / 32) * 4)?,
+                                down: cu.alloc_buf(4 * 33 * embdw * 4)?,
+                                moeout: cu.alloc_buf(4 * embdw * 4)?,
+                                table: cu.alloc_buf(2048)?,
+                            })
+                        })();
+                        if e.winmoe.is_none() {
+                            eprintln!("[qwen4exp] winmoe workspace alloc failed — positions-batch moe disabled");
+                        }
                         eprintln!("[qwen4exp] hc device-chain enabled");
                     }
                 }
@@ -9119,6 +9168,466 @@ impl Q4Exp {
     /// not affect numerics, only decode overlap). Positions are independent
     /// except GDN conv/recurrence state chaining, handled inside the win
     /// kernels. End-to-end ids A/B vs sequential is the acceptance test.
+
+    /// Positions-batched windowed MoE: one set of expert gemv launches covers
+    /// every position of the window against the UNION of their routed experts.
+    /// GPU weight traffic drops from npos x 9 expert reads to union-size reads
+    /// per layer per window (measured union ~10-16 of 32 possible), and the
+    /// node count drops 4x. Lane math per position replicates the single-pos
+    /// kernels — per-position outputs are numerically equivalent to the
+    /// sequential chain modulo the combine accumulation order. Returns false
+    /// on any capability mismatch so the caller falls back to the per-position
+    /// loop. Requires: dp4a-compatible dtypes (gate/up q4k, down q6k, shared
+    /// q8_0), npos in 2..=4, ff%256==0, embd%256==0.
+    fn moe_gpu_multi_win(
+        &self,
+        ww: &WinWorkspace,
+        cu: &crate::cuda::Cuda,
+        l: usize,
+        routes: &[(f32, Vec<f32>, Vec<usize>, f32)],
+        union: &[usize],
+        npos: usize,
+    ) -> bool {
+        let cfg = &self.cfg;
+        let embd = cfg.n_embd;
+        let ff = cfg.ff_exp;
+        let hc = cfg.hc;
+        let hclr = cfg.hc_lr;
+        let hce = embd * hc;
+        let inv = 1.0 / hc as f32;
+        if npos < 2 || npos > 4 || ff % 256 != 0 || embd % 256 != 0 {
+            return false;
+        }
+        let wmw = match &self.winmoe {
+            Some(w) => w,
+            None => return false,
+        };
+        let nrouted = union.len();
+        if nrouted == 0 || nrouted > 32 {
+            return false;
+        }
+        let nexp_tot = nrouted + 1;
+
+        struct WM {
+            dtype: u32,
+            rb: usize,
+            nb: usize,
+        }
+        let load_mat = |t: &TensorInfo, cols: usize| -> Option<WM> {
+            let mut rb = quant::nbytes(t.dtype, cols).ok()?;
+            let mut dtype = t.dtype;
+            if quant::needs_q8_requant(dtype) {
+                dtype = quant::GGML_TYPE_Q8_0;
+                rb = cols / 32 * 34;
+            }
+            let bb = match dtype {
+                quant::GGML_TYPE_Q8_0 => 34,
+                quant::GGML_TYPE_Q4_K => 144,
+                quant::GGML_TYPE_Q6_K => 210,
+                _ => return None,
+            };
+            if rb % bb != 0 {
+                return None;
+            }
+            Some(WM { dtype, rb, nb: rb / bb })
+        };
+
+        let (Ok(gate_t), Ok(up_t), Ok(down_t)) = (
+            self.w.t(&format!("blk.{l}.ffn_gate_exps.weight")),
+            self.w.t(&format!("blk.{l}.ffn_up_exps.weight")),
+            self.w.t(&format!("blk.{l}.ffn_down_exps.weight")),
+        ) else {
+            return false;
+        };
+        let (Ok(sg_t), Ok(su_t), Ok(sd_t)) = (
+            self.w.t(&format!("blk.{l}.ffn_gate_shexp.weight")),
+            self.w.t(&format!("blk.{l}.ffn_up_shexp.weight")),
+            self.w.t(&format!("blk.{l}.ffn_down_shexp.weight")),
+        ) else {
+            return false;
+        };
+        let (Some(gm), Some(um), Some(dm), Some(sgm), Some(sum_), Some(sdm)) = (
+            load_mat(gate_t, embd),
+            load_mat(up_t, embd),
+            load_mat(down_t, ff),
+            load_mat(sg_t, embd),
+            load_mat(su_t, embd),
+            load_mat(sd_t, ff),
+        ) else {
+            return false;
+        };
+        // dtype capability gate: the positions-batch kernels cover exactly one
+        // combination — routed q4k pairs, shared q8_0 pair, q6k downs
+        if gm.dtype != quant::GGML_TYPE_Q4_K || um.dtype != quant::GGML_TYPE_Q4_K
+            || dm.dtype != quant::GGML_TYPE_Q6_K
+            || sgm.dtype != quant::GGML_TYPE_Q8_0 || sum_.dtype != quant::GGML_TYPE_Q8_0
+            || (sdm.dtype != quant::GGML_TYPE_Q6_K && sdm.dtype != quant::GGML_TYPE_Q8_0)
+            || gm.rb % 16 != 0 || um.rb % 16 != 0
+        {
+            return false;
+        }
+        let (Ok(gfull), Ok(ufull), Ok(dfull), Ok(sgfull), Ok(sufull), Ok(sdfull)) = (
+            self.w.g.tensor_bytes(gate_t),
+            self.w.g.tensor_bytes(up_t),
+            self.w.g.tensor_bytes(down_t),
+            self.w.g.tensor_bytes(sg_t),
+            self.w.g.tensor_bytes(su_t),
+            self.w.g.tensor_bytes(sd_t),
+        ) else {
+            return false;
+        };
+        let (Ok(grb_src), Ok(urb_src), Ok(drb_src)) = (
+            quant::nbytes(gate_t.dtype, embd),
+            quant::nbytes(up_t.dtype, embd),
+            quant::nbytes(down_t.dtype, ff),
+        ) else {
+            return false;
+        };
+        let g_rows = gate_t.dims[1] as usize;
+        let d_rows = down_t.dims[1] as usize;
+        let spec = [
+            (gate_t.dtype, embd),
+            (up_t.dtype, embd),
+            (down_t.dtype, ff),
+        ];
+
+        // ---- resolution: one pass over the union, one spin -----------------
+        let mut gptrs: Vec<*mut std::ffi::c_void> = Vec::with_capacity(nexp_tot);
+        let mut uptrs: Vec<*mut std::ffi::c_void> = Vec::with_capacity(nexp_tot);
+        let mut dptrs: Vec<*mut std::ffi::c_void> = Vec::with_capacity(nexp_tot);
+        {
+            let Some(evarc) = &self.expv else {
+                return false;
+            };
+            let mut ev = evarc.lock().unwrap();
+            let mut flags: Vec<std::sync::Arc<std::sync::atomic::AtomicU8>> = Vec::new();
+            let mut flag_keys: Vec<(usize, usize)> = Vec::new();
+            for &e in union {
+                if (e + 1) * g_rows * grb_src > gfull.len() || (e + 1) * d_rows * drb_src > dfull.len() {
+                    return false;
+                }
+                let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
+                let ub = &ufull[e * g_rows * urb_src..(e + 1) * g_rows * urb_src];
+                let db = &dfull[e * d_rows * drb_src..(e + 1) * d_rows * drb_src];
+                let fpos = [
+                    self.piece_fpos(gate_t, e * g_rows * grb_src),
+                    self.piece_fpos(up_t, e * g_rows * urb_src),
+                    self.piece_fpos(down_t, e * d_rows * drb_src),
+                ];
+                match ev.ensure((l, e), gb, ub, db, spec, fpos, false) {
+                    Some((g, u, d, flag)) => {
+                        gptrs.push(g);
+                        uptrs.push(u);
+                        dptrs.push(d);
+                        if let Some(f) = flag {
+                            flag_keys.push((l, e));
+                            flags.push(f);
+                        }
+                    }
+                    None => return false,
+                }
+            }
+            // shared expert — always slot nrouted
+            let sspec = [
+                (sg_t.dtype, embd),
+                (su_t.dtype, embd),
+                (sd_t.dtype, ff),
+            ];
+            let sfpos = [
+                self.piece_fpos(sg_t, 0),
+                self.piece_fpos(su_t, 0),
+                self.piece_fpos(sd_t, 0),
+            ];
+            match ev.ensure((l, usize::MAX), sgfull, sufull, sdfull, sspec, sfpos, false) {
+                Some((g, u, d, flag)) => {
+                    gptrs.push(g);
+                    uptrs.push(u);
+                    dptrs.push(d);
+                    if let Some(f) = flag {
+                        flag_keys.push((l, usize::MAX));
+                        flags.push(f);
+                    }
+                }
+                None => return false,
+            }
+            let pinwaits: Vec<Option<(usize, u32)>> = flag_keys
+                .iter()
+                .map(|k| ev.pending_pin.get(k).copied())
+                .collect();
+            drop(ev);
+            for (fi, f) in flags.iter().enumerate() {
+                loop {
+                    match f.load(std::sync::atomic::Ordering::Acquire) {
+                        0 => {
+                            // inline-admission completions land in pinned host
+                            // memory — harvest them into the Arc flag rather
+                            // than spinning forever on a value nobody writes
+                            if let Some(Some((addr, seq))) = pinwaits.get(fi) {
+                                let v = unsafe { std::ptr::read_volatile(*addr as *const u32) };
+                                if v >= *seq {
+                                    f.store(1, std::sync::atomic::Ordering::Release);
+                                }
+                            }
+                            std::hint::spin_loop()
+                        }
+                        1 => break,
+                        _ => return false,
+                    }
+                }
+            }
+        }
+
+        // ---- table build: phaseA interleaved [0,528) | downs [528,792) | weights [792,1320)
+        let mut tb = [0u8; 2048];
+        for j in 0..nrouted {
+            tb[j * 16..j * 16 + 8].copy_from_slice(&(gptrs[j] as u64).to_le_bytes());
+            tb[j * 16 + 8..j * 16 + 16].copy_from_slice(&(uptrs[j] as u64).to_le_bytes());
+        }
+        tb[nrouted * 16..nrouted * 16 + 8].copy_from_slice(&(gptrs[nrouted] as u64).to_le_bytes());
+        tb[nrouted * 16 + 8..nrouted * 16 + 16].copy_from_slice(&(uptrs[nrouted] as u64).to_le_bytes());
+        for j in 0..nexp_tot {
+            tb[528 + j * 8..528 + j * 8 + 8].copy_from_slice(&(dptrs[j] as u64).to_le_bytes());
+        }
+        // per-position weights: routed experts at their union slot (0 when the
+        // position did not route there), shared at slot nrouted
+        for p in 0..npos {
+            let (gate_logit, router, order, renorm) = &routes[p];
+            let shared_w = sigmoid(*gate_logit);
+            for j in 0..nexp_tot {
+                let w = if j < nrouted {
+                    if order.iter().any(|&e| e == union[j]) {
+                        router[union[j]] / renorm
+                    } else {
+                        0.0
+                    }
+                } else {
+                    shared_w
+                };
+                tb[792 + (p * nexp_tot + j) * 4..792 + (p * nexp_tot + j) * 4 + 4]
+                    .copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        if !cu.upload_bytes(&wmw.table, &tb) {
+            return false;
+        }
+
+        // ---- 1. quantize mixed [npos][embd] -> q8x/q8xd (one launch)
+        if !cu.quantize_q8_batch_to(&ww.mixed_w, npos, embd, wmw.q8x.ptr(), wmw.q8xd.ptr()) {
+            return false;
+        }
+
+        // ---- 2. phase A routed: interleaved q4k gate/up over the union
+        let pos_stride = 2 * nexp_tot * ff;
+        if !cu.gemv_multi_w(
+            quant::GGML_TYPE_Q4_K, wmw.table.ptr(), ff, embd, gm.rb, gm.nb, 2 * nrouted,
+            wmw.q8x.ptr(), wmw.q8xd.ptr(), wmw.gu.ptr(),
+            0, 0, ff, npos, embd, embd / 32, pos_stride,
+        ) {
+            return false;
+        }
+        // ---- 3. phase A shared: q8_0 pair, table slice at nrouted*16, output
+        // rows land at mat indices 2*nrouted / 2*nrouted+1 in the same layout
+        let tab_shared = unsafe { (wmw.table.ptr() as *mut u8).add(nrouted * 16) as *mut std::ffi::c_void };
+        let gu_shared = unsafe { (wmw.gu.ptr() as *mut u8).add(2 * nrouted * ff * 4) as *mut std::ffi::c_void };
+        if !cu.gemv_multi_w(
+            quant::GGML_TYPE_Q8_0, tab_shared, ff, embd, sgm.rb, sgm.nb, 2,
+            wmw.q8x.ptr(), wmw.q8xd.ptr(), gu_shared,
+            0, 0, ff, npos, embd, embd / 32, pos_stride,
+        ) {
+            return false;
+        }
+
+        // ---- 4. fused silu(g)*u + q8 quantize over [pos][slot]
+        {
+            let groups = ff / 32;
+            let warps = npos * nexp_tot * groups;
+            let mut a_gu = wmw.gu.ptr();
+            let mut a_qs = wmw.q8a.ptr();
+            let mut a_d = wmw.q8ad.ptr();
+            let mut a_ff = ff as i32;
+            let mut a_ne = nexp_tot as i32;
+            let mut a_np = npos as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_gu),
+                crate::cuda::Cuda::arg_ptr(&mut a_qs),
+                crate::cuda::Cuda::arg_ptr(&mut a_d),
+                crate::cuda::Cuda::arg_i32(&mut a_ff),
+                crate::cuda::Cuda::arg_i32(&mut a_ne),
+                crate::cuda::Cuda::arg_i32(&mut a_np),
+            ];
+            if !cu.launch("silu_quant_multi_w", ((warps + 3) / 4) as u32, 128, 0, &mut args) {
+                return false;
+            }
+        }
+
+        // ---- 5. down projection: positions-batched q6k over the routed union
+        // slots, then the shared slot in its native dtype (q8_0 on q4_k_m) —
+        // the output slot layout is identical either way
+        {
+            let tab_down = unsafe { (wmw.table.ptr() as *mut u8).add(528) as *mut std::ffi::c_void };
+            let rows_total = nrouted * embd;
+            let mut a_t = tab_down;
+            let mut a_q8 = wmw.q8a.ptr();
+            let mut a_q8d = wmw.q8ad.ptr();
+            let mut a_y = wmw.down.ptr();
+            let mut a_rp = embd as i32;
+            let mut a_cols = ff as i32;
+            let mut a_rb = dm.rb as i32;
+            let mut a_nb = dm.nb as i32;
+            let mut a_sq8 = ff as i32;
+            let mut a_sd = (ff / 32) as i32;
+            let mut a_oms = embd as i32;
+            let mut a_npos = npos as i32;
+            let mut a_aps = (nexp_tot * ff) as i32;
+            let mut a_dps = (nexp_tot * ff / 32) as i32;
+            let mut a_ps = (nexp_tot * embd) as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_t),
+                crate::cuda::Cuda::arg_ptr(&mut a_q8),
+                crate::cuda::Cuda::arg_ptr(&mut a_q8d),
+                crate::cuda::Cuda::arg_ptr(&mut a_y),
+                crate::cuda::Cuda::arg_i32(&mut a_rp),
+                crate::cuda::Cuda::arg_i32(&mut a_cols),
+                crate::cuda::Cuda::arg_i32(&mut a_rb),
+                crate::cuda::Cuda::arg_i32(&mut a_nb),
+                crate::cuda::Cuda::arg_i32(&mut a_sq8),
+                crate::cuda::Cuda::arg_i32(&mut a_sd),
+                crate::cuda::Cuda::arg_i32(&mut a_oms),
+                crate::cuda::Cuda::arg_i32(&mut a_npos),
+                crate::cuda::Cuda::arg_i32(&mut a_aps),
+                crate::cuda::Cuda::arg_i32(&mut a_dps),
+                crate::cuda::Cuda::arg_i32(&mut a_ps),
+            ];
+            if !cu.launch("gemv_multi_q6k_w", ((rows_total + 3) / 4) as u32, 128, 0, &mut args) {
+                return false;
+            }
+        }
+
+        // ---- 5b. shared down: slot nrouted, activation at slot stride
+        {
+            let tab_sd = unsafe { (wmw.table.ptr() as *mut u8).add(528 + nrouted * 8) as *mut std::ffi::c_void };
+            let q8_sd = unsafe { (wmw.q8a.ptr() as *mut u8).add(nrouted * ff) as *mut std::ffi::c_void };
+            let q8d_sd = unsafe { (wmw.q8ad.ptr() as *mut u8).add(nrouted * (ff / 32) * 4) as *mut std::ffi::c_void };
+            let y_sd = unsafe { (wmw.down.ptr() as *mut u8).add(nrouted * embd * 4) as *mut std::ffi::c_void };
+            // positions are strided by the full slot count, so pass the base
+            // pointers unshifted and let the kernel add mat 0 — instead shift
+            // only the per-position bases by adjusting pos strides: the slot
+            // offset within a position is constant, so folding it into the
+            // base pointers works because mat stride and pos stride stay in
+            // the same units. Activation slot base: q8a + nrouted*ff bytes;
+            // per-position stride unchanged (nexp_tot*ff).
+            let rows_total = embd;
+            let mut a_t = tab_sd;
+            let mut a_q8 = q8_sd;
+            let mut a_q8d = q8d_sd;
+            let mut a_y = y_sd;
+            let mut a_rp = embd as i32;
+            let mut a_cols = ff as i32;
+            let mut a_rb = sdm.rb as i32;
+            let mut a_nb = sdm.nb as i32;
+            let mut a_sq8 = ff as i32;
+            let mut a_sd = (ff / 32) as i32;
+            let mut a_oms = embd as i32;
+            let mut a_npos = npos as i32;
+            let mut a_aps = (nexp_tot * ff) as i32;
+            let mut a_dps = (nexp_tot * ff / 32) as i32;
+            let mut a_ps = (nexp_tot * embd) as i32;
+            if sdm.dtype == quant::GGML_TYPE_Q8_0 {
+                // q8_0_w path via the dtype-select launcher: single mat, slot
+                // strides as above
+                if !cu.gemv_multi_w(
+                    quant::GGML_TYPE_Q8_0, tab_sd, embd, ff, sdm.rb, sdm.nb, 1,
+                    q8_sd, q8d_sd, y_sd,
+                    ff, ff / 32, embd, npos, nexp_tot * ff, nexp_tot * ff / 32, nexp_tot * embd,
+                ) {
+                    return false;
+                }
+            } else {
+                let mut args = [
+                    crate::cuda::Cuda::arg_ptr(&mut a_t),
+                    crate::cuda::Cuda::arg_ptr(&mut a_q8),
+                    crate::cuda::Cuda::arg_ptr(&mut a_q8d),
+                    crate::cuda::Cuda::arg_ptr(&mut a_y),
+                    crate::cuda::Cuda::arg_i32(&mut a_rp),
+                    crate::cuda::Cuda::arg_i32(&mut a_cols),
+                    crate::cuda::Cuda::arg_i32(&mut a_rb),
+                    crate::cuda::Cuda::arg_i32(&mut a_nb),
+                    crate::cuda::Cuda::arg_i32(&mut a_sq8),
+                    crate::cuda::Cuda::arg_i32(&mut a_sd),
+                    crate::cuda::Cuda::arg_i32(&mut a_oms),
+                    crate::cuda::Cuda::arg_i32(&mut a_npos),
+                    crate::cuda::Cuda::arg_i32(&mut a_aps),
+                    crate::cuda::Cuda::arg_i32(&mut a_dps),
+                    crate::cuda::Cuda::arg_i32(&mut a_ps),
+                ];
+                if !cu.launch("gemv_multi_q6k_w", ((rows_total + 3) / 4) as u32, 128, 0, &mut args) {
+                    return false;
+                }
+            }
+        }
+
+        // ---- 6. per-position weighted combine over slots
+        {
+            let wdev = unsafe { (wmw.table.ptr() as *mut u8).add(792) as *mut std::ffi::c_void };
+            let total = npos * embd;
+            let mut a_y = wmw.down.ptr();
+            let mut a_w = wdev;
+            let mut a_o = wmw.moeout.ptr();
+            let mut a_e = embd as i32;
+            let mut a_nm = nexp_tot as i32;
+            let mut a_np = npos as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_y),
+                crate::cuda::Cuda::arg_ptr(&mut a_w),
+                crate::cuda::Cuda::arg_ptr(&mut a_o),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_i32(&mut a_nm),
+                crate::cuda::Cuda::arg_i32(&mut a_np),
+            ];
+            if !cu.launch("waxpy_win", ((total + 255) / 256) as u32, 256, 0, &mut args) {
+                return false;
+            }
+        }
+
+        // ---- 7. hc combine into res_w for all positions in one launch
+        {
+            let inj = unsafe { (ww.lo_inj_w.ptr() as *mut u8).add(hclr * 4) as *mut std::ffi::c_void };
+            let total = npos * hce;
+            let mut a_r = ww.res_w.ptr();
+            let mut a_o = wmw.moeout.ptr();
+            let mut a_i = inj;
+            let mut a_e = embd as i32;
+            let mut a_hc = hc as i32;
+            let mut a_inv = inv;
+            let mut a_np = npos as i32;
+            let mut a_rs = hce as i64;
+            let mut a_os = embd as i64;
+            let mut a_is = 264i64;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_r),
+                crate::cuda::Cuda::arg_ptr(&mut a_o),
+                crate::cuda::Cuda::arg_ptr(&mut a_i),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_i32(&mut a_hc),
+                crate::cuda::Cuda::arg_f32(&mut a_inv),
+                crate::cuda::Cuda::arg_i32(&mut a_np),
+                crate::cuda::Cuda::arg_i64(&mut a_rs),
+                crate::cuda::Cuda::arg_i64(&mut a_os),
+                crate::cuda::Cuda::arg_i64(&mut a_is),
+            ];
+            if !cu.launch("hc_combine_win", ((total + 255) / 256) as u32, 256, 0, &mut args) {
+                return false;
+            }
+        }
+        if std::env::var_os("TENSORHIVE_Q4_WINBATCHDBG").is_some() {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("[winbatch] ENGAGED l{l} npos{npos} union{nrouted}");
+            }
+        }
+        true
+    }
+
     fn forward_dev_win(&self, st: &mut Q4State, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         let wtime = std::env::var_os("TENSORHIVE_Q4_WTIME").is_some();
         let w_t0 = std::time::Instant::now();
@@ -9126,6 +9635,14 @@ impl Q4Exp {
         let spin0 = MOE_SPIN_NS.load(WRel);
         let resolv0 = MOE_RESOLV_NS.load(WRel);
         let ens0 = MOE_ENSURE_NS.load(WRel);
+        let hc0 = WIN_HC_NS.load(WRel);
+        let proj0 = WIN_PROJ_NS.load(WRel);
+        let rout0 = WIN_ROUT_NS.load(WRel);
+        let syncn0 = WIN_SYNC_NS.load(WRel);
+        let host0 = WIN_HOST_NS.load(WRel);
+        let pre0 = WIN_PRE_NS.load(WRel);
+        let moe0 = WIN_MOE_NS.load(WRel);
+        let qsa0 = WIN_QSA_NS.load(WRel);
         let npos = tokens.len();
         let cfg = &self.cfg;
         let hc = cfg.hc;
@@ -9154,6 +9671,8 @@ impl Q4Exp {
         if !cu.upload_bytes_raw(ww.res_w.ptr(), res_bytes) {
             anyhow::bail!("win res upload failed");
         }
+        let (ev0, ev1) = if wtime { (cu.evt_new(), cu.evt_new()) } else { (std::ptr::null_mut(), std::ptr::null_mut()) };
+        if !ev0.is_null() { cu.evt_mark(ev0); }
         let session_start = st.tokens.is_empty();
         st.tokens.extend_from_slice(tokens);
         let nexp_logits = cfg.n_expert + 1;
@@ -9211,11 +9730,14 @@ impl Q4Exp {
                         }
                     }
                 }
+                let __thc = std::time::Instant::now();
                 if self.hc_chain_win(ww, l, false,
                         &format!("blk.{l}.hc_attn_down_inject.weight"),
                         &format!("blk.{l}.hc_attn_up.weight"), npos).is_none() {
                     anyhow::bail!("win hc attn chain failed l{l}");
                 }
+                WIN_HC_NS.fetch_add(__thc.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                let __tproj = std::time::Instant::now();
                 if dbg { Self::windbg_slab(cu, ww.mixed_w.ptr(), npos, 2048, 2048, "mixed_attn", l); }
                 let gd = self.gdndev.get(l).and_then(|g| g.as_ref())
                     .ok_or_else(|| anyhow::anyhow!("no gdndev l{l}"))?;
@@ -9440,6 +9962,8 @@ impl Q4Exp {
                     anyhow::bail!("win hc ffn chain failed l{l}");
                 }
                 if dbg { Self::windbg_slab(cu, ww.mixed_w.ptr(), npos, 2048, 2048, "mixed_ffn", l); }
+                WIN_PROJ_NS.fetch_add(__tproj.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                let __trout = std::time::Instant::now();
                 // router gemvs per position (F32, tiny) into router_w slices
                 let rn = format!("blk.{l}.ffn_gate_inp.weight");
                 let rt = self.w.t(&rn)?;
@@ -9466,14 +9990,40 @@ impl Q4Exp {
                         }
                     }
                 }
-                // one sync + one slab download for the whole window
-                if !cu.sync_dev() {
-                    anyhow::bail!("win router sync l{l}");
-                }
+                WIN_ROUT_NS.fetch_add(__trout.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                let __tsync = std::time::Instant::now();
+                // one slab download for the whole window: async copy into the
+                // pinned slab + user-mode stream-query spin replaces the
+                // blocking device sync + blocking memcpy pair — identical wait
+                // semantics, no kernel-mode roundtrips (WDDM)
                 let mut rslab = vec![0f32; npos * rslot];
-                if !cu.download_pin(ww.router_w.ptr(), rslab.as_mut_ptr(), npos * rslot) {
-                    anyhow::bail!("win router download l{l}");
+                let async_dl = ww.router_pin != 0 && cu.memcpy_async_dtoh(
+                    ww.router_pin as *mut std::ffi::c_void,
+                    ww.router_w.ptr() as *const std::ffi::c_void,
+                    npos * rslot * 4,
+                    cu.compute_stream(),
+                );
+                if async_dl {
+                    loop {
+                        match cu.query_stream_done() {
+                            Some(true) => break,
+                            Some(false) => std::hint::spin_loop(),
+                            None => break,
+                        }
+                    }
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(ww.router_pin as *const f32, rslab.as_mut_ptr(), npos * rslot);
+                    }
+                } else {
+                    if !cu.sync_dev() {
+                        anyhow::bail!("win router sync l{l}");
+                    }
+                    if !cu.download_pin(ww.router_w.ptr(), rslab.as_mut_ptr(), npos * rslot) {
+                        anyhow::bail!("win router download l{l}");
+                    }
                 }
+                WIN_SYNC_NS.fetch_add(__tsync.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                let __thost = std::time::Instant::now();
                 // routing decisions for ALL positions upfront — pure host
                 // compute over the already-downloaded slab, byte-identical
                 // to what the per-position loop computed before
@@ -9503,12 +10053,22 @@ impl Q4Exp {
                     }
                     routes.push((gate_logit, router, order, renorm));
                 }
+                WIN_HOST_NS.fetch_add(__thost.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                let __tpre = std::time::Instant::now();
                 // union resolution: one pass, one spin — replaces the
                 // serialized per-position resolution windows
                 if std::env::var_os("TENSORHIVE_Q4_NOUNION").is_none() {
                     self.prewarm_union(l, &union);
                 }
+                WIN_PRE_NS.fetch_add(__tpre.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                let __tmoe = std::time::Instant::now();
+                // positions-batched MoE: one union-table chain covers the whole
+                // window — opt-in while validated (TENSORHIVE_Q4_WINBATCH=1)
+                let batched = std::env::var_os("TENSORHIVE_Q4_WINBATCH").is_some()
+                    && std::env::var_os("TENSORHIVE_Q4_NOWINBATCH").is_none()
+                    && self.moe_gpu_multi_win(ww, cu, l, &routes, &union, npos);
                 for p in 0..npos {
+                    if batched { break; }
                     let (gate_logit, router, order, renorm) = &routes[p];
                     // moe input: copy mixed slice into the single-pos workspace
                     {
@@ -9555,8 +10115,10 @@ impl Q4Exp {
                         anyhow::bail!("win winsync failed l{l}");
                     }
                 }
+                WIN_MOE_NS.fetch_add(__tmoe.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             } else {
                 // ---------- QSA layer: per-position fallback ----------
+                let __tqsa = std::time::Instant::now();
                 for p in 0..npos {
                     let pos = pos0 + p;
                     // copy res slice into the single-pos workspace
@@ -9684,8 +10246,10 @@ impl Q4Exp {
                         }
                     }
                 }
+                WIN_QSA_NS.fetch_add(__tqsa.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        if !ev1.is_null() { cu.evt_mark(ev1); }
         // final logits: only the last position is consumed by the driver —
         // copy its res slice into the single-pos workspace and reuse the
         // production head chain verbatim.
@@ -9722,11 +10286,21 @@ impl Q4Exp {
         all_logits.push(logits);
         st.pos += npos;
         if wtime {
+            let _ = cu.sync_dev();
+            let gpu_ms = cu.evt_ms(ev0, ev1) as f64;
             let wall = w_t0.elapsed().as_secs_f64() * 1000.0;
             let spin = (MOE_SPIN_NS.load(WRel) - spin0) as f64 / 1e6;
             let resolv = (MOE_RESOLV_NS.load(WRel) - resolv0) as f64 / 1e6;
             let ens = (MOE_ENSURE_NS.load(WRel) - ens0) as f64 / 1e6;
-            eprintln!("[wtime] npos{npos} wall {wall:.1} spin {spin:.1} resolv {resolv:.1} ens {ens:.1} ms");
+            let hcms = (WIN_HC_NS.load(WRel) - hc0) as f64 / 1e6;
+            let projms = (WIN_PROJ_NS.load(WRel) - proj0) as f64 / 1e6;
+            let routms = (WIN_ROUT_NS.load(WRel) - rout0) as f64 / 1e6;
+            let syncms = (WIN_SYNC_NS.load(WRel) - syncn0) as f64 / 1e6;
+            let hostms = (WIN_HOST_NS.load(WRel) - host0) as f64 / 1e6;
+            let prems = (WIN_PRE_NS.load(WRel) - pre0) as f64 / 1e6;
+            let moems = (WIN_MOE_NS.load(WRel) - moe0) as f64 / 1e6;
+            let qsams = (WIN_QSA_NS.load(WRel) - qsa0) as f64 / 1e6;
+            eprintln!("[wtime] npos{npos} wall {wall:.1} gpu {gpu_ms:.1} hc {hcms:.1} proj {projms:.1} rout {routms:.1} sync {syncms:.1} host {hostms:.1} pre {prems:.1} moe {moems:.1} qsa {qsams:.1} | spin {spin:.1} resolv {resolv:.1} ens {ens:.1} ms");
         }
         Ok(all_logits)
     }
