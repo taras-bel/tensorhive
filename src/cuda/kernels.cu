@@ -6575,7 +6575,7 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
         if (r < k) spick[r] = t;
     }
     __syncthreads();
-    if (t == 0) {
+    {
         // phase-A layout must match the chain consumer per layer: same-dtype
         // layers read interleaved pairs (entry 2e = gate, 2e+1 = up — one
         // gemv launch consumes all of them densely); mixed-dtype layers read
@@ -6591,14 +6591,26 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
         // expert-index order here differs in the low bits even when every
         // softmax value is bit-identical; the residual feedback loop amplifies
         // that into token divergence. Reproduce the host order exactly.
-        float wsum = 0.0f;
-        for (int r = 0; r < k; r++) wsum += sw[spick[r]];
-        const float wsum_safe = wsum > 0.0f ? wsum : 1.0f;
+        __shared__ float swsum[1];
+        __shared__ int smiss[16];
+        if (t == 0) {
+            float wsum = 0.0f;
+            for (int r = 0; r < k; r++) wsum += sw[spick[r]];
+            swsum[0] = wsum > 0.0f ? wsum : 1.0f;
+        }
+        __syncthreads();
+        const float wsum_safe = swsum[0];
         const unsigned int seqv = ((*posptr) + 1u) * 64u + layer;
-        int nmiss = 0;
-        for (int e = 0; e < n_expert; e++) {
-            const int r = srank[e];
-            if (r >= k) continue;
+        // Per-rank resolution parallelized across the first k threads: the
+        // original serial scan burnt ~20us/layer on one thread — dependent
+        // mirror loads plus two system fences on EVERY layer even with zero
+        // misses. Each rank's table writes and renorm division are fully
+        // independent computations of identical values, so the distribution
+        // across threads is bitwise-transparent; integer control data is
+        // reproduced in exact original order in the miss-only scan below.
+        if (t < k) {
+            const int r = t;
+            const int e = spick[r];
             const int gi = mixflag ? r : 2 * r;
             const int ui = mixflag ? 8 + r : 2 * r + 1;
             const unsigned long long g = mirror[e * 3];
@@ -6608,77 +6620,111 @@ extern "C" __global__ void route_resolve(const float *__restrict__ logits,
                 tgu[gi] = g;
                 tgu[ui] = uu;
                 tdown[r] = dd;
+                smiss[r] = 0;
             } else {
                 tgu[gi] = 0ull;
                 tgu[ui] = 0ull;
                 tdown[r] = 0ull;
-                // Pinned requests are sequence-tagged self-validating records:
-                // the watcher must never be able to pair a fresh count/seq
-                // with stale entry bytes when PCIe posted writes propagate
-                // out of order. The device ctrl plane keeps the dense int2
-                // form consumed by tab_patch.
-                ((unsigned long long *)misss)[nmiss] = devres_pack_entry(seqv, r, e);
-                ((int2 *)(ctrl + 2))[nmiss] = make_int2(r, e);
-                nmiss++;
+                smiss[r] = 1;
             }
             tw[r] = sw[e] / wsum_safe;
-            if (g == 0ull) {
-                // cpu-miss path: the host worker needs the routing weight to
-                // pre-scale its contribution; weights live in the pinned ring
-                // at byte offset 272 (8 slots, past the patch staging rows)
-                float *mw = (float *)((unsigned char *)misscnt + 272);
-                mw[nmiss - 1] = sw[e] / wsum_safe;
-            }
+        } else if (t == k) {
+            // shared expert: always at u64[16]/[17] — byte offsets 128/136
+            // in both layouts (interleaved position 2k equals 16 when k == 8)
+            tgu[16] = sptr[0];
+            tgu[17] = sptr[1];
+            tdown[k] = sptr[2];
+            const float gl = logits[n_expert];
+            // Match the host's UCRT expf bit-for-bit; correctly-rounded
+            // double exp is measurably NOT the same function on Windows
+            // Rust/MSVC.
+            tw[k] = 1.0f / (1.0f + ucrt_expf(-gl));
         }
-        // Diagnostic route trace in otherwise-unused pinned ring bytes:
-        // u32 expert ids in rank order at byte 320, then the eight routed
-        // weight bit patterns and the shared weight bit pattern. This is
-        // write-only diagnostic data; no consumer in the chain depends on it.
-        unsigned int *trace = (unsigned int *)((unsigned char *)misscnt + 320);
-        if (trace_en) {
-            for (int r = 0; r < k && r < 8; r++) {
-                for (int e = 0; e < n_expert; e++) {
-                    if (srank[e] == r) {
-                        trace[r] = (unsigned int)e;
-                        trace[8 + r] = __float_as_uint(sw[e] / wsum_safe);
-                        break;
+        __syncthreads();
+        if (t == 0) {
+            int nmiss = 0;
+            for (int r = 0; r < k; r++) nmiss += smiss[r];
+            // device mirror is consumed by doorbell/tab_patch through stream
+            // ordering — written unconditionally, hit or miss
+            ctrl[0] = (unsigned int)nmiss;
+            ctrl[1] = seqv;
+            if (trace_en) {
+                // Diagnostic route trace in otherwise-unused pinned ring
+                // bytes: u32 expert ids in rank order at byte 320, then the
+                // eight routed weight bit patterns and the shared weight bit
+                // pattern. Write-only diagnostic data; no consumer in the
+                // chain depends on it.
+                unsigned int *trace = (unsigned int *)((unsigned char *)misscnt + 320);
+                for (int r = 0; r < k && r < 8; r++) {
+                    for (int e = 0; e < n_expert; e++) {
+                        if (srank[e] == r) {
+                            trace[r] = (unsigned int)e;
+                            trace[8 + r] = __float_as_uint(sw[e] / wsum_safe);
+                            break;
+                        }
                     }
                 }
+                trace[16] = __float_as_uint(tw[k]);
+            }
+            if (nmiss > 0) {
+                // Miss path: exact reproduction of the original ascending-e
+                // serial scan — pinned entries, cpu-miss weights, and the
+                // sequence-tagged publication with both system fences. Runs
+                // only when a miss exists (rare in steady state), so its cost
+                // is irrelevant; byte-exactness with the legacy path is what
+                // matters. Table writes repeat values the parallel phase
+                // already wrote — idempotent, same bytes.
+                int nm = 0;
+                for (int e = 0; e < n_expert; e++) {
+                    const int r = srank[e];
+                    if (r >= k) continue;
+                    const unsigned long long g = mirror[e * 3];
+                    const unsigned long long uu = mirror[e * 3 + 1];
+                    const unsigned long long dd = mirror[e * 3 + 2];
+                    if (!(g != 0ull && uu != 0ull && dd != 0ull)) {
+                        // Pinned requests are sequence-tagged self-validating
+                        // records: the watcher must never be able to pair a
+                        // fresh count/seq with stale entry bytes when PCIe
+                        // posted writes propagate out of order. The device
+                        // ctrl plane keeps the dense int2 form consumed by
+                        // tab_patch.
+                        ((unsigned long long *)misss)[nm] = devres_pack_entry(seqv, r, e);
+                        ((int2 *)(ctrl + 2))[nm] = make_int2(r, e);
+                        nm++;
+                        if (g == 0ull) {
+                            // cpu-miss path: the host worker needs the routing
+                            // weight to pre-scale its contribution; weights
+                            // live in the pinned ring at byte offset 272 (8
+                            // slots, past the patch staging rows)
+                            float *mw = (float *)((unsigned char *)misscnt + 272);
+                            mw[nm - 1] = sw[e] / wsum_safe;
+                        }
+                    }
+                }
+                misscnt[0] = (unsigned int)nmiss;
+                // reset the cpu-completion counter BEFORE the entries become
+                // visible: the merge kernel spins on it reaching nmiss, and
+                // the slot's previous use left it at the old count
+                misscnt[3] = 0u;
+                // unique monotonic use-sequence for the watcher handshake:
+                // entries and count must be visible to the host BEFORE the
+                // sequence number that signals "the slot is fresh" — fence
+                // first, publish last
+                __threadfence_system();
+                // +1: sequence zero is the watcher's "no fresh request"
+                // sentinel, and the first decode token can legitimately sit
+                // at position zero
+                misscnt[2] = seqv;
+                // Offset 480 is the authoritative host request word: full
+                // sequence, count and a checksum in one aligned 64-bit
+                // publication. The watcher accepts entries only after their
+                // own sequence tags validate, so a torn/reordered view of the
+                // legacy fields can no longer release the doorbell for
+                // experts that were never uploaded.
+                *((volatile unsigned long long *)((unsigned char *)misscnt + 480)) = devres_pack_req(seqv, (unsigned int)nmiss);
+                __threadfence_system();
             }
         }
-        // shared expert: always at u64[16]/[17] — byte offsets 128/136 in
-        // both layouts (interleaved position 2k equals 16 when k == 8)
-        tgu[16] = sptr[0];
-        tgu[17] = sptr[1];
-        tdown[k] = sptr[2];
-        const float gl = logits[n_expert];
-        // Match the host's UCRT expf bit-for-bit; correctly-rounded double
-        // exp is measurably NOT the same function on Windows Rust/MSVC.
-        tw[k] = 1.0f / (1.0f + ucrt_expf(-gl));
-        if (trace_en) {
-            trace[16] = __float_as_uint(tw[k]);
-        }
-        misscnt[0] = (unsigned int)nmiss;
-        ctrl[0] = (unsigned int)nmiss;
-        // reset the cpu-completion counter BEFORE the entries become visible:
-        // the merge kernel spins on it reaching nmiss, and the slot's previous
-        // use left it at the old count
-        misscnt[3] = 0u;
-        // unique monotonic use-sequence for the watcher handshake: entries
-        // and count must be visible to the host BEFORE the sequence number
-        // that signals "the slot is fresh" — fence first, publish last
-        __threadfence_system();
-        // +1: sequence zero is the watcher's "no fresh request" sentinel, and
-        // the first decode token can legitimately sit at position zero
-        misscnt[2] = seqv;
-        ctrl[1] = seqv;
-        // Offset 480 is the authoritative host request word: full sequence,
-        // count and a checksum in one aligned 64-bit publication. The watcher
-        // accepts entries only after their own sequence tags validate, so a
-        // torn/reordered view of the legacy fields can no longer release the
-        // doorbell for experts that were never uploaded.
-        *((volatile unsigned long long *)((unsigned char *)misscnt + 480)) = devres_pack_req(seqv, (unsigned int)nmiss);
-        __threadfence_system();
     }
 }
 
