@@ -5639,10 +5639,11 @@ impl Q4Exp {
     /// gate mix, vocab projection into the persistent device logits buffer.
     /// Returns the device pointer the logits land in; the caller syncs and
     /// downloads (outside any graph capture).
-    fn head_chain_kernels(&self, ws: &HcWorkspace, cu: &crate::cuda::Cuda) -> Option<*mut std::ffi::c_void> {
-        if std::env::var_os("TENSORHIVE_Q4_NOGPUHEAD").is_some() {
-            return None;
-        }
+    // steps 1-5 of the head chain: res -> grouped rmsnorm -> down proj -> silu ->
+    // up proj -> gatemix, leaving the position's mixed embedding in ws.mixed.
+    // split out so windowed decode can run the cheap per-row part per position
+    // and amortize the vocab projection (step 6) in one multi-row gemv.
+    fn head_pre_chain_kernels(&self, ws: &HcWorkspace, cu: &crate::cuda::Cuda) -> bool {
         let cfg = &self.cfg;
         let hc = cfg.hc;
         let n_embd = cfg.n_embd;
@@ -5656,17 +5657,15 @@ impl Q4Exp {
             let gbytes: &[u8] = unsafe {
                 std::slice::from_raw_parts(self.hc_head_norm.as_ptr() as *const u8, self.hc_head_norm.len() * 4)
             };
-            let p = cu.alloc_raw(gbytes.len())?;
+            let Some(p) = cu.alloc_raw(gbytes.len()) else { return false; };
             if !cu.upload_bytes_raw(p, gbytes) {
-                return None;
+                return false;
             }
             match HEADGAMMA.compare_exchange(0, p as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
                 Ok(_) => gp = p as usize,
                 Err(v) => gp = v,
             }
         }
-
-        let lp = Self::head_logit_devptr(cu, cfg.vocab)? as usize;
 
         // 1. grouped rmsnorm with the head gamma
         {
@@ -5683,17 +5682,17 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_f32(&mut a_eps),
             ];
             if !cu.launch("hc_norm", hc as u32, 256, 0, &mut args) {
-                return None;
+                return false;
             }
         }
         // 2. down projection rows hc_lr cols hc*embd
-        let dt = self.w.t("output_hc_down.weight").ok()?;
-        let db = self.w.g.tensor_bytes(dt).ok()?;
+        let Some(dt) = self.w.t("output_hc_down.weight").ok() else { return false; };
+        let Some(db) = self.w.g.tensor_bytes(dt).ok() else { return false; };
         let d_cols = dt.dims[0] as usize;
         let d_rows: usize = dt.dims[1..].iter().product::<u64>() as usize;
-        let dwptr = cu.quant_weight_ptr("output_hc_down.weight", d_rows, d_cols, dt.dtype, db)?;
+        let Some(dwptr) = cu.quant_weight_ptr("output_hc_down.weight", d_rows, d_cols, dt.dtype, db) else { return false; };
         if !cu.gemv_dev_raw_float(dwptr, d_rows, d_cols, dt.dtype, &ws.xn, &ws.lo_inj) {
-            return None;
+            return false;
         }
         // 3. lo = silu(lo_inj * inv)
         {
@@ -5708,17 +5707,17 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_f32(&mut a_inv),
             ];
             if !cu.launch("hc_lo", ((hclr + 255) / 256) as u32, 256, 0, &mut args) {
-                return None;
+                return false;
             }
         }
         // 4. up projection rows hc*embd cols hc_lr
-        let ut = self.w.t("output_hc_up.weight").ok()?;
-        let ub = self.w.g.tensor_bytes(ut).ok()?;
+        let Some(ut) = self.w.t("output_hc_up.weight").ok() else { return false; };
+        let Some(ub) = self.w.g.tensor_bytes(ut).ok() else { return false; };
         let u_cols = ut.dims[0] as usize;
         let u_rows: usize = ut.dims[1..].iter().product::<u64>() as usize;
-        let uwptr = cu.quant_weight_ptr("output_hc_up.weight", u_rows, u_cols, ut.dtype, ub)?;
+        let Some(uwptr) = cu.quant_weight_ptr("output_hc_up.weight", u_rows, u_cols, ut.dtype, ub) else { return false; };
         if !cu.gemv_dev_raw_float(uwptr, u_rows, u_cols, ut.dtype, &ws.lo, &ws.gate) {
-            return None;
+            return false;
         }
         // 5. gate mix into mixed
         {
@@ -5737,8 +5736,19 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_f32(&mut a_inv),
             ];
             if !cu.launch("hc_gatemix", ((n_embd + 255) / 256) as u32, 256, 0, &mut args) {
-                return None;
+                return false;
             }
+        }
+        true
+    }
+
+    fn head_chain_kernels(&self, ws: &HcWorkspace, cu: &crate::cuda::Cuda) -> Option<*mut std::ffi::c_void> {
+        if std::env::var_os("TENSORHIVE_Q4_NOGPUHEAD").is_some() {
+            return None;
+        }
+        let lp = Self::head_logit_devptr(cu, self.cfg.vocab)? as usize;
+        if !self.head_pre_chain_kernels(ws, cu) {
+            return None;
         }
         // 6. vocab projection device-to-device
         let ht = self.w.t("output.weight").ok()?;
@@ -5746,7 +5756,7 @@ impl Q4Exp {
         let h_cols = ht.dims[0] as usize;
         let h_rows: usize = ht.dims[1..].iter().product::<u64>() as usize;
         let hwptr = cu.quant_weight_ptr("output.weight", h_rows, h_cols, ht.dtype, hb)?;
-        if h_cols != n_embd {
+        if h_cols != self.cfg.n_embd {
             return None;
         }
         if !cu.gemv_dev_raw_float_ptr(hwptr, h_rows, h_cols, ht.dtype, ws.mixed.ptr(), lp as *mut std::ffi::c_void) {
@@ -9351,7 +9361,16 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_i64(&mut a_xs),
                 crate::cuda::Cuda::arg_i64(&mut a_ls),
             ];
-            if !cu.launch("hc_downlo_win", d_rows as u32, 128, 0, &mut args) {
+            // position-parallel grid (rows x npos): bitwise-identical per position,
+            // removes the windowed regression (40us -> single-row floor). Escape
+            // hatch TENSORHIVE_Q4_HCDLOLD keeps the old kernel for A/B.
+            let newk = std::env::var_os("TENSORHIVE_Q4_HCDLOLD").is_none();
+            let ok = if newk {
+                cu.launch_xy("hc_downlo_wpos", d_rows as u32, npos as u32, 128, 0, &mut args)
+            } else {
+                cu.launch("hc_downlo_win", d_rows as u32, 128, 0, &mut args)
+            };
+            if !ok {
                 return None;
             }
         }
@@ -10618,6 +10637,142 @@ impl Q4Exp {
         // gemv (one 540MB read per window) is the production replacement.
         let winheads = std::env::var_os("TENSORHIVE_Q4_WINHEADS").is_some();
         if winheads {
+            // amortized windowed head: per-row pre-chain (norm/down/silu/up/gatemix,
+            // ~2MB of weights) into a contiguous mixed slab, then ONE
+            // gemv_q8_0_xf32_multi_w launch reading the 540MB output.weight once
+            // for the whole window. kernel is bitwise-identical to v2_rb2 per row
+            // (validated in xf32wvalid.cu at the full 248320x2048 shape), so the
+            // logits bit-match the sequential per-row path it replaces.
+            let mut amortized = false;
+            'amort: {
+                if std::env::var_os("TENSORHIVE_Q4_NOWINHEADMUL").is_some()
+                    || std::env::var_os("TENSORHIVE_Q4_NORB2").is_some()
+                {
+                    break 'amort;
+                }
+                let ht = match self.w.t("output.weight") {
+                    Ok(t) => t,
+                    Err(_) => break 'amort,
+                };
+                if ht.dtype != quant::GGML_TYPE_Q8_0 {
+                    break 'amort;
+                }
+                let h_cols = ht.dims[0] as usize;
+                let h_rows: usize = ht.dims[1..].iter().product::<u64>() as usize;
+                if h_cols != n_embd || h_rows % 2 != 0 || h_cols % 32 != 0 {
+                    break 'amort;
+                }
+                let hb = match self.w.g.tensor_bytes(ht) {
+                    Ok(b) => b,
+                    Err(_) => break 'amort,
+                };
+                let hwptr = match cu.quant_weight_ptr("output.weight", h_rows, h_cols, ht.dtype, hb) {
+                    Some(p) => p,
+                    None => break 'amort,
+                };
+                let vocab = h_rows;
+                // leak-once slabs: mixed [8][n_embd] f32, logits [8][vocab] f32
+                static MIXSLAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                static LOGSLAB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let mut mixp = MIXSLAB.load(std::sync::atomic::Ordering::Relaxed);
+                if mixp == 0 {
+                    let Some(p) = cu.alloc_raw(8 * n_embd * 4) else { break 'amort };
+                    match MIXSLAB.compare_exchange(0, p as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
+                        Ok(_) => mixp = p as usize,
+                        Err(v) => mixp = v,
+                    }
+                }
+                let mut logp = LOGSLAB.load(std::sync::atomic::Ordering::Relaxed);
+                if logp == 0 {
+                    let Some(p) = cu.alloc_raw(8 * vocab * 4) else { break 'amort };
+                    match LOGSLAB.compare_exchange(0, p as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
+                        Ok(_) => logp = p as usize,
+                        Err(v) => logp = v,
+                    }
+                }
+                if npos > 8 {
+                    break 'amort;
+                }
+                // per-position: residual row -> ws.res, pre-chain -> ws.mixed,
+                // then copy into the slab row. all stream-ordered, no syncs.
+                for p in 0..npos {
+                    let srcp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                    let mut a_s = srcp;
+                    let mut a_d = ws.res.ptr();
+                    let mut a_n = hce as i64;
+                    let mut args = [
+                        crate::cuda::Cuda::arg_ptr(&mut a_s),
+                        crate::cuda::Cuda::arg_ptr(&mut a_d),
+                        crate::cuda::Cuda::arg_i64(&mut a_n),
+                    ];
+                    if !cu.launch("dcopy", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
+                        break 'amort;
+                    }
+                    if !self.head_pre_chain_kernels(ws, cu) {
+                        break 'amort;
+                    }
+                    let dstp = (mixp + p * n_embd * 4) as *mut std::ffi::c_void;
+                    let mut a_s2 = ws.mixed.ptr();
+                    let mut a_d2 = dstp;
+                    let mut a_n2 = n_embd as i64;
+                    let mut args2 = [
+                        crate::cuda::Cuda::arg_ptr(&mut a_s2),
+                        crate::cuda::Cuda::arg_ptr(&mut a_d2),
+                        crate::cuda::Cuda::arg_i64(&mut a_n2),
+                    ];
+                    if !cu.launch("dcopy", ((n_embd + 255) / 256) as u32, 256, 0, &mut args2) {
+                        break 'amort;
+                    }
+                }
+                // one vocab projection for the whole window
+                let row_bytes = (h_cols / 32) * 34;
+                let nblocks = row_bytes / 34;
+                let warps: u32 = 4;
+                let grid = (((h_rows / 2) as u32) + warps - 1) / warps;
+                let mut a_w = hwptr;
+                let mut a_x = mixp as *mut std::ffi::c_void;
+                let mut a_y = logp as *mut std::ffi::c_void;
+                let mut a_rows = h_rows as i32;
+                let mut a_cols = h_cols as i32;
+                let mut a_rb = row_bytes as i32;
+                let mut a_nb = nblocks as i32;
+                let mut a_np = npos as i32;
+                let mut a_xs = n_embd as i32;
+                let mut a_ys = vocab as i32;
+                let mut args = [
+                    crate::cuda::Cuda::arg_ptr(&mut a_w),
+                    crate::cuda::Cuda::arg_ptr(&mut a_x),
+                    crate::cuda::Cuda::arg_ptr(&mut a_y),
+                    crate::cuda::Cuda::arg_i32(&mut a_rows),
+                    crate::cuda::Cuda::arg_i32(&mut a_cols),
+                    crate::cuda::Cuda::arg_i32(&mut a_rb),
+                    crate::cuda::Cuda::arg_i32(&mut a_nb),
+                    crate::cuda::Cuda::arg_i32(&mut a_np),
+                    crate::cuda::Cuda::arg_i32(&mut a_xs),
+                    crate::cuda::Cuda::arg_i32(&mut a_ys),
+                ];
+                if !cu.launch("gemv_q8_0_xf32_multi_w", grid, warps * 32, 0, &mut args) {
+                    break 'amort;
+                }
+                if !cu.sync_dev() {
+                    break 'amort;
+                }
+                // one slab download for the whole window, then split per position
+                let mut slab = vec![0f32; npos * vocab];
+                let sb: &mut [u8] = unsafe {
+                    std::slice::from_raw_parts_mut(slab.as_mut_ptr() as *mut u8, npos * vocab * 4)
+                };
+                if !cu.download_ptr(logp as *mut std::ffi::c_void, sb) {
+                    break 'amort;
+                }
+                for p in 0..npos {
+                    all_logits.push(slab[p * vocab..(p + 1) * vocab].to_vec());
+                }
+                amortized = true;
+            }
+            if amortized {
+                // logits for every position already pushed
+            } else {
             for p in 0..npos {
                 let srcp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
                 let mut a_s = srcp;
@@ -10645,6 +10800,7 @@ impl Q4Exp {
                     self.w.matvec("output.weight", &mixed)?
                 };
                 all_logits.push(lg);
+            }
             }
         } else {
             let logits = if let Some(lg) = self.head_chain_gpu(ws, cu) {

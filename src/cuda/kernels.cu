@@ -5696,6 +5696,121 @@ extern "C" __global__ void hc_downlo_win(const unsigned char *__restrict__ w,
 // order, butterfly and stream-mix epilogue are bitwise identical to separate
 // hc_upmix launches. x (lo latents), xn (stream-major normalized hidden) and
 // mixed are position-strided slabs. npos <= 4 (register pressure accg[4][4]).
+// gemv_q8_0_xf32_multi_w: windowed output-head q8_0 gemv with F32 activations.
+// Weight fragment loaded once per (tile,row), reused across npos<=4 positions;
+// per-position math is gemv_q8_0_v2_rb2 verbatim (bitwise-identical per row).
+// Validated in xf32wvalid.cu: 0 mismatches full 248320 rows, cost(npos4)=1.257x.
+extern "C" __global__ void gemv_q8_0_xf32_multi_w(const unsigned char *__restrict__ w,
+                                                  const float *__restrict__ x,
+                                                  float *__restrict__ y, int rows, int cols,
+                                                  int row_bytes, int nblocks, int npos,
+                                                  int x_pos_stride, int y_pos_stride) {
+    const int lane = threadIdx.x & 31;
+    const long pair = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (pair * 2 >= rows) return;
+    const long row0 = pair * 2;
+    const unsigned char *rp0 = w + row0 * (long)row_bytes;
+    const unsigned char *rp1 = rp0 + row_bytes;
+    const int lane_g = lane >> 3;
+    const int lane_b = (lane & 7) * 4;
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 4
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + lane_g;
+        if (b < nblocks) {
+            float4 xv[4];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                if (p < npos)
+                    xv[p] = *reinterpret_cast<const float4 *>(x + (long)p * x_pos_stride + (long)b * 32 + lane_b);
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const unsigned char *blk = (r == 0 ? rp0 : rp1) + (long)b * 34;
+                const float d = h2f(blk);
+                const signed char *wq = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+                unsigned short lo; memcpy(&lo, wq, 2);
+                unsigned short hi; memcpy(&hi, wq + 2, 2);
+                int packed = (int)lo | ((int)hi << 16);
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    if (p >= npos) break;
+                    float part = 0.0f;
+                    part += (float)(signed char)(packed & 0xff) * xv[p].x;
+                    part += (float)(signed char)((packed >> 8) & 0xff) * xv[p].y;
+                    part += (float)(signed char)((packed >> 16) & 0xff) * xv[p].z;
+                    part += (float)(signed char)((packed >> 24) & 0xff) * xv[p].w;
+                    if (r == 0) acc0[p] += d * part; else acc1[p] += d * part;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        if (p >= npos) break;
+        float a0 = acc0[p], a1 = acc1[p];
+        for (int o = 16; o > 0; o >>= 1) {
+            a0 += __shfl_xor_sync(0xffffffffu, a0, o);
+            a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+        }
+        if (lane == 0) {
+            y[(long)p * y_pos_stride + row0] = a0;
+            y[(long)p * y_pos_stride + row0 + 1] = a1;
+        }
+    }
+}
+
+// hc_downlo_wpos = hc_downlo_win restructured for parallelism over positions:
+// grid (rows, npos), each block computes exactly one (row, position) pair with
+// the single-row kernel's exact FP sequence (same warp block partition, same
+// accumulation order) — bitwise-identical per position by construction. The
+// weight matrix is tiny/L2-resident, so reading it once per position costs
+// nothing measurable, while the position-serial x-loop of hc_downlo_win
+// starved the latency chain (measured 40us vs 8us single-row).
+extern "C" __global__ void hc_downlo_wpos(const unsigned char *__restrict__ w,
+                                          const float *__restrict__ x,
+                                          float *__restrict__ lo,
+                                          float *__restrict__ lo_inj,
+                                          int rows, int cols,
+                                          int row_bytes, int nblocks,
+                                          int hclr, float inv,
+                                          int npos, long xstride,
+                                          long lostride) {
+    __shared__ float sk_red[32];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    if (row >= rows) return;
+    const int p = blockIdx.y;
+    if (p >= npos) return;
+    x += (long)p * xstride;
+    lo += (long)p * lostride;
+    lo_inj += (long)p * lostride;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    float acc = 0.0f;
+    for (int b = (nblocks * warp) / nwarps; b < (nblocks * (warp + 1)) / nwarps; ++b) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char q = reinterpret_cast<const signed char *>(blk + 2)[lane];
+        acc += d * (float)q * x[b * 32 + lane];
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) sk_red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        for (int i = 0; i < nwarps; ++i) total += sk_red[i];
+        if (row < hclr) {
+            const float v = total * inv;
+            lo[row] = v / (1.0f + expf(-v));
+        } else {
+            lo_inj[row] = total;
+        }
+    }
+}
+
 extern "C" __global__ void hc_upmix_win(const unsigned char *__restrict__ w,
                                         const float *__restrict__ x,
                                         const float *__restrict__ xn,
