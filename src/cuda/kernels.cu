@@ -18,6 +18,7 @@
 // the cuBLAS f16 path or the CPU.
 
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
 
 __device__ __forceinline__ float h2f(const unsigned char *p) {
     return __half2float(*reinterpret_cast<const __half *>(p));
@@ -2127,6 +2128,14 @@ extern "C" __global__ void f32_to_f16(const float *__restrict__ x,
                                       __half *__restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2half(x[i]);
+}
+
+// BF16 sibling used by the DFlash drafter: projection weights are already
+// BF16, so only the small activation tile needs conversion before cuBLAS.
+extern "C" __global__ void f32_to_bf16(const float *__restrict__ x,
+                                       unsigned short *__restrict__ y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i]));
 }
 
 // Causal softmax over a score row, written as f16 probabilities for the PV
@@ -7048,3 +7057,588 @@ extern "C" __global__ void tab_patch(unsigned char *__restrict__ tab,
 }
 
 
+
+// ---------------------------------------------------------------------------
+// DFlash2 draft-model kernels. These are intentionally simpler than the main
+// model's bitwise chains: draft quality depends on stable top-k choices, not
+// bit-identical transformer arithmetic. Activations are fp32; projection
+// weights remain BF16 in VRAM.
+
+__device__ __forceinline__ float df_bf16(unsigned int bits) {
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+// Warp-per-row BF16 GEMV with position-batched fp32 activations.
+// w is row-major [rows][cols] BF16; x is [npos][xstride] fp32;
+// y is [npos][ystride] fp32. cols must be a multiple of 8 and rows 16B-aligned.
+extern "C" __global__ void df_gemv_bf16(const unsigned short *__restrict__ w,
+                                        const float *__restrict__ x,
+                                        float *__restrict__ y,
+                                        int rows, int cols, int npos,
+                                        int xstride, int ystride) {
+    // One block per output row. The block cooperatively streams the BF16 row
+    // into shared memory exactly once; warp p then computes position p from
+    // that copy. The old warp-per-row form reused weights in registers but
+    // serialized all eight positions in one warp, leaving most of the GPU idle
+    // on the small draft projection shapes.
+    extern __shared__ uint4 shw[];
+    const long row = blockIdx.x;
+    if (row >= rows) return;
+    const uint4 *wr = reinterpret_cast<const uint4 *>(w + row * (long)cols);
+    const int nch = cols >> 3;
+    for (int ch = threadIdx.x; ch < nch; ch += blockDim.x) shw[ch] = wr[ch];
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int p = threadIdx.x >> 5;
+    if (p >= npos || p >= 8) return;
+    float acc = 0.0f;
+    for (int ch = lane; ch < nch; ch += 32) {
+        const uint4 raw = shw[ch];
+        const float w0 = df_bf16(raw.x << 16);
+        const float w1 = df_bf16(raw.x & 0xffff0000u);
+        const float w2 = df_bf16(raw.y << 16);
+        const float w3 = df_bf16(raw.y & 0xffff0000u);
+        const float w4 = df_bf16(raw.z << 16);
+        const float w5 = df_bf16(raw.z & 0xffff0000u);
+        const float w6 = df_bf16(raw.w << 16);
+        const float w7 = df_bf16(raw.w & 0xffff0000u);
+        const float *xp = x + (long)p * xstride + (ch << 3);
+        acc += w0 * xp[0];
+        acc += w1 * xp[1];
+        acc += w2 * xp[2];
+        acc += w3 * xp[3];
+        acc += w4 * xp[4];
+        acc += w5 * xp[5];
+        acc += w6 * xp[6];
+        acc += w7 * xp[7];
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) y[(long)p * ystride + row] = acc;
+}
+
+// RMS-normalize rows of x into out (may alias x). One block per row.
+extern "C" __global__ void df_rms_norm(const float *__restrict__ x,
+                                       const float *__restrict__ w,
+                                       float *__restrict__ out,
+                                       int n, float eps) {
+    __shared__ float red[32];
+    __shared__ float invsh;
+    const long row = blockIdx.x;
+    const float *xr = x + row * (long)n;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = xr[i];
+        ss += v * v;
+    }
+    ss = warp_reduce(ss);
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        const int nw = blockDim.x >> 5;
+        for (int i = 0; i < nw; ++i) tot += red[i];
+        invsh = rsqrtf(tot / (float)n + eps);
+    }
+    __syncthreads();
+    const float inv = invsh;
+    float *orow = out + row * (long)n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) orow[i] = xr[i] * inv * w[i];
+}
+
+// Two-tap grouped dynamic convolution. dyn points at the stage's two taps
+// ([tap][group]) for each row; ld_dyn is the full projection row stride
+// (4*groups). base points at the stage's [2][n] fp32 base kernel.
+extern "C" __global__ void df_dynconv(const float *__restrict__ x,
+                                      const float *__restrict__ dyn,
+                                      const float *__restrict__ base,
+                                      float *__restrict__ out,
+                                      int rows, int n, int group, int ld_dyn) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)rows * n) return;
+    const int t = (int)(i / n);
+    const int c = (int)(i % n);
+    const int groups = n / group;
+    const int g = c / group;
+    const float *dr = dyn + (long)t * ld_dyn;
+    float acc = (base[c] + dr[g]) * x[i];
+    if (t > 0) acc += (base[n + c] + dr[groups + g]) * x[i - n];
+    out[i] = acc;
+}
+
+extern "C" __global__ void df_dynconv_add(const float *__restrict__ x,
+                                          const float *__restrict__ dyn,
+                                          const float *__restrict__ base,
+                                          float *__restrict__ out,
+                                          int rows, int n, int group, int ld_dyn) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)rows * n) return;
+    const int t = (int)(i / n);
+    const int c = (int)(i % n);
+    const int groups = n / group;
+    const int g = c / group;
+    const float *dr = dyn + (long)t * ld_dyn;
+    float acc = (base[c] + dr[g]) * x[i];
+    if (t > 0) acc += (base[n + c] + dr[groups + g]) * x[i - n];
+    out[i] += acc;
+}
+
+// Normalize and rotary-encode q/k rows for one draft block. One block per
+// (token, head-like-part): parts 0..nh-1 are query heads, nh..nh+nkv-1 keys.
+// qkv rows are [q nh*hd][k nkv*hd][v nkv*hd] contiguous with row stride qkvstride.
+extern "C" __global__ void df_qknorm_rope(const float *__restrict__ qkv,
+                                          const float *__restrict__ qnorm,
+                                          const float *__restrict__ knorm,
+                                          float *__restrict__ qout,
+                                          float *__restrict__ kout,
+                                          int rows, int pos0, int qkvstride,
+                                          int nh, int nkv, int hd,
+                                          float theta, float eps) {
+    __shared__ float red[32];
+    __shared__ float invsh;
+    __shared__ float xs[128];
+    const int parts = nh + nkv;
+    const int t = blockIdx.x / parts;
+    const int part = blockIdx.x % parts;
+    if (t >= rows || hd != 128 || threadIdx.x >= hd) return;
+    const bool isq = part < nh;
+    const int head = isq ? part : part - nh;
+    const int off = isq ? head * hd : nh * hd + head * hd;
+    const float *in = qkv + (long)t * qkvstride + off;
+    const int d = threadIdx.x;
+    const float xv = in[d];
+    float ss = xv * xv;
+    ss = warp_reduce(ss);
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (d == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < hd / 32; ++i) tot += red[i];
+        invsh = rsqrtf(tot / (float)hd + eps);
+    }
+    __syncthreads();
+    float y = xv * invsh * (isq ? qnorm[d] : knorm[d]);
+    xs[d] = y;
+    __syncthreads();
+    const int half = hd / 2;
+    const int fi = d < half ? d : d - half;
+    const float invf = powf(theta, -2.0f * (float)fi / (float)hd);
+    const float ang = (float)(pos0 + t) * invf;
+    float sn, cs;
+    sincosf(ang, &sn, &cs);
+    y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;
+    if (isq) {
+        qout[((long)t * nh + head) * hd + d] = y;
+    } else {
+        kout[((long)t * nkv + head) * hd + d] = y;
+    }
+}
+
+// Commit-context K preparation: normalize+rope K and write both K/V into the
+// sliding ring. Input kv rows are [k nkv*hd][v nkv*hd] with row stride kvstride.
+extern "C" __global__ void df_knorm_rope_write(const float *__restrict__ kv,
+                                               const float *__restrict__ knorm,
+                                               float *__restrict__ kcache,
+                                               float *__restrict__ vcache,
+                                               int rows, int pos0, int kvstride,
+                                               int nkv, int hd, int cap,
+                                               float theta, float eps) {
+    __shared__ float red[32];
+    __shared__ float invsh;
+    __shared__ float xs[128];
+    const int t = blockIdx.x / nkv;
+    const int head = blockIdx.x % nkv;
+    if (t >= rows || hd != 128 || threadIdx.x >= hd) return;
+    const int d = threadIdx.x;
+    const float *kin = kv + (long)t * kvstride + head * hd;
+    const float xv = kin[d];
+    float ss = xv * xv;
+    ss = warp_reduce(ss);
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (d == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < hd / 32; ++i) tot += red[i];
+        invsh = rsqrtf(tot / (float)hd + eps);
+    }
+    __syncthreads();
+    float y = xv * invsh * knorm[d];
+    xs[d] = y;
+    __syncthreads();
+    const int half = hd / 2;
+    const int fi = d < half ? d : d - half;
+    const float invf = powf(theta, -2.0f * (float)fi / (float)hd);
+    const float ang = (float)(pos0 + t) * invf;
+    float sn, cs;
+    sincosf(ang, &sn, &cs);
+    y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;
+    const long cell = (long)(pos0 + t) % cap;
+    const long dst = (cell * nkv + head) * hd + d;
+    kcache[dst] = y;
+    vcache[dst] = kv[(long)t * kvstride + nkv * hd + head * hd + d];
+}
+
+// Sliding-window causal GQA attention for one draft block. One block per
+// (token, query head), 128 threads. Context positions [lo,pos0) are read from
+// the ring; current-block keys/values come from kout/qkv scratch and future
+// block positions are excluded structurally by nkeys=nctx+t+1.
+extern "C" __global__ void df_attn(const float *__restrict__ qout,
+                                   const float *__restrict__ kout,
+                                   const float *__restrict__ qkv,
+                                   const float *__restrict__ kcache,
+                                   const float *__restrict__ vcache,
+                                   float *__restrict__ out,
+                                   int rows, int pos0, int qkvstride,
+                                   int nh, int nkv, int hd,
+                                   int cap, int window) {
+    __shared__ float qsh[128];
+    __shared__ float scores[2112];
+    __shared__ float red[32];
+    __shared__ float bcast[2];
+    const int t = blockIdx.x / nh;
+    const int head = blockIdx.x % nh;
+    if (t >= rows || hd != 128 || threadIdx.x >= hd) return;
+    const int d = threadIdx.x;
+    qsh[d] = qout[((long)t * nh + head) * hd + d];
+    __syncthreads();
+    const int lo = max(0, pos0 - window + 1);
+    const int nctx = pos0 - lo;
+    const int nkeys = nctx + t + 1;
+    const int kvhead = head / (nh / nkv);
+    const float scale = rsqrtf((float)hd);
+    for (int key = d; key < nkeys; key += hd) {
+        const float *kp;
+        if (key < nctx) {
+            const long cell = (long)(lo + key) % cap;
+            kp = kcache + (cell * nkv + kvhead) * hd;
+        } else {
+            const int c = key - nctx;
+            kp = kout + ((long)c * nkv + kvhead) * hd;
+        }
+        float dot = 0.0f;
+#pragma unroll 4
+        for (int j = 0; j < 128; ++j) dot += qsh[j] * kp[j];
+        scores[key] = dot * scale;
+    }
+    __syncthreads();
+    float mx = -INFINITY;
+    for (int key = d; key < nkeys; key += hd) mx = fmaxf(mx, scores[key]);
+    mx = warp_max(mx);
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    if (d == 0) {
+        float v = -INFINITY;
+        for (int i = 0; i < hd / 32; ++i) v = fmaxf(v, red[i]);
+        bcast[0] = v;
+    }
+    __syncthreads();
+    const float m = bcast[0];
+    float sum = 0.0f;
+    for (int key = d; key < nkeys; key += hd) {
+        const float e = expf(scores[key] - m);
+        scores[key] = e;
+        sum += e;
+    }
+    sum = warp_reduce(sum);
+    if (lane == 0) red[warp] = sum;
+    __syncthreads();
+    if (d == 0) {
+        float v = 0.0f;
+        for (int i = 0; i < hd / 32; ++i) v += red[i];
+        bcast[1] = v;
+    }
+    __syncthreads();
+    const float invsum = 1.0f / bcast[1];
+    float acc = 0.0f;
+    for (int key = 0; key < nkeys; ++key) {
+        const float a = scores[key] * invsum;
+        const float *vp;
+        if (key < nctx) {
+            const long cell = (long)(lo + key) % cap;
+            vp = vcache + (cell * nkv + kvhead) * hd;
+        } else {
+            const int c = key - nctx;
+            vp = qkv + (long)c * qkvstride + nh * hd + nkv * hd + kvhead * hd;
+        }
+        acc += a * vp[d];
+    }
+    out[((long)t * nh + head) * hd + d] = acc;
+}
+
+extern "C" __global__ void df_swiglu(const float *__restrict__ gu,
+                                     float *__restrict__ out,
+                                     int rows, int ff) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)rows * ff) return;
+    const long t = i / ff;
+    const long c = i % ff;
+    const float g = gu[t * (2 * ff) + c];
+    const float u = gu[t * (2 * ff) + ff + c];
+    out[i] = (g / (1.0f + expf(-g))) * u;
+}
+
+// Destructive top-16 selection over one logits row per block. The selected
+// logit is replaced by -inf after each iteration, so repeated scans are simple
+// and deterministic. Scores rows are independent scratch memory.
+extern "C" __global__ void df_topk16(float *__restrict__ logits,
+                                     int *__restrict__ ids,
+                                     float *__restrict__ vals,
+                                     int rows, int vocab, int stride) {
+    __shared__ float shv[32];
+    __shared__ int shi[32];
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    float *lr = logits + (long)row * stride;
+    for (int it = 0; it < 16; ++it) {
+        float best = -INFINITY;
+        int besti = 0x7fffffff;
+        for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+            const float v = lr[i];
+            if (v > best || (v == best && i < besti)) {
+                best = v;
+                besti = i;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, best, off);
+            const int oi = __shfl_down_sync(0xffffffffu, besti, off);
+            if (ov > best || (ov == best && oi < besti)) {
+                best = ov;
+                besti = oi;
+            }
+        }
+        const int lane = threadIdx.x & 31;
+        const int warp = threadIdx.x >> 5;
+        if (lane == 0) {
+            shv[warp] = best;
+            shi[warp] = besti;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+            const int nw = blockDim.x >> 5;
+            for (int w = 0; w < nw; ++w) {
+                if (shv[w] > bv || (shv[w] == bv && shi[w] < bi)) {
+                    bv = shv[w];
+                    bi = shi[w];
+                }
+            }
+            ids[row * 16 + it] = bi;
+            vals[row * 16 + it] = bv;
+            atomicExch(lr + bi, -INFINITY);
+        }
+        __syncthreads();
+    }
+}
+
+// Segmented exact top-16, first phase. Each block owns a disjoint vocab
+// segment and repeatedly extracts that segment's top16. A global top16 entry
+// must appear in its own segment's top16, so merging these candidates is exact.
+extern "C" __global__ void df_topk16_part(float *__restrict__ logits,
+                                          int *__restrict__ ids,
+                                          float *__restrict__ vals,
+                                          int rows, int vocab, int stride,
+                                          int nseg, int seglen) {
+    __shared__ float shv[32];
+    __shared__ int shi[32];
+    const int row = blockIdx.x % rows;
+    const int seg = blockIdx.x / rows;
+    if (row >= rows || seg >= nseg) return;
+    float *lr = logits + (long)row * stride;
+    const int start = seg * seglen;
+    const int end = min(vocab, start + seglen);
+    const int outbase = (row * nseg + seg) * 16;
+    if (start >= end) {
+        if (threadIdx.x < 16) {
+            ids[outbase + threadIdx.x] = 0x7fffffff;
+            vals[outbase + threadIdx.x] = -INFINITY;
+        }
+        return;
+    }
+    for (int it = 0; it < 16; ++it) {
+        float best = -INFINITY;
+        int besti = 0x7fffffff;
+        for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
+            const float v = lr[i];
+            if (v > best || (v == best && i < besti)) {
+                best = v;
+                besti = i;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, best, off);
+            const int oi = __shfl_down_sync(0xffffffffu, besti, off);
+            if (ov > best || (ov == best && oi < besti)) {
+                best = ov;
+                besti = oi;
+            }
+        }
+        const int lane = threadIdx.x & 31;
+        const int warp = threadIdx.x >> 5;
+        if (lane == 0) {
+            shv[warp] = best;
+            shi[warp] = besti;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+            const int nw = blockDim.x >> 5;
+            for (int w = 0; w < nw; ++w) {
+                if (shv[w] > bv || (shv[w] == bv && shi[w] < bi)) {
+                    bv = shv[w];
+                    bi = shi[w];
+                }
+            }
+            ids[outbase + it] = bi;
+            vals[outbase + it] = bv;
+            if (bi != 0x7fffffff) lr[bi] = -INFINITY;
+        }
+        __syncthreads();
+    }
+}
+
+// Merge up to 32 segment top16 lists into the exact row top16.
+extern "C" __global__ void df_topk16_merge(const int *__restrict__ part_ids,
+                                           const float *__restrict__ part_vals,
+                                           int *__restrict__ ids,
+                                           float *__restrict__ vals,
+                                           int rows, int nseg) {
+    __shared__ float cv[32 * 16];
+    __shared__ int ci[32 * 16];
+    __shared__ float shv[32];
+    __shared__ int shi[32];
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const int n = nseg * 16;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        ci[i] = part_ids[row * n + i];
+        cv[i] = part_vals[row * n + i];
+    }
+    __syncthreads();
+    for (int it = 0; it < 16; ++it) {
+        float best = -INFINITY;
+        int bestslot = 0x7fffffff;
+        int bestid = 0x7fffffff;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const float v = cv[i];
+            const int id = ci[i];
+            if (v > best || (v == best && id < bestid)) {
+                best = v;
+                bestslot = i;
+                bestid = id;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, best, off);
+            const int os = __shfl_down_sync(0xffffffffu, bestslot, off);
+            const int oi = __shfl_down_sync(0xffffffffu, bestid, off);
+            if (ov > best || (ov == best && oi < bestid)) {
+                best = ov;
+                bestslot = os;
+                bestid = oi;
+            }
+        }
+        const int lane = threadIdx.x & 31;
+        const int warp = threadIdx.x >> 5;
+        if (lane == 0) {
+            shv[warp] = best;
+            shi[warp] = bestslot;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float bv = -INFINITY;
+            int bs = 0x7fffffff;
+            const int nw = blockDim.x >> 5;
+            for (int w = 0; w < nw; ++w) {
+                const int sl = shi[w];
+                const int id = sl < n ? ci[sl] : 0x7fffffff;
+                if (shv[w] > bv || (shv[w] == bv && id < (bs < n ? ci[bs] : 0x7fffffff))) {
+                    bv = shv[w];
+                    bs = sl;
+                }
+            }
+            ids[row * 16 + it] = bs < n ? ci[bs] : 0x7fffffff;
+            vals[row * 16 + it] = bv;
+            if (bs < n) cv[bs] = -INFINITY;
+        }
+        __syncthreads();
+    }
+}
+
+// Eight-position variant of the validated xf32 output-head GEMV. Same lane
+// math per position as gemv_q8_0_xf32_multi_w; the extra accumulators let a
+// DFlash block score rows 1..7 in one pass over the 540MB Q8 head.
+extern "C" __global__ void gemv_q8_0_xf32_multi8_w(const unsigned char *__restrict__ w,
+                                                   const float *__restrict__ x,
+                                                   float *__restrict__ y, int rows, int cols,
+                                                   int row_bytes, int nblocks, int npos,
+                                                   int x_pos_stride, int y_pos_stride) {
+    const int lane = threadIdx.x & 31;
+    const long pair = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (pair * 2 >= rows) return;
+    const long row0 = pair * 2;
+    const unsigned char *rp0 = w + row0 * (long)row_bytes;
+    const unsigned char *rp1 = rp0 + row_bytes;
+    const int lane_g = lane >> 3;
+    const int lane_b = (lane & 7) * 4;
+    float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 4
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + lane_g;
+        if (b < nblocks) {
+            float4 xv[8];
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                if (p < npos)
+                    xv[p] = *reinterpret_cast<const float4 *>(x + (long)p * x_pos_stride + (long)b * 32 + lane_b);
+            }
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const unsigned char *blk = (r == 0 ? rp0 : rp1) + (long)b * 34;
+                const float d = h2f(blk);
+                const signed char *wq = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+                unsigned short lo; memcpy(&lo, wq, 2);
+                unsigned short hi; memcpy(&hi, wq + 2, 2);
+                int packed = (int)lo | ((int)hi << 16);
+#pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    if (p >= npos) break;
+                    float part = 0.0f;
+                    part += (float)(signed char)(packed & 0xff) * xv[p].x;
+                    part += (float)(signed char)((packed >> 8) & 0xff) * xv[p].y;
+                    part += (float)(signed char)((packed >> 16) & 0xff) * xv[p].z;
+                    part += (float)(signed char)((packed >> 24) & 0xff) * xv[p].w;
+                    if (r == 0) acc0[p] += d * part; else acc1[p] += d * part;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        if (p >= npos) break;
+        float a0 = acc0[p], a1 = acc1[p];
+        for (int o = 16; o > 0; o >>= 1) {
+            a0 += __shfl_xor_sync(0xffffffffu, a0, o);
+            a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+        }
+        if (lane == 0) {
+            y[(long)p * y_pos_stride + row0] = a0;
+            y[(long)p * y_pos_stride + row0 + 1] = a1;
+        }
+    }
+}

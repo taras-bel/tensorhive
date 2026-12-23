@@ -126,6 +126,7 @@ const CUBLAS_OP_T: i32 = 1;
 const CUBLAS_OP_N: i32 = 0;
 const CUDA_R_32F: i32 = 0;
 const CUDA_R_16F: i32 = 2;
+const CUDA_R_16BF: i32 = 14;
 const CUBLAS_COMPUTE_32F: i32 = 68;
 const CUBLAS_GEMM_DEFAULT: i32 = -1;
 
@@ -910,6 +911,18 @@ impl Cuda {
                             "hc_combine_win",
                             "dcopy",
                             "tapcopy",
+                            "df_gemv_bf16",
+                            "df_rms_norm",
+                            "df_dynconv",
+                            "df_dynconv_add",
+                            "df_qknorm_rope",
+                            "df_knorm_rope_write",
+                            "df_attn",
+                            "df_swiglu",
+                            "df_topk16",
+                             "df_topk16_part",
+                             "df_topk16_merge",
+                            "gemv_q8_0_xf32_multi8_w",
                             "gemv_multi_q5k",
                             "gemv_multi_q6k",
                             "exp_downcomb_q5k",
@@ -954,6 +967,7 @@ impl Cuda {
                             "ple_gated_norm",
                             "ple_conv_axpy",
                             "f32_to_f16",
+                             "f32_to_bf16",
                             "dequant_q4_k_f16",
                             "dequant_q6_k_f16",
                             "dequant_q8_0_f16",
@@ -6414,6 +6428,94 @@ pub fn gemv_batch_dp4a_raw(
             launch(gf, grid_x, grid_y, 1, 512, 1, 1, 0,
                 self.stream, gargs.as_mut_ptr(), std::ptr::null_mut()) == 0
         }
+    }
+
+    /// BF16 tensor-core GEMM for already-resident BF16 weights and fp32
+    /// device activations. Layout matches gemm_dev_batch: W row-major
+    /// [rows,cols], X row-major [batch,cols], Y row-major [batch,rows]
+    /// (equivalently column-major C [rows,batch]). Used by draft models whose
+    /// native checkpoint format is BF16; only the tiny activation tile is
+    /// converted on device.
+    pub fn gemm_bf16_dev(
+        &self,
+        w_ptr: *mut c_void,
+        x: *mut c_void,
+        y: *mut c_void,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+    ) -> bool {
+        if batch == 0 || w_ptr.is_null() || x.is_null() || y.is_null() {
+            return false;
+        }
+        let conv = match self.kernels.get("f32_to_bf16") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let gemm = match self.gemm {
+            Some(g) if !self.handle.is_null() => g,
+            _ => return false,
+        };
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if s.cap_bf16 < batch * cols {
+            self.cached_free(s.bf16, s.cap_bf16 * 2);
+            s.bf16 = std::ptr::null_mut();
+            s.cap_bf16 = 0;
+            s.bf16 = match self.cached_alloc(batch * cols * 2) {
+                Some(p) => p,
+                None => return false,
+            };
+            s.cap_bf16 = batch * cols;
+        }
+        let dx = s.bf16;
+        let mut a_x = x;
+        let mut a_dx = dx;
+        let mut a_n = (batch * cols) as i32;
+        let mut cargs = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_dx),
+            Self::arg_i32(&mut a_n),
+        ];
+        let grid = ((batch * cols + 255) / 256) as u32;
+        unsafe {
+            if launch(conv, grid, 1, 1, 256, 1, 1, 0,
+                self.stream, cargs.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+                return false;
+            }
+        }
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let rc = unsafe {
+            gemm(
+                self.handle,
+                CUBLAS_OP_T,
+                CUBLAS_OP_N,
+                rows as i32,
+                batch as i32,
+                cols as i32,
+                &alpha as *const f32 as *const c_void,
+                w_ptr as *const c_void,
+                CUDA_R_16BF,
+                cols as i32,
+                dx as *const c_void,
+                CUDA_R_16BF,
+                cols as i32,
+                &beta as *const f32 as *const c_void,
+                y,
+                CUDA_R_32F,
+                rows as i32,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        rc == 0
     }
 
     /// Batched GEMM through cuBLAS f16 (tensor cores). Weights are
