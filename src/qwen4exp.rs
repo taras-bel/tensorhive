@@ -10611,23 +10611,60 @@ impl Q4Exp {
                 anyhow::bail!("win final res copy failed");
             }
         }
-        let logits = if let Some(lg) = self.head_chain_gpu(ws, cu) {
-            lg
+        // TENSORHIVE_Q4_WINHEADS: verification/drafting mode — every position's
+        // hidden state gets its logits (speculative verification needs all rows).
+        // v1: per-row replay through the single-row head chain (copy the row's
+        // slab into ws.res), correct but unamortized — the windowed output-head
+        // gemv (one 540MB read per window) is the production replacement.
+        let winheads = std::env::var_os("TENSORHIVE_Q4_WINHEADS").is_some();
+        if winheads {
+            for p in 0..npos {
+                let srcp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                let mut a_s = srcp;
+                let mut a_d = ws.res.ptr();
+                let mut a_n = hce as i64;
+                let mut args = [
+                    crate::cuda::Cuda::arg_ptr(&mut a_s),
+                    crate::cuda::Cuda::arg_ptr(&mut a_d),
+                    crate::cuda::Cuda::arg_i64(&mut a_n),
+                ];
+                if !cu.launch("dcopy", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
+                    anyhow::bail!("winheads res copy failed");
+                }
+                let lg = if let Some(l) = self.head_chain_gpu(ws, cu) {
+                    l
+                } else {
+                    if !cu.sync_dev() {
+                        anyhow::bail!("winheads sync");
+                    }
+                    let mut res_final = vec![0f32; n_embd * hc];
+                    if !cu.download(&ws.res, &mut res_final) {
+                        anyhow::bail!("winheads res download");
+                    }
+                    let mixed = self.hc_mix_head(&res_final)?;
+                    self.w.matvec("output.weight", &mixed)?
+                };
+                all_logits.push(lg);
+            }
         } else {
-            if !cu.sync_dev() {
-                anyhow::bail!("win final sync");
+            let logits = if let Some(lg) = self.head_chain_gpu(ws, cu) {
+                lg
+            } else {
+                if !cu.sync_dev() {
+                    anyhow::bail!("win final sync");
+                }
+                let mut res_final = vec![0f32; n_embd * hc];
+                if !cu.download(&ws.res, &mut res_final) {
+                    anyhow::bail!("win final res download");
+                }
+                let mixed = self.hc_mix_head(&res_final)?;
+                self.w.matvec("output.weight", &mixed)?
+            };
+            for _ in 0..npos - 1 {
+                all_logits.push(Vec::new());
             }
-            let mut res_final = vec![0f32; n_embd * hc];
-            if !cu.download(&ws.res, &mut res_final) {
-                anyhow::bail!("win final res download");
-            }
-            let mixed = self.hc_mix_head(&res_final)?;
-            self.w.matvec("output.weight", &mixed)?
-        };
-        for _ in 0..npos - 1 {
-            all_logits.push(Vec::new());
+            all_logits.push(logits);
         }
-        all_logits.push(logits);
         st.pos += npos;
         if wtime {
             let _ = cu.sync_dev();

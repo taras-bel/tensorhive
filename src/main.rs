@@ -1221,6 +1221,107 @@ fn generate_qwen4exp(
     }
     let prefill_ms = t_prefill.elapsed().as_millis();
 
+    // ---- oracle windowed-decode measurement (TENSORHIVE_Q4_ORACLE=idsfile) ----
+    // Teacher-forces reference ids through forward_win in windows of k+1 rows:
+    // measures per-window wall cost and per-depth oracle acceptance (windowed
+    // numerics exactness) with NO rollback machinery — inputs are always the
+    // reference tokens, so states always track reference positions. The
+    // throughput estimate credits each window with what a real verify loop
+    // would commit (first-mismatch depth + 1 correction token).
+    if let Some(opath) = std::env::var_os("TENSORHIVE_Q4_ORACLE") {
+        let text = std::fs::read_to_string(&opath)
+            .map_err(|e| anyhow::anyhow!("oracle ids {}: {}", opath.to_string_lossy(), e))?;
+        let refids: Vec<u32> = text
+            .split_whitespace()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        let k: usize = std::env::var("TENSORHIVE_Q4_ORACLEK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
+        let argmax = |lg: &[f32]| -> u32 {
+            let mut bi = 0usize;
+            let mut bv = f32::NEG_INFINITY;
+            for (i, &v) in lg.iter().enumerate() {
+                if v > bv {
+                    bv = v;
+                    bi = i;
+                }
+            }
+            bi as u32
+        };
+        let first = argmax(&logits);
+        if refids.is_empty() {
+            anyhow::bail!("oracle file has no ids");
+        }
+        eprintln!(
+            "[oracle] ref {} ids, k{} | first-token match: {} ({} vs {})",
+            refids.len(),
+            k,
+            first == refids[0],
+            first,
+            refids[0]
+        );
+        let target = refids.len().min(params.max_tokens);
+        let mut gpos = 0usize; // next unconsumed generation index
+        let mut nwin = 0u64;
+        let mut rows_tot = 0u64;
+        let mut credit = 0u64; // tokens a real verify loop would have committed
+        let mut depth_ok = [0u64; 9];
+        let mut depth_n = [0u64; 9];
+        let mut win_ms: Vec<f32> = Vec::new();
+        let t_all = std::time::Instant::now();
+        while gpos + 1 < target {
+            let w = (1 + k).min(target - gpos);
+            let window: Vec<u32> = refids[gpos..gpos + w].to_vec();
+            let t_w = std::time::Instant::now();
+            let batch = eng.forward_win(&mut st, &window)?;
+            let ms = t_w.elapsed().as_secs_f32() * 1000.0;
+            win_ms.push(ms);
+            rows_tot += w as u64;
+            nwin += 1;
+            // acceptance walk: row j's logits predict refids[gpos+j+1]
+            let mut streak = 0usize;
+            for j in 0..w.saturating_sub(1) {
+                let want = refids[gpos + j + 1];
+                let got = argmax(&batch[j]);
+                if j < 8 {
+                    depth_n[j] += 1;
+                    if got == want {
+                        depth_ok[j] += 1;
+                    }
+                }
+                if got != want {
+                    break;
+                }
+                streak += 1;
+            }
+            credit += (streak + 1).min(w) as u64;
+            gpos += w;
+        }
+        let wall = t_all.elapsed().as_secs_f32() * 1000.0;
+        let mean_win = if win_ms.is_empty() { 0.0 } else { win_ms.iter().sum::<f32>() / win_ms.len() as f32 };
+        eprintln!(
+            "[oracle] windows {} rows {} wall {:.0}ms | mean-win {:.2}ms rows/win {:.2} | credit {} tokens -> eff {:.2} tok/s | pos-rate {:.2} ms/pos",
+            nwin,
+            rows_tot,
+            wall,
+            mean_win,
+            rows_tot as f64 / nwin.max(1) as f64,
+            credit,
+            credit as f64 / (wall as f64 / 1000.0).max(1e-9),
+            wall as f64 / rows_tot.max(1) as f64
+        );
+        let mut accs = String::new();
+        for j in 0..8 {
+            if depth_n[j] > 0 {
+                accs.push_str(&format!(" d{}:{:.1}%", j, depth_ok[j] as f64 / depth_n[j] as f64 * 100.0));
+            }
+        }
+        eprintln!("[oracle] accept-by-depth:{}", accs);
+        return Ok(());
+    }
+
     let mut generated = 0usize;
     let mut decode_ms = 0f32;
     let mut token_ms: Vec<f32> = Vec::new();
