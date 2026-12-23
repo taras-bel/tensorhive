@@ -201,6 +201,7 @@ extern "C" __global__ void gemv_q8_0_v2_rb2(const unsigned char *__restrict__ w,
     const int lane_g = lane >> 3;
     const int lane_b = (lane & 7) * 4;
     float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll 4
     for (int tile = 0; tile * 4 < nblocks; ++tile) {
         const int b = tile * 4 + lane_g;
         if (b < nblocks) {
