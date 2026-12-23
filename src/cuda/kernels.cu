@@ -1092,11 +1092,9 @@ extern "C" __global__ void gemv_multi_q8_0_w(const unsigned char *const *__restr
 // gemv_multi_<dtype> bit-for-bit (same dp4a sequence, same float expression
 // order, same warp_reduce tree) and lane 0 then accumulates w[e]*rowval in
 // ascending expert order exactly as waxpy_reduce does over the materialized
-// outputs. The intermediate per-expert down rows never touch memory — they
-// were write-only scratch that nothing downstream consumes (merge_cpu folds
-// host contributions into ff directly). Null table entries are cpu-miss
-// slots: the multiply-add executes against rowval 0.0f, bitwise the same as
-// the zero-fill + reduce sequence it replaces. Mats [0..nexp-2] use the
+// outputs. The intermediate per-expert down rows never touch memory. Null
+// table entries multiply-add against rowval 0.0f, bitwise the same as the
+// zero-fill + reduce sequence it replaces. Mats [0..nexp-2] use the
 // kernel variant's dtype, mat nexp-1 is the shared expert in q8_0.
 
 // shared-expert row dot in q8_0 — verbatim lane math of gemv_multi_q8_0
@@ -6741,48 +6739,4 @@ extern "C" __global__ void tab_patch(unsigned char *__restrict__ tab,
     }
 }
 
-// Copy the layer's expert input into the pinned ring so cpu-miss workers can
-// read it the moment the resolution kernel publishes the miss list (the copy
-// precedes route_resolve in-stream, so visibility is ordered).
-extern "C" __global__ void xinp_copy(const float *__restrict__ src,
-                                     float *__restrict__ dst, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = src[i];
-}
 
-// Merge host-computed missed experts into the ffn output. Spin on the pinned
-// completion counter until every miss of this layer has been written by the
-// cpu pool, then add the pre-weighted contributions into ff. The spin lives
-// on-device inside the stream — the host never waits, so the layer pipeline
-// stays full. Volatile reads throughout: host writes must not be served from
-// a stale L2 line.
-extern "C" __global__ void merge_cpu(float *__restrict__ ff,
-                                     const float *__restrict__ cpuout,
-                                     const int2 *__restrict__ misss,
-                                     volatile unsigned int *__restrict__ misscnt,
-                                     int embd) {
-    const unsigned int nmiss = misscnt[0];
-    if (nmiss == 0) return;
-    if (threadIdx.x == 0) {
-        unsigned int spins = 0;
-        while (misscnt[3] < nmiss) {
-            __nanosleep(100);
-            // watchdog guard: a dead worker must not hang the context — after
-            // ~2s the merge proceeds with what arrived (numerically wrong but
-            // the machine stays usable; the host side logs the failure)
-            if (++spins > 20000000u / 100u) break;
-        }
-    }
-    __syncthreads();
-    __threadfence_system();
-    const int t = threadIdx.x;
-    for (int e = t; e < embd; e += blockDim.x) {
-        float a = ff[e];
-        for (unsigned int i = 0; i < nmiss; i++) {
-            const int pos = misss[i].x;
-            volatile const float *src = cpuout + (long)pos * embd + e;
-            a += *src;
-        }
-        ff[e] = a;
-    }
-}

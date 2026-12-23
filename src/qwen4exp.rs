@@ -215,44 +215,6 @@ impl Weights {
         quant::dequant(t.dtype, &data[row * rb..(row + 1) * rb], out)
     }
 
-    /// matvec with one expert of a superblock tensor [in, out, n_expert].
-    pub fn expert_matvec(&self, name: &str, expert: usize, x: &[f32]) -> Result<Vec<f32>> {
-        let t = self.t(name)?;
-        let cols = t.dims[0] as usize;
-        let rows = t.dims[1] as usize;
-        if x.len() != cols {
-            bail!("{name}: input {} expected {cols}", x.len());
-        }
-        let rb_row = quant::nbytes(t.dtype, cols)?;
-        let data = self.g.tensor_bytes(t)?;
-        // ggml superblock layout: expert e's matrix starts at e * rows * rb_row.
-        let base = expert * rows * rb_row;
-        let bs = quant::block_size(t.dtype).unwrap_or(1).max(1);
-        let dtype = t.dtype;
-        let int_act = if quant::has_int_path(dtype)
-            && x.len() % 32 == 0
-            && std::env::var_os("TENSORHIVE_Q4_FLOAT").is_none()
-        {
-            Some(quant::quantize_act(x))
-        } else {
-            None
-        };
-        (0..rows)
-            .into_par_iter()
-            .map_init(
-                || vec![0f32; bs],
-                |buf, r| {
-                    let off = base + r * rb_row;
-                    let row = &data[off..off + rb_row];
-                    match &int_act {
-                        Some(act) => quant::dot_q8(dtype, row, act),
-                        None => quant::dot_buf(dtype, row, x, buf),
-                    }
-                },
-            )
-            .collect::<Result<Vec<f32>>>()
-            .map_err(|e| anyhow::anyhow!("{name} expert {expert}: {e}"))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -539,19 +501,14 @@ pub struct ExpVram {
     evts_idle: Vec<*mut std::ffi::c_void>,
     pub evictions: usize,
     pool: std::collections::HashMap<usize, Vec<*mut std::ffi::c_void>>,
-    /// total bytes sitting in the reuse pool — the boundary-eviction headroom
-    /// trigger in devres mode keys on this because the slab exhausts long
-    /// before the logical budget does
-    pool_bytes: usize,
-    /// Devres mode forbids MID-TOKEN eviction outright: the device residency
-    /// mirror cannot safely describe memory that may be reused while a deep
-    /// token pipeline is in flight. Eviction instead runs at the token
-    /// boundary (evict_boundary) where the drained stream makes victim memory
-    /// immediately reusable, and the mirror rebuild in the same critical
-    /// section unpublishes the victims before the next token resolves.
-    /// The cache is backed by one process-lifetime bump slab allocated at
-    /// startup, so cache admission never calls cudaMalloc with a spinning
-    /// doorbell on the compute stream.
+    /// Devres mode forbids eviction outright: the device residency mirror
+    /// cannot safely describe memory that may be reused while a deep token
+    /// pipeline is in flight, and the boundary-eviction alternative measured
+    /// negative (2026-07-28 ABBA: churn re-misses exceeded placement gains —
+    /// the residual miss count is structural, not placement). The cache is
+    /// backed by one process-lifetime bump slab allocated at startup, so
+    /// cache admission never calls cudaMalloc with a spinning doorbell on
+    /// the compute stream.
     no_evict: bool,
     slab: Option<crate::cuda::DevBuf>,
     slab_off: usize,
@@ -1127,7 +1084,6 @@ impl ExpVram {
             evts_idle: Vec::new(),
             evictions: 0,
             pool: std::collections::HashMap::new(),
-            pool_bytes: 0,
             no_evict,
             slab,
             slab_off: 0,
@@ -1149,7 +1105,6 @@ impl ExpVram {
         // converges.
         if let Some(v) = self.pool.get_mut(&bytes) {
             if let Some(p) = v.pop() {
-                self.pool_bytes -= bytes;
                 return Some(p);
             }
         }
@@ -1172,103 +1127,10 @@ impl ExpVram {
         // eviction in devres mode depends on slab blocks coming back. The
         // bump allocator never rewinds, but exact-size reuse does not need
         // it to — every block was 256-aligned at carving time and stays so.
-        self.pool_bytes += bytes;
         self.pool.entry(bytes).or_default().push(ptr);
     }
 
-    /// Boundary eviction for devres mode: runs at the token boundary where
-    /// the stream is drained, so victim memory returns to the reuse pool
-    /// immediately — no reader can exist once the drain completed, and the
-    /// mirror rebuild in the same critical section unpublishes victims before
-    /// the next token resolves. Victim priority is static popularity: the
-    /// least-popular eligible entries die, shared experts (usize::MAX — the
-    /// resolve kernel trusts sptr unconditionally), popularity-pinned entries
-    /// and in-flight uploads never do. Evicts until pool+slab-free memory
-    /// reaches `headroom` bytes or victims run out.
-    fn evict_boundary(&mut self, headroom: usize) {
-        let Some(s) = &self.slab else { return }; // slab(devres) mode only
-        let avail = |pool_bytes: usize, slab_off: usize, slab_bytes: usize| -> usize {
-            pool_bytes + slab_bytes.saturating_sub((slab_off + 255) & !255)
-        };
-        if avail(self.pool_bytes, self.slab_off, s.bytes()) >= headroom {
-            return;
-        }
-        // One scan per boundary: collect victim candidates from the LRU front
-        // window (oldest admissions first), then evict least-popular-first
-        // until the headroom is met. Per victim cost is the middle-of-deque
-        // removal only — indices stay valid because victims are removed in
-        // descending index order and no other mutation interleaves.
-        let scan_cap = self.lru.len().min(2048);
-        let mut cand: Vec<(u32, usize)> = Vec::new(); // (popcount, lru index)
-        for i in 0..scan_cap {
-            let k = self.lru[i];
-            if k.1 == usize::MAX || self.pin_set.contains(&k) || self.pending.contains_key(&k) {
-                continue;
-            }
-            let idx = k.0 * 512 + k.1.min(511);
-            let c = if idx < POP_COUNT.len() {
-                POP_COUNT[idx].load(std::sync::atomic::Ordering::Relaxed)
-            } else {
-                0
-            };
-            cand.push((c, i));
-        }
-        // least popular first; ties keep scan order (oldest first)
-        cand.sort_unstable();
-        let mut victims: Vec<usize> = Vec::new();
-        let mut need = headroom - avail(self.pool_bytes, self.slab_off, s.bytes());
-        for (_, i) in &cand {
-            if need == 0 {
-                break;
-            }
-            let k = self.lru[*i];
-            let bytes = self.map.get(&k).map(|e| e.bytes).unwrap_or(0);
-            victims.push(*i);
-            need = need.saturating_sub(bytes.max(1));
-        }
-        victims.sort_unstable_by(|a, b| b.cmp(a)); // descending: removals don't shift lower indices
-        for vi in victims {
-            let k = self.lru[vi];
-            if let Some(ent) = self.map.remove(&k) {
-                self.evictions += 1;
-                self.used -= ent.bytes;
-                self.pool_free(ent.gate, ent.glen);
-                self.pool_free(ent.up, ent.ulen);
-                self.pool_free(ent.down, ent.dlen);
-            }
-            self.lru.remove(vi);
-        }
-    }
 
-    /// Fold completed upload flags into plain residency for every pending
-    /// entry. Devres hits never re-enter ensure() — resolution happens on
-    /// device — so without this boundary pass every admitted expert would
-    /// sit in the pending map forever, permanently protected from eviction,
-    /// and the cache would freeze exactly like the no-eviction design did.
-    fn harvest_pending(&mut self) {
-        if self.pending.is_empty() {
-            return;
-        }
-        let mut done: Vec<(usize, usize)> = Vec::new();
-        for (k, f) in self.pending.iter() {
-            if f.load(std::sync::atomic::Ordering::Acquire) == 0 {
-                if let Some((addr, seq)) = self.pending_pin.get(k) {
-                    let v = unsafe { std::ptr::read_volatile(*addr as *const u32) };
-                    if v >= *seq {
-                        f.store(1, std::sync::atomic::Ordering::Release);
-                    }
-                }
-            }
-            if f.load(std::sync::atomic::Ordering::Acquire) != 0 {
-                done.push(*k);
-            }
-        }
-        for k in done {
-            self.pending.remove(&k);
-            self.pending_seq.remove(&k);
-            self.pending_pin.remove(&k);
-        }
-    }
 
     /// Free every deferred block whose completion event has fired. Cheap:
     /// a host-side query per pending eviction, and the list is empty unless
@@ -1752,7 +1614,6 @@ pub struct ExpWorkspace {
 // host-side chain issue vs the final sync+download vs cache-miss uploads
 pub static MOE_ISSUE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_TAIL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static MOE_UPLOAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_UPLOAD_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_RESOLV_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_ENSURE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1760,7 +1621,6 @@ pub static MOE_SPIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 pub static MOE_ROUTER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_CPUFB_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ATTN_PROJ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static CH_SYNC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static CH_UPL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static CH_ISSUE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static CH_SYNC2_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1884,7 +1744,6 @@ struct DevRes {
     pinring: *mut std::ffi::c_void, // 64 x 512 bytes pinned handshake ring
     pindata: *mut std::ffi::c_void, // 64 slots x (xin + 8 outs) pinned cpu-miss arena
     pindata_stride: usize,
-    cpuq: std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<CpuMissJob>>, std::sync::Condvar)>,
     mirror_host: std::sync::Mutex<Vec<u64>>,
     mirror_dirty: std::sync::atomic::AtomicBool,
     watcher_started: std::sync::atomic::AtomicBool,
@@ -1899,191 +1758,6 @@ impl DevRes {
             let u = g.add(self.miss_gstride);
             let d = u.add(self.miss_ustride);
             (g, u, d)
-        }
-    }
-}
-
-/// One host-computed expert substitution: the worker evaluates the full
-/// expert ffn (gate/up silu down through the AVX2 q8-dot path) pre-scaled by
-/// the routing weight, writes the embd-sized contribution into its pinned
-/// out slot and releases the completion counter the merge kernel spins on.
-struct CpuMissJob {
-    layer: usize,
-    expert: usize,
-    weight: f32,
-    g: (usize, usize, u32, usize), // base ptr, expert stride, dtype, row bytes
-    u: (usize, usize, u32, usize),
-    d: (usize, usize, u32, usize),
-    rows_gu: usize,
-    rows_d: usize,
-    xin: usize,  // pinned f32[embd]
-    out: usize,  // pinned f32[embd]
-    cnt: usize,  // pinned u32 completion counter
-    embd: usize,
-}
-unsafe impl Send for CpuMissJob {}
-
-/// Evaluate one expert on the host and publish it. Memory traffic dominates:
-//  ~2MB of quantized weights streamed per expert at AVX2 q8-dot speed.
-fn cpu_miss_execute(job: &CpuMissJob) {
-    let dbg = std::env::var_os("TENSORHIVE_Q4_CPUDBG").is_some();
-    let embd = job.embd;
-    if dbg {
-        eprintln!("[cpumiss] start l{} e{} xin={:#x} out={:#x} g=({:#x},{},{},{}) u=({:#x},{},{},{}) d=({:#x},{},{},{})",
-            job.layer, job.expert, job.xin, job.out,
-            job.g.0, job.g.1, job.g.2, job.g.3, job.u.0, job.u.1, job.u.2, job.u.3, job.d.0, job.d.1, job.d.2, job.d.3);
-    }
-    if dbg {
-        #[cfg(windows)]
-        unsafe {
-            use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
-            for (tag, p) in [("g", job.g.0 + job.expert * job.g.1), ("u", job.u.0 + job.expert * job.u.1), ("d", job.d.0 + job.expert * job.d.1), ("xin", job.xin), ("out", job.out)] {
-                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                let r = VirtualQuery(p as *const std::ffi::c_void, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>());
-                eprintln!("[cpumiss] vq {tag} ptr={:#x} ret={r} state={:#x} protect={:#x} size={:#x}",
-                    p, mbi.State, mbi.Protect, mbi.RegionSize);
-            }
-        }
-    }
-    let xin = unsafe { std::slice::from_raw_parts(job.xin as *const f32, embd) };
-    let act_in = quant::quantize_act_k256(xin);
-    if dbg { eprintln!("[cpumiss] quantized l{} e{}", job.layer, job.expert); }
-    let ff = job.rows_gu;
-    let mut gv = vec![0f32; ff];
-    let mut uv = vec![0f32; ff];
-    let run_rows = |m: &(usize, usize, u32, usize), cols_act: &quant::Q8ActK, out: &mut [f32]| {
-        let (base, esz, dtype, rb) = *m;
-        let exp_ptr = base + job.expert * esz;
-        for r in 0..out.len() {
-            let row = unsafe { std::slice::from_raw_parts((exp_ptr + r * rb) as *const u8, rb) };
-            out[r] = match dtype {
-                12 => quant::dot_q4k_q8k(row, cols_act),
-                13 => quant::dot_q5k_q8k(row, cols_act),
-                14 => quant::dot_q6k_q8k(row, cols_act),
-                _ => {
-                    // non-k-quant rows: fp32 dequant fallback (rare in this model)
-                    let x: Vec<f32> = cols_act.qs[..cols_act.qs.len()].iter().enumerate()
-                        .map(|(i, &q)| q as f32 * cols_act.d[i / 256]).collect();
-                    quant::dot(dtype, row, &x).unwrap_or(0.0)
-                }
-            };
-        }
-    };
-    if std::env::var_os("TENSORHIVE_Q4_CPUZEROS").is_some() {
-        let out = unsafe { std::slice::from_raw_parts_mut(job.out as *mut f32, embd) };
-        for v in out.iter_mut() { *v = 0.0; }
-        let cnt = unsafe { &*(job.cnt as *const std::sync::atomic::AtomicU32) };
-        cnt.fetch_add(1, std::sync::atomic::Ordering::Release);
-        return;
-    }
-    run_rows(&job.g, &act_in, &mut gv);
-    if dbg { eprintln!("[cpumiss] gate done l{} e{}", job.layer, job.expert); }
-    run_rows(&job.u, &act_in, &mut uv);
-    if dbg { eprintln!("[cpumiss] up done l{} e{}", job.layer, job.expert); }
-    let mut hv = vec![0f32; ff];
-    for i in 0..ff {
-        let g = gv[i];
-        hv[i] = g / (1.0 + (-g).exp()) * uv[i];
-    }
-    let act_mid = quant::quantize_act_k256(&hv);
-    let out = unsafe { std::slice::from_raw_parts_mut(job.out as *mut f32, embd) };
-    run_rows(&job.d, &act_mid, out);
-    if dbg { eprintln!("[cpumiss] rows done l{} e{}", job.layer, job.expert); }
-    for v in out.iter_mut() {
-        *v *= job.weight;
-    }
-    // release-publish: the data writes must be globally visible before the
-    // counter increment the gpu merge kernel spins on
-    let cnt = unsafe { &*(job.cnt as *const std::sync::atomic::AtomicU32) };
-    cnt.fetch_add(1, std::sync::atomic::Ordering::Release);
-}
-
-// ---- Host-path CPU pool (strata trichotomy single-hit lane) ----
-// Demand misses are computed on otherwise-idle CPU cores while their
-// background DMA admission warms the cache for future tokens: the upload
-// leaves the critical path entirely, yet greedy output stays exact because
-// the host merges the CPU-computed weighted outputs into the device
-// reduction before the residual consumes it.
-static CPU_POOLQ: std::sync::OnceLock<
-    std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<CpuMissJob>>, std::sync::Condvar)>,
-> = std::sync::OnceLock::new();
-
-fn cpu_pool() -> std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<CpuMissJob>>, std::sync::Condvar)> {
-    CPU_POOLQ
-        .get_or_init(|| {
-            let q = std::sync::Arc::new((
-                std::sync::Mutex::new(std::collections::VecDeque::new()),
-                std::sync::Condvar::new(),
-            ));
-            let nw: usize = std::env::var("TENSORHIVE_Q4_CPUMISS_N")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(8);
-            for _ in 0..nw {
-                let qc = q.clone();
-                std::thread::spawn(move || cpu_miss_worker(qc));
-            }
-            q
-        })
-        .clone()
-}
-
-// per-layer cpu-merge scratch, double-buffered by layer parity. Layout:
-//   [0, 8*embd*4)          per-expert weighted output slots
-//   [8*embd*4, 9*embd*4)   expert input vector (xin, D2H target)
-//   [9*embd*4, +64)        completion counter cacheline
-// Plain memory: the host sums the slots and uploads once per layer.
-// Returns (slot_base, xin_ptr, cnt_ptr). The caller zeroes the counter
-// before dispatching a layer's jobs; the full drain at merge time makes
-// parity reuse safe.
-fn cpu_merge_scratch(l: usize, embd: usize) -> Option<(usize, usize, usize)> {
-    const SLOTS: usize = 8;
-    static SCRATCH: std::sync::OnceLock<std::sync::Mutex<Vec<usize>>> = std::sync::OnceLock::new();
-    let store = SCRATCH.get_or_init(|| std::sync::Mutex::new(Vec::new()));
-    let mut g = store.lock().unwrap();
-    let idx = l % 2;
-    while g.len() <= idx {
-        g.push(0);
-    }
-    if g[idx] == 0 {
-        let need = 9 * embd * 4 + 64;
-        let layout = std::alloc::Layout::from_size_align(need + 64, 64).ok()?;
-        let base = unsafe { std::alloc::alloc(layout) } as usize;
-        if base == 0 {
-            return None;
-        }
-        g[idx] = base;
-    }
-    let base = g[idx];
-    Some((base, base + SLOTS * embd * 4, base + 9 * embd * 4))
-}
-
-fn cpu_miss_worker(
-    q: std::sync::Arc<(std::sync::Mutex<std::collections::VecDeque<CpuMissJob>>, std::sync::Condvar)>,
-) {
-    let dbg = std::env::var_os("TENSORHIVE_Q4_CPUTIME").is_some();
-    let mut acc = std::time::Duration::ZERO;
-    let mut n = 0u32;
-    loop {
-        let job = {
-            let (mx, cv) = &*q;
-            let mut g = mx.lock().unwrap();
-            loop {
-                if let Some(j) = g.pop_front() {
-                    break j;
-                }
-                g = cv.wait(g).unwrap();
-            }
-        };
-        let t0 = std::time::Instant::now();
-        cpu_miss_execute(&job);
-        if dbg {
-            acc += t0.elapsed();
-            n += 1;
-            if n % 32 == 0 {
-                eprintln!("[cputime] last32 avg {:.0}us/expert", acc.as_secs_f32() * 1e6 / 32.0);
-                acc = std::time::Duration::ZERO;
-            }
         }
     }
 }
@@ -2438,22 +2112,6 @@ impl Q4Exp {
                             if !pinring.is_null() && !pindata.is_null() {
                                 unsafe { std::ptr::write_bytes(pinring, 0, 64 * 512) };
                                 unsafe { std::ptr::write_bytes(pindata, 0, 64 * pd_stride) };
-                                let cpuq = std::sync::Arc::new((
-                                    std::sync::Mutex::new(std::collections::VecDeque::new()),
-                                    std::sync::Condvar::new(),
-                                ));
-                                let nworkers = crate::autotune::pick(
-                                    "TENSORHIVE_Q4_CPUWORKERS",
-                                    crate::autotune::tuned().cpu_miss_workers,
-                                    8,
-                                );
-                                for wi in 0..nworkers {
-                                    let qc = cpuq.clone();
-                                    std::thread::Builder::new()
-                                        .name(format!("cpu-miss-{wi}"))
-                                        .spawn(move || cpu_miss_worker(qc))
-                                        .ok();
-                                }
                                 e.devres = Some(std::sync::Arc::new(DevRes {
                                     mirror: mir,
                                     tabs,
@@ -2465,13 +2123,12 @@ impl Q4Exp {
                                     pinring,
                                     pindata,
                                     pindata_stride: pd_stride,
-                                    cpuq,
                                     mirror_host: std::sync::Mutex::new(vec![0u64; nl * 257 * 3]),
                                     mirror_dirty: std::sync::atomic::AtomicBool::new(true),
                                     watcher_started: std::sync::atomic::AtomicBool::new(false),
                                     disabled: std::sync::atomic::AtomicBool::new(false),
                                 }));
-                                eprintln!("[qwen4exp] device-side routing resolution enabled (+{nworkers} cpu-miss workers)");
+                                eprintln!("[qwen4exp] device-side routing resolution enabled");
                             }
                         }
                     }
@@ -4409,45 +4066,6 @@ impl Q4Exp {
             .max(cap)
     }
 
-    /// Chain-projection dispatch: dp4a q8-activation kernels for the dtypes
-    /// that have them (the float-input fallback family measures several times
-    /// slower on production shapes), float-input kernels otherwise. Returns
-    /// false when neither path accepts the combination.
-    #[allow(clippy::too_many_arguments)]
-    fn gemv_chain(
-        cu: &crate::cuda::Cuda,
-        wptr: *mut std::ffi::c_void,
-        rows: usize,
-        cols: usize,
-        dtype: u32,
-        x: *mut std::ffi::c_void,
-        y: *mut std::ffi::c_void,
-    ) -> bool {
-        if std::env::var_os("TENSORHIVE_GEMV_DP4A").is_none() {
-            return cu.gemv_dev_raw_float_ptr(wptr, rows, cols, dtype, x, y);
-        }
-        let bb = match dtype {
-            quant::GGML_TYPE_Q8_0 => 34,
-            quant::GGML_TYPE_Q2_K => 84,
-            quant::GGML_TYPE_Q3_K => 110,
-            quant::GGML_TYPE_Q4_K => 144,
-            quant::GGML_TYPE_Q5_K => 176,
-            quant::GGML_TYPE_Q6_K => 210,
-            _ => {
-                return cu.gemv_dev_raw_float_ptr(wptr, rows, cols, dtype, x, y);
-            }
-        };
-        if cols % 32 != 0 {
-            return cu.gemv_dev_raw_float_ptr(wptr, rows, cols, dtype, x, y);
-        }
-        let rb = match quant::nbytes(dtype, cols) {
-            Ok(v) => v,
-            Err(_) => return false,
-        };
-        let _ = (x, rb, bb);
-        cu.gemv_dev_raw_float_ptr(wptr, rows, cols, dtype, x, y)
-    }
-
     /// dp4a against the workspace-shared quantized input — the caller must
     /// have quantized the x vector into ws.q8v/ws.q8s already. Falls back to
     /// the float-input kernel reading x directly when the combination is not
@@ -4792,19 +4410,6 @@ impl Q4Exp {
         let Some(ev) = &self.expv else { return };
         let nl = self.cfg.n_layer;
         let mut evg = ev.lock().unwrap();
-        // boundary eviction is OPT-IN: measured ABBA 2026-07-28 — churn adds
-        // ~2000 re-misses per 512 tokens with no wall benefit, because the
-        // prewarm order already places the hot head and the residual miss
-        // count is structural (first-visits plus genuine tail), not placement.
-        if std::env::var_os("TENSORHIVE_Q4_EVICT").is_some() {
-            evg.harvest_pending();
-            let headroom: usize = std::env::var("TENSORHIVE_Q4_EVICT_HR_MB")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(128)
-                << 20;
-            evg.evict_boundary(headroom);
-        }
         let mut host = dr.mirror_host.lock().unwrap();
         let mut changed = false;
         for l in 0..nl {
@@ -7121,100 +6726,6 @@ impl Q4Exp {
         (shard as i32, base + off as u64)
     }
 
-    /// Speculative expert prefetch: queue uploads for the experts the
-    /// PREVIOUS token used at layer `l`, so the copies overlap the chain
-    /// execution and sync waits of the layers in between. Purely a latency
-    /// trick — the real resolution still ensures whatever the actual routing
-    /// picks, so a wrong prediction costs bandwidth but never correctness.
-    /// Speculative pre-resolution in the GPU-busy window: while the dense
-    /// chain of layer l executes on device, the host is otherwise idle in
-    /// sync. Warm/complete the uploads for the experts the previous token
-    /// routed to on this layer — with ~50% per-expert overlap most of the
-    /// real resolution's DMA wait disappears from the critical path. Spins
-    /// are budget-capped: any residue is re-waited post-sync only for the
-    /// experts the real routing actually picks, so a wrong guess costs at
-    /// most the budget of otherwise-idle host time.
-    fn spec_spin_layer(&self, l: usize) {
-        let prev: Vec<usize> = match self.prev_experts.lock() {
-            Ok(p) => match p.get(l) {
-                Some(v) if !v.is_empty() => v.clone(),
-                _ => return,
-            },
-            Err(_) => return,
-        };
-        let cfg = &self.cfg;
-        let embd = cfg.n_embd;
-        let ff = cfg.ff_exp;
-        let (Ok(gate_t), Ok(up_t), Ok(down_t)) = (
-            self.w.t(&format!("blk.{l}.ffn_gate_exps.weight")),
-            self.w.t(&format!("blk.{l}.ffn_up_exps.weight")),
-            self.w.t(&format!("blk.{l}.ffn_down_exps.weight")),
-        ) else {
-            return;
-        };
-        let (Ok(grb_src), Ok(urb_src), Ok(drb_src)) = (
-            quant::nbytes(gate_t.dtype, embd),
-            quant::nbytes(up_t.dtype, embd),
-            quant::nbytes(down_t.dtype, ff),
-        ) else {
-            return;
-        };
-        let (Ok(gfull), Ok(ufull), Ok(dfull)) = (
-            self.w.g.tensor_bytes(gate_t),
-            self.w.g.tensor_bytes(up_t),
-            self.w.g.tensor_bytes(down_t),
-        ) else {
-            return;
-        };
-        let g_rows = gate_t.dims[1] as usize;
-        let d_rows = down_t.dims[1] as usize;
-        let spec = [
-            (gate_t.dtype, embd),
-            (up_t.dtype, embd),
-            (down_t.dtype, ff),
-        ];
-        let mut flags = Vec::new();
-        {
-            let mut ev = match &self.expv {
-                Some(e) => e.lock().unwrap(),
-                None => return,
-            };
-            for &e in &prev {
-                if (e + 1) * g_rows * grb_src > gfull.len() || (e + 1) * d_rows * drb_src > dfull.len() {
-                    continue;
-                }
-                let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
-                let ub = &ufull[e * g_rows * urb_src..(e + 1) * g_rows * urb_src];
-                let db = &dfull[e * d_rows * drb_src..(e + 1) * d_rows * drb_src];
-                let fpos = [
-                    self.piece_fpos(gate_t, e * g_rows * grb_src),
-                    self.piece_fpos(up_t, e * g_rows * urb_src),
-                    self.piece_fpos(down_t, e * d_rows * drb_src),
-                ];
-                if let Some((_, _, _, fl)) = ev.ensure((l, e), gb, ub, db, spec, fpos, true) {
-                    if let Some(f) = fl {
-                        flags.push(f);
-                    }
-                }
-            }
-        }
-        // budget-capped spin: the dense chain gives ~200us of cover; anything
-        // still in flight past the budget falls back to the post-sync wait
-        let budget = std::time::Duration::from_micros(180);
-        let t0 = std::time::Instant::now();
-        for f in &flags {
-            loop {
-                if f.load(std::sync::atomic::Ordering::Acquire) != 0 {
-                    break;
-                }
-                if t0.elapsed() > budget {
-                    return;
-                }
-                std::hint::spin_loop();
-            }
-        }
-    }
-
     /// Windowed union prewarm: resolve every distinct expert the window's
     /// positions routed to in ONE resolution pass. Per-position resolution
     /// serializes discovery behind each position's spin — the copy engine
@@ -7840,8 +7351,6 @@ impl Q4Exp {
         let mut pending_flags: Vec<std::sync::Arc<std::sync::atomic::AtomicU8>> = Vec::new();
         let mut pending_keys: Vec<(usize, usize)> = Vec::new();
         let mut t_ens = std::time::Duration::ZERO;
-        #[allow(clippy::type_complexity)]
-        let mut cpu_cands: Vec<(usize, usize, f32, usize, usize, usize, [(i32, u64); 3], std::sync::Arc<std::sync::atomic::AtomicU8>)> = Vec::new();
         for &e in order.iter() {
             let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
             let ub = &ufull[e * g_rows * urb_src..(e + 1) * g_rows * urb_src];
@@ -7862,110 +7371,13 @@ impl Q4Exp {
             match r {
                 Some((g, u, d, flag)) => {
                     if let Some(f) = flag {
-                        // Upload in flight: candidate for the cpu bridge --
-                        // computed on the host pool this token while the dma
-                        // warms the cache off the critical path. Final
-                        // decision after the dispatch below proves viable.
-                        cpu_cands.push((ptrs.len(), e, router[e] / renorm, gb.as_ptr() as usize, ub.as_ptr() as usize, db.as_ptr() as usize, fpos, f));
-                        ptrs.push((g, u, d));
-                        wgts.push(router[e] / renorm);
-                    } else {
-                        ptrs.push((g, u, d));
-                        wgts.push(router[e] / renorm);
+                        pending_flags.push(f);
+                        pending_keys.push((l, e));
                     }
+                    ptrs.push((g, u, d));
+                    wgts.push(router[e] / renorm);
                 }
                 None => return Ok(None),
-            }
-        }
-        // ---- CPU bridge dispatch (strata trichotomy single-hit lane) ----
-        // Every candidate's dma admission continues in the background, but
-        // the token's correctness no longer waits for it: the cpu pool
-        // computes the same weighted expert outputs from the host slabs and
-        // the merge folds them into the device reduction. Dispatch must
-        // complete before the table build so failed candidates fall back to
-        // the ordinary spin path with their entries intact.
-        let mut cpu_dispatched: Vec<usize> = Vec::new(); // positions inside ptrs
-        let mut cpu_cnt_ptr = 0usize;
-        let mut cpu_slot_base = 0usize;
-        let ncpu = cpu_cands.len().min(8);
-        if !cpu_cands.is_empty() && std::env::var_os("TENSORHIVE_Q4_CPUMISS").is_some() && std::env::var_os("TENSORHIVE_Q4_NOCPUMISS").is_none() {
-            if let Some((slotb, xinp, cntp)) = cpu_merge_scratch(l, embd) {
-                // expert input vector: device-resident in the mixed pipeline,
-                // host-available otherwise. One small download per layer.
-                let xin_ok = if devin.is_some() {
-                    if let Some(hcws) = &self.hcws {
-                        let dst = unsafe { std::slice::from_raw_parts_mut(xinp as *mut u8, embd * 4) };
-                        cu.download_ptr(hcws.mixed.ptr(), dst)
-                    } else {
-                        false
-                    }
-                } else if let Some(xh) = x {
-                    unsafe { std::ptr::copy_nonoverlapping(xh.as_ptr(), xinp as *mut f32, embd) };
-                    true
-                } else {
-                    false
-                };
-                if xin_ok {
-                    unsafe { std::ptr::write_volatile(cntp as *mut u32, 0) };
-                    let q = cpu_pool();
-                    for (i, c) in cpu_cands.iter().enumerate().take(8) {
-                        let (pos, _e, w, gb, ub, db, fpos) = (c.0, c.1, c.2, c.3, c.4, c.5, c.6);
-                        // host slab preferred, mmap fallback: identical bytes either way
-                        let gp = if fpos[0].0 == 0 {
-                            arena_translate(fpos[0].1, g_rows * grb_src).map(|(p, _)| p).unwrap_or(gb)
-                        } else { gb };
-                        let up_ = if fpos[1].0 == 0 {
-                            arena_translate(fpos[1].1, g_rows * urb_src).map(|(p, _)| p).unwrap_or(ub)
-                        } else { ub };
-                        let dp = if fpos[2].0 == 0 {
-                            arena_translate(fpos[2].1, d_rows * drb_src).map(|(p, _)| p).unwrap_or(db)
-                        } else { db };
-                        let job = CpuMissJob {
-                            layer: l,
-                            expert: 0, // bases are already expert-offset slices
-                            weight: w,
-                            g: (gp, g_rows * grb_src, gate_t.dtype, grb_src),
-                            u: (up_, g_rows * urb_src, up_t.dtype, urb_src),
-                            d: (dp, d_rows * drb_src, down_t.dtype, drb_src),
-                            rows_gu: g_rows,
-                            rows_d: d_rows,
-                            xin: xinp,
-                            out: slotb + i * embd * 4,
-                            cnt: cntp,
-                            embd,
-                        };
-                        {
-                            let (mx, cv) = &*q;
-                            mx.lock().unwrap().push_back(job);
-                            cv.notify_one();
-                        }
-                        cpu_dispatched.push(pos);
-                    }
-                    if cpu_dispatched.len() == cpu_cands.len().min(8) && !cpu_dispatched.is_empty() {
-                        cpu_cnt_ptr = cntp;
-                        cpu_slot_base = slotb;
-                    }
-                }
-            }
-        }
-        // bridge outcome: dispatched experts leave the device table entirely
-        // (null entries zero-fill in the gemvs); the rest rejoin the spin path
-        let mut cpu_active = 0usize;
-        if !cpu_dispatched.is_empty() && cpu_cnt_ptr != 0 {
-            for c in cpu_cands.iter().take(ncpu) {
-                let pos = c.0;
-                ptrs[pos] = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-                wgts[pos] = 0.0;
-                cpu_active += 1;
-            }
-            for c in cpu_cands.iter().skip(ncpu) {
-                pending_flags.push(c.7.clone());
-                pending_keys.push((l, c.1));
-            }
-        } else {
-            for c in cpu_cands.iter() {
-                pending_flags.push(c.7.clone());
-                pending_keys.push((l, c.1));
             }
         }
 
@@ -8229,30 +7641,6 @@ impl Q4Exp {
         };
         if !chain_ok {
             return Ok(None);
-        }
-        // ---- CPU bridge merge: fold the host-computed weighted expert
-        // outputs into the device reduction. The wait below is almost always
-        // already satisfied: the pool started at dispatch time and the whole
-        // table build + chain submission happened in between. Ordering is
-        // stream-safe: the memcpy and the add chain behind waxpy_reduce, and
-        // gu is dead scratch after the reduce so it doubles as the upload
-        // target -- no extra device allocation.
-        if cpu_active > 0 && cpu_cnt_ptr != 0 {
-            let cnt = cpu_cnt_ptr as *const u32;
-            while unsafe { std::ptr::read_volatile(cnt) } < cpu_active as u32 {
-                std::hint::spin_loop();
-            }
-            let s0 = cpu_slot_base as *mut f32;
-            for i in 1..cpu_active {
-                let si = (cpu_slot_base + i * embd * 4) as *const f32;
-                for j in 0..embd {
-                    unsafe { *s0.add(j) += *si.add(j) };
-                }
-            }
-            let src = unsafe { std::slice::from_raw_parts(cpu_slot_base as *const u8, embd * 4) };
-            if cu.memcpy_async_htod(ws.gu.ptr(), src.as_ptr() as *const std::ffi::c_void, embd * 4, std::ptr::null_mut()) {
-                cu.add_dev(&ws.ff, &ws.gu, embd);
-            }
         }
         MOE_ISSUE_NS.fetch_add(t_chain.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 
@@ -11421,7 +10809,6 @@ impl Q4Exp {
             use std::sync::atomic::Ordering::Relaxed;
             let issue = MOE_ISSUE_NS.swap(0, Relaxed) as f64 / 1e6;
             let tail = MOE_TAIL_NS.swap(0, Relaxed) as f64 / 1e6;
-            let upl = MOE_UPLOAD_NS.swap(0, Relaxed) as f64 / 1e6;
             let upln = MOE_UPLOAD_N.swap(0, Relaxed);
             let resolv = MOE_RESOLV_NS.swap(0, Relaxed) as f64 / 1e6;
             let routert = MOE_ROUTER_NS.swap(0, Relaxed) as f64 / 1e6;
@@ -11436,7 +10823,6 @@ impl Q4Exp {
             let are = ATTN_REC_NS.swap(0, Relaxed) as f64 / 1e6;
             let aou = ATTN_OUT_NS.swap(0, Relaxed) as f64 / 1e6;
             let amsc = ATTN_MISC_NS.swap(0, Relaxed) as f64 / 1e6;
-            let chs = CH_SYNC_NS.swap(0, Relaxed) as f64 / 1e6;
             let chd = CH_DL_NS.swap(0, Relaxed) as f64 / 1e6;
             let chu = CH_UPL_NS.swap(0, Relaxed) as f64 / 1e6;
             let chi = CH_ISSUE_NS.swap(0, Relaxed) as f64 / 1e6;
@@ -11448,7 +10834,7 @@ impl Q4Exp {
             let mvd = crate::cuda::MV_DNL_NS.swap(0, Relaxed) as f64 / 1e6;
             let mvn = crate::cuda::MV_N.swap(0, Relaxed);
             eprintln!(
-                "[q4time] hc {t_hc:.1} attn {t_attn:.1} (proj {apr:.1} rec {are:.1} aout {aou:.1} amsc {amsc:.1}) moe {t_moe:.1} (issue {issue:.1} rslv {resolv:.1} ens {ens:.1} spin {spin:.1} rtr {routert:.1} cpufb {cpufb:.1} upl {upl:.1}x{upln} tail {tail:.1} wrk cv{wcv:.1} st{wst:.1} ht{wht:.1} j{wj}) ple {t_ple:.1} outproj {t_out:.1} | chup {chu:.1} chis {chi:.1} chsy {chs2:.1} chdl {chd:.1} g{gok}/{grep} | mv u{mvu:.1} s{mvs:.1} d{mvd:.1} n{mvn} ms"
+                "[q4time] hc {t_hc:.1} attn {t_attn:.1} (proj {apr:.1} rec {are:.1} aout {aou:.1} amsc {amsc:.1}) moe {t_moe:.1} (issue {issue:.1} rslv {resolv:.1} ens {ens:.1} spin {spin:.1} rtr {routert:.1} cpufb {cpufb:.1} uplx{upln} tail {tail:.1} wrk cv{wcv:.1} st{wst:.1} ht{wht:.1} j{wj}) ple {t_ple:.1} outproj {t_out:.1} | chup {chu:.1} chis {chi:.1} chsy {chs2:.1} chdl {chd:.1} g{gok}/{grep} | mv u{mvu:.1} s{mvs:.1} d{mvd:.1} n{mvn} ms"
             );
         }
         Ok(logits)

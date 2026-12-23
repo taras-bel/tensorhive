@@ -932,8 +932,6 @@ impl Cuda {
                             "route_resolve",
                             "miss_doorbell",
                             "tab_patch",
-                            "xinp_copy",
-                            "merge_cpu",
                             "dev_zero",
                             "hc_combine_dev",
                             "qsa_prep",
