@@ -5261,6 +5261,126 @@ impl Q4Exp {
         Some(())
     }
 
+    /// Windowed device-resolution half: identical route_resolve/doorbell/
+    /// tab_patch sequence, but reads router logits from the window row stride
+    /// and publishes a fresh synthetic sequence first. Ring/table slot reuse across
+    /// positions is safe because the compute stream itself orders position p's
+    /// expert gemvs before position p+1's resolver kernel.
+    fn expert_chain_devres_win_res(
+        &self,
+        l: usize,
+        pos: usize,
+        mix: bool,
+        nexp: usize,
+        logits_ptr: *mut std::ffi::c_void,
+    ) -> Option<()> {
+        let dr = self.devres.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let hcws = self.hcws.as_ref()?;
+        let slot = l % 64;
+        let tab_ptr = unsafe { dr.tabs.ptr().add(slot * 256) };
+        let ring = unsafe { (dr.pinring as *mut u8).add(slot * 512) };
+        let misscnt = ring as *mut std::ffi::c_void;
+        let done_pin = unsafe { ring.add(4) } as *mut std::ffi::c_void;
+        let misss = unsafe { ring.add(16) } as *mut std::ffi::c_void;
+        let staging = unsafe { ring.add(80) } as *mut std::ffi::c_void;
+        let mirror_l = unsafe { dr.mirror.ptr().add(l * 257 * 3 * 8) };
+        let sptr_l = unsafe { mirror_l.add(256 * 3 * 8) };
+        let ctrl_l = unsafe { dr.ctrl.ptr().add(slot * 256) };
+
+        {
+            // Speculative windows recompute rejected positions, so the absolute
+            // model position is NOT a unique resolution sequence. A stale done
+            // word with the same seq would release the doorbell before the new
+            // miss set was serviced. Use a monotone synthetic epoch instead;
+            // route_resolve consumes posd only for this sequence here.
+            static WINSEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1 << 20);
+            let seqpos = WINSEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut a_p = hcws.posd.ptr();
+            let mut a_v = seqpos as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_p),
+                crate::cuda::Cuda::arg_i32(&mut a_v),
+            ];
+            if !cu.launch("pos_set", 1, 1, 0, &mut args) {
+                eprintln!("[devres] win seq publish failed l{l} p{pos}");
+                return None;
+            }
+        }
+        {
+            let mut a_logits = logits_ptr;
+            let mut a_mirror = mirror_l;
+            let mut a_sptr = sptr_l;
+            let mut a_tab = tab_ptr;
+            let mut a_misss = misss;
+            let mut a_misscnt = misscnt;
+            let mut a_pos = hcws.posd.ptr();
+            let mut a_layer: i32 = l as i32;
+            let mut a_nexp: i32 = 256;
+            let mut a_k: i32 = (nexp - 1) as i32;
+            let mut a_mix: i32 = mix as i32;
+            let mut a_ctrl = ctrl_l;
+            static TRACE_EN: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+            let mut a_trace: i32 = *TRACE_EN.get_or_init(|| {
+                if std::env::var_os("TENSORHIVE_Q4_ROUTETRACE").is_some() { 1 } else { 0 }
+            });
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_logits),
+                crate::cuda::Cuda::arg_ptr(&mut a_mirror),
+                crate::cuda::Cuda::arg_ptr(&mut a_sptr),
+                crate::cuda::Cuda::arg_ptr(&mut a_tab),
+                crate::cuda::Cuda::arg_ptr(&mut a_misss),
+                crate::cuda::Cuda::arg_ptr(&mut a_misscnt),
+                crate::cuda::Cuda::arg_ptr(&mut a_pos),
+                crate::cuda::Cuda::arg_i32(&mut a_layer),
+                crate::cuda::Cuda::arg_i32(&mut a_nexp),
+                crate::cuda::Cuda::arg_i32(&mut a_k),
+                crate::cuda::Cuda::arg_i32(&mut a_mix),
+                crate::cuda::Cuda::arg_ptr(&mut a_ctrl),
+                crate::cuda::Cuda::arg_i32(&mut a_trace),
+            ];
+            if !cu.launch("route_resolve", 1, 256, 0, &mut args) {
+                eprintln!("[devres] win route_resolve launch failed l{l}");
+                return None;
+            }
+        }
+        {
+            let mut a_ctrl2 = ctrl_l;
+            let mut a_done = done_pin;
+            static SETTLE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+            let mut a_settle: i32 = *SETTLE.get_or_init(|| {
+                std::env::var("TENSORHIVE_Q4_DEVRES_SETTLE")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            });
+            let mut dargs = [
+                crate::cuda::Cuda::arg_ptr(&mut a_ctrl2),
+                crate::cuda::Cuda::arg_ptr(&mut a_done),
+                crate::cuda::Cuda::arg_i32(&mut a_settle),
+            ];
+            if !cu.launch("miss_doorbell", 1, 32, 0, &mut dargs) {
+                eprintln!("[devres] win miss_doorbell launch failed l{l}");
+                return None;
+            }
+            let mut a_tab2 = tab_ptr;
+            let mut a_ctrl3 = ctrl_l;
+            let mut a_staging = staging;
+            let mut a_mix2: i32 = mix as i32;
+            let mut pargs = [
+                crate::cuda::Cuda::arg_ptr(&mut a_tab2),
+                crate::cuda::Cuda::arg_ptr(&mut a_ctrl3),
+                crate::cuda::Cuda::arg_ptr(&mut a_staging),
+                crate::cuda::Cuda::arg_i32(&mut a_mix2),
+            ];
+            if !cu.launch("tab_patch", 1, 32, 0, &mut pargs) {
+                eprintln!("[devres] win tab_patch launch failed l{l}");
+                return None;
+            }
+        }
+        Some(())
+    }
+
     // resolution half of the devres chain: route_resolve + doorbell +
     // tab_patch. Split out so graph-capture bisection can record/replay the
     // halves independently (TENSORHIVE_Q4_NOG_RES / TENSORHIVE_Q4_NOG_KERN).
@@ -10117,6 +10237,20 @@ impl Q4Exp {
         let cu_arc = self.w.cuda.as_ref().ok_or_else(|| anyhow::anyhow!("no cuda"))?.clone();
         let cu = &*cu_arc;
         let pos0 = st.pos;
+        let winddevres_session = std::env::var_os("TENSORHIVE_Q4_WINDEVRES").is_some()
+            && self.devres.is_some()
+            && self.expws.is_some();
+        let winddevres_minpos: usize = std::env::var("TENSORHIVE_Q4_WINDEVRES_MINPOS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if winddevres_session {
+            // Window boundaries are stream-drained by the logits download, so
+            // this is the safe point to fold watcher admissions into the
+            // device residency mirror before the next window resolves routes.
+            self.devres_mirror_update();
+            self.devres_watcher_spawn();
+        }
         // embedding prolog: all streams re-anchored per position, one upload
         let embd_t = self.w.t("token_embd.weight")?;
         let mut res_host = vec![0f32; npos * hce];
@@ -10738,6 +10872,117 @@ impl Q4Exp {
                     }
                 }
                 WIN_ROUT_NS.fetch_add(__trout.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                let winddevres = winddevres_session
+                    && pos0 >= winddevres_minpos
+                    && self.devres_ready(l)
+                    && self.expert_mats(l).is_some();
+                if winddevres {
+                    if std::env::var_os("TENSORHIVE_Q4_WINDEVRES_DBG").is_some() {
+                        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            eprintln!("[winddevres] engaged l{l} npos{npos} pos{pos0}");
+                        }
+                    }
+                    let __tmoe = std::time::Instant::now();
+                    let ews = self.expws.as_ref().ok_or_else(|| anyhow::anyhow!("no expws"))?;
+                    let dr = self.devres.as_ref().ok_or_else(|| anyhow::anyhow!("no devres"))?;
+                    let m = self.expert_mats(l).ok_or_else(|| anyhow::anyhow!("no expert mats"))?;
+                    let mix = m.0.0 != m.1.0;
+                    let tab_ptr = unsafe { dr.tabs.ptr().add((l % 64) * 256) };
+                    for p in 0..npos {
+                        // moe input: copy mixed slice into the single-pos workspace
+                        {
+                            let srcp = unsafe { (ww.mixed_w.ptr() as *mut u8).add(p * n_embd * 4) as *mut std::ffi::c_void };
+                            let mut a_s = srcp;
+                            let mut a_d = ws.mixed.ptr();
+                            let mut a_n = n_embd as i64;
+                            let mut args = [
+                                crate::cuda::Cuda::arg_ptr(&mut a_s),
+                                crate::cuda::Cuda::arg_ptr(&mut a_d),
+                                crate::cuda::Cuda::arg_i64(&mut a_n),
+                            ];
+                            if !cu.launch("dcopy", ((n_embd + 255) / 256) as u32, 256, 0, &mut args) {
+                                anyhow::bail!("win mixed copy failed l{l}");
+                            }
+                        }
+                        let logits_ptr = unsafe { (ww.router_w.ptr() as *mut u8).add(p * rslot * 4) as *mut std::ffi::c_void };
+                        if self.expert_chain_devres_win_res(l, pos0 + p, mix, 9, logits_ptr).is_none() {
+                            anyhow::bail!("win devres resolution failed l{l} p{p}");
+                        }
+                        if std::env::var_os("TENSORHIVE_Q4_WINDEVRES_CHECK").is_some() {
+                            // Diagnostic only: drain the stream and compare the
+                            // device-published stable top-k/weights against the
+                            // exact host routing computation for this row.
+                            let _ = cu.sync_dev();
+                            let mut row = vec![0f32; nexp_logits];
+                            let rb: &mut [u8] = unsafe {
+                                std::slice::from_raw_parts_mut(row.as_mut_ptr() as *mut u8, nexp_logits * 4)
+                            };
+                            if cu.download_ptr(logits_ptr, rb) {
+                                let gate_logit = row[cfg.n_expert];
+                                let mut router: Vec<f32> = row[..cfg.n_expert].to_vec();
+                                softmax(&mut router);
+                                let mut order: Vec<usize> = (0..router.len()).collect();
+                                order.sort_by(|&a, &b| router[b].partial_cmp(&router[a]).unwrap_or(std::cmp::Ordering::Equal));
+                                order.truncate(cfg.n_expert_used.min(cfg.n_expert));
+                                let wsum: f32 = order.iter().map(|&e| router[e]).sum();
+                                let renorm = if wsum > 0.0 { wsum } else { 1.0 };
+                                let slot = unsafe { (dr.pinring as *mut u8).add((l % 64) * 512) };
+                                let mut bad = Vec::new();
+                                for r in 0..order.len() {
+                                    let did = unsafe { std::ptr::read_volatile(slot.add(320 + r * 4) as *const u32) } as usize;
+                                    if did != order[r] { bad.push(format!("id{r}:h{}d{}", order[r], did)); }
+                                    let hw = router[order[r]] / renorm;
+                                    let dwb = unsafe { std::ptr::read_volatile(slot.add(352 + r * 4) as *const u32) };
+                                    if hw.to_bits() != dwb {
+                                        bad.push(format!("w{r}:h{:08x}d{:08x}", hw.to_bits(), dwb));
+                                    }
+                                }
+                                let hsw = 1.0f32 / (1.0f32 + (-gate_logit).exp());
+                                let dsw = unsafe { std::ptr::read_volatile(slot.add(352 + 8 * 4) as *const u32) };
+                                if hsw.to_bits() != dsw {
+                                    bad.push(format!("ws:h{:08x}d{:08x}", hsw.to_bits(), dsw));
+                                }
+                                static NBAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                                if !bad.is_empty() && NBAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                                    eprintln!("[windrescheck] l{l} p{p} pos{} BAD {}", pos0 + p, bad.join(" "));
+                                } else if bad.is_empty() && l == 0 && p == 0 {
+                                    eprintln!("[windrescheck] l0p0 PASS ord{:?}", order);
+                                }
+                            }
+                        }
+                        if self.expert_chain_kernels(
+                            std::ptr::null(), tab_ptr,
+                            m.0, m.1, m.2, m.3, m.4, m.5,
+                            9, cfg.ff_exp, n_embd, true, false,
+                        ).is_none() {
+                            anyhow::bail!("win devres moe chain failed l{l} p{p}");
+                        }
+                        // combine: position-strided res/inj, out = ews.ff
+                        {
+                            let resp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                            let injp = unsafe { (ww.lo_inj_w.ptr() as *mut u8).add((p * 264 + hclr) * 4) as *mut std::ffi::c_void };
+                            let mut a_r = resp;
+                            let mut a_o = ews.ff.ptr();
+                            let mut a_i = injp;
+                            let mut a_e = n_embd as i32;
+                            let mut a_hc = hc as i32;
+                            let mut a_inv = inv;
+                            let mut args = [
+                                crate::cuda::Cuda::arg_ptr(&mut a_r),
+                                crate::cuda::Cuda::arg_ptr(&mut a_o),
+                                crate::cuda::Cuda::arg_ptr(&mut a_i),
+                                crate::cuda::Cuda::arg_i32(&mut a_e),
+                                crate::cuda::Cuda::arg_i32(&mut a_hc),
+                                crate::cuda::Cuda::arg_f32(&mut a_inv),
+                            ];
+                            if !cu.launch("hc_combine_dev", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
+                                anyhow::bail!("win ffn combine failed l{l}");
+                            }
+                        }
+                    }
+                    WIN_MOE_NS.fetch_add(__tmoe.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                } else {
                 let __tsync = std::time::Instant::now();
                 // one slab download for the whole window: async copy into the
                 // pinned slab + user-mode stream-query spin replaces the
@@ -10863,6 +11108,7 @@ impl Q4Exp {
                     }
                 }
                 WIN_MOE_NS.fetch_add(__tmoe.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
         if !ev1.is_null() { cu.evt_mark(ev1); }
