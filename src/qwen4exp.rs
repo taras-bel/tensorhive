@@ -5438,8 +5438,8 @@ impl Q4Exp {
         let mut warmed = false;
         {
             if let Ok(mut v) = store.lock() {
-                if v.len() < 256 {
-                    v.resize(256, None);
+                if v.len() < 512 {
+                    v.resize(512, None);
                 }
                 match v[l] {
                     None => {
@@ -6513,6 +6513,7 @@ impl Q4Exp {
     /// Byte offset of the PLE embedding staging inside the pinned window
     /// staging slab: pos word at 0, embedding row at 256, PLE rows after it.
     const PLE_STAGE_OFF: usize = 256 + 8192;
+    const WG_STAGE_BYTES: usize = 131072;
 
     /// Write the PLE embedding rows for the current token window into pinned
     /// staging. Must run on the host thread before the chain's first kernel
@@ -6526,7 +6527,7 @@ impl Q4Exp {
         }
         let emb = self.ple_emb_host(st)?;
         let byte_off = Self::PLE_STAGE_OFF + slot * emb.len() * 4;
-        if byte_off + emb.len() * 4 > 65536 {
+        if byte_off + emb.len() * 4 > Self::WG_STAGE_BYTES {
             anyhow::bail!("ple staging slot {slot} overruns pinned slab");
         }
         unsafe {
@@ -7220,17 +7221,17 @@ impl Q4Exp {
     fn pin_tab_slot(cu: &crate::cuda::Cuda, l: usize, pos_slot: usize) -> Option<*mut u8> {
         let mut pt = PIN_TAB.load(std::sync::atomic::Ordering::Relaxed);
         if pt == 0 {
-            let p = cu.pinned_alloc(64 * 4 * PIN_TAB_STRIDE);
+            let p = cu.pinned_alloc(64 * 8 * PIN_TAB_STRIDE);
             if p.is_null() {
                 return None;
             }
-            unsafe { std::ptr::write_bytes(p as *mut u8, 0, 64 * 4 * PIN_TAB_STRIDE) };
+            unsafe { std::ptr::write_bytes(p as *mut u8, 0, 64 * 8 * PIN_TAB_STRIDE) };
             match PIN_TAB.compare_exchange(0, p as usize, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
                 Ok(_) => pt = p as usize,
                 Err(cur) => { cu.pinned_free(p); pt = cur; }
             }
         }
-        Some((pt + ((l % 64) * 4 + pos_slot.min(3)) * PIN_TAB_STRIDE) as *mut u8)
+        Some((pt + ((l % 64) * 8 + pos_slot.min(7)) * PIN_TAB_STRIDE) as *mut u8)
     }
 
     /// Submit the expert chain before routing resolution. The chain's first
@@ -7281,7 +7282,7 @@ impl Q4Exp {
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         let tab_src = slot as *const std::ffi::c_void;
-        let ekey = (l % 64) * 4 + pos_slot.min(3);
+        let ekey = (l % 64) * 8 + pos_slot.min(7);
         let ran = self.run_maybe_graphed(&self.expert_gate_graphs, ekey, cu, |eng| {
             eng.expert_chain_kernels(
                 tab_src,
@@ -7741,9 +7742,9 @@ impl Q4Exp {
         // graphs are keyed by (layer, pos_slot): the captured tab_copy reads
         // the pinned slot baked in at capture time, which is only correct if
         // every replay follows a table write for the SAME position slot.
-        // Decode always uses slot 0 (key l*4); windowed position p uses key
-        // l*4+p — each gets its own graph bound to its own slot.
-        let ekey = (l % 64) * 4 + pos_slot.min(3);
+        // Decode always uses slot 0 (key l*8); windowed position p uses key
+        // l*8+p — each gets its own graph bound to its own slot.
+        let ekey = (l % 64) * 8 + pos_slot.min(7);
         let prelaunched = prelaunch_seq.is_some() && x_mixed;
         let chain_ok = if prelaunched {
             true
@@ -8195,7 +8196,7 @@ impl Q4Exp {
         static WGSTAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let mut p = WGSTAGE.load(std::sync::atomic::Ordering::Relaxed);
         if p == 0 {
-            let q = cu.pinned_alloc(65536);
+            let q = cu.pinned_alloc(Self::WG_STAGE_BYTES);
             if q.is_null() {
                 return 0;
             }
@@ -9529,7 +9530,7 @@ impl Q4Exp {
                 crate::cuda::Cuda::arg_i64(&mut a_ms),
             ];
             let grid = ((n_embd + 3) / 4) as u32;
-            if !cu.launch("hc_upmix_win", grid, 128, 0, &mut args) {
+            if !cu.launch_xy("hc_upmix_wpos", grid, npos as u32, 128, 0, &mut args) {
                 return None;
             }
         }
@@ -10906,35 +10907,43 @@ impl Q4Exp {
                         break 'amort;
                     }
                 }
-                // one vocab projection for the whole window
+                // vocab projection in chunks of four positions: the fused
+                // multi-position head kernel physically carries four accumulators
+                // per output row pair. Two launches at width eight still amortize
+                // the 540MB weight read 4x versus sequential decode.
                 let row_bytes = (h_cols / 32) * 34;
                 let nblocks = row_bytes / 34;
                 let warps: u32 = 4;
                 let grid = (((h_rows / 2) as u32) + warps - 1) / warps;
-                let mut a_w = hwptr;
-                let mut a_x = mixp as *mut std::ffi::c_void;
-                let mut a_y = logp as *mut std::ffi::c_void;
-                let mut a_rows = h_rows as i32;
-                let mut a_cols = h_cols as i32;
-                let mut a_rb = row_bytes as i32;
-                let mut a_nb = nblocks as i32;
-                let mut a_np = npos as i32;
-                let mut a_xs = n_embd as i32;
-                let mut a_ys = vocab as i32;
-                let mut args = [
-                    crate::cuda::Cuda::arg_ptr(&mut a_w),
-                    crate::cuda::Cuda::arg_ptr(&mut a_x),
-                    crate::cuda::Cuda::arg_ptr(&mut a_y),
-                    crate::cuda::Cuda::arg_i32(&mut a_rows),
-                    crate::cuda::Cuda::arg_i32(&mut a_cols),
-                    crate::cuda::Cuda::arg_i32(&mut a_rb),
-                    crate::cuda::Cuda::arg_i32(&mut a_nb),
-                    crate::cuda::Cuda::arg_i32(&mut a_np),
-                    crate::cuda::Cuda::arg_i32(&mut a_xs),
-                    crate::cuda::Cuda::arg_i32(&mut a_ys),
-                ];
-                if !cu.launch("gemv_q8_0_xf32_multi_w", grid, warps * 32, 0, &mut args) {
-                    break 'amort;
+                let mut poff = 0usize;
+                while poff < npos {
+                    let pcnt = (npos - poff).min(4);
+                    let mut a_w = hwptr;
+                    let mut a_x = (mixp + poff * n_embd * 4) as *mut std::ffi::c_void;
+                    let mut a_y = (logp + poff * vocab * 4) as *mut std::ffi::c_void;
+                    let mut a_rows = h_rows as i32;
+                    let mut a_cols = h_cols as i32;
+                    let mut a_rb = row_bytes as i32;
+                    let mut a_nb = nblocks as i32;
+                    let mut a_np = pcnt as i32;
+                    let mut a_xs = n_embd as i32;
+                    let mut a_ys = vocab as i32;
+                    let mut args = [
+                        crate::cuda::Cuda::arg_ptr(&mut a_w),
+                        crate::cuda::Cuda::arg_ptr(&mut a_x),
+                        crate::cuda::Cuda::arg_ptr(&mut a_y),
+                        crate::cuda::Cuda::arg_i32(&mut a_rows),
+                        crate::cuda::Cuda::arg_i32(&mut a_cols),
+                        crate::cuda::Cuda::arg_i32(&mut a_rb),
+                        crate::cuda::Cuda::arg_i32(&mut a_nb),
+                        crate::cuda::Cuda::arg_i32(&mut a_np),
+                        crate::cuda::Cuda::arg_i32(&mut a_xs),
+                        crate::cuda::Cuda::arg_i32(&mut a_ys),
+                    ];
+                    if !cu.launch("gemv_q8_0_xf32_multi_w", grid, warps * 32, 0, &mut args) {
+                        break 'amort;
+                    }
+                    poff += pcnt;
                 }
                 if !cu.sync_dev() {
                     break 'amort;

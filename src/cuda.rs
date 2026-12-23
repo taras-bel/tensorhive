@@ -902,6 +902,7 @@ impl Cuda {
                             "hc_downlo_wpos",
                             "gemv_q8_0_xf32_multi_w",
                             "hc_upmix_win",
+                            "hc_upmix_wpos",
                             "hc_norm_win",
                             "gemv2_q8_0_q8_win",
                             "gemv_q8_0_q8_combine_win",

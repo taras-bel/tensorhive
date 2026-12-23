@@ -1350,13 +1350,18 @@ fn generate_qwen4exp(
         if params.temperature > 0.0 {
             anyhow::bail!("speculative decode: greedy only (temp 0) in this slice");
         }
+        let cap = eng.spec_rollback_cap();
+        if cap < 2 {
+            anyhow::bail!("speculative decode unavailable: rollback snapshots not allocated");
+        }
+        let maxk = (cap - 1).min(7);
         let k: usize = std::env::var("TENSORHIVE_Q4_SPECK")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(3)
-            .clamp(1, 3); // snapshot cap npos 4
-        if eng.spec_rollback_cap() < k + 1 {
-            anyhow::bail!("speculative decode unavailable: rollback snapshot cap {} < npos {}", eng.spec_rollback_cap(), k + 1);
+            .clamp(1, maxk);
+        if cap < k + 1 {
+            anyhow::bail!("speculative decode unavailable: rollback snapshot cap {} < npos {}", cap, k + 1);
         }
         if eng.prepare_ple_dev_decode(&mut st)? {
             eprintln!("[spec] device-PLE windowed decode enabled");

@@ -5850,6 +5850,70 @@ extern "C" __global__ void hc_downlo_wpos(const unsigned char *__restrict__ w,
     }
 }
 
+// hc_upmix_wpos = position-parallel windowed variant of hc_upmix. Each
+// (block-column, position) pair replicates the single-position hc_upmix
+// accumulation and epilogue exactly; the small up matrix stays L2-resident,
+// so repeating its reads per position is cheaper than the register/local-memory
+// pressure of an 8-position fused accumulator. grid ((E+warps-1)/warps, npos).
+extern "C" __global__ void hc_upmix_wpos(const unsigned char *__restrict__ w,
+                                         const float *__restrict__ x,
+                                         const float *__restrict__ xn,
+                                         float *__restrict__ mixed,
+                                         int rows, int cols,
+                                         int row_bytes, int nblocks,
+                                         int E, int hc, float inv,
+                                         int npos, long xstride,
+                                         long xnstride, long mstride) {
+    const int lane = threadIdx.x & 31;
+    const int d = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (d >= E) return;
+    const int p = blockIdx.y;
+    if (p >= npos) return;
+    x += (long)p * xstride;
+    xn += (long)p * xnstride;
+    mixed += (long)p * mstride;
+    const int lane_g = lane >> 3;
+    const int lane_b = (lane & 7) * 4;
+    float accg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + lane_g;
+        if (b < nblocks) {
+            const float4 xv = *reinterpret_cast<const float4 *>(x + (long)b * 32 + lane_b);
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (s >= hc) break;
+                const long row = (long)s * E + d;
+                const unsigned char *blk = w + row * (long)row_bytes + (long)b * 34;
+                const float dw = h2f(blk);
+                const signed char *wq = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+                unsigned short lo; memcpy(&lo, wq, 2);
+                unsigned short hi; memcpy(&hi, wq + 2, 2);
+                int packed = (int)lo | ((int)hi << 16);
+                float part = 0.0f;
+                part += (float)(signed char)(packed & 0xff) * xv.x;
+                part += (float)(signed char)((packed >> 8) & 0xff) * xv.y;
+                part += (float)(signed char)((packed >> 16) & 0xff) * xv.z;
+                part += (float)(signed char)((packed >> 24) & 0xff) * xv.w;
+                accg[s] += dw * part;
+            }
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        for (int o = 16; o > 0; o >>= 1) accg[s] += __shfl_xor_sync(0xffffffffu, accg[s], o);
+    }
+    if (lane == 0) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (s >= hc) break;
+            const float g = accg[s];
+            acc += xn[s * E + d] / (1.0f + expf(-g));
+        }
+        mixed[d] = acc * inv;
+    }
+}
+
 extern "C" __global__ void hc_upmix_win(const unsigned char *__restrict__ w,
                                         const float *__restrict__ x,
                                         const float *__restrict__ xn,
