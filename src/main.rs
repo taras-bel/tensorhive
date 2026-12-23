@@ -1545,6 +1545,18 @@ fn generate_qwen4exp(
         let mut prof_sample = 0f32;
         let mut prof_rollback = 0f32;
         let mut prof_emit = 0f32;
+        let mut roundlog = std::env::var_os("TENSORHIVE_Q4_ROUNDCSV").and_then(|path| {
+            use std::io::Write as _;
+            std::fs::File::create(path).ok().and_then(|mut f| {
+                writeln!(f, "win,pos0,npos,keep,total_ms,fwd_ms,draft_ms,hits_delta,misses_delta")
+                    .ok()
+                    .map(|_| f)
+            })
+        });
+        let (mut last_hits, mut last_misses) = eng
+            .expv_stats()
+            .map(|(h, m, _)| (h, m))
+            .unwrap_or((0, 0));
         let mut x0 = tensorhive::sample::greedy(&logits, &params, &recent);
         if tok.is_stop(x0) {
             return Ok(());
@@ -1628,8 +1640,10 @@ fn generate_qwen4exp(
                 }
                 }
             };
+            let mut draft_ms_round = 0f32;
             if draft_mode == "dflash" {
                 let ms = t_draft.elapsed().as_secs_f32() * 1000.0;
+                draft_ms_round = ms;
                 prof_draft += ms;
                 draft_times.push(ms);
             }
@@ -1732,6 +1746,22 @@ fn generate_qwen4exp(
             prof_emit += t_emit.elapsed().as_secs_f32() * 1000.0;
             x0 = *committed_new.last().unwrap();
             let ms = t_step.elapsed().as_secs_f32() * 1000.0;
+            if let Some(f) = roundlog.as_mut() {
+                use std::io::Write as _;
+                let (hd, md) = if let Some((h, m, _)) = eng.expv_stats() {
+                    let out = (h.saturating_sub(last_hits), m.saturating_sub(last_misses));
+                    last_hits = h;
+                    last_misses = m;
+                    out
+                } else {
+                    (0, 0)
+                };
+                let _ = writeln!(
+                    f,
+                    "{},{},{},{},{:.3},{:.3},{:.3},{},{}",
+                    wins_tot, pos0, npos, keep, ms, fwd_ms, draft_ms_round, hd, md
+                );
+            }
             decode_ms += ms;
             per_tok_ms.push(ms / committed_new.len() as f32);
             if stopnow {
@@ -1770,6 +1800,10 @@ fn generate_qwen4exp(
             verified.max(1) as f64 / rows_tot.max(1) as f64,
             dh
         );
+        if let Some((h, m, mb)) = eng.expv_stats() {
+            let rate = h as f64 / (h + m).max(1) as f64 * 100.0;
+            eprintln!("[qwen4exp] expert cache: {h} hits {m} misses ({rate:.1}% hit) resident {mb} MB");
+        }
         if specprof {
             let tot = (prof_fwd + prof_draft + prof_commit + prof_sample + prof_rollback + prof_emit).max(1e-6);
             eprintln!(
@@ -1824,6 +1858,18 @@ fn generate_qwen4exp(
         .map(|s| s.clone().into_bytes())
         .collect();
     let mut out_bytes: Vec<u8> = Vec::new();
+    let mut tokcsv = std::env::var_os("TENSORHIVE_Q4_TOKCSV").and_then(|path| {
+        use std::io::Write as _;
+        std::fs::File::create(path).ok().and_then(|mut f| {
+            writeln!(f, "tok,total_ms,fwd_ms,hits_delta,misses_delta")
+                .ok()
+                .map(|_| f)
+        })
+    });
+    let (mut seq_last_hits, mut seq_last_misses) = eng
+        .expv_stats()
+        .map(|(h, m, _)| (h, m))
+        .unwrap_or((0, 0));
     let loopdbg = std::env::var_os("TENSORHIVE_Q4_LOOPDBG").is_some();
     let mut acc_sample = 0f32;
     let mut acc_print = 0f32;
@@ -1876,6 +1922,18 @@ fn generate_qwen4exp(
             }
         }
         let ms = t_step.elapsed().as_secs_f32() * 1000.0;
+        if let Some(f) = tokcsv.as_mut() {
+            use std::io::Write as _;
+            let (hd, md) = if let Some((h, m, _)) = eng.expv_stats() {
+                let out = (h.saturating_sub(seq_last_hits), m.saturating_sub(seq_last_misses));
+                seq_last_hits = h;
+                seq_last_misses = m;
+                out
+            } else {
+                (0, 0)
+            };
+            let _ = writeln!(f, "{},{:.3},{:.3},{},{}", generated, ms, ms_fwd, hd, md);
+        }
         decode_ms += ms;
         token_ms.push(ms);
     }

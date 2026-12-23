@@ -5465,7 +5465,6 @@ extern "C" __global__ void gemv_multi_q6k_w(const unsigned char *const *__restri
             const int g = lane_s;
             const int wg = (g == 0) ? w0 : (g == 1) ? w1 : (g == 2) ? w2 : w3;
             const int sc_idx = n / 16 + 2 * g + (lane_b >= 16 ? 1 : 0);
-            const float dsc = d * (float)sc[sc_idx];
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
                 if (p >= npos) break;
@@ -5475,7 +5474,8 @@ extern "C" __global__ void gemv_multi_q6k_w(const unsigned char *const *__restri
                 const int qv = load_q8_i32(q4);
                 const int ip = __dp4a(wg, qv, 0);
                 const int qsum = __dp4a(0x01010101, qv, 0);
-                acc[p] += dsc * q8dm[b * 8 + (n + g * 32) / 32] * (float)(ip - 32 * qsum);
+                acc[p] += d * q8dm[b * 8 + (n + g * 32) / 32] * (float)sc[sc_idx] *
+                          (float)(ip - 32 * qsum);
             }
         }
     }
