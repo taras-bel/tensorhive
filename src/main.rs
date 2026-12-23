@@ -1276,6 +1276,9 @@ fn generate_qwen4exp(
             let window: Vec<u32> = refids[gpos..gpos + w].to_vec();
             let t_w = std::time::Instant::now();
             let batch = eng.forward_win(&mut st, &window)?;
+            if batch.len() != w || batch.iter().any(|lg| lg.is_empty()) {
+                anyhow::bail!("oracle requires non-empty logits for every window row");
+            }
             let ms = t_w.elapsed().as_secs_f32() * 1000.0;
             win_ms.push(ms);
             rows_tot += w as u64;

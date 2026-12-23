@@ -10665,7 +10665,9 @@ impl Q4Exp {
         // v1: per-row replay through the single-row head chain (copy the row's
         // slab into ws.res), correct but unamortized — the windowed output-head
         // gemv (one 540MB read per window) is the production replacement.
-        let winheads = std::env::var_os("TENSORHIVE_Q4_WINHEADS").is_some();
+        let winheads = std::env::var_os("TENSORHIVE_Q4_WINHEADS").is_some()
+            || std::env::var_os("TENSORHIVE_Q4_SPEC").is_some()
+            || std::env::var_os("TENSORHIVE_Q4_ORACLE").is_some();
         if winheads {
             // amortized windowed head: per-row pre-chain (norm/down/silu/up/gatemix,
             // ~2MB of weights) into a contiguous mixed slab, then ONE
