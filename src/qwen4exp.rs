@@ -8282,8 +8282,18 @@ impl Q4Exp {
         st.pos += 1;
         if wg_timing && pos % 16 == 0 {
             let tt = wg_t0.elapsed().as_secs_f32() * 1000.0;
+            // per-window miss delta: the aggregate counter mixes the warmup
+            // transient into steady state — the delta isolates the structural
+            // tail-repeat rate that the doorbell cost scales with
+            static LAST_MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let (mdelta, mtot) = if let Some((_, m, _)) = self.expv_stats() {
+                let prev = LAST_MISSES.swap(m, std::sync::atomic::Ordering::Relaxed);
+                (m.saturating_sub(prev), m)
+            } else {
+                (0, 0)
+            };
             eprintln!(
-                "[wgdev] pos{pos} wall {tt:.2} stageA {wg_ta:.2} ple+la {:.2} lb {:.2} drain+dl {:.2}",
+                "[wgdev] pos{pos} wall {tt:.2} stageA {wg_ta:.2} ple+la {:.2} lb {:.2} drain+dl {:.2} misses+{mdelta} ({mtot})",
                 wg_tp - wg_ta,
                 wg_tb - wg_tp,
                 tt - wg_tb,

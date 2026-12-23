@@ -1303,6 +1303,18 @@ fn generate_qwen4exp(
     if let Some((h, m, mb)) = eng.expv_stats() {
         let rate = h as f64 / (h + m).max(1) as f64 * 100.0;
         eprintln!("[qwen4exp] expert cache: {h} hits {m} misses ({rate:.1}% hit) resident {mb} MB");
+        use std::sync::atomic::Ordering::Relaxed;
+        let ia = tensorhive::qwen4exp::INLINE_ADMITS.swap(0, Relaxed);
+        let ifb = tensorhive::qwen4exp::INLINE_FALLBACK.swap(0, Relaxed);
+        let wj = tensorhive::qwen4exp::WRK_JOBS.swap(0, Relaxed);
+        let wq = tensorhive::qwen4exp::WRK_QUEUE_NS.swap(0, Relaxed) as f64 / 1e6;
+        let wsv = tensorhive::qwen4exp::WRK_SVC_NS.swap(0, Relaxed) as f64 / 1e6;
+        let wst = tensorhive::qwen4exp::WRK_STAGE_NS.swap(0, Relaxed) as f64 / 1e6;
+        let wht = tensorhive::qwen4exp::WRK_HTOD_NS.swap(0, Relaxed) as f64 / 1e6;
+        let wcv = tensorhive::qwen4exp::WRK_CONV_NS.swap(0, Relaxed) as f64 / 1e6;
+        let wjn = wj.max(1) as f64;
+        eprintln!("[qwen4exp] miss path: inline {ia} fallback {ifb} worker-jobs {wj} | per-job us: queue {:.0} svc {:.0} (stage {:.0} htod {:.0} conv {:.0})",
+            wq / wjn * 1000.0, wsv / wjn * 1000.0, wst / wjn * 1000.0, wht / wjn * 1000.0, wcv / wjn * 1000.0);
     }
     {
         let d = tensorhive::cuda::DEVBUF_DROPS.load(std::sync::atomic::Ordering::Relaxed);

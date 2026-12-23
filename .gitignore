@@ -28,3 +28,5 @@ dist/
 *.md
 !README.md
 !src/cuda/mmq/ATTRIBUTION.md
+COORD.md
+measure.lock
