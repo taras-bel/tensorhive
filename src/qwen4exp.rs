@@ -1366,6 +1366,15 @@ impl ExpVram {
                         if submitted {
                             submitted = self.cu.stream_write_value32(self.inline_stream, slot_addr as u64, seq);
                         }
+                        // the device mirror must carry the completion too: the
+                        // WV device-side wait polls the device flagbuf slot, and
+                        // without this write it observed only the initial/stale
+                        // value — passing before the expert copies landed (the
+                        // routing corruption that kept WV opt-in)
+                        if submitted && self.flagbuf != 0 {
+                            let dev_addr = self.flagbuf + ((key.0.min(63) * 257 + eslot) * 4) as u64;
+                            submitted = self.cu.stream_write_value32(self.inline_stream, dev_addr, seq);
+                        }
                         if submitted {
                             INLINE_ADMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             self.map.insert(key, ExpEnt { gate: g, up: u, down: d, glen, ulen, dlen, bytes, hot: true });
@@ -7422,9 +7431,20 @@ impl Q4Exp {
             .map(|k| ev.pending_pin.get(k).copied())
             .collect();
         let flagbuf = ev.flagbuf;
-        let waits: Vec<(u64, u32)> = pending_keys
+        // per-key wait plan: (device-wait addr+seq) for inline-admitted keys only.
+        // inline copies+completion are submitted by THIS resolution thread before
+        // the wait is enqueued — the ordering memops need on WDDM (memopstest1).
+        // worker-path keys are submitted asynchronously; a device wait enqueued
+        // now can reach hardware BEFORE the copies are even submitted, which
+        // deadlocks the WDDM scheduler (memopstest2, WORKLOG 2026-12-23ae) —
+        // those keys keep the host spin.
+        let waitplan: Vec<Option<(u64, u32)>> = pending_keys
             .iter()
-            .filter_map(|k| {
+            .zip(pinwaits.iter())
+            .map(|(k, pin)| {
+                if pin.is_none() {
+                    return None;
+                }
                 let eslot = if k.1 == usize::MAX { 256 } else { k.1.min(255) };
                 ev.pending_seq.get(k).map(|s| {
                     (flagbuf + ((k.0.min(63) * 257 + eslot) * 4) as u64, *s)
@@ -7438,39 +7458,49 @@ impl Q4Exp {
         // eliminates the host spin (0.1ms vs 1-7ms) but corrupts routing
         // output somewhere downstream; root cause open (see WORKLOG). The
         // host-spin path stays the default until fixed.
-        let use_wv = !waits.is_empty()
-            && flagbuf != 0
+        let use_wv = flagbuf != 0
             && cu.memops_supported()
             && std::env::var_os("TENSORHIVE_Q4_WV").is_some();
-        if use_wv {
-            // device-side wait: the compute stream itself idles until each
-            // upload's completion sequence lands — the host races ahead to
-            // the table build and the next layer instead of burning here
-            for (addr, seq) in &waits {
-                let _ = cu.stream_wait_value32_geq(*addr, *seq);
-            }
-        } else {
-            for (fi, f) in pending_flags.iter().enumerate() {
-                loop {
-                    match f.load(std::sync::atomic::Ordering::Acquire) {
-                        0 => {
-                            // inline-admission completions land in pinned
-                            // host memory — harvest them into the Arc flags
-                            // rather than waiting on a worker roundtrip
-                            if let Some(Some((addr, seq))) = pinwaits.get(fi) {
-                                let v = unsafe { std::ptr::read_volatile(*addr as *const u32) };
-                                if v >= *seq {
-                                    f.store(1, std::sync::atomic::Ordering::Release);
-                                }
-                            }
-                            std::hint::spin_loop()
-                        }
-                        1 => break,
-                        _ => return Ok(None),
+        let mut spun_host = false;
+        for (fi, f) in pending_flags.iter().enumerate() {
+            let devwait = use_wv
+                && fi < waitplan.len()
+                && waitplan[fi].is_some();
+            if devwait {
+                // inline-admitted: the compute stream itself idles until the
+                // completion sequence lands — the host races ahead to the
+                // table build and the next layer instead of burning here
+                let (addr, seq) = waitplan[fi].unwrap();
+                if !cu.stream_wait_value32_geq(addr, seq) {
+                    static WVFAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = WVFAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 4 {
+                        eprintln!("[wvdiag] stream_wait_value32_geq FAILED addr{addr:#x} seq{seq}");
                     }
+                }
+                continue;
+            }
+            spun_host = true;
+            loop {
+                match f.load(std::sync::atomic::Ordering::Acquire) {
+                    0 => {
+                        // inline-admission completions land in pinned
+                        // host memory — harvest them into the Arc flags
+                        // rather than waiting on a worker roundtrip
+                        if let Some(Some((addr, seq))) = pinwaits.get(fi) {
+                            let v = unsafe { std::ptr::read_volatile(*addr as *const u32) };
+                            if v >= *seq {
+                                f.store(1, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                        std::hint::spin_loop()
+                    }
+                    1 => break,
+                    _ => return Ok(None),
                 }
             }
         }
+        let _ = spun_host;
         MOE_SPIN_NS.fetch_add(t_spin.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         MOE_RESOLV_NS.fetch_add(t_resolv.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 

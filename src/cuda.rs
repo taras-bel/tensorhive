@@ -5131,9 +5131,12 @@ pub fn gemv_batch_dp4a_raw(
     /// immediately -- the GPU itself idles, so downstream kernels never read
     /// half-uploaded weights and the host pipeline never stalls.
     pub fn stream_wait_value32_geq(&self, addr: u64, val: u32) -> bool {
-        // CU_STREAM_WAIT_VALUE_GEQ = 0x3
+        // CU_STREAM_WAIT_VALUE_GEQ = 0x0 — the cyclic greater-or-equal wait.
+        // (0x3 is CU_STREAM_WAIT_VALUE_NOR, which for small monotone sequence
+        // numbers is satisfied in every state — passing it made this wait a
+        // silent no-op and corrupted every expert read under WV)
         match self.stream_wait_value32 {
-            Some(f) => unsafe { f(self.stream, addr, val, 0x3) == 0 },
+            Some(f) => unsafe { f(self.stream, addr, val, 0x0) == 0 },
             None => false,
         }
     }
