@@ -125,18 +125,26 @@ fn main() -> Result<()> {
     )?;
     println!("native drafter loaded in {:.1}s", t_load.elapsed().as_secs_f32());
 
+    let causal = std::env::var_os("DFLASH_PROBE_CAUSAL").is_some();
     let t_commit = std::time::Instant::now();
-    df.commit(&feats, 0, npos)?;
+    let initial_rows = if causal { prompt_len } else { npos };
+    df.commit(&feats[..initial_rows * width], 0, initial_rows)?;
     if !cu.sync_dev() {
         bail!("commit sync failed");
     }
     println!(
-        "context committed {} rows in {:.1}ms",
-        npos,
-        t_commit.elapsed().as_secs_f32() * 1000.0
+        "context committed {} rows in {:.1}ms{}",
+        initial_rows,
+        t_commit.elapsed().as_secs_f32() * 1000.0,
+        if causal { " (causal)" } else { "" }
     );
 
     let block = df.cfg.block;
+    let draft_k: usize = std::env::var("DFLASH_PROBE_K")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(block - 1)
+        .clamp(1, block - 1);
     let mut s = prompt_len;
     let mut rounds = 0usize;
     let mut sum_tokens = 0usize;
@@ -148,7 +156,7 @@ fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(usize::MAX);
-    while s + block <= npos && rounds < max_rounds {
+    while s + 1 + draft_k <= npos && rounds < max_rounds {
         let anchor = seq[s] as u32;
         let mut emb = vec![0f32; n_embd];
         row_f32(&g, embd_t, anchor as usize, &mut emb)?;
@@ -165,9 +173,9 @@ fn main() -> Result<()> {
         prof_sum.head_ms += prof.head_ms;
         prof_sum.topk_ms += prof.topk_ms;
         prof_sum.selector_host_ms += prof.selector_host_ms;
-        let truth: Vec<u32> = seq[s + 1..s + block].iter().map(|x| *x as u32).collect();
+        let truth: Vec<u32> = seq[s + 1..s + 1 + draft_k].iter().map(|x| *x as u32).collect();
         let mut acc = 0usize;
-        while acc < block - 1 && path[acc] == truth[acc] {
+        while acc < draft_k && path[acc] == truth[acc] {
             acc += 1;
         }
         if first_printed < 5 {
@@ -180,14 +188,30 @@ fn main() -> Result<()> {
             );
             first_printed += 1;
         }
+        if let Some(trace) = std::env::var_os("DFLASH_PROBE_TRACE") {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&trace) {
+                let ds = path[..draft_k]
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let _ = writeln!(f, "{} {} {} {}", s, anchor, ds, acc + 1);
+            }
+        }
         hist[acc + 1] += 1;
         sum_tokens += acc + 1;
         rounds += 1;
+        if causal {
+            let rows = acc + 1;
+            df.commit(&feats[s * width..(s + rows) * width], s, rows)?;
+        }
         s += acc + 1;
     }
     println!(
-        "native block{} rounds{} tokens/round {:.3} hist {:?} draft {:.2}ms/round",
+        "native block{} k{} rounds{} tokens/round {:.3} hist {:?} draft {:.2}ms/round",
         block,
+        draft_k,
         rounds,
         sum_tokens as f64 / rounds.max(1) as f64,
         hist,

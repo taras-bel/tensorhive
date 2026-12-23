@@ -123,7 +123,8 @@ pub struct DraftProfile {
 pub struct Dflash2 {
     cu: Arc<Cuda>,
     pub cfg: DflashConfig,
-    shard: StShard,
+    pred_cb: Vec<u8>,
+    succ_cb: Vec<u8>,
     fc_w: DevBuf,
     hidden_norm: DevBuf,
     final_norm: DevBuf,
@@ -284,6 +285,18 @@ impl Dflash2 {
         ] {
             expect_shape(tensor(&shard, name)?, name, &[vocab as u64, cfg.rank as u64])?;
         }
+        // The selector gathers only a few dozen rows per draft, but in the full
+        // target-engine process mmap-backed rows were repeatedly soft-faulting
+        // under the large model/slab memory footprint: host selection cost rose
+        // from ~0.08ms in the standalone probe to >2ms per round. Owning the
+        // two 127MB tables as plain anonymous memory removes that page-fault
+        // pathology for a one-time load cost.
+        let pred_cb = shard
+            .bytes(tensor(&shard, "candidate_selector.predecessor_codebook")?)
+            .to_vec();
+        let succ_cb = shard
+            .bytes(tensor(&shard, "candidate_selector.successor_codebook")?)
+            .to_vec();
 
         let cap = cfg.window + 64;
         let mut layers = Vec::with_capacity(cfg.layers);
@@ -363,7 +376,8 @@ impl Dflash2 {
         Ok(Self {
             cu,
             cfg,
-            shard,
+            pred_cb,
+            succ_cb,
             fc_w,
             hidden_norm,
             final_norm,
@@ -941,10 +955,8 @@ impl Dflash2 {
             .collect();
 
         let sel_host_t = std::time::Instant::now();
-        let pred_t = tensor(&self.shard, "candidate_selector.predecessor_codebook")?;
-        let succ_t = tensor(&self.shard, "candidate_selector.successor_codebook")?;
-        let pred_cb = self.shard.bytes(pred_t);
-        let succ_cb = self.shard.bytes(succ_t);
+        let pred_cb = self.pred_cb.as_slice();
+        let succ_cb = self.succ_cb.as_slice();
         let rank = c.rank;
         let top = c.top_k;
         let mut pred = anchor_id as usize;

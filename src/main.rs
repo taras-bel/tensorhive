@@ -1535,7 +1535,13 @@ fn generate_qwen4exp(
         let specprof = std::env::var_os("TENSORHIVE_Q4_SPECPROF").is_some();
         let mut prof_fwd = 0f32;
         let mut prof_draft = 0f32;
+        let mut prof_embed = 0f32;
+        let mut prof_dfcall = 0f32;
         let mut prof_commit = 0f32;
+        let dflashprof = std::env::var_os("TENSORHIVE_Q4_DFLASHPROF").is_some();
+        let mut dfprof_sum = tensorhive::dflash2::DraftProfile::default();
+        let mut draft_times: Vec<f32> = Vec::new();
+        let mut fwd_times: Vec<f32> = Vec::new();
         let mut prof_sample = 0f32;
         let mut prof_rollback = 0f32;
         let mut prof_emit = 0f32;
@@ -1582,8 +1588,29 @@ fn generate_qwen4exp(
                 match draft_mode.as_str() {
                 "dflash" => {
                     let df = dflash.as_ref().expect("native dflash initialized before prefill");
+                    let t_emb = std::time::Instant::now();
                     let emb = eng.token_embedding_row(x0)?;
-                    let mut d = df.draft(x0, &emb, st.pos)?;
+                    prof_embed += t_emb.elapsed().as_secs_f32() * 1000.0;
+                    let t_df = std::time::Instant::now();
+                    let (mut d, dp) = if dflashprof {
+                        let (d, p) = df.draft_profile(x0, &emb, st.pos)?;
+                        (d, Some(p))
+                    } else {
+                        (df.draft(x0, &emb, st.pos)?, None)
+                    };
+                    prof_dfcall += t_df.elapsed().as_secs_f32() * 1000.0;
+                    if let Some(p) = dp {
+                        if dfprof_sum.layer_ms.len() != p.layer_ms.len() {
+                            dfprof_sum.layer_ms = vec![0.0; p.layer_ms.len()];
+                        }
+                        for (a, b) in dfprof_sum.layer_ms.iter_mut().zip(&p.layer_ms) {
+                            *a += *b;
+                        }
+                        dfprof_sum.tail_pre_head_ms += p.tail_pre_head_ms;
+                        dfprof_sum.head_ms += p.head_ms;
+                        dfprof_sum.topk_ms += p.topk_ms;
+                        dfprof_sum.selector_host_ms += p.selector_host_ms;
+                    }
                     d.truncate(k);
                     while d.len() < k {
                         d.push(x0);
@@ -1602,7 +1629,9 @@ fn generate_qwen4exp(
                 }
             };
             if draft_mode == "dflash" {
-                prof_draft += t_draft.elapsed().as_secs_f32() * 1000.0;
+                let ms = t_draft.elapsed().as_secs_f32() * 1000.0;
+                prof_draft += ms;
+                draft_times.push(ms);
             }
             let mut window: Vec<u32> = Vec::with_capacity(k + 1);
             window.push(x0);
@@ -1611,7 +1640,9 @@ fn generate_qwen4exp(
             let npos = window.len();
             let t_fwd = std::time::Instant::now();
             let batch = eng.forward_win(&mut st, &window)?;
-            prof_fwd += t_fwd.elapsed().as_secs_f32() * 1000.0;
+            let fwd_ms = t_fwd.elapsed().as_secs_f32() * 1000.0;
+            prof_fwd += fwd_ms;
+            fwd_times.push(fwd_ms);
             if batch.len() != npos || batch.iter().any(|lg| lg.is_empty()) {
                 anyhow::bail!("speculative decode requires non-empty logits for every window row");
             }
@@ -1634,11 +1665,35 @@ fn generate_qwen4exp(
             prof_sample += t_sample.elapsed().as_secs_f32() * 1000.0;
             let keep = committed_new.len();
             depth_hist[(keep - 1).min(7)] += 1;
+            if draft_mode == "dflash" {
+                if let Some(path) = std::env::var_os("TENSORHIVE_Q4_DFLASHTRACE") {
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                        let ds = drafts.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+                        let _ = writeln!(f, "{} {} {} {}", pos0, x0, ds, keep);
+                    }
+                }
+            }
             let t_commit = std::time::Instant::now();
             if let Some(df) = dflash.as_ref() {
                 let taps = eng
                     .dflash_taps(keep)
                     .context("DFlash2 tap capture unavailable for speculative window")?;
+                if let Some(path) = std::env::var_os("TENSORHIVE_Q4_DFTAPDUMP") {
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                        let width = 5 * eng.cfg.n_embd;
+                        for i in 0..keep {
+                            let _ = f.write_all(&((pos0 + i) as i32).to_le_bytes());
+                            let _ = f.write_all(&(window[i] as i32).to_le_bytes());
+                            let row = &taps[i * width..(i + 1) * width];
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4)
+                            };
+                            let _ = f.write_all(bytes);
+                        }
+                    }
+                }
                 df.commit(&taps, pos0, keep)?;
                 prof_commit += t_commit.elapsed().as_secs_f32() * 1000.0;
             }
@@ -1725,6 +1780,36 @@ fn generate_qwen4exp(
                 prof_sample, prof_sample / tot * 100.0,
                 prof_rollback, prof_rollback / tot * 100.0,
                 prof_emit, prof_emit / tot * 100.0
+            );
+        }
+        if dflashprof && draft_mode == "dflash" {
+            fn pct_sorted(v: &[f32], q: f32) -> f32 {
+                if v.is_empty() {
+                    return 0.0;
+                }
+                let mut a = v.to_vec();
+                a.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                let idx = ((a.len() - 1) as f32 * q).round() as usize;
+                a[idx]
+            }
+            let w = wins_tot.max(1) as f32;
+            eprintln!(
+                "[dflashprof] wall mean {:.3} p50 {:.3} p90 {:.3} max {:.3} ms/round; fwd mean {:.3} p50 {:.3} p90 {:.3} max {:.3} ms/win; embed {:.3} call {:.3} | gpu layers {:?} tail_pre_head {:.3} head {:.3} topk {:.3} selector_host {:.3}",
+                prof_draft / w,
+                pct_sorted(&draft_times, 0.50),
+                pct_sorted(&draft_times, 0.90),
+                draft_times.iter().copied().fold(0f32, f32::max),
+                prof_fwd / w,
+                pct_sorted(&fwd_times, 0.50),
+                pct_sorted(&fwd_times, 0.90),
+                fwd_times.iter().copied().fold(0f32, f32::max),
+                prof_embed / w,
+                prof_dfcall / w,
+                dfprof_sum.layer_ms.iter().map(|x| x / w).collect::<Vec<_>>(),
+                dfprof_sum.tail_pre_head_ms / w,
+                dfprof_sum.head_ms / w,
+                dfprof_sum.topk_ms / w,
+                dfprof_sum.selector_host_ms / w
             );
         }
         return Ok(());
