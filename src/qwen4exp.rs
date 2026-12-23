@@ -2255,6 +2255,7 @@ impl Q4Exp {
                         e.winws = ww;
                         if std::env::var_os("TENSORHIVE_Q4_TAPDUMP").is_some()
                             || std::env::var_os("TENSORHIVE_Q4_DFLASH").is_some()
+                            || std::env::var("TENSORHIVE_Q4_SPECDRAFT").ok().as_deref() == Some("dflash")
                         {
                             e.dflash_taps = cu.alloc_buf(8 * 5 * e.cfg.n_embd * 4);
                             if e.dflash_taps.is_some() {
@@ -11210,6 +11211,29 @@ impl Q4Exp {
         st.pos = pos0 + keep;
         st.tokens.truncate(pos0 + keep);
         Ok(())
+    }
+
+    /// CUDA handle plus the resident quantized output-head pointer used by
+    /// the native DFlash2 drafter. The pointer is cache-stable because the
+    /// target engine itself uses the same tensor cache entry for decode.
+    pub fn dflash_head_device(&self) -> Option<(std::sync::Arc<crate::cuda::Cuda>, *mut std::ffi::c_void, usize, usize)> {
+        let cu = self.w.cuda.clone()?;
+        let ht = self.w.t("output.weight").ok()?;
+        let cols = ht.dims[0] as usize;
+        let rows: usize = ht.dims[1..].iter().product::<u64>() as usize;
+        let data = self.w.g.tensor_bytes(ht).ok()?;
+        let ptr = cu.quant_weight_ptr("output.weight", rows, cols, ht.dtype, data)?;
+        Some((cu, ptr, rows, cols))
+    }
+
+    /// One target embedding row dequantized on the host. DFlash uses this for
+    /// the anchor row and the constant MASK row; it deliberately does not keep
+    /// the target embedding table in VRAM.
+    pub fn token_embedding_row(&self, token: u32) -> Result<Vec<f32>> {
+        let t = self.w.t("token_embd.weight")?;
+        let mut out = vec![0f32; self.cfg.n_embd];
+        self.w.row_f32(t, token as usize, &mut out)?;
+        Ok(out)
     }
 
     /// Download the last window's captured DFlash2 hidden taps as

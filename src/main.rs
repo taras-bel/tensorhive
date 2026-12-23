@@ -1221,6 +1221,46 @@ fn generate_qwen4exp(
     let mut tap_pos = 0usize;
     let mut tap_missing = 0usize;
 
+    // Native DFlash drafting is initialized before prefill because the prompt
+    // itself must be committed into the draft model's K/V rings while the
+    // windowed prefill captures target hidden taps.
+    let draft_mode = std::env::var("TENSORHIVE_Q4_SPECDRAFT").unwrap_or_else(|_| "ngram".into());
+    let native_dflash = std::env::var_os("TENSORHIVE_Q4_SPEC").is_some() && draft_mode == "dflash";
+    let dflash: Option<tensorhive::dflash2::Dflash2> = if native_dflash {
+        let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let st_path = std::env::var("TENSORHIVE_Q4_DFLASH_ST")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| base.join("dflash2.safetensors"));
+        let cfg_path = std::env::var("TENSORHIVE_Q4_DFLASH_CFG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| base.join("dflash2-config.json"));
+        let dfcfg = tensorhive::dflash2::DflashConfig::load(&cfg_path)
+            .with_context(|| format!("loading DFlash2 config {}", cfg_path.display()))?;
+        let mask_embed = eng.token_embedding_row(dfcfg.mask_token)?;
+        let (cu, head_ptr, head_rows, _head_cols) = eng
+            .dflash_head_device()
+            .context("DFlash2 requires the CUDA output-head device copy")?;
+        let t_df = std::time::Instant::now();
+        let df = tensorhive::dflash2::Dflash2::load(
+            cu,
+            &st_path,
+            &cfg_path,
+            head_ptr,
+            head_rows,
+            mask_embed,
+        )
+        .with_context(|| format!("loading native DFlash2 drafter {}", st_path.display()))?;
+        eprintln!(
+            "[spec] native DFlash2 loaded in {:.1}s ({} layers, block {})",
+            t_df.elapsed().as_secs_f32(),
+            df.cfg.layers,
+            df.cfg.block
+        );
+        Some(df)
+    } else {
+        None
+    };
+
     // prefill: decode-step recursion over the prompt; the last prompt token's
     // logits produce the first generated token. TENSORHIVE_Q4_WIN=1 switches
     // to chunked windowed prefill (window size TENSORHIVE_Q4_WINN, default 4)
@@ -1233,14 +1273,21 @@ fn generate_qwen4exp(
         .and_then(|v| v.parse().ok())
         .unwrap_or(4)
         .clamp(1, 4); // hc_upmix_win register cap: npos <= 4
-    if std::env::var_os("TENSORHIVE_Q4_WIN").is_some() && ids.len() > 1 {
+    if (std::env::var_os("TENSORHIVE_Q4_WIN").is_some() || dflash.is_some()) && ids.len() > 1 {
         let mut it = ids.as_slice();
         // the final chunk is shrunk so the LAST prompt token is always the
         // last position of its window — its logits seed generation
         while !it.is_empty() {
             let n = it.len().min(win_n);
             let (head, tail) = it.split_at(n);
+            let pos0_chunk = st.pos;
             let batch = eng.forward_win(&mut st, head)?;
+            if let Some(df) = dflash.as_ref() {
+                let taps = eng
+                    .dflash_taps(head.len())
+                    .context("DFlash2 tap capture unavailable for prefill chunk")?;
+                df.commit(&taps, pos0_chunk, head.len())?;
+            }
             if tapdump_path.is_some() {
                 if !append_q4_tap_records(&eng, head, tap_pos, &mut tap_recs) {
                     tap_missing += head.len();
@@ -1431,7 +1478,6 @@ fn generate_qwen4exp(
         if eng.prepare_ple_dev_decode(&mut st)? {
             eprintln!("[spec] device-PLE windowed decode enabled");
         }
-        let draft_mode = std::env::var("TENSORHIVE_Q4_SPECDRAFT").unwrap_or_else(|_| "ngram".into());
         let filedraft: Vec<u32> = if let Some(fp) = draft_mode.strip_prefix("file:") {
             std::fs::read_to_string(fp)
                 .unwrap_or_default()
@@ -1488,6 +1534,8 @@ fn generate_qwen4exp(
         let mut depth_hist = [0u64; 8];
         let specprof = std::env::var_os("TENSORHIVE_Q4_SPECPROF").is_some();
         let mut prof_fwd = 0f32;
+        let mut prof_draft = 0f32;
+        let mut prof_commit = 0f32;
         let mut prof_sample = 0f32;
         let mut prof_rollback = 0f32;
         let mut prof_emit = 0f32;
@@ -1520,6 +1568,7 @@ fn generate_qwen4exp(
             let t_step = std::time::Instant::now();
             let mut hist: Vec<u32> = st.tokens.clone();
             hist.push(x0);
+            let t_draft = std::time::Instant::now();
             let drafts: Vec<u32> = if !filedraft.is_empty() {
                 // committed stream so far = recent (generated only); x0 is
                 // the last committed. drafts are the next k reference ids
@@ -1531,6 +1580,16 @@ fn generate_qwen4exp(
                 d
             } else {
                 match draft_mode.as_str() {
+                "dflash" => {
+                    let df = dflash.as_ref().expect("native dflash initialized before prefill");
+                    let emb = eng.token_embedding_row(x0)?;
+                    let mut d = df.draft(x0, &emb, st.pos)?;
+                    d.truncate(k);
+                    while d.len() < k {
+                        d.push(x0);
+                    }
+                    d
+                }
                 "random" => (0..k).map(|_| nextrand()).collect(),
                 _ => {
                     let mut d = ngram_draft(&hist, k);
@@ -1542,6 +1601,9 @@ fn generate_qwen4exp(
                 }
                 }
             };
+            if draft_mode == "dflash" {
+                prof_draft += t_draft.elapsed().as_secs_f32() * 1000.0;
+            }
             let mut window: Vec<u32> = Vec::with_capacity(k + 1);
             window.push(x0);
             window.extend_from_slice(&drafts);
@@ -1572,6 +1634,14 @@ fn generate_qwen4exp(
             prof_sample += t_sample.elapsed().as_secs_f32() * 1000.0;
             let keep = committed_new.len();
             depth_hist[(keep - 1).min(7)] += 1;
+            let t_commit = std::time::Instant::now();
+            if let Some(df) = dflash.as_ref() {
+                let taps = eng
+                    .dflash_taps(keep)
+                    .context("DFlash2 tap capture unavailable for speculative window")?;
+                df.commit(&taps, pos0, keep)?;
+                prof_commit += t_commit.elapsed().as_secs_f32() * 1000.0;
+            }
             let t_rb = std::time::Instant::now();
             if keep < npos {
                 eng.spec_rollback(&mut st, pos0, npos, keep)?;
@@ -1646,10 +1716,12 @@ fn generate_qwen4exp(
             dh
         );
         if specprof {
-            let tot = (prof_fwd + prof_sample + prof_rollback + prof_emit).max(1e-6);
+            let tot = (prof_fwd + prof_draft + prof_commit + prof_sample + prof_rollback + prof_emit).max(1e-6);
             eprintln!(
-                "[specprof] fwd {:.1}ms ({:.1}%) sample {:.1}ms ({:.1}%) rollback {:.1}ms ({:.1}%) emit {:.1}ms ({:.1}%)",
+                "[specprof] fwd {:.1}ms ({:.1}%) draft {:.1}ms ({:.1}%) commit {:.1}ms ({:.1}%) sample {:.1}ms ({:.1}%) rollback {:.1}ms ({:.1}%) emit {:.1}ms ({:.1}%)",
                 prof_fwd, prof_fwd / tot * 100.0,
+                prof_draft, prof_draft / tot * 100.0,
+                prof_commit, prof_commit / tot * 100.0,
                 prof_sample, prof_sample / tot * 100.0,
                 prof_rollback, prof_rollback / tot * 100.0,
                 prof_emit, prof_emit / tot * 100.0
