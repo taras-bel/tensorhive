@@ -320,6 +320,11 @@ pub struct Q4State {
     ple_host_steps: u64,
     ple_dev_steps: u64,
     ple_dev_seeded: bool,
+    /// speculative-verify per-position PLE conv snapshots (host state),
+    /// populated inside forward_dev_win when a PLE layer runs — slot p is
+    /// the state BEFORE position p was stepped, i.e. of prefix length p
+    pub ple_snap: Vec<Vec<f32>>,
+    pub ple_snap_steps: Vec<u64>,
 }
 
 impl Q4State {
@@ -343,6 +348,8 @@ impl Q4State {
             ple_host_steps: 0,
             ple_dev_steps: 0,
             ple_dev_seeded: false,
+            ple_snap: Vec::new(),
+            ple_snap_steps: Vec::new(),
         }
     }
 }
@@ -1822,6 +1829,15 @@ pub struct Q4Exp {
     winmoe: Option<WinMoeWs>,
     gdndev: Vec<Option<GdnDev>>,
     qsadev: Vec<Option<QsaDev>>,
+    /// Speculative-verify rollback snapshots: per GDN layer, per-position
+    /// recurrence state and conv-history images written by the windowed
+    /// kernels. Position slot p holds the state right after window position
+    /// p was processed; a rollback to a keep-prefix copies slot keep-1 back.
+    /// Allocated only under TENSORHIVE_Q4_SPEC — standing VRAM cost is
+    /// layers * (nposcap-1) * ~2.1MB.
+    specsnap_state: Vec<Option<crate::cuda::DevBuf>>,
+    specsnap_hist: Vec<Option<crate::cuda::DevBuf>>,
+    specsnap_cap: usize,
     /// Captured per-layer chain graphs: gdn attention side and ffn prologue.
     /// Kernel launches cost ~10us each of WDDM submission latency; a graph
     /// replay submits the whole chain as one unit. Weights are cache-resident
@@ -1925,6 +1941,9 @@ impl Q4Exp {
             pledev: None,
             gdndev: Vec::new(),
             qsadev: Vec::new(),
+            specsnap_state: Vec::new(),
+            specsnap_hist: Vec::new(),
+            specsnap_cap: 0,
             gdn_graphs: std::sync::Mutex::new(Vec::new()),
             ffn_graphs: std::sync::Mutex::new(Vec::new()),
             layer_graphs: std::sync::Mutex::new(Vec::new()),
@@ -2286,6 +2305,48 @@ impl Q4Exp {
                         let n = allocs.iter().filter(|a| a.is_some()).count();
                         eprintln!("[qwen4exp] device recurrence state for {n} GDN layers");
                         e.gdndev = allocs;
+                    }
+                    // speculative rollback snapshot buffers — position slots
+                    // 0..nposcap-2 per GDN layer (the final window position
+                    // never needs one: full acceptance means no rollback)
+                    if std::env::var_os("TENSORHIVE_Q4_SPEC").is_some() {
+                        let nposcap: usize = std::env::var("TENSORHIVE_Q4_SPECCAP")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(4)
+                            .clamp(2, 8);
+                        let mut sst: Vec<Option<crate::cuda::DevBuf>> = Vec::new();
+                        let mut shst: Vec<Option<crate::cuda::DevBuf>> = Vec::new();
+                        let mut ok = true;
+                        for l in 0..cfg.n_layer {
+                            if !cfg.recurrent[l] {
+                                sst.push(None);
+                                shst.push(None);
+                                continue;
+                            }
+                            let stslots = (nposcap - 1) * nvh * hd * hd * 4;
+                            let hslots = (nposcap - 1) * conv_ch * (dc - 1) * 4;
+                            match (cu.alloc_buf(stslots), cu.alloc_buf(hslots)) {
+                                (Some(a), Some(b)) => {
+                                    sst.push(Some(a));
+                                    shst.push(Some(b));
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            let mb = (nposcap - 1) * (nvh * hd * hd + conv_ch * (dc - 1)) * 4
+                                * cfg.recurrent.iter().filter(|&&r| r).count() / 1048576;
+                            eprintln!("[qwen4exp] spec rollback snapshots: {} MB cap npos{nposcap}", mb);
+                            e.specsnap_state = sst;
+                            e.specsnap_hist = shst;
+                            e.specsnap_cap = nposcap;
+                        } else {
+                            eprintln!("[qwen4exp] WARNING: spec snapshot alloc failed — speculative verify disabled");
+                        }
                     }
                 }
                 // per-QSA-layer attention caches and norm gammas on device
@@ -10024,6 +10085,17 @@ impl Q4Exp {
                     // sequential processing would see from the window slice
                     st.tokens.truncate(pos0);
                     st.tokens.extend_from_slice(&tokens[..p + 1]);
+                    // speculative rollback: the PLE conv state right BEFORE
+                    // position p is stepped is the state of prefix p — keep
+                    // one slot per position, consumed by spec_rollback
+                    if p > 0 && p < npos {
+                        if st.ple_snap.len() < npos {
+                            st.ple_snap.resize(npos, Vec::new());
+                            st.ple_snap_steps.resize(npos, 0);
+                        }
+                        st.ple_snap[p] = st.ple_conv.clone();
+                        st.ple_snap_steps[p] = st.ple_host_steps;
+                    }
                     if !cu.sync_dev() {
                         anyhow::bail!("win sync before ple");
                     }
@@ -10305,12 +10377,22 @@ impl Q4Exp {
                     let mut a2_c = conv_ch as i32;
                     let mut a2_npos = npos as i32;
                     let mut a2_xs = 16384i32;
+                    let snap_on = npos <= self.specsnap_cap
+                        && self.specsnap_hist.get(l).and_then(|b| b.as_ref()).is_some();
+                    let mut a2_hs = if snap_on {
+                        self.specsnap_hist[l].as_ref().unwrap().ptr()
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    let mut a2_hss = (conv_ch * (dc_const(cfg) - 1)) as i32;
                     let mut args2 = [
                         crate::cuda::Cuda::arg_ptr(&mut a2_x),
                         crate::cuda::Cuda::arg_ptr(&mut a2_h),
                         crate::cuda::Cuda::arg_i32(&mut a2_c),
                         crate::cuda::Cuda::arg_i32(&mut a2_npos),
                         crate::cuda::Cuda::arg_i32(&mut a2_xs),
+                        crate::cuda::Cuda::arg_ptr(&mut a2_hs),
+                        crate::cuda::Cuda::arg_i32(&mut a2_hss),
                     ];
                     if !cu.launch("gdn_conv_histupd", ((conv_ch + 255) / 256) as u32, 256, 0, &mut args2) {
                         anyhow::bail!("win histupd failed l{l}");
@@ -10335,6 +10417,14 @@ impl Q4Exp {
                     let mut a_zs = 16384i32;
                     let mut a_bas = 1024i32;
                     let mut a_os = 4096i32;
+                    let snap_rec = npos <= self.specsnap_cap
+                        && self.specsnap_state.get(l).and_then(|b| b.as_ref()).is_some();
+                    let mut a_sn = if snap_rec {
+                        self.specsnap_state[l].as_ref().unwrap().ptr()
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    let mut a_sns = (nvh * hd * hd) as i32;
                     let mut args = [
                         crate::cuda::Cuda::arg_ptr(&mut a_c),
                         crate::cuda::Cuda::arg_ptr(&mut a_z),
@@ -10351,6 +10441,8 @@ impl Q4Exp {
                         crate::cuda::Cuda::arg_i32(&mut a_zs),
                         crate::cuda::Cuda::arg_i32(&mut a_bas),
                         crate::cuda::Cuda::arg_i32(&mut a_os),
+                        crate::cuda::Cuda::arg_ptr(&mut a_sn),
+                        crate::cuda::Cuda::arg_i32(&mut a_sns),
                     ];
                     if !cu.launch("gdn_rec_multi", nvh as u32, 1024, 0, &mut args) {
                         anyhow::bail!("win rec failed l{l}");
@@ -10872,6 +10964,80 @@ impl Q4Exp {
             eprintln!("[wtime] npos{npos} wall {wall:.1} gpu {gpu_ms:.1} hc {hcms:.1} proj {projms:.1} rout {routms:.1} sync {syncms:.1} host {hostms:.1} pre {prems:.1} moe {moems:.1} qsa {qsams:.1} | spin {spin:.1} resolv {resolv:.1} ens {ens:.1} ms");
         }
         Ok(all_logits)
+    }
+
+    pub fn spec_rollback_cap(&self) -> usize {
+        self.specsnap_cap
+    }
+
+    /// Speculative-verify rollback: after a windowed forward of `npos`
+    /// positions starting at absolute position pos0, restore every piece of
+    /// cross-position state to exactly what it would be had only the first
+    /// `keep` positions been forwarded. Callers guarantee 1 <= keep < npos
+    /// (keep == npos means full acceptance — no rollback at all).
+    ///
+    /// Coverage: GDN recurrence state + conv history (kernel-written
+    /// per-position snapshots, copied back — 30 layers x ~2.1MB, ~0.1ms),
+    /// PLE host conv state (per-position host snapshots), kv_len bookkeeping
+    /// (device kv slots are position-indexed and simply overwritten by later
+    /// windows, so no data movement is needed there), st.pos/st.tokens.
+    pub fn spec_rollback(&self, st: &mut Q4State, pos0: usize, npos: usize, keep: usize) -> Result<()> {
+        if keep == 0 || keep >= npos {
+            anyhow::bail!("spec_rollback bad keep {keep}/{npos}");
+        }
+        let cu_arc = self.w.cuda.as_ref().ok_or_else(|| anyhow::anyhow!("no cuda"))?.clone();
+        let cu = &*cu_arc;
+        let cfg = &self.cfg;
+        let hd = cfg.ssm_d_state;
+        let nvh = cfg.ssm_dt_rank;
+        let conv_ch = cfg.ssm_d_state * cfg.ssm_n_group * 2 + cfg.ssm_d_state * cfg.ssm_dt_rank;
+        let dc = cfg.ssm_d_conv;
+        let slot = keep - 1;
+        if npos > self.specsnap_cap && !self.specsnap_state.is_empty() {
+            anyhow::bail!("spec_rollback npos {npos} over snapshot cap {}", self.specsnap_cap);
+        }
+        for l in 0..cfg.n_layer {
+            if !cfg.recurrent[l] {
+                continue;
+            }
+            let (gd, ss, sh) = match (
+                self.gdndev.get(l).and_then(|g| g.as_ref()),
+                self.specsnap_state.get(l).and_then(|g| g.as_ref()),
+                self.specsnap_hist.get(l).and_then(|g| g.as_ref()),
+            ) {
+                (Some(a), Some(b), Some(c)) => (a, b, c),
+                _ => anyhow::bail!("spec_rollback missing buffers l{l}"),
+            };
+            let stoff = slot * nvh * hd * hd * 4;
+            let ssrc = unsafe { (ss.ptr() as *mut u8).add(stoff) as *const std::ffi::c_void };
+            if !cu.copy_d2d(gd.state.ptr(), ssrc, nvh * hd * hd * 4) {
+                anyhow::bail!("spec_rollback state copyback l{l}");
+            }
+            let hfloats = conv_ch * (dc - 1);
+            let hoff = slot * hfloats * 4;
+            let hsrc = unsafe { (sh.ptr() as *mut u8).add(hoff) as *const std::ffi::c_void };
+            if !cu.copy_d2d(gd.hist.ptr(), hsrc, hfloats * 4) {
+                anyhow::bail!("spec_rollback hist copyback l{l}");
+            }
+        }
+        // PLE host conv state: slot `keep` is the state BEFORE position keep
+        // was stepped — exactly the prefix-keep state
+        if cfg.ple_layer.is_some() && st.ple_snap.len() > keep && !st.ple_snap[keep].is_empty() {
+            st.ple_conv.copy_from_slice(&st.ple_snap[keep]);
+            st.ple_host_steps = st.ple_snap_steps[keep];
+        }
+        // kv bookkeeping: positions are contiguous, so every attention layer
+        // has exactly pos0+keep committed entries. Device kv slots need no
+        // data movement — they are indexed by absolute position and stale
+        // rows simply get overwritten by the next window
+        for l in 0..cfg.n_layer {
+            if !cfg.recurrent[l] && st.kv_len[l] > 0 {
+                st.kv_len[l] = pos0 + keep;
+            }
+        }
+        st.pos = pos0 + keep;
+        st.tokens.truncate(pos0 + keep);
+        Ok(())
     }
 
     pub fn forward_win(&self, st: &mut Q4State, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {

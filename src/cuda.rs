@@ -4648,6 +4648,15 @@ pub fn gemv_batch_dp4a_raw(
         unsafe { f(dst, src, bytes, CUDA_MEMCPY_DEVICE_TO_HOST, stream) == 0 }
     }
 
+    /// Device-to-device copy on the compute stream — stream-ordered against
+    /// the kernels that produced and will consume the data (speculative
+    /// rollback snapshot copyback).
+    pub fn copy_d2d(&self, dst: *mut c_void, src: *const c_void, bytes: usize) -> bool {
+        const CUDA_MEMCPY_DEVICE_TO_DEVICE: i32 = 3;
+        let Some(f) = self.memcpy_async else { return false };
+        unsafe { f(dst, src, bytes, CUDA_MEMCPY_DEVICE_TO_DEVICE, self.stream) == 0 }
+    }
+
     /// Wait for a single stream, not the whole device: the admission worker
     /// must not serialize against the decode stream.
     pub fn sync_stream(&self, stream: *mut c_void) -> bool {

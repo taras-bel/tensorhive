@@ -1269,6 +1269,7 @@ fn generate_qwen4exp(
         let mut credit = 0u64; // tokens a real verify loop would have committed
         let mut depth_ok = [0u64; 9];
         let mut depth_n = [0u64; 9];
+        let mut depth_firstbad = [usize::MAX; 9];
         let mut win_ms: Vec<f32> = Vec::new();
         let t_all = std::time::Instant::now();
         while gpos + 1 < target {
@@ -1295,6 +1296,9 @@ fn generate_qwen4exp(
                     }
                 }
                 if got != want {
+                    if j < 8 && depth_firstbad[j] == usize::MAX {
+                        depth_firstbad[j] = gpos + j + 1;
+                    }
                     break;
                 }
                 streak += 1;
@@ -1322,6 +1326,239 @@ fn generate_qwen4exp(
             }
         }
         eprintln!("[oracle] accept-by-depth:{}", accs);
+        let mut firstbad = String::new();
+        for j in 0..8 {
+            if depth_firstbad[j] != usize::MAX {
+                firstbad.push_str(&format!(" d{}@{}", j, depth_firstbad[j]));
+            }
+        }
+        if !firstbad.is_empty() {
+            eprintln!("[oracle] first-mismatch-by-depth:{}", firstbad);
+        }
+        return Ok(());
+    }
+
+    // ---- speculative windowed decode (TENSORHIVE_Q4_SPEC=1) ----
+    // Loop invariant: x0 is committed but NOT yet forwarded. Each round
+    // drafts k tokens, forwards the window [x0, d1..dk] in one shot, walks
+    // acceptance with exact sequential greedy semantics (repeat-penalty
+    // context evolves with committed tokens), then rolls cross-position
+    // state back to the accepted prefix. Correctness is invariant under
+    // draft quality: verification is exact, so output must be bitwise
+    // identical for ANY draft source — drafts only affect speed.
+    if std::env::var_os("TENSORHIVE_Q4_SPEC").is_some() {
+        if params.temperature > 0.0 {
+            anyhow::bail!("speculative decode: greedy only (temp 0) in this slice");
+        }
+        let k: usize = std::env::var("TENSORHIVE_Q4_SPECK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3)
+            .clamp(1, 3); // snapshot cap npos 4
+        if eng.spec_rollback_cap() < k + 1 {
+            anyhow::bail!("speculative decode unavailable: rollback snapshot cap {} < npos {}", eng.spec_rollback_cap(), k + 1);
+        }
+        let draft_mode = std::env::var("TENSORHIVE_Q4_SPECDRAFT").unwrap_or_else(|_| "ngram".into());
+        let filedraft: Vec<u32> = if let Some(fp) = draft_mode.strip_prefix("file:") {
+            std::fs::read_to_string(fp)
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|s| s.parse().ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut rngstate: u64 = 0x9e3779b97f4a7c15;
+        let mut nextrand = move || -> u32 {
+            rngstate ^= rngstate << 13;
+            rngstate ^= rngstate >> 7;
+            rngstate ^= rngstate << 17;
+            (rngstate % 248320u64) as u32
+        };
+        // ngram suffix drafting: longest-match continuation of the committed
+        // stream, chained along the same occurrence
+        let ngram_draft = |hist: &[u32], k: usize| -> Vec<u32> {
+            let nmax = 8usize;
+            if hist.len() < 4 {
+                return Vec::new();
+            }
+            for n in (2..=nmax.min(hist.len() / 2)).rev() {
+                let suffix = &hist[hist.len() - n..];
+                for i in (0..hist.len() - n).rev() {
+                    if &hist[i..i + n] == suffix {
+                        let mut out = Vec::new();
+                        let mut j = i + n;
+                        while out.len() < k && j < hist.len() {
+                            out.push(hist[j]);
+                            j += 1;
+                        }
+                        if !out.is_empty() {
+                            return out;
+                        }
+                    }
+                }
+            }
+            Vec::new()
+        };
+        let mut generated = 0usize;
+        let mut decode_ms = 0f32;
+        let mut per_tok_ms: Vec<f32> = Vec::new();
+        let stop_bytes: Vec<Vec<u8>> = params
+            .stop
+            .iter()
+            .map(|s| s.clone().into_bytes())
+            .collect();
+        let mut out_bytes: Vec<u8> = Vec::new();
+        let mut pending: Vec<u8> = Vec::new();
+        let mut rows_tot = 0u64;
+        let mut wins_tot = 0u64;
+        let mut depth_hist = [0u64; 8];
+        let mut x0 = tensorhive::sample::greedy(&logits, &params, &recent);
+        if tok.is_stop(x0) {
+            return Ok(());
+        }
+        let piece = tok.decode_bytes(&[x0]);
+        out_bytes.extend_from_slice(&piece);
+        emit_utf8(&mut pending, &piece);
+        recent.push(x0);
+        generated += 1;
+        if let Some(path) = std::env::var_os("TENSORHIVE_Q4_TOKDUMP") {
+            use std::io::Write as _;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = writeln!(f, "{}", x0);
+            }
+        }
+        if stop_bytes.iter().any(|s| {
+            !s.is_empty() && out_bytes.len() >= s.len() && out_bytes.ends_with(s)
+        }) {
+            if !pending.is_empty() {
+                print!("{}", String::from_utf8_lossy(&pending));
+            }
+            std::io::stdout().flush().ok();
+            println!();
+            return Ok(());
+        }
+        while generated < params.max_tokens {
+            let t_step = std::time::Instant::now();
+            let mut hist: Vec<u32> = st.tokens.clone();
+            hist.push(x0);
+            let drafts: Vec<u32> = if !filedraft.is_empty() {
+                // committed stream so far = recent (generated only); x0 is
+                // the last committed. drafts are the next k reference ids
+                let c = recent.len();
+                let mut d: Vec<u32> = (0..k)
+                    .map(|i| filedraft.get(c + i).copied().unwrap_or(x0))
+                    .collect();
+                d.truncate(k);
+                d
+            } else {
+                match draft_mode.as_str() {
+                "random" => (0..k).map(|_| nextrand()).collect(),
+                _ => {
+                    let mut d = ngram_draft(&hist, k);
+                    while d.len() < k {
+                        d.push(x0);
+                    }
+                    d.truncate(k);
+                    d
+                }
+                }
+            };
+            let mut window: Vec<u32> = Vec::with_capacity(k + 1);
+            window.push(x0);
+            window.extend_from_slice(&drafts);
+            let pos0 = st.pos;
+            let npos = window.len();
+            let batch = eng.forward_win(&mut st, &window)?;
+            if batch.len() != npos || batch.iter().any(|lg| lg.is_empty()) {
+                anyhow::bail!("speculative decode requires non-empty logits for every window row");
+            }
+            rows_tot += npos as u64;
+            wins_tot += 1;
+            // acceptance walk — exact sequential greedy semantics: the
+            // repeat-penalty context is the committed stream plus whatever
+            // this walk has already committed
+            let mut committed_new: Vec<u32> = Vec::with_capacity(k + 1);
+            for i in 0..npos {
+                let mut ctx: Vec<u32> = recent.clone();
+                ctx.extend_from_slice(&committed_new);
+                let v = tensorhive::sample::greedy(&batch[i], &params, &ctx);
+                committed_new.push(v);
+                if i + 1 < npos && v != window[i + 1] {
+                    break;
+                }
+            }
+            let keep = committed_new.len();
+            depth_hist[(keep - 1).min(7)] += 1;
+            if keep < npos {
+                eng.spec_rollback(&mut st, pos0, npos, keep)?;
+            }
+            let mut stopnow = false;
+            for &t in &committed_new {
+                if tok.is_stop(t) {
+                    stopnow = true;
+                    break;
+                }
+                let piece = tok.decode_bytes(&[t]);
+                out_bytes.extend_from_slice(&piece);
+                emit_utf8(&mut pending, &piece);
+                if stop_bytes.iter().any(|s| {
+                    !s.is_empty() && out_bytes.len() >= s.len() && out_bytes.ends_with(s)
+                }) {
+                    stopnow = true;
+                }
+                recent.push(t);
+                generated += 1;
+                if let Some(path) = std::env::var_os("TENSORHIVE_Q4_TOKDUMP") {
+                    use std::io::Write as _;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                        let _ = writeln!(f, "{}", t);
+                    }
+                }
+                if generated >= params.max_tokens {
+                    break;
+                }
+            }
+            x0 = *committed_new.last().unwrap();
+            let ms = t_step.elapsed().as_secs_f32() * 1000.0;
+            decode_ms += ms;
+            per_tok_ms.push(ms / committed_new.len() as f32);
+            if stopnow {
+                break;
+            }
+        }
+        if !pending.is_empty() {
+            print!("{}", String::from_utf8_lossy(&pending));
+        }
+        std::io::stdout().flush().ok();
+        println!();
+        eprintln!(
+            "[+] {} tokens | prefill {} tok in {:.1}s ({:.2} tok/s) | decode {:.2} tok/s ({:.1} ms/tok)",
+            generated,
+            ids.len(),
+            prefill_ms as f64 / 1000.0,
+            ids.len() as f64 / (prefill_ms as f64 / 1000.0).max(1e-9),
+            generated.max(1) as f64 / (decode_ms as f64 / 1000.0).max(1e-9),
+            decode_ms / generated.max(1) as f32
+        );
+        // The initial x0 is sampled from prefill logits and never passes
+        // through a verify window; exclude it from window economics.
+        let verified = generated.saturating_sub(1);
+        let acc_len = verified as f64 / wins_tot.max(1) as f64;
+        let mut dh = String::new();
+        for d in 0..8 {
+            if depth_hist[d] > 0 {
+                dh.push_str(&format!(" keep{}:{}", d + 1, depth_hist[d]));
+            }
+        }
+        eprintln!(
+            "[spec] windows {} rows {} | accept-len {:.2} tok/win | committed-per-row {:.3} |{}",
+            wins_tot,
+            rows_tot,
+            acc_len,
+            verified.max(1) as f64 / rows_tot.max(1) as f64,
+            dh
+        );
         return Ok(());
     }
 

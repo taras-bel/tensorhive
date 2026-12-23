@@ -4658,10 +4658,12 @@ extern "C" __global__ void gdn_conv_win(const float *__restrict__ x,
 // stream-ordered before it.
 extern "C" __global__ void gdn_conv_histupd(const float *__restrict__ x,
                                             float *__restrict__ hist, int C,
-                                            int npos, int x_stride) {
+                                            int npos, int x_stride,
+                                            float *__restrict__ hsnap, int hsnap_stride) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float *h = hist + 3 * c;
+    const float h0 = h[0];
     const float h1 = h[1];
     const float h2 = h[2];
     const float xn1 = (x + (long)(npos - 1) * x_stride)[c];
@@ -4671,6 +4673,28 @@ extern "C" __global__ void gdn_conv_histupd(const float *__restrict__ x,
     h[0] = npos >= 3 ? xn3 : npos == 2 ? h2 : h1;
     h[1] = npos >= 2 ? xn2 : h2;
     h[2] = xn1;
+    // speculative-verify per-position history snapshots: the history as it
+    // was right after position p was processed — a rollback to a p+1 prefix
+    // restores it verbatim. hist_after(p) = [x[p-2], x[p-1], x[p]] with
+    // negative position indexes falling back to the pre-window history.
+    if (hsnap != nullptr) {
+        for (int p = 0; p < npos - 1; ++p) {
+            float xm2, xm1, x0;
+            if (p == 0) {
+                xm2 = h1; xm1 = h2;
+            } else if (p == 1) {
+                xm2 = h2; xm1 = (x)[c];
+            } else {
+                xm2 = (x + (long)(p - 2) * x_stride)[c];
+                xm1 = (x + (long)(p - 1) * x_stride)[c];
+            }
+            x0 = (x + (long)p * x_stride)[c];
+            float *sn = hsnap + (long)p * hsnap_stride + 3 * c;
+            sn[0] = xm2;
+            sn[1] = xm1;
+            sn[2] = x0;
+        }
+    }
 }
 
 // Gated delta-rule recurrence for one decode step, one block per value head
@@ -5212,7 +5236,8 @@ extern "C" __global__ void gdn_rec_multi(const float *__restrict__ convout,
                                          float *__restrict__ out, int nkh,
                                          float eps, int npos,
                                          int conv_stride, int z_stride,
-                                         int ba_stride, int out_stride) {
+                                         int ba_stride, int out_stride,
+                                         float *__restrict__ snap, int snap_stride) {
     const int hd = 128;
     const int vh = blockIdx.x;
     const int kh = vh % nkh;
@@ -5329,6 +5354,20 @@ extern "C" __global__ void gdn_rec_multi(const float *__restrict__ convout,
         if (tid < hd) {
             const float zz = sz[tid];
             op[vh * hd + tid] = so[tid] * rscale * gamma[tid] / (1.0f + expf(-zz));
+        }
+        // speculative-verify state snapshot: after position `step` the
+        // register-resident state rows are exactly the prefix state a
+        // rollback to step+1 positions needs — write them out while they
+        // are still in registers. The final position is never needed (no
+        // rollback past the full window) so it is skipped.
+        if (snap != nullptr && step < npos - 1) {
+            float *sn = snap + (long)step * snap_stride + (long)vh * hd * hd;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (i >= niter) break;
+                const int row = warp + i * nwarp;
+                reinterpret_cast<float4 *>(sn + (long)row * hd)[lane] = r[i];
+            }
         }
         // shared reuse next step is ordered by the syncthreads at step head
     }
