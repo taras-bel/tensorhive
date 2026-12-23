@@ -666,7 +666,7 @@ extern "C" __global__ void gemv_multi_q4k_w(const unsigned char *const *__restri
     const int lr = lane & 7;
     const int u = lr >> 1;
     const int h = lr & 1;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int tile = 0; tile * 4 < nblocks; ++tile) {
         const int b = tile * 4 + sub;
         if (b < nblocks) {
@@ -682,7 +682,7 @@ extern "C" __global__ void gemv_multi_q4k_w(const unsigned char *const *__restri
             scale_min_k4(2 * u + 1, scales, scb, mnb);
             const int *ww = reinterpret_cast<const int *>(&wv4);
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
+            for (int p = 0; p < 8; ++p) {
                 if (p >= npos) break;
                 const signed char *q8m = q8 + (long)p * act_pos_stride + (long)mat * act_stride_q8;
                 const float *q8dm = q8d + (long)p * d_pos_stride + (long)mat * act_stride_d;
@@ -708,7 +708,7 @@ extern "C" __global__ void gemv_multi_q4k_w(const unsigned char *const *__restri
         }
     }
 #pragma unroll
-    for (int p = 0; p < 4; ++p) {
+    for (int p = 0; p < 8; ++p) {
         if (p >= npos) break;
         float a = warp_reduce(acc[p]);
         if (lane == 0) y[(long)p * pos_stride + (long)mat * out_mat_stride + lrow] = a;
@@ -4567,6 +4567,22 @@ extern "C" __global__ void dcopy(const float *__restrict__ src,
     if (i < n) dst[i] = src[i];
 }
 
+// Copy one DFlash2 block-input tap for a whole window into row-major
+// [position][tap][embd] capture storage. The source is the window's
+// position-major mixed rows [position][embd], immediately after the next
+// layer's hyper-connection read/mix and before its attention projection.
+extern "C" __global__ void tapcopy(const float *__restrict__ src,
+                                   float *__restrict__ dst,
+                                   int embd, int hc, int npos,
+                                   int tap_slot, int ntap) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)npos * embd) return;
+    const int p = (int)(i / embd);
+    const int c = (int)(i % embd);
+    (void)hc;
+    dst[((long)p * ntap + tap_slot) * embd + c] = src[i];
+}
+
 // lo[i] = silu(lo_inject[i] * inv) for i in [0, n)
 extern "C" __global__ void hc_lo(const float *__restrict__ lo_inject,
                                  float *__restrict__ lo, int n, float inv) {
@@ -5419,7 +5435,7 @@ extern "C" __global__ void gemv_multi_q6k_w(const unsigned char *const *__restri
     const unsigned char *rp = w + lrow * (long)row_bytes;
     const int lane_b = (lane & 7) * 4;
     const int lane_s = lane >> 3;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int b = 0; b < nblocks; ++b) {
         const unsigned char *blk = rp + (long)b * 210;
         const float d = h2f(blk + 208);
@@ -5442,7 +5458,7 @@ extern "C" __global__ void gemv_multi_q6k_w(const unsigned char *const *__restri
             const int sc_idx = n / 16 + 2 * g + (lane_b >= 16 ? 1 : 0);
             const float dsc = d * (float)sc[sc_idx];
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
+            for (int p = 0; p < 8; ++p) {
                 if (p >= npos) break;
                 const signed char *q8m = q8 + (long)p * act_pos_stride + (long)mat * act_stride_q8;
                 const float *q8dm = q8d + (long)p * d_pos_stride + (long)mat * act_stride_d;
@@ -5455,7 +5471,7 @@ extern "C" __global__ void gemv_multi_q6k_w(const unsigned char *const *__restri
         }
     }
 #pragma unroll
-    for (int p = 0; p < 4; ++p) {
+    for (int p = 0; p < 8; ++p) {
         if (p >= npos) break;
         float a = warp_reduce(acc[p]);
         if (lane == 0) y[(long)p * pos_stride + (long)mat * out_mat_stride + lrow] = a;
@@ -5510,6 +5526,33 @@ extern "C" __global__ void waxpy_win(const float *__restrict__ y,
     const float *yp = y + (long)p * nmat * embd + c;
     float acc = 0.0f;
     for (int e = 0; e < nmat; ++e) {
+        acc += wp[e] * yp[(long)e * embd];
+    }
+    out[i] = acc;
+}
+
+// waxpy_win_idx: order-exact variant used by speculative verification. The
+// single-position chain reduces experts in descending routing-weight order
+// with the shared expert last. A union-batched window lays experts out in
+// first-use union order instead; even though unrouted slots have exactly zero
+// weight, reordering the nonzero additions changes f32 rounding. ord[p*nrow+r]
+// is the union slot of this position's r-th routed expert, shared last, so the
+// accumulation sequence is bitwise the single-position sequence.
+extern "C" __global__ void waxpy_win_idx(const float *__restrict__ y,
+                                         const float *__restrict__ w,
+                                         const unsigned char *__restrict__ ord,
+                                         float *__restrict__ out, int embd, int nmat,
+                                         int npos, int nrow) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)npos * embd) return;
+    const int p = (int)(i / embd);
+    const int c = (int)(i % embd);
+    const float *wp = w + (long)p * nmat;
+    const float *yp = y + (long)p * nmat * embd + c;
+    const unsigned char *op = ord + (long)p * nrow;
+    float acc = 0.0f;
+    for (int r = 0; r < nrow; ++r) {
+        const int e = op[r];
         acc += wp[e] * yp[(long)e * embd];
     }
     out[i] = acc;

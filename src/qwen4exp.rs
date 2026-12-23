@@ -1594,13 +1594,13 @@ struct WinWorkspace {
 /// and at most 33 slots (32 distinct routed + shared); strides are runtime
 /// parameters, so smaller unions use the same slabs with tighter strides.
 struct WinMoeWs {
-    q8x: crate::cuda::DevBuf,    // [4][embd] q8 activation values, position-contiguous
-    q8xd: crate::cuda::DevBuf,   // [4][embd/32] f32 activation scales, position-contiguous
-    gu: crate::cuda::DevBuf,     // [4][66][ff] f32 — interleaved gate/up rows per slot
-    q8a: crate::cuda::DevBuf,    // [4][33][ff] q8 silu outputs
-    q8ad: crate::cuda::DevBuf,   // [4][33][ff/32] f32 silu scales
-    down: crate::cuda::DevBuf,   // [4][33][embd] f32 — per-slot down outputs
-    moeout: crate::cuda::DevBuf, // [4][embd] f32 — weighted combination per position
+    q8x: crate::cuda::DevBuf,    // [8][embd] q8 activation values, position-contiguous
+    q8xd: crate::cuda::DevBuf,   // [8][embd/32] f32 activation scales, position-contiguous
+    gu: crate::cuda::DevBuf,     // [8][66][ff] f32 — interleaved gate/up rows per slot
+    q8a: crate::cuda::DevBuf,    // [8][33][ff] q8 silu outputs
+    q8ad: crate::cuda::DevBuf,   // [8][33][ff/32] f32 silu scales
+    down: crate::cuda::DevBuf,   // [8][33][embd] f32 — per-slot down outputs
+    moeout: crate::cuda::DevBuf, // [8][embd] f32 — weighted combination per position
     table: crate::cuda::DevBuf,  // 2KB — phaseA ptrs [0,528) | down ptrs [528,792) | weights [792,1320)
 }
 
@@ -1827,6 +1827,10 @@ pub struct Q4Exp {
     pledev: Option<PleDev>,
     winws: Option<WinWorkspace>,
     winmoe: Option<WinMoeWs>,
+    /// DFlash2 target hidden taps captured during windowed forward:
+    /// [position][5][n_embd] f32. Each row is the mean of the target layer's
+    /// hyper-connection streams after that layer completes.
+    dflash_taps: Option<crate::cuda::DevBuf>,
     gdndev: Vec<Option<GdnDev>>,
     qsadev: Vec<Option<QsaDev>>,
     /// Speculative-verify rollback snapshots: per GDN layer, per-position
@@ -1946,6 +1950,7 @@ impl Q4Exp {
             expws: None,
             winws: None,
             winmoe: None,
+            dflash_taps: None,
             hcws: None,
             pledev: None,
             gdndev: Vec::new(),
@@ -2248,17 +2253,27 @@ impl Q4Exp {
                             })
                         })();
                         e.winws = ww;
+                        if std::env::var_os("TENSORHIVE_Q4_TAPDUMP").is_some()
+                            || std::env::var_os("TENSORHIVE_Q4_DFLASH").is_some()
+                        {
+                            e.dflash_taps = cu.alloc_buf(8 * 5 * e.cfg.n_embd * 4);
+                            if e.dflash_taps.is_some() {
+                                eprintln!("[qwen4exp] DFlash2 tap capture enabled");
+                            } else {
+                                eprintln!("[qwen4exp] WARNING: DFlash2 tap capture alloc failed");
+                            }
+                        }
                         let ffw = e.cfg.ff_exp;
                         let embdw = e.cfg.n_embd;
                         e.winmoe = (|| {
                             Some(WinMoeWs {
-                                q8x: cu.alloc_buf(4 * embdw)?,
-                                q8xd: cu.alloc_buf(4 * (embdw / 32 + 8) * 4)?,
-                                gu: cu.alloc_buf(4 * 66 * ffw * 4)?,
-                                q8a: cu.alloc_buf(4 * 33 * ffw)?,
-                                q8ad: cu.alloc_buf(4 * 33 * (ffw / 32) * 4)?,
-                                down: cu.alloc_buf(4 * 33 * embdw * 4)?,
-                                moeout: cu.alloc_buf(4 * embdw * 4)?,
+                                q8x: cu.alloc_buf(8 * embdw)?,
+                                q8xd: cu.alloc_buf(8 * (embdw / 32 + 8) * 4)?,
+                                gu: cu.alloc_buf(8 * 66 * ffw * 4)?,
+                                q8a: cu.alloc_buf(8 * 33 * ffw)?,
+                                q8ad: cu.alloc_buf(8 * 33 * (ffw / 32) * 4)?,
+                                down: cu.alloc_buf(8 * 33 * embdw * 4)?,
+                                moeout: cu.alloc_buf(8 * embdw * 4)?,
                                 table: cu.alloc_buf(2048)?,
                             })
                         })();
@@ -9614,7 +9629,7 @@ impl Q4Exp {
         let hclr = cfg.hc_lr;
         let hce = embd * hc;
         let inv = 1.0 / hc as f32;
-        if npos < 2 || npos > 4 || ff % 256 != 0 || embd % 256 != 0 {
+        if npos < 2 || npos > 8 || ff % 256 != 0 || embd % 256 != 0 {
             return false;
         }
         let wmw = match &self.winmoe {
@@ -9809,6 +9824,16 @@ impl Q4Exp {
         }
         // per-position weights: routed experts at their union slot (0 when the
         // position did not route there), shared at slot nrouted
+        let nrow = routes.first().map(|(_, _, order, _)| order.len() + 1).unwrap_or(0);
+        if nrow == 0 || nrow > 16 || 1900 + npos * nrow > tb.len() {
+            return false;
+        }
+        let mut uslot = vec![u8::MAX; cfg.n_expert];
+        for (j, &e) in union.iter().enumerate() {
+            if e < cfg.n_expert {
+                uslot[e] = j as u8;
+            }
+        }
         for p in 0..npos {
             let (gate_logit, router, order, renorm) = &routes[p];
             let shared_w = sigmoid(*gate_logit);
@@ -9825,6 +9850,17 @@ impl Q4Exp {
                 tb[792 + (p * nexp_tot + j) * 4..792 + (p * nexp_tot + j) * 4 + 4]
                     .copy_from_slice(&w.to_le_bytes());
             }
+            if order.len() + 1 != nrow {
+                return false;
+            }
+            for (r, &e) in order.iter().enumerate() {
+                let slot = uslot.get(e).copied().unwrap_or(u8::MAX);
+                if slot == u8::MAX {
+                    return false;
+                }
+                tb[1900 + p * nrow + r] = slot;
+            }
+            tb[1900 + p * nrow + nrow - 1] = nrouted as u8;
         }
         if !cu.upload_bytes(&wmw.table, &tb) {
             return false;
@@ -9985,25 +10021,31 @@ impl Q4Exp {
             }
         }
 
-        // ---- 6. per-position weighted combine over slots
+        // ---- 6. per-position weighted combine over slots in the exact
+        // single-position routing order (descending routed weights, shared last)
         {
             let wdev = unsafe { (wmw.table.ptr() as *mut u8).add(792) as *mut std::ffi::c_void };
+            let orddev = unsafe { (wmw.table.ptr() as *mut u8).add(1900) as *mut std::ffi::c_void };
             let total = npos * embd;
             let mut a_y = wmw.down.ptr();
             let mut a_w = wdev;
+            let mut a_ord = orddev;
             let mut a_o = wmw.moeout.ptr();
             let mut a_e = embd as i32;
             let mut a_nm = nexp_tot as i32;
             let mut a_np = npos as i32;
+            let mut a_nr = nrow as i32;
             let mut args = [
                 crate::cuda::Cuda::arg_ptr(&mut a_y),
                 crate::cuda::Cuda::arg_ptr(&mut a_w),
+                crate::cuda::Cuda::arg_ptr(&mut a_ord),
                 crate::cuda::Cuda::arg_ptr(&mut a_o),
                 crate::cuda::Cuda::arg_i32(&mut a_e),
                 crate::cuda::Cuda::arg_i32(&mut a_nm),
                 crate::cuda::Cuda::arg_i32(&mut a_np),
+                crate::cuda::Cuda::arg_i32(&mut a_nr),
             ];
-            if !cu.launch("waxpy_win", ((total + 255) / 256) as u32, 256, 0, &mut args) {
+            if !cu.launch("waxpy_win_idx", ((total + 255) / 256) as u32, 256, 0, &mut args) {
                 return false;
             }
         }
@@ -10331,6 +10373,35 @@ impl Q4Exp {
                         &format!("blk.{l}.hc_attn_down_inject.weight"),
                         &format!("blk.{l}.hc_attn_up.weight"), npos).is_none() {
                     anyhow::bail!("win hc attn chain failed l{l}");
+                }
+                if let (Some(tapbuf), Some(tap_slot)) = (self.dflash_taps.as_ref(), match l {
+                    20 => Some(0usize),
+                    24 => Some(1usize),
+                    28 => Some(2usize),
+                    32 => Some(3usize),
+                    36 => Some(4usize),
+                    _ => None,
+                }) {
+                    let mut a_s = ww.mixed_w.ptr();
+                    let mut a_d = tapbuf.ptr();
+                    let mut a_e = n_embd as i32;
+                    let mut a_hc = hc as i32;
+                    let mut a_np = npos as i32;
+                    let mut a_ts = tap_slot as i32;
+                    let mut a_nt = 5i32;
+                    let mut args = [
+                        crate::cuda::Cuda::arg_ptr(&mut a_s),
+                        crate::cuda::Cuda::arg_ptr(&mut a_d),
+                        crate::cuda::Cuda::arg_i32(&mut a_e),
+                        crate::cuda::Cuda::arg_i32(&mut a_hc),
+                        crate::cuda::Cuda::arg_i32(&mut a_np),
+                        crate::cuda::Cuda::arg_i32(&mut a_ts),
+                        crate::cuda::Cuda::arg_i32(&mut a_nt),
+                    ];
+                    let total = npos * n_embd;
+                    if !cu.launch("tapcopy", ((total + 255) / 256) as u32, 256, 0, &mut args) {
+                        anyhow::bail!("win dflash tapcopy failed l{l}");
+                    }
                 }
                 WIN_HC_NS.fetch_add(__thc.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 if dbg { Self::windbg_slab(cu, ww.mixed_w.ptr(), npos, 2048, 2048, "mixed_attn", l); }
@@ -11139,6 +11210,24 @@ impl Q4Exp {
         st.pos = pos0 + keep;
         st.tokens.truncate(pos0 + keep);
         Ok(())
+    }
+
+    /// Download the last window's captured DFlash2 hidden taps as
+    /// row-major [row][5][n_embd] f32. The capture is valid after the normal
+    /// windowed-forward synchronization point and is overwritten by the next
+    /// forward_win call.
+    pub fn dflash_taps(&self, nrows: usize) -> Option<Vec<f32>> {
+        let buf = self.dflash_taps.as_ref()?;
+        if nrows == 0 || nrows > 8 {
+            return None;
+        }
+        let cu = self.w.cuda.as_ref()?;
+        let mut out = vec![0f32; nrows * 5 * self.cfg.n_embd];
+        if cu.download(buf, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
     }
 
     pub fn forward_win(&self, st: &mut Q4State, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {

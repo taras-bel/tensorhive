@@ -1143,6 +1143,31 @@ fn gguf_arch(path: &PathBuf) -> Option<String> {
 /// engine. Prefill is a loop of decode steps (correctness first); timing
 /// reports prefill and decode separately, same as the classic engine.
 #[allow(clippy::too_many_arguments)]
+fn append_q4_tap_records(
+    eng: &tensorhive::qwen4exp::Q4Exp,
+    tokens: &[u32],
+    start_pos: usize,
+    recs: &mut Vec<u8>,
+) -> bool {
+    let Some(taps) = eng.dflash_taps(tokens.len()) else {
+        return false;
+    };
+    let width = 5 * eng.cfg.n_embd;
+    if taps.len() != tokens.len() * width {
+        return false;
+    }
+    for (i, &tok) in tokens.iter().enumerate() {
+        recs.extend_from_slice(&((start_pos + i) as i32).to_le_bytes());
+        recs.extend_from_slice(&(tok as i32).to_le_bytes());
+        let row = &taps[i * width..(i + 1) * width];
+        let bytes = unsafe {
+            std::slice::from_raw_parts(row.as_ptr() as *const u8, row.len() * 4)
+        };
+        recs.extend_from_slice(bytes);
+    }
+    true
+}
+
 fn generate_qwen4exp(
     path: &PathBuf,
     prompt: &str,
@@ -1191,6 +1216,11 @@ fn generate_qwen4exp(
     let mut pending: Vec<u8> = Vec::new();
     let mut recent: Vec<u32> = Vec::new();
 
+    let tapdump_path = std::env::var_os("TENSORHIVE_Q4_TAPDUMP");
+    let mut tap_recs: Vec<u8> = Vec::new();
+    let mut tap_pos = 0usize;
+    let mut tap_missing = 0usize;
+
     // prefill: decode-step recursion over the prompt; the last prompt token's
     // logits produce the first generated token. TENSORHIVE_Q4_WIN=1 switches
     // to chunked windowed prefill (window size TENSORHIVE_Q4_WINN, default 4)
@@ -1211,6 +1241,12 @@ fn generate_qwen4exp(
             let n = it.len().min(win_n);
             let (head, tail) = it.split_at(n);
             let batch = eng.forward_win(&mut st, head)?;
+            if tapdump_path.is_some() {
+                if !append_q4_tap_records(&eng, head, tap_pos, &mut tap_recs) {
+                    tap_missing += head.len();
+                }
+                tap_pos += head.len();
+            }
             logits = batch.into_iter().last().unwrap_or_default();
             it = tail;
         }
@@ -1277,6 +1313,12 @@ fn generate_qwen4exp(
             let window: Vec<u32> = refids[gpos..gpos + w].to_vec();
             let t_w = std::time::Instant::now();
             let batch = eng.forward_win(&mut st, &window)?;
+            if tapdump_path.is_some() {
+                if !append_q4_tap_records(&eng, &window, tap_pos, &mut tap_recs) {
+                    tap_missing += window.len();
+                }
+                tap_pos += window.len();
+            }
             if batch.len() != w || batch.iter().any(|lg| lg.is_empty()) {
                 anyhow::bail!("oracle requires non-empty logits for every window row");
             }
@@ -1334,6 +1376,29 @@ fn generate_qwen4exp(
         }
         if !firstbad.is_empty() {
             eprintln!("[oracle] first-mismatch-by-depth:{}", firstbad);
+        }
+        if let Some(path) = tapdump_path.as_ref() {
+            if tap_missing != 0 {
+                anyhow::bail!("tapdump incomplete: {tap_missing} rows missing (windowed device path required)");
+            }
+            let width = 5 * eng.cfg.n_embd;
+            let rec_bytes = 8 + width * 4;
+            if tap_recs.len() % rec_bytes != 0 {
+                anyhow::bail!("tapdump record bytes misaligned");
+            }
+            let layers = [19i32, 23, 27, 31, 35];
+            let mut out = Vec::with_capacity(16 + layers.len() * 4 + tap_recs.len());
+            out.extend_from_slice(&0x50415453i32.to_le_bytes()); // "STAP"
+            out.extend_from_slice(&1i32.to_le_bytes());
+            out.extend_from_slice(&(eng.cfg.n_embd as i32).to_le_bytes());
+            out.extend_from_slice(&(layers.len() as i32).to_le_bytes());
+            for l in layers {
+                out.extend_from_slice(&l.to_le_bytes());
+            }
+            out.extend_from_slice(&tap_recs);
+            std::fs::write(path, &out)
+                .map_err(|e| anyhow::anyhow!("write tapdump {}: {}", path.to_string_lossy(), e))?;
+            eprintln!("[tapdump] {} rows -> {}", tap_recs.len() / rec_bytes, path.to_string_lossy());
         }
         return Ok(());
     }
@@ -1421,6 +1486,11 @@ fn generate_qwen4exp(
         let mut rows_tot = 0u64;
         let mut wins_tot = 0u64;
         let mut depth_hist = [0u64; 8];
+        let specprof = std::env::var_os("TENSORHIVE_Q4_SPECPROF").is_some();
+        let mut prof_fwd = 0f32;
+        let mut prof_sample = 0f32;
+        let mut prof_rollback = 0f32;
+        let mut prof_emit = 0f32;
         let mut x0 = tensorhive::sample::greedy(&logits, &params, &recent);
         if tok.is_stop(x0) {
             return Ok(());
@@ -1477,7 +1547,9 @@ fn generate_qwen4exp(
             window.extend_from_slice(&drafts);
             let pos0 = st.pos;
             let npos = window.len();
+            let t_fwd = std::time::Instant::now();
             let batch = eng.forward_win(&mut st, &window)?;
+            prof_fwd += t_fwd.elapsed().as_secs_f32() * 1000.0;
             if batch.len() != npos || batch.iter().any(|lg| lg.is_empty()) {
                 anyhow::bail!("speculative decode requires non-empty logits for every window row");
             }
@@ -1486,6 +1558,7 @@ fn generate_qwen4exp(
             // acceptance walk — exact sequential greedy semantics: the
             // repeat-penalty context is the committed stream plus whatever
             // this walk has already committed
+            let t_sample = std::time::Instant::now();
             let mut committed_new: Vec<u32> = Vec::with_capacity(k + 1);
             for i in 0..npos {
                 let mut ctx: Vec<u32> = recent.clone();
@@ -1496,11 +1569,15 @@ fn generate_qwen4exp(
                     break;
                 }
             }
+            prof_sample += t_sample.elapsed().as_secs_f32() * 1000.0;
             let keep = committed_new.len();
             depth_hist[(keep - 1).min(7)] += 1;
+            let t_rb = std::time::Instant::now();
             if keep < npos {
                 eng.spec_rollback(&mut st, pos0, npos, keep)?;
             }
+            prof_rollback += t_rb.elapsed().as_secs_f32() * 1000.0;
+            let t_emit = std::time::Instant::now();
             let mut stopnow = false;
             for &t in &committed_new {
                 if tok.is_stop(t) {
@@ -1527,6 +1604,7 @@ fn generate_qwen4exp(
                     break;
                 }
             }
+            prof_emit += t_emit.elapsed().as_secs_f32() * 1000.0;
             x0 = *committed_new.last().unwrap();
             let ms = t_step.elapsed().as_secs_f32() * 1000.0;
             decode_ms += ms;
@@ -1567,6 +1645,16 @@ fn generate_qwen4exp(
             verified.max(1) as f64 / rows_tot.max(1) as f64,
             dh
         );
+        if specprof {
+            let tot = (prof_fwd + prof_sample + prof_rollback + prof_emit).max(1e-6);
+            eprintln!(
+                "[specprof] fwd {:.1}ms ({:.1}%) sample {:.1}ms ({:.1}%) rollback {:.1}ms ({:.1}%) emit {:.1}ms ({:.1}%)",
+                prof_fwd, prof_fwd / tot * 100.0,
+                prof_sample, prof_sample / tot * 100.0,
+                prof_rollback, prof_rollback / tot * 100.0,
+                prof_emit, prof_emit / tot * 100.0
+            );
+        }
         return Ok(());
     }
 
