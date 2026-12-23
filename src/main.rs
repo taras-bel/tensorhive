@@ -1358,6 +1358,9 @@ fn generate_qwen4exp(
         if eng.spec_rollback_cap() < k + 1 {
             anyhow::bail!("speculative decode unavailable: rollback snapshot cap {} < npos {}", eng.spec_rollback_cap(), k + 1);
         }
+        if eng.prepare_ple_dev_decode(&mut st)? {
+            eprintln!("[spec] device-PLE windowed decode enabled");
+        }
         let draft_mode = std::env::var("TENSORHIVE_Q4_SPECDRAFT").unwrap_or_else(|_| "ngram".into());
         let filedraft: Vec<u32> = if let Some(fp) = draft_mode.strip_prefix("file:") {
             std::fs::read_to_string(fp)

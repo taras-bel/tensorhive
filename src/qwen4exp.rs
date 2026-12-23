@@ -1837,6 +1837,7 @@ pub struct Q4Exp {
     /// layers * (nposcap-1) * ~2.1MB.
     specsnap_state: Vec<Option<crate::cuda::DevBuf>>,
     specsnap_hist: Vec<Option<crate::cuda::DevBuf>>,
+    specsnap_ple: Option<crate::cuda::DevBuf>,
     specsnap_cap: usize,
     /// Captured per-layer chain graphs: gdn attention side and ffn prologue.
     /// Kernel launches cost ~10us each of WDDM submission latency; a graph
@@ -1885,6 +1886,14 @@ pub struct Q4Exp {
 }
 
 impl Q4Exp {
+    fn spec_nposcap() -> usize {
+        std::env::var("TENSORHIVE_Q4_SPECCAP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+            .clamp(2, 8)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         // C04 first-run machine profiling: measures the model drive once,
         // caches per machine, zero cost on subsequent loads. Must run before
@@ -1943,6 +1952,7 @@ impl Q4Exp {
             qsadev: Vec::new(),
             specsnap_state: Vec::new(),
             specsnap_hist: Vec::new(),
+            specsnap_ple: None,
             specsnap_cap: 0,
             gdn_graphs: std::sync::Mutex::new(Vec::new()),
             ffn_graphs: std::sync::Mutex::new(Vec::new()),
@@ -2310,11 +2320,7 @@ impl Q4Exp {
                     // 0..nposcap-2 per GDN layer (the final window position
                     // never needs one: full acceptance means no rollback)
                     if std::env::var_os("TENSORHIVE_Q4_SPEC").is_some() {
-                        let nposcap: usize = std::env::var("TENSORHIVE_Q4_SPECCAP")
-                            .ok()
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(4)
-                            .clamp(2, 8);
+                        let nposcap = Self::spec_nposcap();
                         let mut sst: Vec<Option<crate::cuda::DevBuf>> = Vec::new();
                         let mut shst: Vec<Option<crate::cuda::DevBuf>> = Vec::new();
                         let mut ok = true;
@@ -2474,6 +2480,16 @@ impl Q4Exp {
                                 eprintln!("[qwen4exp] device PLE disabled by env — host PLE");
                             } else {
                                 eprintln!("[qwen4exp] device PLE alloc failed — host PLE fallback");
+                            }
+                        }
+                        if std::env::var_os("TENSORHIVE_Q4_SPEC").is_some() {
+                            if let Some(pd) = e.pledev.as_ref() {
+                                let nposcap = Self::spec_nposcap();
+                                let bytes = (nposcap - 1) * hcd * pd.hist * 4;
+                                e.specsnap_ple = cu.alloc_buf(bytes);
+                                if e.specsnap_ple.is_none() {
+                                    eprintln!("[qwen4exp] WARNING: spec PLE snapshot alloc failed — speculative verify disabled");
+                                }
                             }
                         }
                     }
@@ -6502,21 +6518,29 @@ impl Q4Exp {
     /// staging. Must run on the host thread before the chain's first kernel
     /// is launched; the pinned stores are ordered before the launch driver
     /// call that publishes them.
-    fn ple_stage_emb(&self, st: &Q4State) -> Result<()> {
+    fn ple_stage_emb_at(&self, st: &Q4State, slot: usize) -> Result<()> {
         let cu = self.w.cuda.as_ref().ok_or_else(|| anyhow::anyhow!("no cuda"))?;
         let stage = Self::wg_staging_ptr(cu);
         if stage == 0 {
             anyhow::bail!("no wg staging");
         }
         let emb = self.ple_emb_host(st)?;
+        let byte_off = Self::PLE_STAGE_OFF + slot * emb.len() * 4;
+        if byte_off + emb.len() * 4 > 65536 {
+            anyhow::bail!("ple staging slot {slot} overruns pinned slab");
+        }
         unsafe {
             std::ptr::copy_nonoverlapping(
                 emb.as_ptr(),
-                (stage + Self::PLE_STAGE_OFF) as *mut f32,
+                (stage + byte_off) as *mut f32,
                 emb.len(),
             );
         }
         Ok(())
+    }
+
+    fn ple_stage_emb(&self, st: &Q4State) -> Result<()> {
+        self.ple_stage_emb_at(st, 0)
     }
 
     /// Device PLE chain: embedding copy, both projections, norms, gate,
@@ -6525,6 +6549,10 @@ impl Q4Exp {
     /// device or pinned memory; the conv history mutates on device as part of
     /// the chain semantics. res is read and updated in place.
     fn ple_dev_chain(&self) -> Option<()> {
+        self.ple_dev_chain_at(Self::PLE_STAGE_OFF)
+    }
+
+    fn ple_dev_chain_at(&self, stage_byte_off: usize) -> Option<()> {
         let cfg = &self.cfg;
         let pd = self.pledev.as_ref()?;
         let ws = self.hcws.as_ref()?;
@@ -6541,7 +6569,7 @@ impl Q4Exp {
 
         // 1. embedding rows: pinned staging into the device input buffer
         {
-            let mut a_s = (stage + Self::PLE_STAGE_OFF) as *mut std::ffi::c_void;
+            let mut a_s = (stage + stage_byte_off) as *mut std::ffi::c_void;
             let mut a_e = pd.emb.ptr();
             let mut a_n = embd_in as i32;
             let mut args = [
@@ -10074,46 +10102,76 @@ impl Q4Exp {
                 self.prewarm_tick();
             }
             if cfg.ple_layer == Some(l) {
-                // host PLE per position — production roundtrips the residual
-                // streams once per token; positions process in order since
-                // the conv state chains. st.tokens is truncated to exactly
-                // what sequential processing would see (ple_rows indexes
-                // end-relative); the final position restores full length.
+                // Device mode is enabled only after an explicit post-prefill
+                // reseed (spec decode). That keeps prefill on the historical
+                // host path while decode windows use exactly the same chain
+                // numerics as sequential production decode. Host mode remains
+                // the fallback when device PLE is unavailable.
+                let use_devple = self.pledev.is_some()
+                    && st.ple_dev_seeded
+                    && st.ple_dev_steps >= st.ple_host_steps;
                 for p in 0..npos {
                     // rebuild (not plain truncate): truncate() cannot restore
                     // already-dropped tokens, so rebuild the exact prefix
                     // sequential processing would see from the window slice
                     st.tokens.truncate(pos0);
                     st.tokens.extend_from_slice(&tokens[..p + 1]);
-                    // speculative rollback: the PLE conv state right BEFORE
-                    // position p is stepped is the state of prefix p — keep
-                    // one slot per position, consumed by spec_rollback
-                    if p > 0 && p < npos {
-                        if st.ple_snap.len() < npos {
-                            st.ple_snap.resize(npos, Vec::new());
-                            st.ple_snap_steps.resize(npos, 0);
+                    if use_devple {
+                        let pd = self.pledev.as_ref().unwrap();
+                        self.ple_stage_emb_at(st, p)?;
+                        let rowoff = p * hce * 4;
+                        let rowp = unsafe { (ww.res_w.ptr() as *mut u8).add(rowoff) };
+                        if !cu.copy_d2d(ws.res.ptr(), rowp as *const std::ffi::c_void, hce * 4) {
+                            anyhow::bail!("win ple res copy-in failed");
                         }
-                        st.ple_snap[p] = st.ple_conv.clone();
-                        st.ple_snap_steps[p] = st.ple_host_steps;
-                    }
-                    if !cu.sync_dev() {
-                        anyhow::bail!("win sync before ple");
-                    }
-                    let mut rh = vec![0f32; n_embd * hc];
-                    {
-                        let srcp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
-                        if !cu.download_pin(srcp, rh.as_mut_ptr(), hce) {
-                            anyhow::bail!("win res download for ple");
+                        let embd_in = cfg.ple_head_dim * cfg.ple_heads;
+                        if self.ple_dev_chain_at(Self::PLE_STAGE_OFF + p * embd_in * 4).is_none() {
+                            anyhow::bail!("win ple dev chain failed");
                         }
-                    }
-                    self.ple_step(st, l, &mut rh)?;
-                    let upb: &[u8] = unsafe {
-                        std::slice::from_raw_parts(rh.as_ptr() as *const u8, rh.len() * 4)
-                    };
-                    {
-                        let dstp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
-                        if !cu.upload_bytes_raw(dstp, upb) {
-                            anyhow::bail!("win res upload after ple");
+                        if !cu.copy_d2d(rowp as *mut std::ffi::c_void, ws.res.ptr() as *const std::ffi::c_void, hce * 4) {
+                            anyhow::bail!("win ple res copy-out failed");
+                        }
+                        if p + 1 < npos {
+                            if let Some(psnap) = self.specsnap_ple.as_ref() {
+                                let floats = hce * pd.hist;
+                                let dst = unsafe { (psnap.ptr() as *mut u8).add(p * floats * 4) as *mut std::ffi::c_void };
+                                if !cu.copy_d2d(dst, pd.convst.ptr() as *const std::ffi::c_void, floats * 4) {
+                                    anyhow::bail!("win ple conv snapshot failed");
+                                }
+                            }
+                        }
+                        st.ple_dev_steps += 1;
+                    } else {
+                        // speculative rollback: the PLE conv state right BEFORE
+                        // position p is stepped is the state of prefix p — keep
+                        // one slot per position, consumed by spec_rollback
+                        if p > 0 && p < npos {
+                            if st.ple_snap.len() < npos {
+                                st.ple_snap.resize(npos, Vec::new());
+                                st.ple_snap_steps.resize(npos, 0);
+                            }
+                            st.ple_snap[p] = st.ple_conv.clone();
+                            st.ple_snap_steps[p] = st.ple_host_steps;
+                        }
+                        if !cu.sync_dev() {
+                            anyhow::bail!("win sync before ple");
+                        }
+                        let mut rh = vec![0f32; n_embd * hc];
+                        {
+                            let srcp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                            if !cu.download_pin(srcp, rh.as_mut_ptr(), hce) {
+                                anyhow::bail!("win res download for ple");
+                            }
+                        }
+                        self.ple_step(st, l, &mut rh)?;
+                        let upb: &[u8] = unsafe {
+                            std::slice::from_raw_parts(rh.as_ptr() as *const u8, rh.len() * 4)
+                        };
+                        {
+                            let dstp = unsafe { (ww.res_w.ptr() as *mut u8).add(p * hce * 4) as *mut std::ffi::c_void };
+                            if !cu.upload_bytes_raw(dstp, upb) {
+                                anyhow::bail!("win res upload after ple");
+                            }
                         }
                     }
                 }
@@ -10966,7 +11024,27 @@ impl Q4Exp {
         Ok(all_logits)
     }
 
+    /// Bring the device PLE conv state into phase after host-side windowed
+    /// prefill. Speculative decode calls this once before its first verify
+    /// window; from that point windowed decode can use the same device-chain
+    /// numerics as sequential production decode.
+    pub fn prepare_ple_dev_decode(&self, st: &mut Q4State) -> Result<bool> {
+        if self.cfg.ple_layer.is_some() && self.pledev.is_some() {
+            if self.ple_dev_prepare(st).is_none() {
+                anyhow::bail!("ple conv seed failed");
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn spec_rollback_cap(&self) -> usize {
+        if self.specsnap_cap == 0 {
+            return 0;
+        }
+        if self.cfg.ple_layer.is_some() && self.pledev.is_some() && self.specsnap_ple.is_none() {
+            return 0;
+        }
         self.specsnap_cap
     }
 
@@ -11020,11 +11098,25 @@ impl Q4Exp {
                 anyhow::bail!("spec_rollback hist copyback l{l}");
             }
         }
-        // PLE host conv state: slot `keep` is the state BEFORE position keep
-        // was stepped — exactly the prefix-keep state
-        if cfg.ple_layer.is_some() && st.ple_snap.len() > keep && !st.ple_snap[keep].is_empty() {
-            st.ple_conv.copy_from_slice(&st.ple_snap[keep]);
-            st.ple_host_steps = st.ple_snap_steps[keep];
+        if cfg.ple_layer.is_some() {
+            if st.ple_dev_seeded {
+                // Device-PLE decode: slot p is the device conv state AFTER
+                // window position p, so prefix keep restores slot keep-1.
+                let pd = self.pledev.as_ref().ok_or_else(|| anyhow::anyhow!("spec_rollback missing pledev"))?;
+                let psnap = self.specsnap_ple.as_ref().ok_or_else(|| anyhow::anyhow!("spec_rollback missing ple snapshot"))?;
+                let floats = cfg.n_embd * cfg.hc * pd.hist;
+                let off = slot * floats * 4;
+                let src = unsafe { (psnap.ptr() as *mut u8).add(off) as *const std::ffi::c_void };
+                if !cu.copy_d2d(pd.convst.ptr(), src, floats * 4) {
+                    anyhow::bail!("spec_rollback ple conv copyback");
+                }
+                st.ple_dev_steps = st.ple_dev_steps.saturating_sub((npos - keep) as u64);
+            } else if st.ple_snap.len() > keep && !st.ple_snap[keep].is_empty() {
+                // Host-PLE fallback: slot `keep` is the state BEFORE position
+                // keep was stepped — exactly the prefix-keep state.
+                st.ple_conv.copy_from_slice(&st.ple_snap[keep]);
+                st.ple_host_steps = st.ple_snap_steps[keep];
+            }
         }
         // kv bookkeeping: positions are contiguous, so every attention layer
         // has exactly pos0+keep committed entries. Device kv slots need no
