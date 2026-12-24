@@ -716,6 +716,71 @@ extern "C" __global__ void gemv_multi_q4k_w(const unsigned char *const *__restri
     }
 }
 
+
+// Fused multi-projection gemv: weight AND output pointer tables indexed per
+// row-unit of `rows_per` rows. Unlike gemv_multi_q4k_w (stride-indexed output,
+// MoE-shaped), each unit's output base is an arbitrary device pointer, so
+// q/k/v/gate projections sharing one quantized input can land in their own
+// statically allocated buffers with a single launch. Numerics are identical
+// to per-matrix gemv_q4_k_q8v2 row-for-row: same lane math, same reduction
+// order per row. Activation strides of zero make every unit read the same
+// q8 input — that is the shared-projection case.
+extern "C" __global__ void gemv_multi_q4k_tab(const unsigned char *const *__restrict__ wtable,
+                                              float *const *__restrict__ ytable,
+                                              const signed char *__restrict__ q8,
+                                              const float *__restrict__ q8d,
+                                              int rows_per, int cols,
+                                              int row_bytes, int nblocks) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int mat = (int)(row / rows_per);
+    const long lrow = row % rows_per;
+    const unsigned char *w = wtable[mat];
+    const unsigned char *rp = w + lrow * (long)row_bytes;
+    const int sub = lane >> 3;
+    const int lr = lane & 7;
+    const int u = lr >> 1;
+    const int h = lr & 1;
+    float acc = 0.0f;
+    for (int tile = 0; tile * 4 < nblocks; ++tile) {
+        const int b = tile * 4 + sub;
+        if (b < nblocks) {
+            const unsigned char *blk = rp + (long)b * 144;
+            const float d = h2f(blk);
+            const float mn = h2f(blk + 2);
+            const unsigned char *scales = blk + 4;
+            const int4 wv4 = __ldcs(reinterpret_cast<const int4 *>(blk + 16 + u * 32 + h * 16));
+            const long abase = (long)b * 256;
+            const int4 qa = *reinterpret_cast<const int4 *>(q8 + abase + 2 * u * 32 + h * 16);
+            const int4 qb = *reinterpret_cast<const int4 *>(q8 + abase + (2 * u + 1) * 32 + h * 16);
+            int sca, mna, scb, mnb;
+            scale_min_k4(2 * u, scales, sca, mna);
+            scale_min_k4(2 * u + 1, scales, scb, mnb);
+            const float da_a = q8d[b * 8 + 2 * u];
+            const float da_b = q8d[b * 8 + 2 * u + 1];
+            const int *ww = reinterpret_cast<const int *>(&wv4);
+            const int *aw = reinterpret_cast<const int *>(&qa);
+            const int *bw = reinterpret_cast<const int *>(&qb);
+            int ipa = 0, ipb = 0, qsa = 0, qsb = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int wlo = ww[i] & 0x0F0F0F0F;
+                const int whi = (ww[i] >> 4) & 0x0F0F0F0F;
+                ipa = __dp4a(wlo, aw[i], ipa);
+                ipb = __dp4a(whi, bw[i], ipb);
+                qsa = __dp4a(0x01010101, aw[i], qsa);
+                qsb = __dp4a(0x01010101, bw[i], qsb);
+            }
+            acc += (d * (float)sca * da_a) * (float)ipa - (mn * (float)mna * da_a) * (float)qsa
+                 + (d * (float)scb * da_b) * (float)ipb - (mn * (float)mnb * da_b) * (float)qsb;
+        }
+    }
+    acc = warp_reduce(acc);
+    if (lane == 0) {
+        ytable[mat][lrow] = acc;
+    }
+}
+
 extern "C" __global__ void gemv_multi_q5k(const unsigned char *const *__restrict__ wtable,
                                           const signed char *__restrict__ q8,
                                           const float *__restrict__ q8d,

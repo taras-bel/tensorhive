@@ -88,6 +88,13 @@ struct FwdState {
     graph_failed: u32,
     /// Decode steps run so far; capture waits until the caches settle.
     decode_steps: usize,
+    /// Fused multi-projection tables: per-unit weight/output base pointers in
+    /// device memory, plus the weight generation they were built against.
+    /// Layout: attention units for all layers first (stride = attn_units),
+    /// then ffn units (stride = ffn_units).
+    fuse_wtab: Option<DevBuf>,
+    fuse_ytab: Option<DevBuf>,
+    fuse_gen: u64,
 }
 
 impl FwdState {
@@ -262,6 +269,9 @@ impl FwdState {
             graph_gen: 0,
             graph_failed: 0,
             decode_steps: 0,
+            fuse_wtab: None,
+            fuse_ytab: None,
+            fuse_gen: 0,
         })
     }
 }
@@ -4590,6 +4600,28 @@ impl Engine {
                 bail!("GPU upload of the token embedding failed");
             }
             f.decode_steps += 1;
+            // FWDPROF in-stream event attribution: markers become graph nodes
+            // under capture, so the measurement is valid in both modes.
+            let fwdprof = std::env::var("TENSORHIVE_FWDPROF").is_ok();
+            let pev: Vec<*mut std::ffi::c_void> = if fwdprof {
+                static PEV: std::sync::OnceLock<std::sync::Mutex<Vec<usize>>> = std::sync::OnceLock::new();
+                let pool = PEV.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+                let mut g = pool.lock().unwrap();
+                let need = 4 * cfg.n_layer + 4 + 24;
+                while g.len() < need {
+                    g.push(cu.evt_new() as usize);
+                }
+                g.iter().take(need).map(|&e| e as *mut std::ffi::c_void).collect()
+            } else {
+                Vec::new()
+            };
+            let pm = |i: usize| {
+                if fwdprof && i < pev.len() { cu.evt_mark(pev[i]); }
+            };
+            let fbase = 4 * cfg.n_layer + 4;
+            let pf = |i: usize, l: usize| {
+                if l == 0 { pm(fbase + i); }
+            };
             if f.graph.is_some() && cu.weight_generation() != f.graph_gen {
                 // A weight buffer moved: the captured pointers are stale.
                 f.graph = None;
@@ -4601,6 +4633,33 @@ impl Engine {
                 } else {
                     if !cu.sync_dev() {
                         bail!("GPU sync failed");
+                    }
+                    if fwdprof && pev.len() >= fbase + 8 {
+                        let mut attnproj = 0f32;
+                        let mut outproj = 0f32;
+                        let mut ffn = 0f32;
+                        for l in 0..cfg.n_layer {
+                            attnproj += cu.evt_ms(pev[1 + 4 * l], pev[2 + 4 * l]);
+                            outproj += cu.evt_ms(pev[2 + 4 * l], pev[3 + 4 * l]);
+                            ffn += cu.evt_ms(pev[3 + 4 * l], pev[4 + 4 * l]);
+                        }
+                        let headms = cu.evt_ms(pev[4 * cfg.n_layer + 2], pev[4 * cfg.n_layer + 3]);
+                        let total = cu.evt_ms(pev[0], pev[4 * cfg.n_layer + 3]);
+                        let e = |i: usize| pev[fbase + i];
+                        let ms = |a: *mut std::ffi::c_void, b: *mut std::ffi::c_void| cu.evt_ms(a, b);
+                        eprintln!("[replay] tot {:.1} = attnproj {:.1} + outproj+res {:.1} + ffn {:.1} + head {:.2} || l0: rmsnorm {:.0} qkvg {:.0} qkrope {:.0} attn {:.0} sigmoid {:.0} outgemv {:.0} prms {:.0} ffngu {:.0} silu {:.0} down {:.0} pffw {:.0} us",
+                            total, attnproj, outproj, ffn, headms,
+                            ms(pev[1], e(0)) * 1000.0,
+                            ms(e(0), e(1)) * 1000.0,
+                            ms(e(1), e(2)) * 1000.0,
+                            ms(e(2), pev[2]) * 1000.0,
+                            ms(pev[2], e(3)) * 1000.0,
+                            ms(e(3), e(4)) * 1000.0,
+                            ms(e(4), pev[3]) * 1000.0,
+                            ms(pev[3], e(5)) * 1000.0,
+                            ms(e(5), e(6)) * 1000.0,
+                            ms(e(6), e(7)) * 1000.0,
+                            ms(e(7), pev[4]) * 1000.0);
                     }
                     let mut logits = vec![0f32; cfg.vocab];
                     if !cu.download(&f.logits, &mut logits) {
@@ -4645,19 +4704,27 @@ impl Engine {
                       EV2.load(std::sync::atomic::Ordering::Relaxed) as *mut std::ffi::c_void))
             } else { None };
             let t_loopall = std::time::Instant::now();
+            pm(0);
             for l in 0..cfg.n_layer {
                 let t_chain = std::time::Instant::now();
                 if let Some((e0, _)) = evs { cu.evt_mark(e0); }
+                pm(1 + 4 * l);
                 if !cu.rmsnorm_dev(&f.x, &f.attn_norm[l], &f.norm, cfg.n_embd, cfg.eps) {
                     bail!("rmsnorm kernel failed at layer {l}");
                 }
+                pf(0, l);
                 let abl = std::env::var("TENSORHIVE_ABLATE").unwrap_or_default();
                 if crate::cuda::debug_enabled() { eprintln!("[fwd] l{l} q gemv"); }
+                let mut fused_attn = false;
                 if !abl.contains("nogemv") {
-                    self.dev_gemv(cu, &format!("blk.{l}.attn_q.weight"), &f.norm, &f.q)?;
-                    self.dev_gemv(cu, &format!("blk.{l}.attn_k.weight"), &f.norm, &f.k)?;
-                    self.dev_gemv(cu, &format!("blk.{l}.attn_v.weight"), &f.norm, &f.v)?;
+                    fused_attn = self.try_fused_attn(cu, &mut f, l);
+                    if !fused_attn {
+                        self.dev_gemv(cu, &format!("blk.{l}.attn_q.weight"), &f.norm, &f.q)?;
+                        self.dev_gemv(cu, &format!("blk.{l}.attn_k.weight"), &f.norm, &f.k)?;
+                        self.dev_gemv(cu, &format!("blk.{l}.attn_v.weight"), &f.norm, &f.v)?;
+                    }
                 }
+                pf(1, l);
                 if let Some(b) = &f.q_bias[l] {
                     if !cu.add_dev(&f.q, b, cfg.n_head * hd) {
                         bail!("q bias add failed at layer {l}");
@@ -4688,6 +4755,7 @@ impl Engine {
                 {
                     bail!("rope kernel failed at layer {l}");
                 }
+                pf(2, l);
                 let skip_attn = abl.contains("noattn");
                 if f.int8_kv {
                     if !skip_attn {
@@ -4729,15 +4797,21 @@ impl Engine {
                     }
                     }
                 }
+                pm(2 + 4 * l);
                 if !abl.contains("nogemv") {
                     if cfg.attn_output_gate {
-                        // q is dead after attention; reuse it for the gate projection.
-                        self.dev_gemv(cu, &format!("blk.{l}.attn_gate.weight"), &f.norm, &f.q)?;
-                        if !cu.sigmoid_mul_dev(&f.q, &f.attn, &f.attn, cfg.n_head * hd) {
+                        if !fused_attn {
+                            // q is dead after attention; reuse it for the gate projection.
+                            self.dev_gemv(cu, &format!("blk.{l}.attn_gate.weight"), &f.norm, &f.q)?;
+                        }
+                        let gsrc = if fused_attn { &f.gate } else { &f.q };
+                        if !cu.sigmoid_mul_dev(gsrc, &f.attn, &f.attn, cfg.n_head * hd) {
                             bail!("attention gate kernel failed at layer {l}");
                         }
                     }
+                    pf(3, l);
                     self.dev_gemv(cu, &format!("blk.{l}.attn_output.weight"), &f.attn, &f.o)?;
+                    pf(4, l);
                 }
                 // Gemma/Muse sandwich norm: the attention output is normed BEFORE
                 // the residual add. scr holds the normed output; the fused
@@ -4755,6 +4829,7 @@ impl Engine {
                 if !cu.rmsnorm_add_dev(&f.x, residual_src, &f.ffn_norm[l], &f.norm, cfg.n_embd, cfg.eps) {
                     bail!("rmsnorm_add kernel failed at layer {l}");
                 }
+                pm(3 + 4 * l);
                 cu.flush_stream();
                 if cfg.is_moe() && model.has(&format!("blk.{l}.ffn_gate_exps.weight")) {
                     // Hot experts run their whole FFN on the GPU from the VRAM
@@ -4829,8 +4904,12 @@ impl Engine {
                         }
                     }
                 } else {
-                    self.dev_gemv(cu, &format!("blk.{l}.ffn_gate.weight"), &f.norm, &f.gate)?;
-                    self.dev_gemv(cu, &format!("blk.{l}.ffn_up.weight"), &f.norm, &f.up)?;
+                    pf(5, l);
+                    if !self.try_fused_ffn(cu, &mut f, l) {
+                        self.dev_gemv(cu, &format!("blk.{l}.ffn_gate.weight"), &f.norm, &f.gate)?;
+                        self.dev_gemv(cu, &format!("blk.{l}.ffn_up.weight"), &f.norm, &f.up)?;
+                    }
+                    pf(5, l);
                     let act_ok = if cfg.activation == "gelu" {
                         cu.gelu_mul_dev(&f.gate, &f.up, &f.act, cfg.n_ff)
                     } else {
@@ -4839,7 +4918,9 @@ impl Engine {
                     if !act_ok {
                         bail!("activation kernel failed at layer {l}");
                     }
+                    pf(6, l);
                     self.dev_gemv(cu, &format!("blk.{l}.ffn_down.weight"), &f.act, &f.ff)?;
+                    pf(7, l);
                     if let Some(pn) = &f.post_ffw_norm[l] {
                         if !cu.rmsnorm_dev(&f.ff, pn, &f.scr, cfg.n_embd, cfg.post_norm_eps) {
                             bail!("post-ffw norm failed at layer {l}");
@@ -4851,6 +4932,7 @@ impl Engine {
                         bail!("ffn residual add failed at layer {l}");
                     }
                 }
+                pm(4 + 4 * l);
             }
             if std::env::var("TENSORHIVE_DEBUG_HEAD").is_ok() && self.pos == 5 {
                 let mut xv = vec![0f32; cfg.n_embd];
@@ -4866,6 +4948,7 @@ impl Engine {
                 eprintln!("[tok] loop {:.1}ms = chain {:.1} + dl {:.1} + moe {:.1} + res {:.1} | unacct {:.1} | gpu-chain {:.1}ms",
                     tot, acc_chain as f64/1e6, acc_dl as f64/1e6, acc_moe as f64/1e6, acc_res as f64/1e6, tot - sum, acc_gpuchain);
             }
+            pm(4 * cfg.n_layer + 1);
             if !cu.rmsnorm_dev(&f.x, &f.out_norm, &f.norm, cfg.n_embd, cfg.eps) {
                 bail!("final rmsnorm failed");
             }
@@ -4882,12 +4965,14 @@ impl Engine {
             } else {
                 "token_embd.weight"
             };
+            pm(4 * cfg.n_layer + 2);
             self.dev_gemv(cu, head, &f.norm, &f.logits)?;
             if (cfg.logit_scale != 1.0 || cfg.final_logit_softcapping != 0.0)
                 && !cu.logit_transform_dev(&f.logits, cfg.vocab, cfg.logit_scale, cfg.final_logit_softcapping)
             {
                 bail!("logit transform kernel failed");
             }
+            pm(4 * cfg.n_layer + 3);
             Ok(())
             })();
             if let Err(e) = step_res {
@@ -4929,6 +5014,39 @@ impl Engine {
             if self.tuning.time_fwd {
                 eprintln!("[fwd] enqueue {:.2} ms total {:.2} ms", enq.as_secs_f64()*1000.0, t_fwd.elapsed().as_secs_f64()*1000.0);
             }
+            if fwdprof && pev.len() >= 4 * cfg.n_layer + 4 {
+                let mut attnproj = 0f32;
+                let mut outproj = 0f32;
+                let mut ffn = 0f32;
+                for l in 0..cfg.n_layer {
+                    attnproj += cu.evt_ms(pev[1 + 4 * l], pev[2 + 4 * l]);
+                    outproj += cu.evt_ms(pev[2 + 4 * l], pev[3 + 4 * l]);
+                    ffn += cu.evt_ms(pev[3 + 4 * l], pev[4 + 4 * l]);
+                }
+                let headms = cu.evt_ms(pev[4 * cfg.n_layer + 2], pev[4 * cfg.n_layer + 3]);
+                let prehead = cu.evt_ms(pev[4 * cfg.n_layer + 1], pev[4 * cfg.n_layer + 2]);
+                let total = cu.evt_ms(pev[0], pev[4 * cfg.n_layer + 3]);
+                let first = cu.evt_ms(pev[0], pev[1]);
+                eprintln!("[fwdprof] tot {:.1} = attnproj {:.1} + outproj+res {:.1} + ffn {:.1} + prehead {:.2} + head {:.2} | first {:.2}",
+                    total, attnproj, outproj, ffn, prehead, headms, first);
+                if pev.len() >= fbase + 8 {
+                    let fb = fbase;
+                    let e = |i: usize| pev[fb + i];
+                    let ms = |a: *mut std::ffi::c_void, b: *mut std::ffi::c_void| cu.evt_ms(a, b);
+                    eprintln!("[fine0] rmsnorm {:.1} qkvg {:.1} qknorm+rope {:.1} attn {:.1} sigmoid {:.1} outgemv {:.1} postnorm+rmsadd {:.1} | ffngu {:.1} silu {:.1} down {:.1} postffw+add {:.1} (us/layer0)",
+                        ms(pev[1], e(0)) * 1000.0,
+                        ms(e(0), e(1)) * 1000.0,
+                        ms(e(1), e(2)) * 1000.0,
+                        ms(e(2), pev[2]) * 1000.0,
+                        ms(pev[2], e(3)) * 1000.0,
+                        ms(e(3), e(4)) * 1000.0,
+                        ms(e(4), pev[3]) * 1000.0,
+                        ms(pev[3], e(5)) * 1000.0,
+                        ms(e(5), e(6)) * 1000.0,
+                        ms(e(6), e(7)) * 1000.0,
+                        ms(e(7), pev[4]) * 1000.0);
+                }
+            }
             let mut logits = vec![0f32; cfg.vocab];
             if !cu.download(&f.logits, &mut logits) {
                 bail!("GPU logits download failed");
@@ -4942,6 +5060,170 @@ impl Engine {
     }
 
     /// Launch one GEMV on the device into a device-resident output buffer.
+    /// Build or refresh the device-side unit tables for the fused
+    /// multi-projection gemv. Every projection is split into 256-row units;
+    /// unit u of tensor T gets weight pointer T+u*256*row_bytes and output
+    /// pointer out+u*256*4. Returns (attn_units_per_layer, ffn_units_per_layer,
+    /// attn_rows_per_layer, ffn_rows_per_layer) or None when the arch or
+    /// dtypes are ineligible (caller falls back to per-matrix gemvs).
+    /// Bitwise safety: the fused kernel reproduces the v2 gemv lane math
+    /// row-for-row and shares one deterministic quantization of the input,
+    /// so outputs are bit-identical to the unfused sequence.
+    fn ensure_fuse_tables(&self, cu: &Cuda, f: &mut FwdState) -> Option<(usize, usize, usize, usize)> {
+        if std::env::var("TENSORHIVE_NOQKVFUSE").is_ok() {
+            return None;
+        }
+        let cfg = &self.model.cfg;
+        let nl = cfg.n_layer;
+        let cols = cfg.n_embd;
+        if cols % 256 != 0 {
+            return None;
+        }
+        // Shape/dtype probe on layer 0; the arch family is uniform across layers.
+        let probe = |name: &str| -> Option<usize> {
+            let t = self.model.tensor(name).ok()?;
+            if t.dtype != crate::quant::GGML_TYPE_Q4_K {
+                return None;
+            }
+            let c = t.dims[0] as usize;
+            let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+            if c != cols || rows % 256 != 0 {
+                return None;
+            }
+            Some(rows)
+        };
+        let qr = probe("blk.0.attn_q.weight")?;
+        let kr = probe("blk.0.attn_k.weight")?;
+        let vr = probe("blk.0.attn_v.weight")?;
+        let gate_rows = if cfg.attn_output_gate {
+            probe("blk.0.attn_gate.weight")?
+        } else {
+            0
+        };
+        let fgr = probe("blk.0.ffn_gate.weight")?;
+        let fur = probe("blk.0.ffn_up.weight")?;
+        let attn_units = (qr + kr + vr + gate_rows) / 256;
+        let ffn_units = (fgr + fur) / 256;
+        let attn_rows = qr + kr + vr + gate_rows;
+        let ffn_rows = fgr + fur;
+        let gen = cu.weight_generation();
+        if f.fuse_wtab.is_some() && f.fuse_gen == gen {
+            return Some((attn_units, ffn_units, attn_rows, ffn_rows));
+        }
+        // (Re)build: weight pointers are stable between generation bumps.
+        let row_bytes = cols / 256 * 144;
+        let total_units = nl * (attn_units + ffn_units);
+        let mut wv: Vec<u64> = Vec::with_capacity(total_units);
+        let mut yv: Vec<u64> = Vec::with_capacity(total_units);
+        for l in 0..nl {
+            let mut push = |name: String, rows: usize, out: *mut std::ffi::c_void| -> Option<()> {
+                let t = self.model.tensor(&name).ok()?;
+                let data = self.model.gguf.tensor_bytes(t).ok()?;
+                let base = cu.quant_weight_ptr(&name, rows, cols, t.dtype, data)?;
+                for u in 0..rows / 256 {
+                    wv.push(base as u64 + (u * 256 * row_bytes) as u64);
+                    yv.push(out as u64 + (u * 256 * 4) as u64);
+                }
+                Some(())
+            };
+            push(format!("blk.{l}.attn_q.weight"), qr, f.q.ptr())?;
+            push(format!("blk.{l}.attn_k.weight"), kr, f.k.ptr())?;
+            push(format!("blk.{l}.attn_v.weight"), vr, f.v.ptr())?;
+            if gate_rows > 0 {
+                // The attention-gate projection shares the ffn-gate output
+                // buffer: the two writes are separated by the whole
+                // attention/ffn sequence, so the static table can point at
+                // the same memory.
+                push(format!("blk.{l}.attn_gate.weight"), gate_rows, f.gate.ptr())?;
+            }
+        }
+        for l in 0..nl {
+            let mut push = |name: String, rows: usize, out: *mut std::ffi::c_void| -> Option<()> {
+                let t = self.model.tensor(&name).ok()?;
+                let data = self.model.gguf.tensor_bytes(t).ok()?;
+                let base = cu.quant_weight_ptr(&name, rows, cols, t.dtype, data)?;
+                for u in 0..rows / 256 {
+                    wv.push(base as u64 + (u * 256 * row_bytes) as u64);
+                    yv.push(out as u64 + (u * 256 * 4) as u64);
+                }
+                Some(())
+            };
+            push(format!("blk.{l}.ffn_gate.weight"), fgr, f.gate.ptr())?;
+            push(format!("blk.{l}.ffn_up.weight"), fur, f.up.ptr())?;
+        }
+        let wb = unsafe { std::slice::from_raw_parts(wv.as_ptr() as *const u8, wv.len() * 8) };
+        let yb = unsafe { std::slice::from_raw_parts(yv.as_ptr() as *const u8, yv.len() * 8) };
+        let need = total_units * 8;
+        let realloc = match &f.fuse_wtab {
+            Some(b) => b.bytes() < need,
+            None => true,
+        };
+        if realloc {
+            f.fuse_wtab = cu.alloc_buf(need);
+            f.fuse_ytab = cu.alloc_buf(need);
+        }
+        let (wt, yt) = match (&f.fuse_wtab, &f.fuse_ytab) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return None,
+        };
+        if !cu.upload_bytes_raw(wt.ptr(), wb) || !cu.upload_bytes_raw(yt.ptr(), yb) {
+            return None;
+        }
+        f.fuse_gen = gen;
+        if std::env::var("TENSORHIVE_FUSE_DEBUG").is_ok() {
+            eprintln!("[fuse] tables built: attn_units {attn_units} ffn_units {ffn_units} gen {gen}");
+        }
+        Some((attn_units, ffn_units, attn_rows, ffn_rows))
+    }
+
+    /// Fused attention projections: one quantize + one grid for q/k/v(/gate).
+    /// Returns false on any ineligibility; the caller runs per-matrix gemvs.
+    fn try_fused_attn(&self, cu: &Cuda, f: &mut FwdState, l: usize) -> bool {
+        let cfg = &self.model.cfg;
+        let cols = cfg.n_embd;
+        let (au, _fu, ar, _fr) = match self.ensure_fuse_tables(cu, f) {
+            Some(v) => v,
+            None => return false,
+        };
+        let (wt, yt) = match (&f.fuse_wtab, &f.fuse_ytab) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return false,
+        };
+        let off = l * au * 8;
+        cu.gemv_multi_tab_q4k(
+            &f.norm,
+            cols,
+            unsafe { wt.ptr().byte_add(off) },
+            unsafe { yt.ptr().byte_add(off) },
+            256,
+            ar,
+        )
+    }
+
+    /// Fused ffn gate+up projections, same contract as try_fused_attn.
+    fn try_fused_ffn(&self, cu: &Cuda, f: &mut FwdState, l: usize) -> bool {
+        let cfg = &self.model.cfg;
+        let cols = cfg.n_embd;
+        let nl = cfg.n_layer;
+        let (au, fu, _ar, fr) = match self.ensure_fuse_tables(cu, f) {
+            Some(v) => v,
+            None => return false,
+        };
+        let (wt, yt) = match (&f.fuse_wtab, &f.fuse_ytab) {
+            (Some(a), Some(b)) => (a, b),
+            _ => return false,
+        };
+        let off = (nl * au + l * fu) * 8;
+        cu.gemv_multi_tab_q4k(
+            &f.norm,
+            cols,
+            unsafe { wt.ptr().byte_add(off) },
+            unsafe { yt.ptr().byte_add(off) },
+            256,
+            fr,
+        )
+    }
+
     fn dev_gemv(&self, cu: &Cuda, name: &str, x: &DevBuf, y: &DevBuf) -> Result<()> {
         let t = self.model.tensor(name)?;
         let cols = t.dims[0] as usize;

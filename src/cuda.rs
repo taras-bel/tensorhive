@@ -896,6 +896,7 @@ impl Cuda {
                             "gemv_multi_q5k_rb2",
                             "gemv_multi_q6k_rb2",
                             "gemv_multi_q4k_w",
+                            "gemv_multi_q4k_tab",
                             "gemv_multi_q6k_w",
                             "silu_quant_multi_w",
                             "waxpy_win",
@@ -4059,6 +4060,101 @@ impl Cuda {
     }
 
     /// Windowed multi-position gemv: one weight read serves npos activation
+    /// Fused multi-projection gemv for shared-input dense projections
+    /// (q/k/v/gate or ffn gate/up): quantizes the activation ONCE into the
+    /// scratch planes, then launches one grid covering every 256-row unit of
+    /// every projection. Weight/output unit base pointers live in device
+    /// memory tables built by the caller (unit u of a tensor at rows_per-row
+    /// granularity). Numerics are bitwise-identical to back-to-back v2 gemvs:
+    /// per-row lane math and reduce order are unchanged, and the quantize
+    /// kernel is deterministic on the same input. total_rows must be a
+    /// multiple of rows_per*1 (the grid covers total_rows/4 warps exactly).
+    pub fn gemv_multi_tab_q4k(
+        &self,
+        x: &DevBuf,
+        cols: usize,
+        wtab: *mut c_void,
+        ytab: *mut c_void,
+        rows_per: usize,
+        total_rows: usize,
+    ) -> bool {
+        if cols % 256 != 0 || rows_per == 0 || total_rows % rows_per != 0 {
+            return false;
+        }
+        let func = match self.kernels.get("gemv_multi_q4k_tab") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let qf = match self.kernels.get("quantize_q8") {
+            Some(f) => *f,
+            None => return false,
+        };
+        let cu_launch = match self.cu_launch {
+            Some(f) => f,
+            None => return false,
+        };
+        let row_bytes = cols / 256 * 144;
+        let nblocks = cols / 256;
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if !self.ensure_scratch(&mut s, cols, total_rows) {
+            return false;
+        }
+        let mut a_x = x.ptr();
+        let mut a_q = s.q8;
+        let mut a_d = s.q8d;
+        let mut a_s = s.q8s;
+        let mut a_n = cols as i32;
+        let mut qargs = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_q),
+            Self::arg_ptr(&mut a_d),
+            Self::arg_ptr(&mut a_s),
+            Self::arg_i32(&mut a_n),
+        ];
+        let qwarps = (cols / 32) as u32;
+        let qgrid = ((qwarps + 3) / 4).max(1);
+        let q8 = s.q8;
+        let q8d = s.q8d;
+        unsafe {
+            if cu_launch(
+                qf, qgrid, 1, 1, 128, 1, 1, 0,
+                self.stream, qargs.as_mut_ptr(), std::ptr::null_mut(),
+            ) != 0
+            {
+                return false;
+            }
+        }
+        drop(s);
+        let mut a_wt = wtab;
+        let mut a_yt = ytab;
+        let mut a_q8 = q8;
+        let mut a_q8d = q8d;
+        let mut a_rp = rows_per as i32;
+        let mut a_cols = cols as i32;
+        let mut a_rb = row_bytes as i32;
+        let mut a_nb = nblocks as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_wt),
+            Self::arg_ptr(&mut a_yt),
+            Self::arg_ptr(&mut a_q8),
+            Self::arg_ptr(&mut a_q8d),
+            Self::arg_i32(&mut a_rp),
+            Self::arg_i32(&mut a_cols),
+            Self::arg_i32(&mut a_rb),
+            Self::arg_i32(&mut a_nb),
+        ];
+        let grid = ((total_rows + 3) / 4).max(1) as u32;
+        unsafe {
+            cu_launch(
+                func, grid, 1, 1, 128, 1, 1, 0,
+                self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
+            ) == 0
+        }
+    }
+
     /// positions (verify-window batching). dtype-selects gemv_multi_q4k_w or
     /// gemv_multi_q8_0_w; per-position outputs are bit-identical to the
     /// single-position kernels (same lane math and reduce tree). npos <= 8.
