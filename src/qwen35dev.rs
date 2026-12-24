@@ -57,6 +57,9 @@ pub struct Q35Dev {
     kv_v: DevBuf,
     pub kv_cap: usize,
     logits: DevBuf,
+    q8q: DevBuf,
+    q8d: DevBuf,
+    q8s: DevBuf,
 
     attn_norm_w: DevBuf,
     post_norm_w: DevBuf,
@@ -177,6 +180,10 @@ impl Q35Dev {
         let kv_k = alloc(n_attn * kv_cap * cfg.n_head_kv * cfg.head_dim * 4)?;
         let kv_v = alloc(n_attn * kv_cap * cfg.n_head_kv * cfg.head_dim * 4)?;
         let logits = alloc(260000 * 4)?;
+        // q8 activation scratch for dp4a gemv paths (head q3k)
+        let q8q = alloc(65536 + 256)?;
+        let q8d = alloc(4096 * 4)?;
+        let q8s = alloc(4096 * 4)?;
 
         let mut attn_index = vec![-1i32; n_layer];
         let mut rec_index = vec![-1i32; n_layer];
@@ -247,6 +254,9 @@ impl Q35Dev {
             kv_v,
             kv_cap,
             logits,
+            q8q,
+            q8d,
+            q8s,
             attn_norm_w,
             post_norm_w,
             out_norm_w,
@@ -508,9 +518,29 @@ impl Q35Dev {
                 return false;
             }
         }
-        // head: output.weight/token_embd are NOT in the folding list — raw input
+        // head: output.weight/token_embd are NOT in the folding list — raw input.
+        // q3k runs the dp4a/q8-activation path (gemv_q3_k_q8v2): quantize xn
+        // once and reuse — the scalar fp32 kernel was 6.7ms/step at 81GB/s.
         if !self.rmsnorm(self.x.ptr(), self.out_norm_w.ptr(), self.xn.ptr(), ne) {
             return false;
+        }
+        let row_bytes = crate::quant::nbytes(self.head_dtype, self.n_embd).unwrap_or(0);
+        let nblocks = if self.head_dtype == crate::quant::GGML_TYPE_Q3_K { row_bytes / 110 } else { 0 };
+        let q8ok = std::env::var_os("TENSORHIVE_Q35DEV_NOQ8HEAD").is_none() && self.head_dtype == crate::quant::GGML_TYPE_Q3_K && self.n_embd % 256 == 0 && row_bytes > 0 && {
+            let mut a_x = self.xn.ptr();
+            let mut a_q = self.q8q.ptr();
+            let mut a_d = self.q8d.ptr();
+            let mut a_s = self.q8s.ptr();
+            let mut a_n = self.n_embd as i32;
+            let mut qargs: [*mut c_void; 5] = [aptr(&mut a_x), aptr(&mut a_q), aptr(&mut a_d), aptr(&mut a_s), ai(&mut a_n)];
+            let qwarps = (self.n_embd / 32) as u32;
+            self.cu.launch("quantize_q8", ((qwarps + 3) / 4).max(1), 128, 0, &mut qargs)
+        };
+        if q8ok {
+            return self.cu.gemv_dev_q8x_ptr(
+                self.whead, row_bytes, nblocks, self.head_rows, self.n_embd, self.head_dtype,
+                self.q8q.ptr(), self.q8d.ptr(), self.logits.ptr(),
+            );
         }
         self.gemv(self.whead, self.head_rows, self.n_embd, self.head_dtype, self.xn.ptr(), self.logits.ptr())
     }

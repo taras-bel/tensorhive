@@ -720,6 +720,63 @@ extern "C" __global__ void gemv_q3_k(const unsigned char *__restrict__ w,
     ROW_WARP_DONE_OLD
 }
 
+// Lane-cooperative Q3_K gemv: lane covers positions lane+32t (t=0..7) of each
+// 256-value superblock, so qs/hmask bytes load once per lane per block and all
+// 32 lanes work (the scalar kernel serialized 256 positions onto one lane and
+// left 12 of 32 lanes idle at cols=5120). Exact same fp32 math per position.
+extern "C" __global__ void gemv_q3_k_v2(const unsigned char *__restrict__ w,
+                                        const float *__restrict__ x,
+                                        float *__restrict__ y, int rows, int cols,
+                                        int row_bytes, int nblocks) {
+    __shared__ float sc_sh[4][16]; // per-warp scales (4 warps/block)
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    float *scw = sc_sh[warp];
+    float acc = 0.0f;
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 110;
+        // extract the 16 signed 6-bit scales; lane j handles scale j
+        if (lane < 16) {
+            const unsigned int aux0 = blk[96] | (blk[97] << 8) | ((unsigned int)blk[98] << 16) | ((unsigned int)blk[99] << 24);
+            const unsigned int aux1 = blk[100] | (blk[101] << 8) | ((unsigned int)blk[102] << 16) | ((unsigned int)blk[103] << 24);
+            const unsigned int aux2 = blk[104] | (blk[105] << 8) | ((unsigned int)blk[106] << 16) | ((unsigned int)blk[107] << 24);
+            const int grp = lane >> 2;
+            const int byt = lane & 3;
+            unsigned int v;
+            if (grp == 0) v = (aux0 & 0x0f0f0f0f) | ((aux2 & 0x03030303) << 4);
+            else if (grp == 1) v = (aux1 & 0x0f0f0f0f) | (((aux2 >> 2) & 0x03030303) << 4);
+            else if (grp == 2) v = ((aux0 >> 4) & 0x0f0f0f0f) | (((aux2 >> 4) & 0x03030303) << 4);
+            else v = ((aux1 >> 4) & 0x0f0f0f0f) | (((aux2 >> 6) & 0x03030303) << 4);
+            const int sc = (int)((v >> (8 * byt)) & 0xFF) - 32;
+            scw[lane] = (float)sc;
+        }
+        __syncwarp();
+        const unsigned char *hmask = blk;
+        const unsigned char *qs = blk + 32;
+        const unsigned int hm = hmask[lane];
+        const unsigned int qlo = qs[lane];
+        const unsigned int qhi = qs[32 + lane];
+        const float *xb = x + (long)b * 256;
+        float c = 0.0f;
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const int p = lane + 32 * t;
+            const unsigned int qb = (t < 4) ? qlo : qhi;
+            const int q2 = (int)((qb >> (2 * (t & 3))) & 3);
+            const int v = q2 - (((hm >> t) & 1) ? 0 : 4);
+            c += (float)v * scw[p >> 4] * __ldg(xb + p);
+        }
+        acc += c * h2f(blk + 108);
+        __syncwarp();
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = acc;
+}
+
+
 // ---------------------------------------------------------------------------
 // Q8_1 activation quantization + dp4a GEMV (algorithm from ggml's quantize.cu
 // and vecdotq.cuh). The activation is quantized once per matvec and reused by
