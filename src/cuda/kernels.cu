@@ -6105,6 +6105,127 @@ extern "C" __global__ void gemv2_q8_0_q8_win(const unsigned char *__restrict__ w
 }
 
 
+// gemv3_q8_0_q8_win = windowed multi-position variant of gemv3_q8_0_q8
+// (production fused q/k/v projection). Per position: identical lane math
+// (lane_b/lane_g, per-4byte dp4a partial, (d*q8d[b])*ip fp expression,
+// butterfly warp reduce, cross-warp serial sum in thread 0) — output rows
+// bitwise identical to running gemv3_q8_0_q8 per position. Weight fragment
+// loaded once per lane per block, reused across positions.
+// q8/q8d/y1/y2/y3 are position-major slabs with explicit strides.
+extern "C" __global__ void gemv3_q8_0_q8_win(const unsigned char *__restrict__ w1,
+                                             const unsigned char *__restrict__ w2,
+                                             const unsigned char *__restrict__ w3,
+                                             const signed char *__restrict__ q8,
+                                             const float *__restrict__ q8d,
+                                             float *__restrict__ y1, float *__restrict__ y2,
+                                             float *__restrict__ y3,
+                                             int rows1, int rows2, int rows3,
+                                             int cols,
+                                             int row_bytes, int nblocks,
+                                             int npos, long act_pos_stride,
+                                             long d_pos_stride,
+                                             long y1_pos_stride, long y2_pos_stride,
+                                             long y3_pos_stride) {
+    __shared__ float sk_red[8 * 32];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    const unsigned char *w;
+    float *y;
+    long rrow;
+    long ystride;
+    if (row < rows1) {
+        w = w1; y = y1; rrow = row; ystride = y1_pos_stride;
+    } else {
+        rrow = row - rows1;
+        if (rrow < rows2) {
+            w = w2; y = y2; ystride = y2_pos_stride;
+        } else {
+            rrow -= rows2;
+            if (rrow >= rows3) return;
+            w = w3; y = y3; ystride = y3_pos_stride;
+        }
+    }
+    const unsigned char *rp = w + rrow * (long)row_bytes;
+    float acc[8];
+#pragma unroll
+    for (int p = 0; p < 8; ++p) acc[p] = 0.0f;
+    const int lane_b = (lane & 7) * 4;
+    const int lane_g = lane >> 3;
+    const int first = (nblocks * warp) / nwarps;
+    const int last = (nblocks * (warp + 1)) / nwarps;
+    for (int b = first + lane_g; b < last; b += 4) {
+        const unsigned char *blk = rp + (long)b * 34;
+        const float d = h2f(blk);
+        const signed char *w4 = reinterpret_cast<const signed char *>(blk + 2) + lane_b;
+        const int wf = load_i32_2(w4);
+        for (int p = 0; p < npos; ++p) {
+            const signed char *q4 = q8 + (long)p * act_pos_stride + (long)b * 32 + lane_b;
+            const int ip = __dp4a(wf, load_q8_i32(q4), 0);
+            acc[p] = __fadd_rn(acc[p], __fmul_rn(__fmul_rn(d, q8d[(long)p * d_pos_stride + b]), (float)ip));
+        }
+    }
+    for (int p = 0; p < npos; ++p) {
+        acc[p] = warp_reduce(acc[p]);
+        if (lane == 0) sk_red[p * 32 + warp] = acc[p];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int p = 0; p < npos; ++p) {
+            float total = 0.0f;
+            for (int i = 0; i < nwarps; ++i) total += sk_red[p * 32 + i];
+            y[(long)p * ystride + rrow] = total;
+        }
+    }
+}
+
+
+// gemv2_f32_win = windowed multi-position variant of gemv2_f32 (production
+// indexer q/k projection pair). Per position: identical warp-per-row lane
+// math (lane-strided acc += rowp[i]*x[i], butterfly reduce) — output rows
+// bitwise identical to running gemv2_f32 per position. Weight row read once,
+// applied to all positions. x/y1/y2 position-major with explicit strides
+// (x stride in floats).
+extern "C" __global__ void gemv2_f32_win(const unsigned char *__restrict__ w1,
+                                         const unsigned char *__restrict__ w2,
+                                         const float *__restrict__ x,
+                                         float *__restrict__ y1, float *__restrict__ y2,
+                                         int rows1, int rows2, int cols,
+                                         int row_bytes,
+                                         int npos, long x_pos_stride,
+                                         long y1_pos_stride, long y2_pos_stride) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + warp;
+    const unsigned char *w;
+    float *y;
+    long rrow;
+    long ystride;
+    if (row < rows1) {
+        w = w1; y = y1; rrow = row; ystride = y1_pos_stride;
+    } else {
+        rrow = row - rows1;
+        if (rrow >= rows2) return;
+        w = w2; y = y2; ystride = y2_pos_stride;
+    }
+    const float *rowp = reinterpret_cast<const float *>(w + rrow * (long)row_bytes);
+    float acc[8];
+#pragma unroll
+    for (int p = 0; p < 8; ++p) acc[p] = 0.0f;
+    for (int p = 0; p < npos; ++p) {
+        const float *xp = x + (long)p * x_pos_stride;
+        float a = 0.0f;
+        for (int i = lane; i < cols; i += 32) a += rowp[i] * xp[i];
+        acc[p] = a;
+    }
+    for (int p = 0; p < npos; ++p) {
+        acc[p] = warp_reduce(acc[p]);
+        if (lane == 0) y[(long)p * ystride + rrow] = acc[p];
+    }
+}
+
+
 // gemv_q8_0_q8_combine_win = windowed multi-position variant of
 // gemv_q8_0_q8_combine (production fused ssm_out gemv + hc stream combine).
 // Per position: identical lane math (lane_b/lane_g, per-4byte dp4a partial,

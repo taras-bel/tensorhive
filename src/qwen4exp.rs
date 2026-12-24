@@ -3979,6 +3979,392 @@ impl Q4Exp {
         Some(())
     }
 
+    /// Windowed batched QSA attention-side: amortizes the dense projection
+    /// weights across all window positions instead of per-position replay.
+    /// Structure: (A) batched hc attention chain + quantize + fused qkv
+    /// projection + indexer projections into per-position proj_w slabs,
+    /// (B) per-position serial attention cores (prep/part/comb — the only
+    /// causally ordered part), (C) batched outproj+combine into res_w.
+    /// Numerics contract: every kernel either is the exact single-position
+    /// kernel (prep/part/comb) or a win-variant whose per-position lane math
+    /// is bitwise identical (gemv3/gemv2_f32/combine win variants), so each
+    /// position's result matches the per-position path bit for bit.
+    /// Returns None on ineligibility (dtype/shape/kernel missing) — callers
+    /// fall back to the per-position loop; res_w is untouched until the
+    /// final combine, so fallback after a mid-way None is safe.
+    fn qsa_win_batched_attn(
+        &self,
+        ww: &WinWorkspace,
+        l: usize,
+        pos0: usize,
+        npos: usize,
+    ) -> Option<()> {
+        let ws = self.hcws.as_ref()?;
+        let cu = self.w.cuda.as_ref()?;
+        let cfg = &self.cfg;
+        let n_embd = cfg.n_embd;
+        let hc = cfg.hc;
+        let hclr = cfg.hc_lr;
+        let hce = n_embd * hc;
+        let inv = 1.0 / hc as f32;
+        if npos > 8 || !Self::dp4a_enabled() {
+            return None;
+        }
+        if !cu.has_kernel("gemv3_q8_0_q8_win") || !cu.has_kernel("gemv2_f32_win") {
+            return None;
+        }
+        let layout = self.qsa_proj_layout(l)?;
+        let (rq, rk, rv, riq, rik) = (layout[0], layout[1], layout[2], layout[3], layout[4]);
+        if rq + rk + rv + riq + rik > 16384 {
+            return None;
+        }
+
+        // ---- Phase A1: batched hc attention chain res_w -> mixed_w ----
+        self.hc_chain_win(
+            ww, l, false,
+            &format!("blk.{l}.hc_attn_down_inject.weight"),
+            &format!("blk.{l}.hc_attn_up.weight"),
+            npos,
+        )?;
+        if !cu.quantize_q8_batch_to(&ww.mixed_w, npos, n_embd, ww.q8v_w.ptr(), ww.q8s_w.ptr()) {
+            return None;
+        }
+
+        // ---- Phase A2: batched q/k/v projection into per-position slabs ----
+        let qn = format!("blk.{l}.attn_q.weight");
+        let kn = format!("blk.{l}.attn_k.weight");
+        let vn = format!("blk.{l}.attn_v.weight");
+        let qt = self.w.t(&qn).ok()?;
+        let kt = self.w.t(&kn).ok()?;
+        let vt = self.w.t(&vn).ok()?;
+        let qb = self.w.g.tensor_bytes(qt).ok()?;
+        let kb = self.w.g.tensor_bytes(kt).ok()?;
+        let vb = self.w.g.tensor_bytes(vt).ok()?;
+        if qt.dtype != quant::GGML_TYPE_Q8_0 || kt.dtype != quant::GGML_TYPE_Q8_0
+            || vt.dtype != quant::GGML_TYPE_Q8_0
+        {
+            return None;
+        }
+        let q_cols = qt.dims[0] as usize;
+        if q_cols != n_embd || q_cols % 32 != 0 {
+            return None;
+        }
+        let qr: usize = qt.dims[1..].iter().product::<u64>() as usize;
+        let kr: usize = kt.dims[1..].iter().product::<u64>() as usize;
+        let vr: usize = vt.dims[1..].iter().product::<u64>() as usize;
+        if qr != rq || kr != rk || vr != rv {
+            return None;
+        }
+        let qwptr = cu.quant_weight_ptr(&qn, qr, q_cols, qt.dtype, qb)?;
+        let kwptr = cu.quant_weight_ptr(&kn, kr, q_cols, kt.dtype, kb)?;
+        let vwptr = cu.quant_weight_ptr(&vn, vr, q_cols, vt.dtype, vb)?;
+        let rb_q = quant::nbytes(quant::GGML_TYPE_Q8_0, q_cols).ok()?;
+        {
+            let y1 = ww.proj_w.ptr();
+            let y2 = unsafe { (ww.proj_w.ptr() as *mut u8).add(rq * 4) as *mut std::ffi::c_void };
+            let y3 = unsafe { (ww.proj_w.ptr() as *mut u8).add((rq + rk) * 4) as *mut std::ffi::c_void };
+            let mut a_w1 = qwptr;
+            let mut a_w2 = kwptr;
+            let mut a_w3 = vwptr;
+            let mut a_q = ww.q8v_w.ptr();
+            let mut a_qd = ww.q8s_w.ptr();
+            let mut a_y1 = y1;
+            let mut a_y2 = y2;
+            let mut a_y3 = y3;
+            let mut a_r1 = rq as i32;
+            let mut a_r2 = rk as i32;
+            let mut a_r3 = rv as i32;
+            let mut a_c = q_cols as i32;
+            let mut a_rb = rb_q as i32;
+            let mut a_nb = (rb_q / 34) as i32;
+            let mut a_npos = npos as i32;
+            let mut a_aps = q_cols as i64;
+            let mut a_dps = (q_cols / 32) as i64;
+            let mut a_y1s = 16384i64;
+            let mut a_y2s = 16384i64;
+            let mut a_y3s = 16384i64;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_w1),
+                crate::cuda::Cuda::arg_ptr(&mut a_w2),
+                crate::cuda::Cuda::arg_ptr(&mut a_w3),
+                crate::cuda::Cuda::arg_ptr(&mut a_q),
+                crate::cuda::Cuda::arg_ptr(&mut a_qd),
+                crate::cuda::Cuda::arg_ptr(&mut a_y1),
+                crate::cuda::Cuda::arg_ptr(&mut a_y2),
+                crate::cuda::Cuda::arg_ptr(&mut a_y3),
+                crate::cuda::Cuda::arg_i32(&mut a_r1),
+                crate::cuda::Cuda::arg_i32(&mut a_r2),
+                crate::cuda::Cuda::arg_i32(&mut a_r3),
+                crate::cuda::Cuda::arg_i32(&mut a_c),
+                crate::cuda::Cuda::arg_i32(&mut a_rb),
+                crate::cuda::Cuda::arg_i32(&mut a_nb),
+                crate::cuda::Cuda::arg_i32(&mut a_npos),
+                crate::cuda::Cuda::arg_i64(&mut a_aps),
+                crate::cuda::Cuda::arg_i64(&mut a_dps),
+                crate::cuda::Cuda::arg_i64(&mut a_y1s),
+                crate::cuda::Cuda::arg_i64(&mut a_y2s),
+                crate::cuda::Cuda::arg_i64(&mut a_y3s),
+            ];
+            if !cu.launch("gemv3_q8_0_q8_win", (rq + rk + rv) as u32, 128, 0, &mut args) {
+                return None;
+            }
+        }
+
+        // ---- Phase A3: batched indexer projections (f32 shadows) ----
+        {
+            let iqn = format!("blk.{l}.indexer.q_proj.weight");
+            let ikn = format!("blk.{l}.indexer.k_proj.weight");
+            let iqt = self.w.t(&iqn).ok()?;
+            let ikt = self.w.t(&ikn).ok()?;
+            let iqb = self.w.g.tensor_bytes(iqt).ok()?;
+            let ikb = self.w.g.tensor_bytes(ikt).ok()?;
+            let iq_cols = iqt.dims[0] as usize;
+            let ik_cols = ikt.dims[0] as usize;
+            let iq_rows: usize = iqt.dims[1..].iter().product::<u64>() as usize;
+            let ik_rows: usize = ikt.dims[1..].iter().product::<u64>() as usize;
+            if iq_rows != riq || ik_rows != rik || iq_cols != n_embd || ik_cols != n_embd {
+                return None;
+            }
+            let (iqw, iq_dt) = if iqt.dtype == quant::GGML_TYPE_BF16 {
+                (self.shadow_f32_ptr(cu, &iqn)?, quant::GGML_TYPE_F32)
+            } else {
+                (cu.quant_weight_ptr(&iqn, iq_rows, iq_cols, iqt.dtype, iqb)?, iqt.dtype)
+            };
+            let (ikw, ik_dt) = if ikt.dtype == quant::GGML_TYPE_BF16 {
+                (self.shadow_f32_ptr(cu, &ikn)?, quant::GGML_TYPE_F32)
+            } else {
+                (cu.quant_weight_ptr(&ikn, ik_rows, ik_cols, ikt.dtype, ikb)?, ikt.dtype)
+            };
+            if iq_dt != quant::GGML_TYPE_F32 || ik_dt != quant::GGML_TYPE_F32 {
+                return None;
+            }
+            let y1 = unsafe { (ww.proj_w.ptr() as *mut u8).add((rq + rk + rv) * 4) as *mut std::ffi::c_void };
+            let y2 = unsafe { (ww.proj_w.ptr() as *mut u8).add((rq + rk + rv + riq) * 4) as *mut std::ffi::c_void };
+            let mut a_w1 = iqw;
+            let mut a_w2 = ikw;
+            let mut a_x = ww.mixed_w.ptr();
+            let mut a_y1 = y1;
+            let mut a_y2 = y2;
+            let mut a_r1 = riq as i32;
+            let mut a_r2 = rik as i32;
+            let mut a_c = iq_cols as i32;
+            let mut a_rb = (iq_cols * 4) as i32;
+            let mut a_npos = npos as i32;
+            let mut a_xs = n_embd as i64;
+            let mut a_y1s = 16384i64;
+            let mut a_y2s = 16384i64;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_w1),
+                crate::cuda::Cuda::arg_ptr(&mut a_w2),
+                crate::cuda::Cuda::arg_ptr(&mut a_x),
+                crate::cuda::Cuda::arg_ptr(&mut a_y1),
+                crate::cuda::Cuda::arg_ptr(&mut a_y2),
+                crate::cuda::Cuda::arg_i32(&mut a_r1),
+                crate::cuda::Cuda::arg_i32(&mut a_r2),
+                crate::cuda::Cuda::arg_i32(&mut a_c),
+                crate::cuda::Cuda::arg_i32(&mut a_rb),
+                crate::cuda::Cuda::arg_i32(&mut a_npos),
+                crate::cuda::Cuda::arg_i64(&mut a_xs),
+                crate::cuda::Cuda::arg_i64(&mut a_y1s),
+                crate::cuda::Cuda::arg_i64(&mut a_y2s),
+            ];
+            let grid = ((riq + rik + 3) / 4).max(1) as u32;
+            if !cu.launch("gemv2_f32_win", grid, 128, 0, &mut args) {
+                return None;
+            }
+        }
+
+        // ---- Phase B: per-position serial attention cores ----
+        // Causally ordered through the kv cache contents; kernels are the
+        // exact single-position kernels reading position-adjusted slabs.
+        let qd = self.qsadev.get(l).and_then(|q| q.as_ref())?;
+        let hd = cfg.head_dim;
+        let nh = cfg.n_head;
+        let nkv = cfg.n_head_kv;
+        let cap = self.qsa_cap() as i32;
+        for p in 0..npos {
+            let pos = pos0 + p;
+            {
+                let mut a_p = ws.posd.ptr();
+                let mut a_v = pos as i32;
+                let mut args = [
+                    crate::cuda::Cuda::arg_ptr(&mut a_p),
+                    crate::cuda::Cuda::arg_i32(&mut a_v),
+                ];
+                if !cu.launch("pos_set", 1, 1, 0, &mut args) {
+                    return None;
+                }
+            }
+            let proj_base = unsafe { (ww.proj_w.ptr() as *mut u8).add(p * 16384 * 4) as *mut std::ffi::c_void };
+            {
+                let mut a_proj = proj_base;
+                let mut a_qoff = 0i32;
+                let mut a_koff = rq as i32;
+                let mut a_voff = (rq + rk) as i32;
+                let mut a_qout = ws.qout.ptr();
+                let mut a_gout = ws.gout.ptr();
+                let mut a_kvk = qd.kvk.ptr();
+                let mut a_kvv = qd.kvv.ptr();
+                let mut a_qn = qd.qn.ptr();
+                let mut a_kn = qd.kn.ptr();
+                let mut a_pos = ws.posd.ptr();
+                let mut a_nh = nh as i32;
+                let mut a_nkv = nkv as i32;
+                let mut a_hd = hd as i32;
+                let mut a_rd = cfg.rope_dim as i32;
+                let mut a_rb = cfg.rope_base;
+                let mut a_eps = cfg.eps;
+                let mut a_ikoff = (rq + rk + rv + riq) as i32;
+                let mut a_idxk = qd.idxk.ptr();
+                let mut a_idim = cfg.idx_dim as i32;
+                let mut a_cap = self.qsa_devcap() as i32;
+                let mut args = [
+                    crate::cuda::Cuda::arg_ptr(&mut a_proj),
+                    crate::cuda::Cuda::arg_i32(&mut a_qoff),
+                    crate::cuda::Cuda::arg_i32(&mut a_koff),
+                    crate::cuda::Cuda::arg_i32(&mut a_voff),
+                    crate::cuda::Cuda::arg_ptr(&mut a_qout),
+                    crate::cuda::Cuda::arg_ptr(&mut a_gout),
+                    crate::cuda::Cuda::arg_ptr(&mut a_kvk),
+                    crate::cuda::Cuda::arg_ptr(&mut a_kvv),
+                    crate::cuda::Cuda::arg_ptr(&mut a_qn),
+                    crate::cuda::Cuda::arg_ptr(&mut a_kn),
+                    crate::cuda::Cuda::arg_ptr(&mut a_pos),
+                    crate::cuda::Cuda::arg_i32(&mut a_nh),
+                    crate::cuda::Cuda::arg_i32(&mut a_nkv),
+                    crate::cuda::Cuda::arg_i32(&mut a_hd),
+                    crate::cuda::Cuda::arg_i32(&mut a_rd),
+                    crate::cuda::Cuda::arg_f32(&mut a_rb),
+                    crate::cuda::Cuda::arg_f32(&mut a_eps),
+                    crate::cuda::Cuda::arg_i32(&mut a_ikoff),
+                    crate::cuda::Cuda::arg_ptr(&mut a_idxk),
+                    crate::cuda::Cuda::arg_i32(&mut a_idim),
+                    crate::cuda::Cuda::arg_i32(&mut a_cap),
+                ];
+                let grid = (nh + 2 * nkv + 1) as u32;
+                let smem = (hd + 32) * 4;
+                if !cu.launch("qsa_prep", grid, 256, smem as u32, &mut args) {
+                    return None;
+                }
+            }
+            {
+                let scale = 1.0f32 / (hd as f32).sqrt();
+                let mut p_qin = ws.qout.ptr();
+                let mut p_kvk = qd.kvk.ptr();
+                let mut p_kvv = qd.kvv.ptr();
+                let mut p_pos = ws.posd.ptr();
+                let mut p_part = qd.part.ptr();
+                let mut p_nh = nh as i32;
+                let mut p_nkv = nkv as i32;
+                let mut p_hd = hd as i32;
+                let mut p_scale = scale;
+                let mut p_cap = cap;
+                let mut pargs = [
+                    crate::cuda::Cuda::arg_ptr(&mut p_qin),
+                    crate::cuda::Cuda::arg_ptr(&mut p_kvk),
+                    crate::cuda::Cuda::arg_ptr(&mut p_kvv),
+                    crate::cuda::Cuda::arg_ptr(&mut p_pos),
+                    crate::cuda::Cuda::arg_ptr(&mut p_part),
+                    crate::cuda::Cuda::arg_i32(&mut p_nh),
+                    crate::cuda::Cuda::arg_i32(&mut p_nkv),
+                    crate::cuda::Cuda::arg_i32(&mut p_hd),
+                    crate::cuda::Cuda::arg_f32(&mut p_scale),
+                    crate::cuda::Cuda::arg_i32(&mut p_cap),
+                ];
+                let psmem = (128 + hd + 32 + 8 * hd) * 4;
+                if !cu.launch_xy("qsa_attn_part", nh as u32, 16, 256, psmem as u32, &mut pargs) {
+                    return None;
+                }
+                let out_base = unsafe { (ww.recout_w.ptr() as *mut u8).add(p * 4096 * 4) as *mut std::ffi::c_void };
+                let mut c_part = qd.part.ptr();
+                let mut c_gates = ws.gout.ptr();
+                let mut c_pos = ws.posd.ptr();
+                let mut c_out = out_base;
+                let mut c_nh = nh as i32;
+                let mut c_hd = hd as i32;
+                let mut c_cap = cap;
+                let mut cargs = [
+                    crate::cuda::Cuda::arg_ptr(&mut c_part),
+                    crate::cuda::Cuda::arg_ptr(&mut c_gates),
+                    crate::cuda::Cuda::arg_ptr(&mut c_pos),
+                    crate::cuda::Cuda::arg_ptr(&mut c_out),
+                    crate::cuda::Cuda::arg_i32(&mut c_nh),
+                    crate::cuda::Cuda::arg_i32(&mut c_hd),
+                    crate::cuda::Cuda::arg_i32(&mut c_cap),
+                ];
+                if !cu.launch("qsa_attn_comb", nh as u32, 256, 0, &mut cargs) {
+                    return None;
+                }
+            }
+        }
+
+        // ---- Phase C: batched outproj + combine into res_w ----
+        if !cu.quantize_q8_batch_to(&ww.recout_w, npos, 4096, ww.q8v_w.ptr(), ww.q8s_w.ptr()) {
+            return None;
+        }
+        let on = format!("blk.{l}.attn_output.weight");
+        let ot = self.w.t(&on).ok()?;
+        let ob = self.w.g.tensor_bytes(ot).ok()?;
+        let o_cols = ot.dims[0] as usize;
+        let o_rows: usize = ot.dims[1..].iter().product::<u64>() as usize;
+        if ot.dtype != quant::GGML_TYPE_Q8_0 || o_rows != n_embd || o_cols != 4096 {
+            return None;
+        }
+        let owptr = cu.quant_weight_ptr(&on, o_rows, o_cols, ot.dtype, ob)?;
+        let rb_o = quant::nbytes(quant::GGML_TYPE_Q8_0, o_cols).ok()?;
+        {
+            let inj = unsafe { (ww.lo_inj_w.ptr() as *mut u8).add(hclr * 4) as *mut std::ffi::c_void };
+            let mut a_w = owptr;
+            let mut a_q = ww.q8v_w.ptr();
+            let mut a_qd = ww.q8s_w.ptr();
+            let mut a_y = ww.attnout_w.ptr();
+            let mut a_r = ww.res_w.ptr();
+            let mut a_i = inj;
+            let mut a_rows = o_rows as i32;
+            let mut a_cols = o_cols as i32;
+            let mut a_rb = rb_o as i32;
+            let mut a_nb = (rb_o / 34) as i32;
+            let mut a_e = n_embd as i32;
+            let mut a_hc = hc as i32;
+            let mut a_inv = inv;
+            let mut a_npos = npos as i32;
+            let mut a_aps = o_cols as i64;
+            let mut a_dps = (o_cols / 32) as i64;
+            let mut a_ys = n_embd as i64;
+            let mut a_rs = hce as i64;
+            let mut a_is = 264i64;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_w),
+                crate::cuda::Cuda::arg_ptr(&mut a_q),
+                crate::cuda::Cuda::arg_ptr(&mut a_qd),
+                crate::cuda::Cuda::arg_ptr(&mut a_y),
+                crate::cuda::Cuda::arg_ptr(&mut a_r),
+                crate::cuda::Cuda::arg_ptr(&mut a_i),
+                crate::cuda::Cuda::arg_i32(&mut a_rows),
+                crate::cuda::Cuda::arg_i32(&mut a_cols),
+                crate::cuda::Cuda::arg_i32(&mut a_rb),
+                crate::cuda::Cuda::arg_i32(&mut a_nb),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_i32(&mut a_hc),
+                crate::cuda::Cuda::arg_f32(&mut a_inv),
+                crate::cuda::Cuda::arg_i32(&mut a_npos),
+                crate::cuda::Cuda::arg_i64(&mut a_aps),
+                crate::cuda::Cuda::arg_i64(&mut a_dps),
+                crate::cuda::Cuda::arg_i64(&mut a_ys),
+                crate::cuda::Cuda::arg_i64(&mut a_rs),
+                crate::cuda::Cuda::arg_i64(&mut a_is),
+            ];
+            if !cu.launch("gemv_q8_0_q8_combine_win", o_rows as u32, 128, 0, &mut args) {
+                return None;
+            }
+        }
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[qsawinb] engaged l{l} npos{npos}");
+        }
+        Some(())
+    }
+
     /// QSA attention-side capturable sequence: hc mixing chain plus the five
     /// projections (q, k, v, indexer q, indexer k) written contiguously into
     /// the proj slab. Returns nothing — the caller downloads the slab after
@@ -10580,6 +10966,25 @@ impl Q4Exp {
         true
     }
 
+    /// In-stream GPU attribution pool for windowed decode (WTIME only).
+    /// Layout: [0..64) layer-start, [64..128) pre-router, [128..192) pre-moe,
+    /// [192..256) post-routing host-path, slot 256 = head end. Events are re-recorded every window and queried
+    /// only after the end-of-window sync, so reuse across windows is safe.
+    fn wev_pool(cu: &crate::cuda::Cuda) -> Vec<*mut std::ffi::c_void> {
+        std::thread_local! {
+            static WEVS: std::cell::RefCell<Vec<*mut std::ffi::c_void>> = std::cell::RefCell::new(Vec::new());
+        }
+        WEVS.with(|c| {
+            let mut v = c.borrow_mut();
+            if v.is_empty() {
+                for _ in 0..257 {
+                    v.push(cu.evt_new());
+                }
+            }
+            v.clone()
+        })
+    }
+
     fn forward_dev_win(&self, st: &mut Q4State, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
         let wtime = std::env::var_os("TENSORHIVE_Q4_WTIME").is_some();
         let w_t0 = std::time::Instant::now();
@@ -10606,6 +11011,15 @@ impl Q4Exp {
         let ww = self.winws.as_ref().ok_or_else(|| anyhow::anyhow!("no winws"))?;
         let cu_arc = self.w.cuda.as_ref().ok_or_else(|| anyhow::anyhow!("no cuda"))?.clone();
         let cu = &*cu_arc;
+        let wevs = if wtime { Self::wev_pool(cu) } else { Vec::new() };
+        let wev_m1 = std::cell::Cell::new(0u64);
+        let wev_m2 = std::cell::Cell::new(0u64);
+        let wev_m3 = std::cell::Cell::new(0u64);
+        let wmark = |idx: usize| {
+            if wtime && idx < wevs.len() && !wevs[idx].is_null() {
+                cu.evt_mark(wevs[idx]);
+            }
+        };
         let pos0 = st.pos;
         let winddevres_session = std::env::var_os("TENSORHIVE_Q4_WINDEVRES").is_some()
             && self.devres.is_some()
@@ -10646,6 +11060,7 @@ impl Q4Exp {
         let mut dbg_first = true;
 
         for l in 0..cfg.n_layer {
+            wmark(l);
             if l == 0 {
                 self.prewarm_tick();
             }
@@ -11156,6 +11571,12 @@ impl Q4Exp {
                 // tail (ffn hc chain, router, union MoE) takes over — identical
                 // layer-end state to what the per-position fallback produced.
                 let __tqsa = std::time::Instant::now();
+                // Batched amortized attention-side: projections read once per
+                // window instead of per position. Opt-in while validating;
+                // bitwise-identical per-position numerics by kernel design.
+                let qsawinb = std::env::var_os("TENSORHIVE_Q4_QSAWINB").is_some()
+                    && self.qsa_win_batched_attn(ww, l, pos0, npos).is_some();
+                if !qsawinb {
                 for p in 0..npos {
                     let pos = pos0 + p;
                     {
@@ -11204,6 +11625,7 @@ impl Q4Exp {
                         }
                     }
                 }
+                }
                 WIN_QSA_NS.fetch_add(__tqsa.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 // ffn hc chain windowed
@@ -11214,6 +11636,8 @@ impl Q4Exp {
                 }
                 if dbg { Self::windbg_slab(cu, ww.mixed_w.ptr(), npos, 2048, 2048, "mixed_ffn", l); }
                 WIN_PROJ_NS.fetch_add(__tproj.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                wmark(64 + l);
+                wev_m1.set(wev_m1.get() | (1u64 << l));
                 let __trout = std::time::Instant::now();
                 // router gemvs per position (F32, tiny) into router_w slices
                 let rn = format!("blk.{l}.ffn_gate_inp.weight");
@@ -11242,6 +11666,8 @@ impl Q4Exp {
                     }
                 }
                 WIN_ROUT_NS.fetch_add(__trout.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                wmark(128 + l);
+                wev_m2.set(wev_m2.get() | (1u64 << l));
                 let winddevres = winddevres_session
                     && pos0 >= winddevres_minpos
                     && self.devres_ready(l)
@@ -11441,6 +11867,8 @@ impl Q4Exp {
                 }
                 WIN_PRE_NS.fetch_add(__tpre.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 let __tmoe = std::time::Instant::now();
+                wmark(192 + l);
+                wev_m3.set(wev_m3.get() | (1u64 << l));
                 // positions-batched MoE: one union-table chain covers the whole
                 // window — opt-in while validated (TENSORHIVE_Q4_WINBATCH=1)
                 let batched = std::env::var_os("TENSORHIVE_Q4_WINBATCH").is_some()
@@ -11717,6 +12145,7 @@ impl Q4Exp {
             }
             all_logits.push(logits);
         }
+        wmark(256);
         st.pos += npos;
         if wtime {
             let _ = cu.sync_dev();
@@ -11734,6 +12163,69 @@ impl Q4Exp {
             let moems = (WIN_MOE_NS.load(WRel) - moe0) as f64 / 1e6;
             let qsams = (WIN_QSA_NS.load(WRel) - qsa0) as f64 / 1e6;
             eprintln!("[wtime] npos{npos} wall {wall:.1} gpu {gpu_ms:.1} hc {hcms:.1} proj {projms:.1} rout {routms:.1} sync {syncms:.1} host {hostms:.1} pre {prems:.1} moe {moems:.1} qsa {qsams:.1} | spin {spin:.1} resolv {resolv:.1} ens {ens:.1} ms");
+            if wevs.len() > 256 {
+                let m1m = wev_m1.get();
+                let m2m = wev_m2.get();
+                let m3m = wev_m3.get();
+                let mut ev_attn = 0f64;
+                let mut ev_rout = 0f64;
+                let mut ev_moe = 0f64;
+                let mut ev_moex = 0f64;
+                let mut cov = 0usize;
+                for l in 0..cfg.n_layer.min(64) {
+                    if (m1m >> l) & 1 == 0 || (m2m >> l) & 1 == 0 {
+                        continue;
+                    }
+                    cov += 1;
+                    let e0l = wevs[l];
+                    let e1l = wevs[64 + l];
+                    let e2l = wevs[128 + l];
+                    let e3l = if l + 1 < cfg.n_layer.min(64) { wevs[l + 1] } else { ev1 };
+                    ev_attn += cu.evt_ms(e0l, e1l) as f64;
+                    if (m3m >> l) & 1 == 1 {
+                        let e25l = wevs[192 + l];
+                        ev_rout += cu.evt_ms(e1l, e25l) as f64;
+                        ev_moe += cu.evt_ms(e25l, e3l) as f64;
+                    } else {
+                        ev_rout += cu.evt_ms(e1l, e2l) as f64;
+                        ev_moex += cu.evt_ms(e2l, e3l) as f64;
+                    }
+                }
+                let ev_head = cu.evt_ms(ev1, wevs[256]) as f64;
+                eprintln!("[wev] attn {ev_attn:.1} rout {ev_rout:.1} moe {ev_moe:.1} moe+res {ev_moex:.1} head {ev_head:.1} | cov{cov} sum {:.1} vs gpu+head {:.1} ms",
+                    ev_attn + ev_rout + ev_moe + ev_moex + ev_head, gpu_ms + ev_head);
+                // per-layer-type decomposition: GDN layers run windowed multi-position
+                // kernels end-to-end while QSA layers replay per-position chains —
+                // the split exposes dense weight re-read amplification
+                {
+                    let mut g_attn = 0f64; let mut q_attn = 0f64;
+                    let mut g_moe = 0f64; let mut q_moe = 0f64;
+                    let mut g_rout = 0f64; let mut q_rout = 0f64;
+                    let mut gn = 0usize; let mut qn = 0usize;
+                    let mut worst: Vec<(f64, usize, bool)> = Vec::new();
+                    for l in 0..cfg.n_layer.min(64) {
+                        if (m1m >> l) & 1 == 0 || (m2m >> l) & 1 == 0 { continue; }
+                        let e0l = wevs[l];
+                        let e1l = wevs[64 + l];
+                        let e3l = if l + 1 < cfg.n_layer.min(64) { wevs[l + 1] } else { ev1 };
+                        let a = cu.evt_ms(e0l, e1l) as f64;
+                        let m_end_start = if (m3m >> l) & 1 == 1 { wevs[192 + l] } else { wevs[128 + l] };
+                        let mo = cu.evt_ms(m_end_start, e3l) as f64;
+                        let ro = if (m3m >> l) & 1 == 1 {
+                            cu.evt_ms(e1l, wevs[192 + l]) as f64
+                        } else {
+                            cu.evt_ms(e1l, wevs[128 + l]) as f64
+                        };
+                        worst.push((a, l, cfg.recurrent[l]));
+                        if cfg.recurrent[l] { g_attn += a; g_moe += mo; g_rout += ro; gn += 1; }
+                        else { q_attn += a; q_moe += mo; q_rout += ro; qn += 1; }
+                    }
+                    worst.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal));
+                    let top: Vec<String> = worst.iter().take(5).map(|(a, l, r)| format!("l{}{} {:.1}", l, if *r { "g" } else { "q" }, a)).collect();
+                    eprintln!("[wevt] gdn n{gn} attn {:.1} rout {:.1} moe {:.1} | qsa n{qn} attn {:.1} rout {:.1} moe {:.1} | top {}",
+                        g_attn, g_rout, g_moe, q_attn, q_rout, q_moe, top.join(" "));
+                }
+            }
         }
         Ok(all_logits)
     }
