@@ -1217,6 +1217,26 @@ impl ExpVram {
         fpos: [(i32, u64); 3],
         speculative: bool,
     ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, Option<std::sync::Arc<std::sync::atomic::AtomicU8>>)> {
+        self.ensure_mode(key, gate, up, down, spec, fpos, speculative, false)
+    }
+
+    /// `speculative` disables demand-inline CUDA submission and accounts the
+    /// job against the speculative-byte cap. `priority` independently selects
+    /// the demand queue: devres zero-copy rehydration is not on the correctness
+    /// critical path, but it is still a real demand miss and must overtake
+    /// popularity prewarm if future tokens are to become VRAM hits.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_mode(
+        &mut self,
+        key: (usize, usize),
+        gate: &[u8],
+        up: &[u8],
+        down: &[u8],
+        spec: [(u32, usize); 3],
+        fpos: [(i32, u64); 3],
+        speculative: bool,
+        priority: bool,
+    ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, Option<std::sync::Arc<std::sync::atomic::AtomicU8>>)> {
         static ENS_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let trace = *ENS_TRACE.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_DEVRES_DBG").is_some());
         if trace {
@@ -1468,7 +1488,7 @@ impl ExpVram {
         if trace {
             eprintln!("[ensure] worker-send l{} e{}", key.0, key.1);
         }
-        let txc = if speculative { &self.tx_spec } else { &self.tx };
+        let txc = if speculative && !priority { &self.tx_spec } else { &self.tx };
         if txc.send(job).is_err() {
             self.pool_free(g, glen);
             self.pool_free(u, ulen);
@@ -5246,7 +5266,7 @@ impl Q4Exp {
                                     t0.elapsed().as_secs_f32()*1000.0,
                                     es0.elapsed().as_secs_f32()*1000.0);
                             }
-                            let admitted = evg.ensure((l, e), gb, ub, db, spec, fpos, hz_ok);
+                            let admitted = evg.ensure_mode((l, e), gb, ub, db, spec, fpos, hz_ok, true);
                             drop(evg);
                             if dbg {
                                 let cls = match &admitted {
