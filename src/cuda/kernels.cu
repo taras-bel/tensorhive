@@ -3348,7 +3348,25 @@ extern "C" __global__ void rmsnorm(const float *__restrict__ x,
     __shared__ float red[32];
     const int tid = threadIdx.x;
     float ss = 0.0f;
-    for (int i = tid; i < n; i += blockDim.x) ss += x[i] * x[i];
+    const int n4 = n >> 2;
+    const float4 *x4 = reinterpret_cast<const float4 *>(x);
+    // Vectorized pass with two independent accumulators: consecutive float4
+    // loads issue before either accumulator stalls, so memory latency overlaps
+    // instead of serializing every iteration.
+    float ss2 = 0.0f;
+    int i = tid;
+    for (; i + (int)blockDim.x < n4; i += 2 * (int)blockDim.x) {
+        const float4 a = x4[i];
+        const float4 b = x4[i + blockDim.x];
+        ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+        ss2 += b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
+    }
+    if (i < n4) {
+        const float4 a = x4[i];
+        ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+    }
+    for (int j = (n4 << 2) + tid; j < n; j += blockDim.x) ss += x[j] * x[j];
+    ss += ss2;
     ss = warp_reduce(ss);
     if ((tid & 31) == 0) red[tid >> 5] = ss;
     __syncthreads();
@@ -3359,7 +3377,19 @@ extern "C" __global__ void rmsnorm(const float *__restrict__ x,
     }
     __syncthreads();
     const float scale = red[0];
-    for (int i = tid; i < n; i += blockDim.x) out[i] = x[i] * scale * w[i];
+    const float4 *w4 = reinterpret_cast<const float4 *>(w);
+    float4 *o4 = reinterpret_cast<float4 *>(out);
+    for (int k = tid; k < n4; k += blockDim.x) {
+        const float4 a = x4[k];
+        const float4 b = w4[k];
+        float4 o;
+        o.x = a.x * scale * b.x;
+        o.y = a.y * scale * b.y;
+        o.z = a.z * scale * b.z;
+        o.w = a.w * scale * b.w;
+        o4[k] = o;
+    }
+    for (int j = (n4 << 2) + tid; j < n; j += blockDim.x) out[j] = x[j] * scale * w[j];
 }
 
 // x += y followed by out = rmsnorm(x) * w in one launch: the residual write and
@@ -3372,11 +3402,38 @@ extern "C" __global__ void rmsnorm_add(float *__restrict__ x,
     __shared__ float red[32];
     const int tid = threadIdx.x;
     float ss = 0.0f;
-    for (int i = tid; i < n; i += blockDim.x) {
-        const float v = x[i] + y[i];
-        x[i] = v;
+    float ss2 = 0.0f;
+    const int n4 = n >> 2;
+    float4 *x4 = reinterpret_cast<float4 *>(x);
+    const float4 *y4 = reinterpret_cast<const float4 *>(y);
+    int i = tid;
+    for (; i + (int)blockDim.x < n4; i += 2 * (int)blockDim.x) {
+        const float4 a = x4[i];
+        const float4 b = y4[i];
+        const float4 c = x4[i + blockDim.x];
+        const float4 d = y4[i + blockDim.x];
+        float4 u, v;
+        u.x = a.x + b.x; u.y = a.y + b.y; u.z = a.z + b.z; u.w = a.w + b.w;
+        v.x = c.x + d.x; v.y = c.y + d.y; v.z = c.z + d.z; v.w = c.w + d.w;
+        x4[i] = u;
+        x4[i + blockDim.x] = v;
+        ss += u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w;
+        ss2 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    if (i < n4) {
+        const float4 a = x4[i];
+        const float4 b = y4[i];
+        float4 u;
+        u.x = a.x + b.x; u.y = a.y + b.y; u.z = a.z + b.z; u.w = a.w + b.w;
+        x4[i] = u;
+        ss += u.x * u.x + u.y * u.y + u.z * u.z + u.w * u.w;
+    }
+    for (int j = (n4 << 2) + tid; j < n; j += blockDim.x) {
+        const float v = x[j] + y[j];
+        x[j] = v;
         ss += v * v;
     }
+    ss += ss2;
     ss = warp_reduce(ss);
     if ((tid & 31) == 0) red[tid >> 5] = ss;
     __syncthreads();
@@ -3387,7 +3444,19 @@ extern "C" __global__ void rmsnorm_add(float *__restrict__ x,
     }
     __syncthreads();
     const float scale = red[0];
-    for (int i = tid; i < n; i += blockDim.x) out[i] = x[i] * scale * w[i];
+    const float4 *w4 = reinterpret_cast<const float4 *>(w);
+    float4 *o4 = reinterpret_cast<float4 *>(out);
+    for (int k = tid; k < n4; k += blockDim.x) {
+        const float4 a = x4[k];
+        const float4 b = w4[k];
+        float4 o;
+        o.x = a.x * scale * b.x;
+        o.y = a.y * scale * b.y;
+        o.z = a.z * scale * b.z;
+        o.w = a.w * scale * b.w;
+        o4[k] = o;
+    }
+    for (int j = (n4 << 2) + tid; j < n; j += blockDim.x) out[j] = x[j] * scale * w[j];
 }
 
 // In-place RoPE for q (n_head) and k (n_kv), llama/GPT-J half-split layout.

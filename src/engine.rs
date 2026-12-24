@@ -7888,7 +7888,9 @@ impl Engine {
             }
             stats.iterations += 1;
             let token_start = Instant::now();
+            let t_smp = Instant::now();
             let next = sampler.sample(&logits, params, &history);
+            let el_smp = t_smp.elapsed().as_nanos() as u64;
             history.push(next);
             last_id = next;
             if std::env::var("TENSORHIVE_DEBUG_TOKENS").is_ok() {
@@ -7897,11 +7899,13 @@ impl Engine {
                 let top: Vec<String> = order.iter().take(5).map(|&i| format!("{i}:{:.2}", logits[i])).collect();
                 eprintln!("[dbg] gen token {next} top5: {}", top.join(" "));
             }
+            let t_tok = Instant::now();
             let piece = self.model.tok.decode_bytes(&[next]);
             let out = stopf.push(&piece);
             if !out.is_empty() || self.model.tok.is_control(next) {
                 on_token(next, &out);
             }
+            let el_tok = t_tok.elapsed().as_nanos() as u64;
             stats.generated += 1;
             // Benchmarks need fixed-length runs regardless of what greedy
             // decode emits; TENSORHIVE_NO_EOS_STOP disables the early break.
@@ -7909,7 +7913,26 @@ impl Engine {
             if !no_stop && (Some(next) == eos || stopf.hit() || self.model.tok.is_stop(next)) {
                 break;
             }
+            let t_fw = Instant::now();
             logits = self.forward(next)?;
+            let el_fw = t_fw.elapsed().as_nanos() as u64;
+            if std::env::var("TENSORHIVE_LOOPPROF").is_ok() {
+                static S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static T: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static F: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                use std::sync::atomic::Ordering::Relaxed;
+                S.fetch_add(el_smp, Relaxed);
+                T.fetch_add(el_tok, Relaxed);
+                F.fetch_add(el_fw, Relaxed);
+                let c = CNT.fetch_add(1, Relaxed) + 1;
+                if c % 32 == 0 {
+                    eprintln!("[loopprof] n{c} sample {:.2}ms tokio {:.2}ms forward {:.2}ms (avg)",
+                        S.load(Relaxed) as f64 / c as f64 / 1e6,
+                        T.load(Relaxed) as f64 / c as f64 / 1e6,
+                        F.load(Relaxed) as f64 / c as f64 / 1e6);
+                }
+            }
             let busy = token_start.elapsed();
             stats.token_ms.push(busy.as_secs_f32() * 1000.0);
             if std::env::var("TENSORHIVE_TOKEN_TRACE").is_ok() {
