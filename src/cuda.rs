@@ -29,6 +29,7 @@ pub type CudaMemcpyAsync =
     unsafe extern "C" fn(*mut c_void, *const c_void, usize, i32, *mut c_void) -> i32;
 type CudaSetDeviceFlags = unsafe extern "C" fn(i32) -> i32;
 type CudaHostRegister = unsafe extern "C" fn(*mut c_void, usize, u32) -> i32;
+type CudaHostGetDevicePointer = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, u32) -> i32;
 type CudaStreamWaitEvent = unsafe extern "C" fn(*mut c_void, *mut c_void, u32) -> i32;
 type CudaEventRecord = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
 type CudaHostUnregister = unsafe extern "C" fn(*mut c_void) -> i32;
@@ -276,6 +277,7 @@ pub struct Cuda {
     memcpy_async: Option<CudaMemcpyAsync>,
     stream_query: Option<CudaStreamQuery>,
     host_register: Option<CudaHostRegister>,
+    host_get_device_pointer: Option<CudaHostGetDevicePointer>,
     host_unregister: Option<CudaHostUnregister>,
     stream_wait_event: Option<CudaStreamWaitEvent>,
     event_record_rt: Option<CudaEventRecord>,
@@ -568,20 +570,23 @@ impl Cuda {
             // hundreds of microseconds per wake; spinning returns within
             // microseconds of GPU completion. Must be set before the context
             // is created - this is the runtime-init entry point.
-            if std::env::var("TENSORHIVE_CUDA_NOSPIN").is_err() {
-                if let Ok(f) = cudart_lib.get(b"cudaSetDeviceFlags\0") {
-                    let set_flags: CudaSetDeviceFlags = *f;
-                    // cudaDeviceScheduleSpin = 1
-                    let rc = set_flags(1);
-                    if std::env::var("TENSORHIVE_DEBUG_CUDA").is_ok() {
-                        eprintln!("[cuda] SetDeviceFlags(spin) rc={rc}");
-                    }
+            if let Ok(f) = cudart_lib.get(b"cudaSetDeviceFlags\0") {
+                let set_flags: CudaSetDeviceFlags = *f;
+                // cudaDeviceScheduleSpin|cudaDeviceMapHost = 1|8. MapHost is
+                // required for zero-copy expert-slab access even when spin is
+                // disabled for an experiment.
+                let flags = if std::env::var("TENSORHIVE_CUDA_NOSPIN").is_err() { 9 } else { 8 };
+                let rc = set_flags(flags);
+                if std::env::var("TENSORHIVE_DEBUG_CUDA").is_ok() {
+                    eprintln!("[cuda] SetDeviceFlags({flags}) rc={rc}");
                 }
             }
             let stream_query: Option<CudaStreamQuery> =
                 cudart_lib.get(b"cudaStreamQuery\0").ok().map(|s| *s);
             let host_register: Option<CudaHostRegister> =
                 cudart_lib.get(b"cudaHostRegister\0").ok().map(|s| *s);
+            let host_get_device_pointer: Option<CudaHostGetDevicePointer> =
+                cudart_lib.get(b"cudaHostGetDevicePointer\0").ok().map(|s| *s);
             let host_unregister: Option<CudaHostUnregister> =
                 cudart_lib.get(b"cudaHostUnregister\0").ok().map(|s| *s);
             let stream_wait_event: Option<CudaStreamWaitEvent> =
@@ -959,6 +964,7 @@ impl Cuda {
                             "qsa_attn_part_idx",
                             "qsa_attn_comb_idx",
                             "pos_set",
+                            "pos_inc",
                             "wg_pos_echo",
                             "wg_embed_expand",
                             "gemv_bf16",
@@ -1041,6 +1047,7 @@ impl Cuda {
                 memcpy_async,
                 stream_query,
                 host_register,
+                host_get_device_pointer,
                 host_unregister,
                 stream_wait_event,
                 event_record_rt,
@@ -3254,9 +3261,13 @@ impl Cuda {
     /// stream: without it WDDM may sit on the enqueued DMA until the sync
     /// point, defeating the overlap the copy was meant to create).
     pub fn flush_stream_raw(&self, stream: *mut c_void) {
-        if CUDA_CAPTURING.load(Ordering::Relaxed) {
-            return;
-        }
+        // Unlike flush_stream() this is used only for independent copy streams.
+        // Capture runs in ThreadLocal mode, so querying/flushing those streams
+        // from worker/watcher threads is legal while the decode thread captures.
+        // Suppressing this flush leaves zero-copy admissions unsubmitted in the
+        // WDDM user-mode buffer for exactly the interval when devres graphs need
+        // them most: the first capture window is spent almost entirely inside
+        // layer captures while prior graphs replay.
         if let (Some(q), false) = (self.stream_query, stream.is_null()) {
             unsafe { q(stream) };
         }
@@ -3289,11 +3300,25 @@ impl Cuda {
     /// address translation for the copy engine.
     pub fn host_register(&self, p: *mut c_void, bytes: usize) -> i32 {
         if let Some(f) = self.host_register {
-            // cudaHostRegisterPortable | cudaHostRegisterMapped = 0x01 | 0x02? use default 0
-            unsafe { f(p, bytes, 0) }
+            // cudaHostRegisterMapped: registrations already serve copy-engine
+            // DMA, and mapping additionally lets kernels read the same slab
+            // zero-copy when demand resolution cannot afford to wait for DMA.
+            unsafe { f(p, bytes, 2) }
         } else {
             -1
         }
+    }
+
+    /// Device-accessible address for a mapped pinned host allocation. This is
+    /// not necessarily the host virtual address on WDDM even under UVA.
+    pub fn host_device_pointer(&self, p: *mut c_void) -> *mut c_void {
+        if let Some(f) = self.host_get_device_pointer {
+            let mut out: *mut c_void = std::ptr::null_mut();
+            if unsafe { f(&mut out, p, 0) } == 0 {
+                return out;
+            }
+        }
+        std::ptr::null_mut()
     }
 
     #[allow(dead_code)]

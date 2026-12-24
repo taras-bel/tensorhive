@@ -6675,6 +6675,13 @@ extern "C" __global__ void qsa_attn_comb_idx(const float *__restrict__ part,
 // single-thread position store — stream-ordered, no host sync
 extern "C" __global__ void pos_set(unsigned *p, unsigned v) { *p = v; }
 
+// Monotone windowed-resolution epoch. Unlike pos_set this is replay-safe in
+// CUDA graphs: every replay increments the device cell, so recomputed
+// speculative positions never reuse a devres handshake sequence.
+extern "C" __global__ void pos_inc(unsigned *p) {
+    if (threadIdx.x == 0) atomicAdd(p, 1u);
+}
+
 // window-graph staging: copy the host-written pinned position into the device
 // position cell. The pinned word is rewritten by the host before each window
 // replay; the read must be volatile so the kernel does not cache a stale
@@ -7011,6 +7018,12 @@ extern "C" __global__ void miss_doorbell(const unsigned int *__restrict__ ctrl,
     const unsigned int want = ctrl[0];
     if (want == 0) return;
     const unsigned int seq = ctrl[1];
+    // Diagnostic sideband in the unused ring tail (host byte offsets 488/492):
+    // what THIS execution of the doorbell is actually waiting for. In graph
+    // replay a stale or mis-ordered device ctrl value is otherwise invisible
+    // from the host — the watcher only knows the pinned request sequence.
+    done_pin[121] = want;
+    done_pin[122] = seq;
     // unbounded wait: the watcher services misses through the copy engine
     // (~500us-class) and the chain must not proceed on unpatched entries —
     // a bounded bail here was a probe-build diagnostic and produces

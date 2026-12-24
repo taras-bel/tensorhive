@@ -1217,10 +1217,18 @@ impl ExpVram {
         fpos: [(i32, u64); 3],
         speculative: bool,
     ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, Option<std::sync::Arc<std::sync::atomic::AtomicU8>>)> {
+        static ENS_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace = *ENS_TRACE.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_DEVRES_DBG").is_some());
+        if trace {
+            eprintln!("[ensure] enter l{} e{}", key.0, key.1);
+        }
         if !self.deferred.is_empty() {
             self.reap_deferred();
         }
         if let Some(ent) = self.map.get_mut(&key) {
+            if trace {
+                eprintln!("[ensure] hit l{} e{}", key.0, key.1);
+            }
             self.hits += 1;
             ent.hot = true;
             let flag = self.pending.get(&key).cloned();
@@ -1245,6 +1253,9 @@ impl ExpVram {
             }
             return Some((ent.gate, ent.up, ent.down, flag));
         }
+        if trace {
+            eprintln!("[ensure] new-miss l{} e{}", key.0, key.1);
+        }
         self.misses += 1;
         let glen = conv_len(spec[0].0, gate.len(), spec[0].1);
         let ulen = conv_len(spec[1].0, up.len(), spec[1].1);
@@ -1268,6 +1279,9 @@ impl ExpVram {
                     break; // everything in flight is still uploading — wait it out
                 }
             }
+        }
+        if trace {
+            eprintln!("[ensure] alloc-begin l{} e{}", key.0, key.1);
         }
         let g = match self.pool_alloc(glen) {
             Some(p) => p,
@@ -1315,6 +1329,9 @@ impl ExpVram {
                 return None;
             }
         };
+        if trace {
+            eprintln!("[ensure] alloc-done l{} e{}", key.0, key.1);
+        }
         let flag = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let seq = self.seq_ctr;
         self.seq_ctr = self.seq_ctr.wrapping_add(1).max(2);
@@ -1357,6 +1374,9 @@ impl ExpVram {
                     if ok {
                         let mut submitted = true;
                         for (i, (_, len, dst)) in pieces.iter().enumerate() {
+                            if trace {
+                                eprintln!("[ensure] memcpy-begin l{} e{} piece{i} len{len}", key.0, key.1);
+                            }
                             let rc = unsafe {
                                 memcpy_async(
                                     *dst,
@@ -1366,12 +1386,21 @@ impl ExpVram {
                                     self.inline_stream,
                                 )
                             };
+                            if trace {
+                                eprintln!("[ensure] memcpy-end l{} e{} piece{i} rc{rc}", key.0, key.1);
+                            }
                             if rc != 0 { submitted = false; break; }
                         }
                         let eslot = if key.1 == usize::MAX { 256 } else { key.1.min(255) };
                         let slot_addr = self.pin_flags + (key.0.min(63) * 257 + eslot) * 4;
                         if submitted {
+                            if trace {
+                                eprintln!("[ensure] write-host-begin l{} e{}", key.0, key.1);
+                            }
                             submitted = self.cu.stream_write_value32(self.inline_stream, slot_addr as u64, seq);
+                            if trace {
+                                eprintln!("[ensure] write-host-end l{} e{} ok{submitted}", key.0, key.1);
+                            }
                         }
                         // the device mirror must carry the completion too: the
                         // WV device-side wait polls the device flagbuf slot, and
@@ -1380,9 +1409,26 @@ impl ExpVram {
                         // routing corruption that kept WV opt-in)
                         if submitted && self.flagbuf != 0 {
                             let dev_addr = self.flagbuf + ((key.0.min(63) * 257 + eslot) * 4) as u64;
+                            if trace {
+                                eprintln!("[ensure] write-dev-begin l{} e{}", key.0, key.1);
+                            }
                             submitted = self.cu.stream_write_value32(self.inline_stream, dev_addr, seq);
+                            if trace {
+                                eprintln!("[ensure] write-dev-end l{} e{} ok{submitted}", key.0, key.1);
+                            }
                         }
                         if submitted {
+                            // WDDM batches user-mode stream work until a query/sync.
+                            // Devres graph windows can run for milliseconds without a
+                            // host sync, so an unflushed inline admission would sit in
+                            // the command buffer while the doorbell spins waiting for it.
+                            if trace {
+                                eprintln!("[ensure] flush-begin l{} e{}", key.0, key.1);
+                            }
+                            self.cu.flush_stream_raw(self.inline_stream);
+                            if trace {
+                                eprintln!("[ensure] flush-end l{} e{}", key.0, key.1);
+                            }
                             INLINE_ADMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             self.map.insert(key, ExpEnt { gate: g, up: u, down: d, glen, ulen, dlen, bytes, hot: true });
                             self.pending.insert(key, flag.clone());
@@ -1419,6 +1465,9 @@ impl ExpVram {
             enq: std::time::Instant::now(),
             spec_bytes: if speculative { bytes as u64 } else { 0 },
         };
+        if trace {
+            eprintln!("[ensure] worker-send l{} e{}", key.0, key.1);
+        }
         let txc = if speculative { &self.tx_spec } else { &self.tx };
         if txc.send(job).is_err() {
             self.pool_free(g, glen);
@@ -1753,6 +1802,7 @@ struct DevRes {
     mirror: crate::cuda::DevBuf,   // n_layer*257*3 u64 — residency mirror
     tabs: crate::cuda::DevBuf,     // 64*256 bytes — per-layer indirection tables
     ctrl: crate::cuda::DevBuf,     // 64*256 bytes — device control-plane mirror (count/seq/entries)
+    winseq: crate::cuda::DevBuf,   // u32 monotone speculative-resolution epoch
     miss_scratch: crate::cuda::DevBuf, // 8 fallback expert slots, upload-only when cache admission fails
     miss_gstride: usize,
     miss_ustride: usize,
@@ -1792,12 +1842,84 @@ unsafe impl Sync for DevRes {}
 // lifetime topology; the memory itself never moves nor is released.
 static EXPERT_ARENAS: std::sync::OnceLock<Vec<(u64, std::sync::Arc<crate::tier::ArenaInner>, usize)>> =
     std::sync::OnceLock::new();
-// sorted-by-fpos translation index: (tensor_fpos, arena_base, len, registered)
-static ARENA_INDEX: std::sync::OnceLock<Vec<(u64, u64, u64, bool)>> = std::sync::OnceLock::new();
+// sorted-by-fpos translation index: (tensor_fpos, arena_base, len, registered, mapped_device_base)
+static ARENA_INDEX: std::sync::OnceLock<Vec<(u64, u64, u64, bool, u64)>> = std::sync::OnceLock::new();
 
-/// absolute file offset -> (RAM address, dma-registered) when the containing
-/// expert tensor is host-slabbed and the range fits inside it
-fn arena_translate(fpos: u64, len: usize) -> Option<(usize, bool)> {
+/// Host-resident Q8_0 conversion surface for expert tensors whose source
+/// dtype has no device kernel (currently the three IQ4_XS gate/up layers).
+/// The conversion output is large but bounded (~1.8GB for qwen4-35b), so it
+/// is materialized lazily per expert into a single kernel-mapped arena. The
+/// layout is the exact row-major result of concatenating per-piece
+/// requant_to_q8_0 outputs, which lets a raw file range translate to its
+/// future converted device range without an allocator or eviction policy.
+struct ConvHostTensor {
+    raw_fpos: u64,
+    raw_len: u64,
+    row_in: u64,
+    row_out: u64,
+    out_off: u64,
+}
+
+struct ConvHostSlab {
+    _arena: std::sync::Arc<crate::tier::ArenaInner>,
+    base: u64,
+    devbase: u64,
+    tensors: Vec<ConvHostTensor>,
+}
+
+static CONV_HOST: std::sync::OnceLock<ConvHostSlab> = std::sync::OnceLock::new();
+
+fn conv_host_location(fpos: u64, len: usize) -> Option<(usize, usize, usize)> {
+    let ch = CONV_HOST.get()?;
+    if ch.devbase == 0 {
+        return None;
+    }
+    let len64 = len as u64;
+    for t in &ch.tensors {
+        if fpos < t.raw_fpos || fpos + len64 > t.raw_fpos + t.raw_len {
+            continue;
+        }
+        let rel = fpos - t.raw_fpos;
+        if rel % t.row_in != 0 || len64 % t.row_in != 0 {
+            return None;
+        }
+        let row0 = rel / t.row_in;
+        let rows = len64 / t.row_in;
+        let out_off = t.out_off + row0 * t.row_out;
+        let out_len = rows * t.row_out;
+        return Some((
+            (ch.base + out_off) as usize,
+            (ch.devbase + out_off) as usize,
+            out_len as usize,
+        ));
+    }
+    None
+}
+
+fn conv_host_materialize(
+    fpos: u64,
+    len: usize,
+    dtype: u32,
+    cols: usize,
+    src: &[u8],
+    done: &mut std::collections::HashSet<(u64, usize)>,
+) -> Option<usize> {
+    let (host, dev, out_len) = conv_host_location(fpos, len)?;
+    let key = (fpos, len);
+    if !done.contains(&key) {
+        let conv = quant::requant_to_q8_0(dtype, src, cols).ok()?;
+        if conv.len() != out_len {
+            return None;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(conv.as_ptr(), host as *mut u8, out_len);
+        }
+        done.insert(key);
+    }
+    Some(dev)
+}
+
+fn arena_entry(fpos: u64, len: usize) -> Option<(usize, bool, usize)> {
     let idx = ARENA_INDEX.get()?;
     let mut lo = 0usize;
     let mut hi = idx.len();
@@ -1806,13 +1928,29 @@ fn arena_translate(fpos: u64, len: usize) -> Option<(usize, bool)> {
         if idx[mid].0 <= fpos { lo = mid + 1; } else { hi = mid; }
     }
     if lo == 0 { return None; }
-    let (base_fpos, abase, alen, reg) = idx[lo - 1];
+    let (base_fpos, abase, alen, reg, devbase) = idx[lo - 1];
     let off = fpos - base_fpos;
-    if off + len as u64 <= alen {
-        Some(((abase + off) as usize, reg))
-    } else {
-        None
+    if off + len as u64 > alen {
+        return None;
     }
+    let host = (abase + off) as usize;
+    let dev = if reg && devbase != 0 { (devbase + off) as usize } else { 0 };
+    Some((host, reg, dev))
+}
+
+/// absolute file offset -> (RAM address, dma-registered) when the containing
+/// expert tensor is host-slabbed and the range fits inside it
+fn arena_translate(fpos: u64, len: usize) -> Option<(usize, bool)> {
+    let (host, reg, _) = arena_entry(fpos, len)?;
+    Some((host, reg))
+}
+
+/// absolute file offset -> device-mapped zero-copy address when the slab was
+/// registered with cudaHostRegisterMapped. This address is for GPU kernels,
+/// not for copy engines or host access.
+fn arena_translate_dev(fpos: u64, len: usize) -> Option<usize> {
+    let (_, _, dev) = arena_entry(fpos, len)?;
+    if dev == 0 { None } else { Some(dev) }
 }
 
 pub struct Q4Exp {
@@ -1861,6 +1999,10 @@ pub struct Q4Exp {
     /// stale host-mode prefill graphs (tab_copy + ws.table) instead of the
     /// devres chain — the root cause of the graphed-devres corruption.
     devres_graphs: std::sync::Mutex<Vec<Option<usize>>>,
+    /// Windowed devres MoE segment graphs keyed by (layer,npos): one replay
+    /// covers every position's input copy, route resolution, expert chain and
+    /// combine. This namespace is disjoint from sequential devres graphs.
+    windev_graphs: std::sync::Mutex<Vec<Option<usize>>>,
     bf16sh: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     prev_experts: std::sync::Mutex<Vec<Vec<usize>>>,
     qsa1_graphs: std::sync::Mutex<Vec<Option<usize>>>,
@@ -1965,6 +2107,7 @@ impl Q4Exp {
             expert_graphs: std::sync::Mutex::new(Vec::new()),
             expert_gate_graphs: std::sync::Mutex::new(Vec::new()),
             devres_graphs: std::sync::Mutex::new(Vec::new()),
+            windev_graphs: std::sync::Mutex::new(Vec::new()),
             bf16sh: std::sync::Mutex::new(std::collections::HashMap::new()),
             prev_experts: std::sync::Mutex::new(Vec::new()),
             qsa1_graphs: std::sync::Mutex::new(Vec::new()),
@@ -2107,6 +2250,14 @@ impl Q4Exp {
                         let mir = cu.alloc_buf(nl * 257 * 3 * 8);
                         let tabs = cu.alloc_buf(64 * 256);
                         let ctrl = cu.alloc_buf(64 * 256);
+                        let winseq = cu.alloc_buf(4);
+                        if let Some(ws) = &winseq {
+                            let seed = 1u32 << 20;
+                            let bytes: &[u8] = unsafe {
+                                std::slice::from_raw_parts((&seed as *const u32) as *const u8, 4)
+                            };
+                            let _ = cu.upload_bytes(ws, bytes);
+                        }
                         // Fallback miss scratch: eight worst-case expert slots,
                         // preallocated outside the cache. Cache admission can
                         // fail once the no-eviction devres cache fills; those
@@ -2151,7 +2302,7 @@ impl Q4Exp {
                         // per possible miss position
                         let pd_stride = 9 * e.cfg.n_embd * 4;
                         let pindata = cu.pinned_alloc(64 * pd_stride);
-                        if let (Some(mir), Some(tabs), Some(ctrl), Some(miss_scratch)) = (mir, tabs, ctrl, miss_scratch) {
+                        if let (Some(mir), Some(tabs), Some(ctrl), Some(winseq), Some(miss_scratch)) = (mir, tabs, ctrl, winseq, miss_scratch) {
                             if !pinring.is_null() && !pindata.is_null() {
                                 unsafe { std::ptr::write_bytes(pinring, 0, 64 * 512) };
                                 unsafe { std::ptr::write_bytes(pindata, 0, 64 * pd_stride) };
@@ -2159,6 +2310,7 @@ impl Q4Exp {
                                     mirror: mir,
                                     tabs,
                                     ctrl,
+                                    winseq,
                                     miss_scratch,
                                     miss_gstride,
                                     miss_ustride,
@@ -4645,25 +4797,102 @@ impl Q4Exp {
         // Registration failure (e.g. large-page incompatibility on some
         // driver stacks) only costs the zero-copy path, not correctness.
         let cu = self.w.cuda.as_ref();
-        let mut index: Vec<(u64, u64, u64, bool)> = Vec::with_capacity(arenas.len());
+        let mut index: Vec<(u64, u64, u64, bool, u64)> = Vec::with_capacity(arenas.len());
         let mut nreg = 0usize;
+        let mut nmap = 0usize;
         for (fpos, ar, len) in &arenas {
             let base = crate::tier::arena_base(ar);
             let reg = match cu {
                 Some(cu) => cu.host_register(base as *mut std::ffi::c_void, *len) == 0,
                 None => false,
             };
+            let devbase = if reg {
+                match cu {
+                    Some(cu) => cu.host_device_pointer(base as *mut std::ffi::c_void) as u64,
+                    None => 0,
+                }
+            } else {
+                0
+            };
             if reg { nreg += 1; }
-            index.push((*fpos, base as u64, *len as u64, reg));
+            if devbase != 0 { nmap += 1; }
+            index.push((*fpos, base as u64, *len as u64, reg, devbase));
         }
         index.sort_by_key(|e| e.0);
+
+        // Reserve one kernel-mapped conversion surface for dtypes that are
+        // lifted to Q8_0 at admission time. The bytes are filled lazily per
+        // expert by the devres watcher; keeping the whole surface resident
+        // avoids both per-expert cudaHostRegister calls and any lifetime/
+        // recycling question while a captured graph may still be executing.
+        let mut conv_tensors: Vec<ConvHostTensor> = Vec::new();
+        let mut conv_total = 0u64;
+        for l in 0..self.cfg.n_layer {
+            for (kind, cols) in [
+                ("ffn_gate_exps.weight", self.cfg.n_embd),
+                ("ffn_up_exps.weight", self.cfg.n_embd),
+                ("ffn_down_exps.weight", self.cfg.ff_exp),
+            ] {
+                let name = format!("blk.{l}.{kind}");
+                let Some(t) = self.w.g.tensor(&name) else { continue };
+                if !quant::needs_q8_requant(t.dtype) { continue; }
+                let Ok(len) = self.w.g.tensor_nbytes(t) else { continue };
+                let (shard, fpos) = self.w.g.tensor_file_pos(t);
+                if shard != 0 { continue; }
+                let Ok(row_in) = quant::nbytes(t.dtype, cols) else { continue };
+                if row_in == 0 || len % row_in != 0 { continue; }
+                let row_out = (cols / 32 * 34) as u64;
+                let rows = (len / row_in) as u64;
+                conv_total = (conv_total + 4095) & !4095;
+                conv_tensors.push(ConvHostTensor {
+                    raw_fpos: fpos,
+                    raw_len: len as u64,
+                    row_in: row_in as u64,
+                    row_out,
+                    out_off: conv_total,
+                });
+                conv_total += rows * row_out;
+            }
+        }
+        let mut conv_gb = 0f64;
+        let mut conv_mapped = false;
+        if !conv_tensors.is_empty()
+            && CONV_HOST.get().is_none()
+            && std::env::var_os("TENSORHIVE_Q4_DEVRES").is_some()
+        {
+            let ar = crate::tier::AlignedBytes::arena(conv_total as usize + (1 << 20));
+            let base = crate::tier::arena_base(&ar);
+            let mut devbase = 0u64;
+            if base != 0 {
+                if let Some(cu) = cu {
+                    if cu.host_register(base as *mut std::ffi::c_void, conv_total as usize) == 0 {
+                        devbase = cu.host_device_pointer(base as *mut std::ffi::c_void) as u64;
+                    }
+                }
+            }
+            if devbase != 0 {
+                conv_gb = conv_total as f64 / 1e9;
+                conv_mapped = true;
+                let _ = CONV_HOST.set(ConvHostSlab {
+                    _arena: ar,
+                    base: base as u64,
+                    devbase,
+                    tensors: conv_tensors,
+                });
+            }
+        }
         let gb: f64 = arenas.iter().map(|(_, _, l)| *l as f64).sum::<f64>() / 1e9;
         eprintln!(
-            "[qwen4exp] expert host slabs: {gb:.1} GB in {:.1}s, {} arenas, {nreg} dma-registered{}",
+            "[qwen4exp] expert host slabs: {gb:.1} GB in {:.1}s, {} arenas, {nreg} dma-registered, {nmap} kernel-mapped{}{}",
             t0.elapsed().as_secs_f32(),
             arenas.len(),
             if skipped > 0 {
                 format!(", RAM-capped: {:.1} GB left on disk path", skipped as f64 / 1e9)
+            } else {
+                String::new()
+            },
+            if conv_mapped {
+                format!(", q8-conv surface {conv_gb:.2} GB kernel-mapped")
             } else {
                 String::new()
             }
@@ -4894,15 +5123,31 @@ impl Q4Exp {
                     unsafe { std::ptr::read_volatile(p as *const u64) }
                 };
                 let dbg = std::env::var_os("TENSORHIVE_Q4_DEVRES_DBG").is_some();
+                let t0 = std::time::Instant::now();
                 let mut scan_count = 0u64;
+                let mut conv_done: std::collections::HashSet<(u64, usize)> = std::collections::HashSet::new();
                 loop {
                     let mut any = false;
                     scan_count += 1;
                     if dbg && scan_count >= 2000 {
-                        let s0 = ctx.ring;
-                        eprintln!("[watcher] slot0 req={:x} done={} seq={} bytes16-32={:02x?}",
-                            vr64(s0 + 480), vr(s0 + 4), vr(s0 + 8),
-                            unsafe { std::slice::from_raw_parts(s0 as *const u8, 32) });
+                        let mut states: Vec<String> = Vec::new();
+                        for ll in 0..ctx.geom.len().min(64) {
+                            let sl = ctx.ring + ll * 512;
+                            let (rseq, target) = devres_req_valid_host(vr64(sl + 480)).unwrap_or((0, 0));
+                            let dn = vr(sl + 4);
+                            let dw = vr(sl + 488);
+                            let ds = vr(sl + 492);
+                            if (rseq != 0 && rseq != dn) || (dw != 0 && ds != dn) {
+                                states.push(format!("l{ll}:rq{rseq}/t{target}/dn{dn}/dw{dw}/ds{ds}"));
+                                if states.len() >= 4 { break; }
+                            }
+                        }
+                        if states.is_empty() {
+                            let s0 = ctx.ring;
+                            states.push(format!("idle-slot0 req={:x} done={} seq={} dwant={} dseq={}",
+                                vr64(s0 + 480), vr(s0 + 4), vr(s0 + 8), vr(s0 + 488), vr(s0 + 492)));
+                        }
+                        eprintln!("[watcher] +{:.1}ms active {}", t0.elapsed().as_secs_f32()*1000.0, states.join(" | "));
                         scan_count = 0;
                     }
                     for l in 0..ctx.geom.len().min(64) {
@@ -4932,7 +5177,7 @@ impl Q4Exp {
                             continue;
                         }
                         if dbg {
-                            eprintln!("[watcher] l{l} seq{seq} target{target}");
+                            eprintln!("[watcher] +{:.1}ms l{l} seq{seq} target{target}", t0.elapsed().as_secs_f32()*1000.0);
                         }
                         // upload-stall service: every missed expert is admitted
                         // through the ordinary cache path and the chain waits on
@@ -4954,9 +5199,6 @@ impl Q4Exp {
                             (*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void),
                         )> = Vec::new();
                         for &(pos, e) in &entries {
-                            if dbg {
-                                eprintln!("[watcher] l{l} seq{seq} miss pos{pos} e{e}");
-                            }
                             let (g, u, d) = &ctx.geom[l];
                             let esz = g.rows * g.rb;
                             let usz = u.rows * u.rb;
@@ -4970,7 +5212,107 @@ impl Q4Exp {
                                 (u.shard, u.base + (e * usz) as u64),
                                 (d.shard, d.base + (e * dsz) as u64),
                             ];
-                            let admitted = ctx.ev.lock().unwrap().ensure((l, e), gb, ub, db, spec, fpos, false);
+                            // Zero-copy eligibility must be decided BEFORE ensure():
+                            // a demand inline admission itself submits DMA and can
+                            // block behind the doorbell/compute backlog. When the
+                            // host slab is kernel-mapped, correctness uses those
+                            // bytes directly and cache rehydration is only a
+                            // background speculative worker job.
+                            let mut hz = [0usize; 3];
+                            let mut hz_ok = std::env::var_os("TENSORHIVE_Q4_NOHOSTZCOPY").is_none();
+                            for (i, (fp, len)) in [
+                                (fpos[0], gb.len()),
+                                (fpos[1], ub.len()),
+                                (fpos[2], db.len()),
+                            ].iter().enumerate()
+                            {
+                                let piece_ok = fp.0 == 0 && if quant::needs_q8_requant(spec[i].0) {
+                                    conv_host_location(fp.1, *len).is_some()
+                                } else {
+                                    match arena_translate_dev(fp.1, *len) {
+                                        Some(ptr) => { hz[i] = ptr; true }
+                                        None => false,
+                                    }
+                                };
+                                hz_ok = hz_ok && piece_ok;
+                            }
+                            let es0 = std::time::Instant::now();
+                            if dbg {
+                                eprintln!("[watcher] +{:.1}ms l{l} seq{seq} lock-begin pos{pos} e{e}", t0.elapsed().as_secs_f32()*1000.0);
+                            }
+                            let mut evg = ctx.ev.lock().unwrap();
+                            if dbg {
+                                eprintln!("[watcher] +{:.1}ms l{l} seq{seq} lock-got pos{pos} e{e} lock{:.2}ms",
+                                    t0.elapsed().as_secs_f32()*1000.0,
+                                    es0.elapsed().as_secs_f32()*1000.0);
+                            }
+                            let admitted = evg.ensure((l, e), gb, ub, db, spec, fpos, hz_ok);
+                            drop(evg);
+                            if dbg {
+                                let cls = match &admitted {
+                                    Some((_, _, _, None)) => "cache-ready",
+                                    Some((_, _, _, Some(_))) => "cache-pending",
+                                    None => "cache-none",
+                                };
+                                eprintln!("[watcher] +{:.1}ms l{l} seq{seq} miss pos{pos} e{e} {cls} ensure{:.2}ms",
+                                    t0.elapsed().as_secs_f32()*1000.0,
+                                    es0.elapsed().as_secs_f32()*1000.0);
+                            }
+                            // Correctness must not depend on copy-engine completion:
+                            // on this WDDM stack compute work queued behind a spinning
+                            // doorbell starves independent DMA streams (memcmatrix
+                            // platform probe), and graph replay makes the backlog
+                            // maximal. Registered expert slabs are kernel-mapped, so
+                            // the current resolution can read the source weights
+                            // zero-copy while the cache upload continues in the
+                            // background for future hits. Numerics are unchanged:
+                            // the gemv reads exactly the same quantized bytes.
+                            let mut conv_ms = 0f32;
+                            if hz_ok && !matches!(admitted, Some((_, _, _, None))) {
+                                let srcs = [gb, ub, db];
+                                let lens = [gb.len(), ub.len(), db.len()];
+                                for i in 0..3 {
+                                    if !quant::needs_q8_requant(spec[i].0) {
+                                        continue;
+                                    }
+                                    let tc = std::time::Instant::now();
+                                    match conv_host_materialize(
+                                        fpos[i].1,
+                                        lens[i],
+                                        spec[i].0,
+                                        spec[i].1,
+                                        srcs[i],
+                                        &mut conv_done,
+                                    ) {
+                                        Some(ptr) => hz[i] = ptr,
+                                        None => {
+                                            hz_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    conv_ms += tc.elapsed().as_secs_f32() * 1000.0;
+                                }
+                            }
+                            if hz_ok {
+                                let st = slot + 80 + pos * 24;
+                                let (vg, vu, vd, kind) = match &admitted {
+                                    Some((gp, up, dp, None)) => (*gp as u64, *up as u64, *dp as u64, "device-ready"),
+                                    _ => (hz[0] as u64, hz[1] as u64, hz[2] as u64, "host-zero-copy"),
+                                };
+                                unsafe {
+                                    std::ptr::write_volatile(st as *mut u64, vg);
+                                    std::ptr::write_volatile((st + 8) as *mut u64, vu);
+                                    std::ptr::write_volatile((st + 16) as *mut u64, vd);
+                                }
+                                if dbg {
+                                    if conv_ms > 0.0 {
+                                        eprintln!("[watcher] +{:.1}ms l{l} seq{seq} {kind} pos{pos} e{e} conv{conv_ms:.1}ms", t0.elapsed().as_secs_f32()*1000.0);
+                                    } else {
+                                        eprintln!("[watcher] +{:.1}ms l{l} seq{seq} {kind} pos{pos} e{e}", t0.elapsed().as_secs_f32()*1000.0);
+                                    }
+                                }
+                                continue;
+                            }
                             if admitted.is_some() {
                                 cache_entries.push((pos, e));
                                 continue;
@@ -5017,6 +5359,9 @@ impl Q4Exp {
                                     if inline_ok {
                                         inline_ok = cu_w.stream_write_value32(inline_stream, flagp as u64, seq);
                                     }
+                                    if inline_ok {
+                                        cu_w.flush_stream_raw(inline_stream);
+                                    }
                                     if !inline_ok {
                                         // A partial submission cannot be trusted; drain it
                                         // before the worker fallback rewrites the slot.
@@ -5025,6 +5370,9 @@ impl Q4Exp {
                                 }
                             }
                             if inline_ok {
+                                if dbg {
+                                    eprintln!("[watcher] +{:.1}ms l{l} seq{seq} scratch-inline pos{pos} e{e}", t0.elapsed().as_secs_f32()*1000.0);
+                                }
                                 scratch_pending.push((pos, seq, None, ptrs));
                                 continue;
                             }
@@ -5053,6 +5401,9 @@ impl Q4Exp {
                                 spec_bytes: 0,
                             };
                             if ctx.ev.lock().unwrap().tx.send(job).is_ok() {
+                                if dbg {
+                                    eprintln!("[watcher] +{:.1}ms l{l} seq{seq} scratch-worker pos{pos} e{e}", t0.elapsed().as_secs_f32()*1000.0);
+                                }
                                 scratch_pending.push((pos, seq, Some(flag), ptrs));
                             } else {
                                 eprintln!("[watcher] scratch upload enqueue failed l{l} e{e}");
@@ -5142,14 +5493,21 @@ impl Q4Exp {
 
                             if !pending.is_empty() || !scratch_pending.is_empty() {
                                 if !slow_warned && wait_start.elapsed() > std::time::Duration::from_secs(2) {
-                                    eprintln!("[watcher] upload completion slow l{l}");
+                                    let pinline = scratch_pending.iter().filter(|x| x.2.is_none()).map(|x| x.0).collect::<Vec<_>>();
+                                    let pworker = scratch_pending.iter().filter(|x| x.2.is_some()).map(|x| x.0).collect::<Vec<_>>();
+                                    let pcache = pending.iter().map(|x| format!("p{}e{}", x.0, x.1)).collect::<Vec<_>>();
+                                    eprintln!("[watcher] +{:.1}ms upload completion slow l{l} wait{:.1}ms cache={pcache:?} scratch-inline={pinline:?} scratch-worker={pworker:?}",
+                                        t0.elapsed().as_secs_f32()*1000.0,
+                                        wait_start.elapsed().as_secs_f32()*1000.0);
                                     slow_warned = true;
                                 }
                                 std::hint::spin_loop();
                             }
                         }
                         if dbg {
-                            eprintln!("[watcher] l{l} seq{seq} uploaded {target} misses");
+                            eprintln!("[watcher] +{:.1}ms l{l} seq{seq} uploaded {target} misses wait{:.1}ms",
+                                t0.elapsed().as_secs_f32()*1000.0,
+                                wait_start.elapsed().as_secs_f32()*1000.0);
                         }
                         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                         unsafe { std::ptr::write_volatile((slot + 4) as *mut u32, seq) };
@@ -5276,7 +5634,6 @@ impl Q4Exp {
     ) -> Option<()> {
         let dr = self.devres.as_ref()?;
         let cu = self.w.cuda.as_ref()?;
-        let hcws = self.hcws.as_ref()?;
         let slot = l % 64;
         let tab_ptr = unsafe { dr.tabs.ptr().add(slot * 256) };
         let ring = unsafe { (dr.pinring as *mut u8).add(slot * 512) };
@@ -5290,20 +5647,13 @@ impl Q4Exp {
 
         {
             // Speculative windows recompute rejected positions, so the absolute
-            // model position is NOT a unique resolution sequence. A stale done
-            // word with the same seq would release the doorbell before the new
-            // miss set was serviced. Use a monotone synthetic epoch instead;
-            // route_resolve consumes posd only for this sequence here.
-            static WINSEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1 << 20);
-            let seqpos = WINSEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut a_p = hcws.posd.ptr();
-            let mut a_v = seqpos as i32;
-            let mut args = [
-                crate::cuda::Cuda::arg_ptr(&mut a_p),
-                crate::cuda::Cuda::arg_i32(&mut a_v),
-            ];
-            if !cu.launch("pos_set", 1, 1, 0, &mut args) {
-                eprintln!("[devres] win seq publish failed l{l} p{pos}");
+            // model position is NOT a unique resolution sequence. Increment a
+            // dedicated device epoch instead: this is graph-replay safe and
+            // immune to attention paths overwriting the ordinary posd cell.
+            let mut a_p = dr.winseq.ptr();
+            let mut args = [crate::cuda::Cuda::arg_ptr(&mut a_p)];
+            if !cu.launch("pos_inc", 1, 32, 0, &mut args) {
+                eprintln!("[devres] win seq increment failed l{l} p{pos}");
                 return None;
             }
         }
@@ -5314,7 +5664,7 @@ impl Q4Exp {
             let mut a_tab = tab_ptr;
             let mut a_misss = misss;
             let mut a_misscnt = misscnt;
-            let mut a_pos = hcws.posd.ptr();
+            let mut a_pos = dr.winseq.ptr();
             let mut a_layer: i32 = l as i32;
             let mut a_nexp: i32 = 256;
             let mut a_k: i32 = (nexp - 1) as i32;
@@ -10889,6 +11239,9 @@ impl Q4Exp {
                     let m = self.expert_mats(l).ok_or_else(|| anyhow::anyhow!("no expert mats"))?;
                     let mix = m.0.0 != m.1.0;
                     let tab_ptr = unsafe { dr.tabs.ptr().add((l % 64) * 256) };
+                    let windcheck = std::env::var_os("TENSORHIVE_Q4_WINDEVRES_CHECK").is_some();
+                    let wkey = (l % 64) * 8 + (npos - 1).min(7);
+                    let runseg = |eng: &Self| -> Option<()> {
                     for p in 0..npos {
                         // moe input: copy mixed slice into the single-pos workspace
                         {
@@ -10902,12 +11255,14 @@ impl Q4Exp {
                                 crate::cuda::Cuda::arg_i64(&mut a_n),
                             ];
                             if !cu.launch("dcopy", ((n_embd + 255) / 256) as u32, 256, 0, &mut args) {
-                                anyhow::bail!("win mixed copy failed l{l}");
+                                eprintln!("win mixed copy failed l{l}");
+                                return None;
                             }
                         }
                         let logits_ptr = unsafe { (ww.router_w.ptr() as *mut u8).add(p * rslot * 4) as *mut std::ffi::c_void };
-                        if self.expert_chain_devres_win_res(l, pos0 + p, mix, 9, logits_ptr).is_none() {
-                            anyhow::bail!("win devres resolution failed l{l} p{p}");
+                        if eng.expert_chain_devres_win_res(l, pos0 + p, mix, 9, logits_ptr).is_none() {
+                            eprintln!("win devres resolution failed l{l} p{p}");
+                            return None;
                         }
                         if std::env::var_os("TENSORHIVE_Q4_WINDEVRES_CHECK").is_some() {
                             // Diagnostic only: drain the stream and compare the
@@ -10951,12 +11306,13 @@ impl Q4Exp {
                                 }
                             }
                         }
-                        if self.expert_chain_kernels(
+                        if eng.expert_chain_kernels(
                             std::ptr::null(), tab_ptr,
                             m.0, m.1, m.2, m.3, m.4, m.5,
                             9, cfg.ff_exp, n_embd, true, false,
                         ).is_none() {
-                            anyhow::bail!("win devres moe chain failed l{l} p{p}");
+                            eprintln!("win devres moe chain failed l{l} p{p}");
+                            return None;
                         }
                         // combine: position-strided res/inj, out = ews.ff
                         {
@@ -10977,9 +11333,20 @@ impl Q4Exp {
                                 crate::cuda::Cuda::arg_f32(&mut a_inv),
                             ];
                             if !cu.launch("hc_combine_dev", ((hce + 255) / 256) as u32, 256, 0, &mut args) {
-                                anyhow::bail!("win ffn combine failed l{l}");
+                                eprintln!("win ffn combine failed l{l}");
+                                return None;
                             }
                         }
+                    }
+                        Some(())
+                    };
+                    let ran = if windcheck {
+                        runseg(self).is_some()
+                    } else {
+                        self.run_maybe_graphed(&self.windev_graphs, wkey, cu, runseg)
+                    };
+                    if !ran {
+                        anyhow::bail!("win devres moe segment failed l{l}");
                     }
                     WIN_MOE_NS.fetch_add(__tmoe.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                 } else {
