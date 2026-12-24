@@ -11036,6 +11036,10 @@ impl Q4Exp {
                 return false;
             }
         }
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("[moewinb] engaged");
+        }
         true
     }
 
@@ -12121,9 +12125,10 @@ impl Q4Exp {
                 // layer-end state to what the per-position fallback produced.
                 let __tqsa = std::time::Instant::now();
                 // Batched amortized attention-side: projections read once per
-                // window instead of per position. Opt-in while validating;
-                // bitwise-identical per-position numerics by kernel design.
-                let qsawinb = std::env::var_os("TENSORHIVE_Q4_QSAWINB").is_some()
+                // window instead of per position. Default-on: bitwise-validated
+                // (0/48 random-draft rollback) and ABBA-proven win; kill-switch
+                // TENSORHIVE_Q4_NOQSAWINB=1 restores per-position chains.
+                let qsawinb = std::env::var_os("TENSORHIVE_Q4_NOQSAWINB").is_none()
                     && self.qsa_win_batched_attn(ww, l, pos0, npos).is_some();
                 if !qsawinb {
                 for p in 0..npos {
@@ -12420,7 +12425,7 @@ impl Q4Exp {
                 wev_m3.set(wev_m3.get() | (1u64 << l));
                 // position-parallel MoE: per-position tables, five folded
                 // launches cover the whole window (TENSORHIVE_Q4_MOEWINB=1)
-                let batched = (std::env::var_os("TENSORHIVE_Q4_MOEWINB").is_some()
+                let batched = (std::env::var_os("TENSORHIVE_Q4_NOMOEWINB").is_none()
                     && self.moe_win_pospar(ww, cu, l, &routes, npos))
                     // positions-batched MoE: one union-table chain covers the whole
                     // window — opt-in while validated (TENSORHIVE_Q4_WINBATCH=1)
