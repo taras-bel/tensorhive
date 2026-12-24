@@ -483,15 +483,15 @@ impl Q35State {
 pub struct Q35Exp {
     pub cfg: Q35Config,
     pub w: Q35Weights,
-    attn_norm: Vec<Vec<f32>>,
-    post_norm: Vec<Vec<f32>>,
-    attn_q_norm: Vec<Vec<f32>>,
-    attn_k_norm: Vec<Vec<f32>>,
-    ssm_conv: Vec<Vec<f32>>,
-    ssm_dt: Vec<Vec<f32>>,
-    ssm_a: Vec<Vec<f32>>,
-    ssm_norm: Vec<Vec<f32>>,
-    output_norm: Vec<f32>,
+    pub attn_norm: Vec<Vec<f32>>,
+    pub post_norm: Vec<Vec<f32>>,
+    pub attn_q_norm: Vec<Vec<f32>>,
+    pub attn_k_norm: Vec<Vec<f32>>,
+    pub ssm_conv: Vec<Vec<f32>>,
+    pub ssm_dt: Vec<Vec<f32>>,
+    pub ssm_a: Vec<Vec<f32>>,
+    pub ssm_norm: Vec<Vec<f32>>,
+    pub output_norm: Vec<f32>,
 }
 
 impl Q35Exp {
@@ -788,16 +788,26 @@ impl Q35Exp {
             q_heads[h * hd..(h + 1) * hd].copy_from_slice(&normed);
             gates[h * hd..(h + 1) * hd].copy_from_slice(&q_full[h * 2 * hd + hd..(h + 1) * 2 * hd]);
         }
+        if std::env::var_os("TENSORHIVE_Q35_TRACE").is_some() && pos == 0 {
+            trace_vec(&format!("l{l}.k_raw"), &k_cur);
+        }
         for h in 0..nkv {
             let mut normed = vec![0f32; hd];
             rms_norm_into(&k_cur[h * hd..(h + 1) * hd], &self.attn_k_norm[l], cfg.eps, &mut normed);
             k_cur[h * hd..(h + 1) * hd].copy_from_slice(&normed);
+        }
+        if std::env::var_os("TENSORHIVE_Q35_TRACE").is_some() && pos == 0 {
+            trace_vec(&format!("l{l}.k_normed"), &k_cur);
         }
         for h in 0..nh {
             rope_neox_partial(&mut q_heads[h * hd..(h + 1) * hd], pos, cfg.rope_dim, cfg.rope_base);
         }
         for h in 0..nkv {
             rope_neox_partial(&mut k_cur[h * hd..(h + 1) * hd], pos, cfg.rope_dim, cfg.rope_base);
+        }
+        if std::env::var_os("TENSORHIVE_Q35_TRACE").is_some() && pos == 0 {
+            trace_vec(&format!("l{l}.q_roped"), &q_heads);
+            trace_vec(&format!("l{l}.k_roped"), &k_cur);
         }
 
         st.kv_k[l].extend_from_slice(&k_cur);
@@ -821,8 +831,14 @@ impl Q35Exp {
                 crate::simd::waxpy(oh, att[pi], vb);
             }
         }
+        if std::env::var_os("TENSORHIVE_Q35_TRACE").is_some() && pos == 0 {
+            trace_vec(&format!("l{l}.attn_raw"), &out);
+        }
         for d in 0..nh * hd {
             out[d] *= sigmoid(gates[d]);
+        }
+        if std::env::var_os("TENSORHIVE_Q35_TRACE").is_some() && pos == 0 {
+            trace_vec(&format!("l{l}.attn_gated"), &out);
         }
         self.w.matvec_auto(&format!("blk.{l}.attn_output.weight"), &out)
     }

@@ -2196,10 +2196,39 @@ fn generate_qwen35(
     let mut sampler = Sampler::new(params.seed);
     let mut pending: Vec<u8> = Vec::new();
     let mut recent: Vec<u32> = Vec::new();
+    // device-resident decode path: whole token forward enqueued on the GPU
+    // stream, one sync per token. Falls back to the host forward when
+    // unavailable or disabled.
+    let dev = if std::env::var_os("TENSORHIVE_Q35_NODEV").is_some() {
+        None
+    } else {
+        let d = tensorhive::qwen35dev::Q35Dev::new(&eng, 8192);
+        if d.is_some() {
+            eprintln!("[qwen35] device-resident decode active");
+        }
+        d
+    };
+    let vocab = eng.cfg.n_embd; // placeholder; real vocab resolved below
+    let vocab = if let Some(d) = &dev { d.head_vocab() } else { vocab };
+    let mut fwd = |eng: &tensorhive::qwen35::Q35Exp, st: &mut Q35State, t: u32, logits_out: &mut Vec<f32>| -> Result<()> {
+        if let Some(d) = &dev {
+            let emb = eng.w.embedding_row(t, eng.cfg.n_embd)?;
+            if !d.forward_step(&emb, st.pos) {
+                anyhow::bail!("qwen35 device forward failed at pos {}", st.pos);
+            }
+            let lg = d.read_logits(vocab).ok_or_else(|| anyhow::anyhow!("qwen35 device readback failed"))?;
+            *logits_out = lg;
+            st.pos += 1;
+            Ok(())
+        } else {
+            *logits_out = eng.forward(st, t)?;
+            Ok(())
+        }
+    };
     let t_prefill = std::time::Instant::now();
     let mut logits = Vec::new();
     for &t in &ids {
-        logits = eng.forward(&mut st, t)?;
+        fwd(&eng, &mut st, t, &mut logits)?;
     }
     let prefill_ms = t_prefill.elapsed().as_millis();
 
@@ -2228,7 +2257,7 @@ fn generate_qwen35(
         if generated >= params.max_tokens {
             break;
         }
-        logits = eng.forward(&mut st, next)?;
+        fwd(&eng, &mut st, next, &mut logits)?;
         decode_ms += t_step.elapsed().as_secs_f32() * 1000.0;
     }
     if !pending.is_empty() {

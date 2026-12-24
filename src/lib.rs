@@ -19,6 +19,7 @@ pub mod passport;
 pub mod posread;
 pub mod quant;
 pub mod qwen35;
+pub mod qwen35dev;
 pub mod quant_iq_tables;
 pub mod qwen4exp;
 pub mod safetensors;

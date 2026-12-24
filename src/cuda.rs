@@ -869,6 +869,17 @@ impl Cuda {
                     // Activation-path kernels used by the device forward.
                     if ptx_ready {
                         for name in [
+                            "fwht1024",
+                            "perm_vhead",
+                            "gdn_conv_step",
+                            "l2norm_rows",
+                            "gdn_recurrence",
+                            "gdn_gated_norm",
+                            "rope_partial_q35",
+                            "qgate_split",
+                            "sigmoid_gate_inplace",
+                            "silu_mul_inplace",
+                            "vadd_inplace",
                             "rmsnorm",
                             "rmsnorm_add",
                             "rmsnorm_heads",
@@ -6839,7 +6850,21 @@ pub fn gemv_batch_dp4a_raw(
     /// Return a device weight in the requested representation, replacing a
     /// cached entry of the other kind. Mixing f16 and quantized buffers under
     /// the same tensor name would make a later GEMV read f16 bytes as quants.
-    fn weight_ref(
+        /// Public raw-pointer accessor over the resident quantized-weight cache.
+    /// Uploads lazily on first use exactly like weight_ref; the pointer is
+    /// stable for the lifetime of the cache entry.
+    pub fn weight_ptr_quant(
+        &self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        dtype: u32,
+        bytes: &[u8],
+    ) -> Option<*mut c_void> {
+        self.weight_ref(name, rows, cols, dtype, bytes, Kind::Quant).map(|w| w.ptr)
+    }
+
+fn weight_ref(
         &self,
         name: &str,
         rows: usize,

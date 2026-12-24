@@ -194,12 +194,13 @@ extern "C" __global__ void gdn_conv_step(const float *__restrict__ xin,
     for (int k = 0; k < hlen; k++) {
         acc += w[k + dc * c] * hist[c * hlen + k];
     }
-    acc += w[dc - 1 + dc * c] * xin[c];
+    const float xv = xin[c]; // cache before the in-place out write clobbers it
+    acc += w[dc - 1 + dc * c] * xv;
     out[c] = acc / (1.0f + expf(-acc));
     for (int k = 0; k < hlen - 1; k++) {
         hist[c * hlen + k] = hist[c * hlen + k + 1];
     }
-    hist[c * hlen + hlen - 1] = xin[c];
+    hist[c * hlen + hlen - 1] = xv;
 }
 
 // l2-normalize rows of length hd within v. one warp per row.
@@ -297,6 +298,70 @@ extern "C" __global__ void gdn_gated_norm(float *__restrict__ out,
         const float zv = z[vh * hd + i];
         row[i] = row[i] * rscale * norm_w[i] * (zv / (1.0f + expf(-zv)));
     }
+}
+
+// partial rotary (neox) for qwen35: rotate pairs (i, i+n_rot/2) for i < n_rot/2,
+// frequencies base^(-2i/n_rot). q [n_head][hd], k [n_kv][hd], pos from device.
+extern "C" __global__ void rope_partial_q35(float *__restrict__ q, float *__restrict__ k,
+                                            const int *__restrict__ pos_ptr, int n_head, int n_kv,
+                                            int hd, int n_rot, float base) {
+    const int pos = *pos_ptr;
+    const int half = n_rot / 2;
+    const int total = (n_head + n_kv) * half;
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += blockDim.x * gridDim.x) {
+        const int which = idx / half;
+        const int i = idx % half;
+        float *v = (which < n_head) ? q + which * hd : k + (which - n_head) * hd;
+        const float freq = powf(base, -2.0f * (float)i / (float)n_rot);
+        const float ang = (float)pos * freq;
+        float s, c;
+        sincosf(ang, &s, &c);
+        const float a = v[i];
+        const float b = v[i + half];
+        v[i] = a * c - b * s;
+        v[i + half] = a * s + b * c;
+    }
+}
+
+// deinterleave qwen35 attention q-projection output: rows per head are
+// [q hd | gate hd] — split into contiguous q [nh][hd] and gate [nh][hd].
+extern "C" __global__ void qgate_split(const float *__restrict__ qg,
+                                       float *__restrict__ q,
+                                       float *__restrict__ gate,
+                                       int nh, int hd) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= nh * hd) return;
+    const int h = i / hd;
+    const int d = i % hd;
+    q[i] = qg[h * 2 * hd + d];
+    gate[i] = qg[h * 2 * hd + hd + d];
+}
+
+// out[d] *= sigmoid(gate[d]) elementwise
+extern "C" __global__ void sigmoid_gate_inplace(float *__restrict__ out,
+                                                const float *__restrict__ gate, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gate[i];
+    out[i] *= 1.0f / (1.0f + expf(-g));
+}
+
+// act[i] = silu(g[i]) * u[i] elementwise
+extern "C" __global__ void silu_mul_inplace(const float *__restrict__ g,
+                                            const float *__restrict__ u,
+                                            float *__restrict__ act, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float gv = g[i];
+    act[i] = (gv / (1.0f + expf(-gv))) * u[i];
+}
+
+// x += y elementwise (n-wide), both device
+extern "C" __global__ void vadd_inplace(float *__restrict__ x,
+                                        const float *__restrict__ y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    x[i] += y[i];
 }
 
 extern "C" __global__ void gemv_tq1_0(const unsigned char *__restrict__ w,
