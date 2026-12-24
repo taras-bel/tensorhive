@@ -471,6 +471,7 @@ fn is_splitk(kname: &str) -> bool {
             | "gemv_q4_k"
             | "gemv_q5_k"
             | "gemv_q6_k"
+            | "gemv_tq1_0_splitk"
     )
 }
 
@@ -525,7 +526,7 @@ fn kernel_name(dtype: u32) -> Option<(&'static str, usize)> {
         GGML_TYPE_Q5_K => ("gemv_q5_k", 176),
         GGML_TYPE_Q6_K => ("gemv_q6_k", 210),
         GGML_TYPE_Q8_K => ("gemv_q8_k", 292),
-        GGML_TYPE_TQ1_0 => ("gemv_tq1_0", 54),
+        GGML_TYPE_TQ1_0 => ("gemv_tq1_0_splitk", 54),
         _ => return None,
     })
 }
@@ -901,6 +902,7 @@ impl Cuda {
                             "gemv_q6_k_q8v2",
                             "gemv_q2_k_q8v2",
                             "gemv_q3_k_q8v2",
+                            "gemv_tq1_0_splitk",
                             "gemv_q5_k_q8v2",
                             "gemv_multi_q4k",
                             "gemv_q8_0_v2_rb2",

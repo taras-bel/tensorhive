@@ -411,6 +411,61 @@ extern "C" __global__ void gemv_tq1_0(const unsigned char *__restrict__ w,
     if (lane == 0) y[row] = acc;
 }
 
+extern "C" __global__ void gemv_tq1_0_splitk(const unsigned char *__restrict__ w,
+                                      const float *__restrict__ x,
+                                      float *__restrict__ y, int rows, int cols,
+                                      int row_bytes, int nblocks) {
+    __shared__ float sk_red[32];
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long row = blockIdx.x;
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    float acc = 0.0f;
+    for (int b = warp; b < nblocks; b += nwarps) {
+        const unsigned char *blk = rp + (long)b * 54;
+        const float *xr = x + (long)b * 256;
+        float c = 0.0f;
+        {
+            const int byte = blk[lane];
+            #pragma unroll
+            for (int n = 0; n < 5; n++) {
+                const int q = (byte * (n==0?1:n==1?3:n==2?9:n==3?27:81)) & 0xFF;
+                const int xi = ((unsigned)q * 3) >> 8;
+                c += (float)(xi - 1) * __ldg(xr + n * 32 + lane);
+            }
+        }
+        if (lane < 16) {
+            const int byte = blk[32 + lane];
+            #pragma unroll
+            for (int n = 0; n < 5; n++) {
+                const int q = (byte * (n==0?1:n==1?3:n==2?9:n==3?27:81)) & 0xFF;
+                const int xi = ((unsigned)q * 3) >> 8;
+                c += (float)(xi - 1) * __ldg(xr + 160 + n * 16 + lane);
+            }
+        }
+        if (lane < 4) {
+            const int byte = blk[48 + lane];
+            #pragma unroll
+            for (int n = 0; n < 4; n++) {
+                const int q = (byte * (n==0?1:n==1?3:n==2?9:27)) & 0xFF;
+                const int xi = ((unsigned)q * 3) >> 8;
+                c += (float)(xi - 1) * __ldg(xr + 240 + n * 4 + lane);
+            }
+        }
+        acc += c * h2f(blk + 52);
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) sk_red[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < nwarps) ? sk_red[lane] : 0.0f;
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) y[row] = v;
+    }
+}
+
 extern "C" __global__ void gemv_q8_0(const unsigned char *__restrict__ w,
                                      const float *__restrict__ x,
                                      float *__restrict__ y, int rows, int cols,
