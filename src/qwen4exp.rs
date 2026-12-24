@@ -2583,7 +2583,7 @@ impl Q4Exp {
                                 idxk: cu.alloc_buf(devcap * cfg.idx_dim * 4)?,
                                 qn: mk(&e.attn_q_norm[ai])?,
                                 kn: mk(&e.attn_k_norm[ai])?,
-                                part: cu.alloc_buf(cfg.n_head * 17 * (cfg.head_dim + 2) * 4)?,
+                                part: cu.alloc_buf(cfg.n_head * 17 * (cfg.head_dim + 2) * 4 * 8)?,
                                 posidx: cu.alloc_buf((1 + 2176) * 4)?,
                             })
                         })();
@@ -4174,15 +4174,144 @@ impl Q4Exp {
             }
         }
 
-        // ---- Phase B: per-position serial attention cores ----
-        // Causally ordered through the kv cache contents; kernels are the
-        // exact single-position kernels reading position-adjusted slabs.
+        // ---- Phase B: attention cores ----
+        // Positions are mutually independent once every cache row of the
+        // window is written: batched win kernels run all positions in one
+        // launch each, bitwise-identical per-position math. Serial fallback
+        // uses the exact single-position kernels if the win trio is missing.
         let qd = self.qsadev.get(l).and_then(|q| q.as_ref())?;
         let hd = cfg.head_dim;
         let nh = cfg.n_head;
         let nkv = cfg.n_head_kv;
         let cap = self.qsa_cap() as i32;
+        let part_stride = (nh * 17 * (hd + 2)) as i64;
+        let cores_batched = npos <= 8
+            && cu.has_kernel("qsa_prep_win")
+            && cu.has_kernel("qsa_attn_part_win")
+            && cu.has_kernel("qsa_attn_comb_win");
+        if cores_batched {
+            // qout/gout live in convout_w (unused in QSA layers): stride 8192
+            // per position, qout at +0, gout at +4096 floats.
+            let qout_b = ww.convout_w.ptr();
+            let gout_b = unsafe { (ww.convout_w.ptr() as *mut u8).add(4096 * 4) as *mut std::ffi::c_void };
+            {
+                let mut a_proj = ww.proj_w.ptr();
+                let mut a_ps = 16384i64;
+                let mut a_qoff = 0i32;
+                let mut a_koff = rq as i32;
+                let mut a_voff = (rq + rk) as i32;
+                let mut a_qout = qout_b;
+                let mut a_gout = gout_b;
+                let mut a_qgs = 8192i64;
+                let mut a_kvk = qd.kvk.ptr();
+                let mut a_kvv = qd.kvv.ptr();
+                let mut a_qn = qd.qn.ptr();
+                let mut a_kn = qd.kn.ptr();
+                let mut a_pos0 = pos0 as i32;
+                let mut a_nh = nh as i32;
+                let mut a_nkv = nkv as i32;
+                let mut a_hd = hd as i32;
+                let mut a_rd = cfg.rope_dim as i32;
+                let mut a_rb = cfg.rope_base;
+                let mut a_eps = cfg.eps;
+                let mut a_ikoff = (rq + rk + rv + riq) as i32;
+                let mut a_idxk = qd.idxk.ptr();
+                let mut a_idim = cfg.idx_dim as i32;
+                let mut a_cap = self.qsa_devcap() as i32;
+                let mut args = [
+                    crate::cuda::Cuda::arg_ptr(&mut a_proj),
+                    crate::cuda::Cuda::arg_i64(&mut a_ps),
+                    crate::cuda::Cuda::arg_i32(&mut a_qoff),
+                    crate::cuda::Cuda::arg_i32(&mut a_koff),
+                    crate::cuda::Cuda::arg_i32(&mut a_voff),
+                    crate::cuda::Cuda::arg_ptr(&mut a_qout),
+                    crate::cuda::Cuda::arg_ptr(&mut a_gout),
+                    crate::cuda::Cuda::arg_i64(&mut a_qgs),
+                    crate::cuda::Cuda::arg_ptr(&mut a_kvk),
+                    crate::cuda::Cuda::arg_ptr(&mut a_kvv),
+                    crate::cuda::Cuda::arg_ptr(&mut a_qn),
+                    crate::cuda::Cuda::arg_ptr(&mut a_kn),
+                    crate::cuda::Cuda::arg_i32(&mut a_pos0),
+                    crate::cuda::Cuda::arg_i32(&mut a_nh),
+                    crate::cuda::Cuda::arg_i32(&mut a_nkv),
+                    crate::cuda::Cuda::arg_i32(&mut a_hd),
+                    crate::cuda::Cuda::arg_i32(&mut a_rd),
+                    crate::cuda::Cuda::arg_f32(&mut a_rb),
+                    crate::cuda::Cuda::arg_f32(&mut a_eps),
+                    crate::cuda::Cuda::arg_i32(&mut a_ikoff),
+                    crate::cuda::Cuda::arg_ptr(&mut a_idxk),
+                    crate::cuda::Cuda::arg_i32(&mut a_idim),
+                    crate::cuda::Cuda::arg_i32(&mut a_cap),
+                ];
+                let grid = (nh + 2 * nkv + 1) as u32;
+                let smem = (hd + 32) * 4;
+                if !cu.launch_xy("qsa_prep_win", grid, npos as u32, 256, smem as u32, &mut args) {
+                    return None;
+                }
+            }
+            {
+                let scale = 1.0f32 / (hd as f32).sqrt();
+                let mut p_qin = qout_b;
+                let mut p_qs = 8192i64;
+                let mut p_kvk = qd.kvk.ptr();
+                let mut p_kvv = qd.kvv.ptr();
+                let mut p_pos0 = pos0 as i32;
+                let mut p_part = qd.part.ptr();
+                let mut p_ps = part_stride;
+                let mut p_nh = nh as i32;
+                let mut p_nkv = nkv as i32;
+                let mut p_hd = hd as i32;
+                let mut p_scale = scale;
+                let mut p_cap = cap;
+                let mut pargs = [
+                    crate::cuda::Cuda::arg_ptr(&mut p_qin),
+                    crate::cuda::Cuda::arg_i64(&mut p_qs),
+                    crate::cuda::Cuda::arg_ptr(&mut p_kvk),
+                    crate::cuda::Cuda::arg_ptr(&mut p_kvv),
+                    crate::cuda::Cuda::arg_i32(&mut p_pos0),
+                    crate::cuda::Cuda::arg_ptr(&mut p_part),
+                    crate::cuda::Cuda::arg_i64(&mut p_ps),
+                    crate::cuda::Cuda::arg_i32(&mut p_nh),
+                    crate::cuda::Cuda::arg_i32(&mut p_nkv),
+                    crate::cuda::Cuda::arg_i32(&mut p_hd),
+                    crate::cuda::Cuda::arg_f32(&mut p_scale),
+                    crate::cuda::Cuda::arg_i32(&mut p_cap),
+                ];
+                let psmem = (128 + hd + 32 + 8 * hd) * 4;
+                if !cu.launch_xy("qsa_attn_part_win", nh as u32, (16 * npos) as u32, 256, psmem as u32, &mut pargs) {
+                    return None;
+                }
+            }
+            {
+                let mut c_part = qd.part.ptr();
+                let mut c_ps = part_stride;
+                let mut c_gates = gout_b;
+                let mut c_gs = 8192i64;
+                let mut c_pos0 = pos0 as i32;
+                let mut c_out = ww.recout_w.ptr();
+                let mut c_os = 4096i64;
+                let mut c_nh = nh as i32;
+                let mut c_hd = hd as i32;
+                let mut c_cap = cap;
+                let mut cargs = [
+                    crate::cuda::Cuda::arg_ptr(&mut c_part),
+                    crate::cuda::Cuda::arg_i64(&mut c_ps),
+                    crate::cuda::Cuda::arg_ptr(&mut c_gates),
+                    crate::cuda::Cuda::arg_i64(&mut c_gs),
+                    crate::cuda::Cuda::arg_i32(&mut c_pos0),
+                    crate::cuda::Cuda::arg_ptr(&mut c_out),
+                    crate::cuda::Cuda::arg_i64(&mut c_os),
+                    crate::cuda::Cuda::arg_i32(&mut c_nh),
+                    crate::cuda::Cuda::arg_i32(&mut c_hd),
+                    crate::cuda::Cuda::arg_i32(&mut c_cap),
+                ];
+                if !cu.launch_xy("qsa_attn_comb_win", nh as u32, npos as u32, 256, 0, &mut cargs) {
+                    return None;
+                }
+            }
+        } else {
         for p in 0..npos {
+
             let pos = pos0 + p;
             {
                 let mut a_p = ws.posd.ptr();
@@ -4298,6 +4427,7 @@ impl Q4Exp {
             }
         }
 
+        }
         // ---- Phase C: batched outproj + combine into res_w ----
         if !cu.quantize_q8_batch_to(&ww.recout_w, npos, 4096, ww.q8v_w.ptr(), ww.q8s_w.ptr()) {
             return None;

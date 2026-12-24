@@ -6105,6 +6105,283 @@ extern "C" __global__ void gemv2_q8_0_q8_win(const unsigned char *__restrict__ w
 }
 
 
+#ifndef QSA_ATTN_TILE
+#define QSA_ATTN_TILE 128
+#endif
+#ifndef QSA_ATTN_MAXT
+#define QSA_ATTN_MAXT 16
+#endif
+
+// qsa_prep_win = windowed multi-position variant of qsa_prep. blockIdx.y is
+// the window position index: pos = pos0 + blockIdx.y. Positions write
+// disjoint cache rows and disjoint per-position qout/gout slabs — fully
+// independent per position, per-position math bitwise identical to qsa_prep.
+// proj/qout/gout are position-major slabs with explicit float strides;
+// kvk/kvv/idxk remain absolute-pos indexed (unchanged).
+extern "C" __global__ void qsa_prep_win(const float *__restrict__ proj,
+                                        long proj_pos_stride,
+                                        int q_off, int k_off, int v_off,
+                                        float *__restrict__ qout,
+                                        float *__restrict__ gout,
+                                        long qg_pos_stride,
+                                        float *__restrict__ kvk,
+                                        float *__restrict__ kvv,
+                                        const float *__restrict__ qn,
+                                        const float *__restrict__ kn,
+                                        int pos0,
+                                        int nh, int nkv, int hd,
+                                        int rope_dim, float rope_base, float eps,
+                                        int ik_off, float *__restrict__ idxk,
+                                        int idx_dim, int cap) {
+    extern __shared__ float sm[]; // hd floats + reduction scratch 32 floats
+    float *red = sm + hd;
+    const int t = threadIdx.x;
+    const int pos = pos0 + (int)blockIdx.y;
+    proj += (long)blockIdx.y * proj_pos_stride;
+    qout += (long)blockIdx.y * qg_pos_stride;
+    gout += (long)blockIdx.y * qg_pos_stride;
+    const unsigned bid = blockIdx.x;
+    if (pos + 1 > cap) return; // sparse regime: the host path owns everything
+    if (bid == (unsigned)(nh + 2 * nkv)) {
+        // raw indexer-key append: idx_dim floats at row pos
+        const float *src = proj + ik_off;
+        float *dst = idxk + (long long)pos * idx_dim;
+        for (int i = t; i < idx_dim; i += 256) dst[i] = src[i];
+        return;
+    }
+    if (bid > (unsigned)(nh + 2 * nkv)) return;
+    const bool is_q = bid < (unsigned)nh;
+    const bool is_k = !is_q && bid < (unsigned)(nh + nkv);
+    const int h = is_q ? (int)bid : (int)bid - (is_k ? nh : nh + nkv);
+
+    if (!is_q && !is_k) {
+        // raw v append: row (pos*nkv + h)*hd
+        const float *src = proj + v_off + h * hd;
+        float *dst = kvv + ((long long)pos * nkv + h) * hd;
+        for (int i = t; i < hd; i += 256) dst[i] = src[i];
+        return;
+    }
+
+    const float *src = is_q ? proj + q_off + h * 2 * hd : proj + k_off + h * hd;
+    const float *gamma = is_q ? qn : kn;
+    if (t < (unsigned)hd) sm[t] = src[t];
+    __syncthreads();
+
+    // block sum of squares
+    float v = t < (unsigned)hd ? sm[t] * sm[t] : 0.0f;
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if ((t & 31) == 0) red[t >> 5] = v;
+    __syncthreads();
+    if (t < 32) {
+        v = (t < (unsigned)((hd + 31) / 32)) ? red[t] : 0.0f;
+        // hd=256 -> exactly 8 warps of partials
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (t == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float ss = red[0];
+    const float scale = 1.0f / sqrtf(ss / (float)hd + eps);
+    // normed values back into smem so rope pairs can read across threads
+    if (t < (unsigned)hd) sm[t] = sm[t] * scale * gamma[t];
+    __syncthreads();
+
+    const int half = rope_dim / 2;
+    float mine;
+    if (t < (unsigned)half) {
+        const float freq = powf(rope_base, -2.0f * (float)t / (float)rope_dim);
+        const float ang = (float)pos * freq;
+        const float c = cosf(ang), s = sinf(ang);
+        const float a = sm[t];
+        const float b = sm[t + half];
+        mine = a * c - b * s;
+        // write the partner half through the sibling thread mapping: thread t
+        // produces BOTH rotated entries for its pair to avoid a second pass.
+        const float bval = a * s + b * c;
+        if (is_q) {
+            qout[h * hd + t] = mine;
+            qout[h * hd + t + half] = bval;
+        } else {
+            float *dst = kvk + ((long long)pos * nkv + h) * hd;
+            dst[t] = mine;
+            dst[t + half] = bval;
+        }
+    }
+    // untouched tail dims (rope_dim..hd) copy straight
+    for (int i = rope_dim + t; i < hd; i += 256) {
+        if (is_q) {
+            qout[h * hd + i] = sm[i];
+        } else {
+            float *dst = kvk + ((long long)pos * nkv + h) * hd;
+            dst[i] = sm[i];
+        }
+    }
+    if (is_q) {
+        // gate half rides along unmodified
+        const float *gsrc = proj + q_off + h * 2 * hd + hd;
+        for (int i = t; i < hd; i += 256) gout[h * hd + i] = gsrc[i];
+    }
+}
+
+
+// qsa_attn_part_win = windowed multi-position variant of qsa_attn_part.
+// blockIdx.y packs position and tile: tile = y & 15, pos = pos0 + (y >> 4).
+// All cache rows for the window are written by qsa_prep_win beforehand, so
+// per-(head,tile,position) partials are independent computations, each
+// bitwise identical to the serial per-position launch. qin is a
+// position-major slab; part gets a per-position stride.
+extern "C" __global__ void qsa_attn_part_win(const float *__restrict__ qin,
+                                             long qin_pos_stride,
+                                             const float *__restrict__ kvk,
+                                             const float *__restrict__ kvv,
+                                             int pos0,
+                                             float *__restrict__ part,
+                                             long part_pos_stride,
+                                             int nh, int nkv, int hd,
+                                             float scale, int cap) {
+    extern __shared__ float sm[]; // sc[TILE] + qs[hd] + red[32] + warppart[8*hd]
+    float *sc = sm;
+    float *qs = sm + QSA_ATTN_TILE;
+    float *red = qs + hd;
+    float *wpart = red + 32;
+    const int t = threadIdx.x;
+    const int h = blockIdx.x;
+    const int tile = blockIdx.y & 15;
+    const int zpos = blockIdx.y >> 4;
+    const int grp = nh / nkv;
+    const int kh = h / grp;
+    const int pos = pos0 + zpos;
+    const int npos = pos + 1;
+    if (npos > cap) return;
+    const int p0 = tile * QSA_ATTN_TILE;
+    if (p0 >= npos) return; // combine never reads these rows
+    const int p1 = min(p0 + QSA_ATTN_TILE, npos);
+    qin += (long)zpos * qin_pos_stride;
+    part += (long)zpos * part_pos_stride;
+
+    if (t < (unsigned)hd) qs[t] = qin[h * hd + t];
+    __syncthreads();
+
+    const int lane = t & 31;
+    const int warp = t >> 5;
+    const int nwarp = 256 / 32;
+    const int ch_per_lane = hd / 32;
+    for (int p = p0 + warp; p < p1; p += nwarp) {
+        const float *krow = kvk + ((long long)p * nkv + kh) * hd;
+        float acc = 0.0f;
+        for (int c = lane * ch_per_lane; c < (lane + 1) * ch_per_lane; c++) {
+            acc += qs[c] * krow[c];
+        }
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) sc[p - p0] = acc * scale;
+    }
+    __syncthreads();
+
+    const int cnt = p1 - p0;
+    if (warp == 0) {
+        float mx = -1e30f;
+        for (int p = lane; p < cnt; p += 32) mx = fmaxf(mx, sc[p]);
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+        if (lane == 0) red[0] = mx;
+    }
+    __syncthreads();
+    const float mx = red[0];
+    if (warp == 0) {
+        float sum = 0.0f;
+        for (int p = lane; p < cnt; p += 32) {
+            const float e = expf(sc[p] - mx);
+            sc[p] = e;
+            sum += e;
+        }
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) red[1] = sum;
+    }
+    __syncthreads();
+
+    // weighted-V partial in exp(s - mx) units; lane covers hd/32 consecutive
+    // channels, warp-strided positions, cross-warp reduction through smem
+    const int cpl = hd / 32;
+    float *prow = part + ((long long)(h * QSA_ATTN_MAXT + tile)) * (hd + 2);
+    if (cpl >= 1 && cpl <= 8 && hd % 32 == 0) {
+        float acc[8];
+        for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+        for (int p = p0 + warp; p < p1; p += nwarp) {
+            const float w = sc[p - p0];
+            const float *vrow = kvv + ((long long)p * nkv + kh) * hd + lane * cpl;
+            for (int c = 0; c < cpl; c++) acc[c] += w * vrow[c];
+        }
+        for (int c = 0; c < cpl; c++) wpart[warp * hd + lane * cpl + c] = acc[c];
+        __syncthreads();
+        if (t < (unsigned)hd) {
+            float a = 0.0f;
+            for (int w = 0; w < nwarp; w++) a += wpart[w * hd + t];
+            prow[t] = a;
+        }
+    } else {
+        if (t < (unsigned)hd) {
+            float acc = 0.0f;
+            for (int p = p0; p < p1; p++) {
+                acc += sc[p - p0] * kvv[((long long)p * nkv + kh) * hd + t];
+            }
+            prow[t] = acc;
+        }
+    }
+    if (t == 0) {
+        prow[hd] = mx;
+        prow[hd + 1] = red[1];
+    }
+}
+
+
+// qsa_attn_comb_win = windowed multi-position variant of qsa_attn_comb.
+// blockIdx.y is the window position index; per-position tile reductions are
+// independent and bitwise identical to the serial per-position launches.
+// part/gates/out are position-major slabs with explicit strides.
+extern "C" __global__ void qsa_attn_comb_win(const float *__restrict__ part,
+                                             long part_pos_stride,
+                                             const float *__restrict__ gates,
+                                             long gates_pos_stride,
+                                             int pos0,
+                                             float *__restrict__ out,
+                                             long out_pos_stride,
+                                             int nh, int hd, int cap) {
+    const int t = threadIdx.x;
+    const int h = blockIdx.x;
+    const int pos = pos0 + (int)blockIdx.y;
+    const int npos = pos + 1;
+    if (npos > cap) return;
+    part += (long)blockIdx.y * part_pos_stride;
+    gates += (long)blockIdx.y * gates_pos_stride;
+    out += (long)blockIdx.y * out_pos_stride;
+    const int ntiles = (npos + QSA_ATTN_TILE - 1) / QSA_ATTN_TILE;
+    __shared__ float redsh[2];
+    if (t == 0) {
+        const float *base = part + (long long)(h * QSA_ATTN_MAXT) * (hd + 2);
+        float m = -1e30f;
+        for (int i = 0; i < ntiles; i++) m = fmaxf(m, base[(long long)i * (hd + 2) + hd]);
+        float s = 0.0f;
+        for (int i = 0; i < ntiles; i++) {
+            const float mi = base[(long long)i * (hd + 2) + hd];
+            s += base[(long long)i * (hd + 2) + hd + 1] * expf(mi - m);
+        }
+        redsh[0] = m;
+        redsh[1] = s;
+    }
+    __syncthreads();
+    const float m = redsh[0];
+    const float inv = redsh[1] > 0.0f ? 1.0f / redsh[1] : 0.0f;
+    if (t < (unsigned)hd) {
+        const float *base = part + (long long)(h * QSA_ATTN_MAXT) * (hd + 2);
+        float acc = 0.0f;
+        for (int i = 0; i < ntiles; i++) {
+            const float *prow = base + (long long)i * (hd + 2);
+            acc += prow[t] * expf(prow[hd] - m);
+        }
+        const float g = gates[h * hd + t];
+        out[h * hd + t] = acc * inv / (1.0f + expf(-g));
+    }
+}
+
+
 // gemv3_q8_0_q8_win = windowed multi-position variant of gemv3_q8_0_q8
 // (production fused q/k/v projection). Per position: identical lane math
 // (lane_b/lane_g, per-4byte dp4a partial, (d*q8d[b])*ip fp expression,

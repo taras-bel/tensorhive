@@ -127,12 +127,20 @@ fn main() {
             if !o.status.success() {
                 let mut msg = String::from_utf8_lossy(&o.stderr).to_string();
                 msg.push_str(&String::from_utf8_lossy(&o.stdout));
-                let err: String = msg
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
+                // error lines first: nvcc emits pages of unused-variable
+                // warnings before the fatal lines, and a naive take(3) hides
+                // the actual failure behind warning spam
+                let lines: Vec<&str> = msg.lines().filter(|l| !l.trim().is_empty()).collect();
+                let mut picked: Vec<&str> = lines
+                    .iter()
+                    .copied()
+                    .filter(|l| l.contains("error"))
                     .take(3)
-                    .collect::<Vec<_>>()
-                    .join(" | ");
+                    .collect();
+                if picked.is_empty() {
+                    picked = lines.iter().copied().take(3).collect();
+                }
+                let err: String = picked.join(" | ");
                 println!("cargo:warning=nvcc failed; CUDA kernels disabled: {err}");
             }
             o.status.success()
@@ -259,12 +267,20 @@ fn main() {
             if !o.status.success() {
                 let mut msg = String::from_utf8_lossy(&o.stderr).to_string();
                 msg.push_str(&String::from_utf8_lossy(&o.stdout));
-                let err: String = msg
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
+                // error lines first: nvcc emits pages of unused-variable
+                // warnings before the fatal lines, and a naive take(3) hides
+                // the actual failure behind warning spam
+                let lines: Vec<&str> = msg.lines().filter(|l| !l.trim().is_empty()).collect();
+                let mut picked: Vec<&str> = lines
+                    .iter()
+                    .copied()
+                    .filter(|l| l.contains("error"))
                     .take(3)
-                    .collect::<Vec<_>>()
-                    .join(" | ");
+                    .collect();
+                if picked.is_empty() {
+                    picked = lines.iter().copied().take(3).collect();
+                }
+                let err: String = picked.join(" | ");
                 println!("cargo:warning=nvcc mmq failed; MMQ kernels disabled: {err}");
             }
             o.status.success()
