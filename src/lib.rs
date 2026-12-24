@@ -12,6 +12,7 @@ pub mod hwprobe;
 pub mod gpu;
 pub mod memplan;
 pub mod model;
+pub mod musedflash;
 pub mod npu;
 pub mod opencl;
 pub mod passport;

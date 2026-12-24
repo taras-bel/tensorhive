@@ -933,6 +933,7 @@ impl Cuda {
                             "df_qknorm_rope",
                             "df_knorm_rope_write",
                             "df_attn",
+                            "df_attn_nc",
                             "df_swiglu",
                             "df_topk16",
                              "df_topk16_part",
@@ -1024,6 +1025,7 @@ impl Cuda {
                             "sigmoid_mul",
                             "sigmoid_mul_batch",
                             "logit_transform",
+                            "argmax_rows",
                             "gelu_mul",
                             "gelu_mul_batch",
                         ] {
@@ -3231,6 +3233,40 @@ impl Cuda {
         if std::env::var_os("TENSORHIVE_STREAMSYNC").is_some() {
             if let Some(f) = self.stream_sync {
                 return unsafe { f(self.stream) == 0 };
+            }
+        }
+        // Spin-sync: WDDM blocking syncs release with ~0.5-2 ms granularity
+        // after the work actually completes, which dominates the speculative
+        // round-trip latency. An event query poll detects completion within
+        // microseconds at the cost of one busy core. Default on; disable with
+        // TENSORHIVE_NO_SPINSYNC.
+        if std::env::var_os("TENSORHIVE_NO_SPINSYNC").is_none()
+            && self.evt_record.is_some()
+            && self.evt_query.is_some()
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static SPIN_EVT: AtomicUsize = AtomicUsize::new(0);
+            let mut ev = SPIN_EVT.load(Ordering::Relaxed);
+            if ev == 0 {
+                let e = self.evt_new();
+                if !e.is_null() {
+                    SPIN_EVT.store(e as usize, Ordering::Relaxed);
+                    ev = e as usize;
+                }
+            }
+            if ev != 0 {
+                let e = ev as *mut c_void;
+                self.evt_mark(e);
+                let mut spins = 0u32;
+                loop {
+                    if self.evt_query(e) {
+                        return true;
+                    }
+                    spins += 1;
+                    if spins & 0xFF == 0 {
+                        std::thread::yield_now();
+                    }
+                }
             }
         }
         unsafe { (self.sync)() == 0 }
@@ -5654,6 +5690,22 @@ pub fn gemv_batch_dp4a_raw(
         self.launch("logit_transform", ((n + 255) / 256) as u32, 256, 0, &mut args)
     }
 
+    /// Greedy argmax over rows of a [batch, rows] logits matrix with the
+    /// given row stride, device-side. First-index-wins ties, matching the
+    /// host crate::sample::argmax. Output is batch u32 token ids.
+    pub fn argmax_rows_dev(&self, x: &DevBuf, out: &DevBuf, rows: usize, batch: usize, stride: usize) -> bool {
+        let (mut a_x, mut a_o, mut a_r, mut a_b, mut a_s) =
+            (x.ptr(), out.ptr(), rows as i32, batch as i32, stride as i64);
+        let mut args = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_r),
+            Self::arg_i32(&mut a_b),
+            Self::arg_i64(&mut a_s),
+        ];
+        self.launch("argmax_rows", batch as u32, 256, 0, &mut args)
+    }
+
     /// Exact-erf gelu x up — gemma-family FFN activation (ggml_gelu semantics).
     pub fn gelu_mul_dev(&self, gate: &DevBuf, up: &DevBuf, out: &DevBuf, n: usize) -> bool {
         let (mut a_g, mut a_u, mut a_o, mut a_n) = (gate.ptr(), up.ptr(), out.ptr(), n as i32);
@@ -6918,6 +6970,48 @@ pub fn gemv_batch_dp4a_raw(
         );
         self.weight_gen.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Raw-pointer Q4_K MMQ gemm: weights already device-resident (no cache
+    /// lookup), activations quantized into the shared mmq scratch. Output
+    /// token-major: token c occupies dst[c*rows..(c+1)*rows).
+    pub fn mmq_gemv_q4k_ptr(
+        &self,
+        w: *mut c_void,
+        x: *mut c_void,
+        dst: *mut c_void,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+    ) -> bool {
+        if batch == 0 || rows % 128 != 0 || cols % 256 != 0 || !self.mmq4_available() {
+            return false;
+        }
+        let cols_padded = (cols + 511) & !511;
+        let width_padded = batch + 32;
+        let need = (cols_padded / 128) * width_padded * 144;
+        let mut s = match self.scratch.lock() {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        if s.cap_mmq_yq < need {
+            self.cached_free(s.mmq_yq, s.cap_mmq_yq);
+            s.mmq_yq = std::ptr::null_mut();
+            s.cap_mmq_yq = 0;
+            match self.cached_alloc(need) {
+                Some(p) => {
+                    s.mmq_yq = p;
+                    s.cap_mmq_yq = need;
+                }
+                None => return false,
+            }
+        }
+        let yq = s.mmq_yq;
+        drop(s);
+        if !self.mmq_quantize_ds4(x, std::ptr::null_mut(), yq, cols, batch, cols) {
+            return false;
+        }
+        self.mmq_q4k(w, yq, dst, rows, cols, batch)
     }
 
     /// Y[batch, rows] = X[batch, cols] * W^T for a quantized weight matrix.

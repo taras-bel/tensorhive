@@ -3142,7 +3142,25 @@ extern "C" __global__ void rmsnorm_batch(const float *__restrict__ x,
     __shared__ float red[32];
     const int tid = threadIdx.x;
     float ss = 0.0f;
-    for (int i = tid; i < n; i += blockDim.x) ss += xt[i] * xt[i];
+    // Vectorized dual-accumulator pass (same fix as the scalar rmsnorm):
+    // consecutive float4 loads issue before either accumulator stalls,
+    // overlapping memory latency instead of serializing every iteration.
+    const int n4 = n >> 2;
+    const float4 *x4 = reinterpret_cast<const float4 *>(xt);
+    float ss2 = 0.0f;
+    int i = tid;
+    for (; i + (int)blockDim.x < n4; i += 2 * (int)blockDim.x) {
+        const float4 a = x4[i];
+        const float4 b = x4[i + blockDim.x];
+        ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+        ss2 += b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
+    }
+    if (i < n4) {
+        const float4 a = x4[i];
+        ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+    }
+    for (int j = (n4 << 2) + tid; j < n; j += blockDim.x) ss += xt[j] * xt[j];
+    ss += ss2;
     ss = warp_reduce(ss);
     if ((tid & 31) == 0) red[tid >> 5] = ss;
     __syncthreads();
@@ -3153,7 +3171,19 @@ extern "C" __global__ void rmsnorm_batch(const float *__restrict__ x,
     }
     __syncthreads();
     const float scale = red[0];
-    for (int i = tid; i < n; i += blockDim.x) ot[i] = xt[i] * scale * w[i];
+    const float4 *w4 = reinterpret_cast<const float4 *>(w);
+    float4 *o4 = reinterpret_cast<float4 *>(ot);
+    for (int k = tid; k < n4; k += blockDim.x) {
+        const float4 a = x4[k];
+        const float4 b = w4[k];
+        float4 o;
+        o.x = a.x * scale * b.x;
+        o.y = a.y * scale * b.y;
+        o.z = a.z * scale * b.z;
+        o.w = a.w * scale * b.w;
+        o4[k] = o;
+    }
+    for (int j = (n4 << 2) + tid; j < n; j += blockDim.x) ot[j] = xt[j] * scale * w[j];
 }
 
 extern "C" __global__ void add_bias_batch(float *__restrict__ x,
@@ -8157,6 +8187,94 @@ extern "C" __global__ void df_attn(const float *__restrict__ qout,
     out[((long)t * nh + head) * hd + d] = acc;
 }
 
+extern "C" __global__ void df_attn_nc(const float *__restrict__ qout,
+                                   const float *__restrict__ kout,
+                                   const float *__restrict__ qkv,
+                                   const float *__restrict__ kcache,
+                                   const float *__restrict__ vcache,
+                                   float *__restrict__ out,
+                                   int rows, int pos0, int qkvstride,
+                                   int nh, int nkv, int hd,
+                                   int cap, int window) {
+    __shared__ float qsh[128];
+    __shared__ float scores[2112];
+    __shared__ float red[32];
+    __shared__ float bcast[2];
+    const int t = blockIdx.x / nh;
+    const int head = blockIdx.x % nh;
+    if (t >= rows || hd != 128 || threadIdx.x >= hd) return;
+    const int d = threadIdx.x;
+    qsh[d] = qout[((long)t * nh + head) * hd + d];
+    __syncthreads();
+    const int lo = max(0, pos0 - window + 1);
+    const int nctx = pos0 - lo;
+    // non-causal noise-block diffusion: every query position attends to all
+    // in-block positions, not just predecessors (dflash.attention.causal=0)
+    const int nkeys = nctx + rows;
+    const int kvhead = head / (nh / nkv);
+    const float scale = rsqrtf((float)hd);
+    for (int key = d; key < nkeys; key += hd) {
+        const float *kp;
+        if (key < nctx) {
+            const long cell = (long)(lo + key) % cap;
+            kp = kcache + (cell * nkv + kvhead) * hd;
+        } else {
+            const int c = key - nctx;
+            kp = kout + ((long)c * nkv + kvhead) * hd;
+        }
+        float dot = 0.0f;
+#pragma unroll 4
+        for (int j = 0; j < 128; ++j) dot += qsh[j] * kp[j];
+        scores[key] = dot * scale;
+    }
+    __syncthreads();
+    float mx = -INFINITY;
+    for (int key = d; key < nkeys; key += hd) mx = fmaxf(mx, scores[key]);
+    mx = warp_max(mx);
+    const int lane = d & 31;
+    const int warp = d >> 5;
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    if (d == 0) {
+        float v = -INFINITY;
+        for (int i = 0; i < hd / 32; ++i) v = fmaxf(v, red[i]);
+        bcast[0] = v;
+    }
+    __syncthreads();
+    const float m = bcast[0];
+    float sum = 0.0f;
+    for (int key = d; key < nkeys; key += hd) {
+        const float e = expf(scores[key] - m);
+        scores[key] = e;
+        sum += e;
+    }
+    sum = warp_reduce(sum);
+    if (lane == 0) red[warp] = sum;
+    __syncthreads();
+    if (d == 0) {
+        float v = 0.0f;
+        for (int i = 0; i < hd / 32; ++i) v += red[i];
+        bcast[1] = v;
+    }
+    __syncthreads();
+    const float invsum = 1.0f / bcast[1];
+    float acc = 0.0f;
+    for (int key = 0; key < nkeys; ++key) {
+        const float a = scores[key] * invsum;
+        const float *vp;
+        if (key < nctx) {
+            const long cell = (long)(lo + key) % cap;
+            vp = vcache + (cell * nkv + kvhead) * hd;
+        } else {
+            const int c = key - nctx;
+            vp = qkv + (long)c * qkvstride + nh * hd + nkv * hd + kvhead * hd;
+        }
+        acc += a * vp[d];
+    }
+    out[((long)t * nh + head) * hd + d] = acc;
+}
+
+
 extern "C" __global__ void df_swiglu(const float *__restrict__ gu,
                                      float *__restrict__ out,
                                      int rows, int ff) {
@@ -8424,4 +8542,40 @@ extern "C" __global__ void gemv_q8_0_xf32_multi8_w(const unsigned char *__restri
             y[(long)p * y_pos_stride + row0 + 1] = a1;
         }
     }
+}
+
+// Argmax over rows of a logits matrix [batch, rows] with row stride.
+// One block per batch position; first-index-wins ties to match CPU argmax.
+extern "C" __global__ void argmax_rows(const float *__restrict__ x,
+                                       unsigned int *__restrict__ out,
+                                       int rows, int batch, long stride) {
+    const int pos = blockIdx.x;
+    if (pos >= batch) return;
+    const float *row = x + (long)pos * stride;
+    float best = -INFINITY;
+    int besti = 0x7fffffff;
+    for (int i = threadIdx.x; i < rows; i += blockDim.x) {
+        const float v = row[i];
+        if (v > best || (v == best && i < besti)) {
+            best = v;
+            besti = i;
+        }
+    }
+    __shared__ float sv[256];
+    __shared__ int si[256];
+    sv[threadIdx.x] = best;
+    si[threadIdx.x] = besti;
+    __syncthreads();
+    for (int off = blockDim.x >> 1; off > 0; off >>= 1) {
+        if (threadIdx.x < off) {
+            const float ov = sv[threadIdx.x + off];
+            const int oi = si[threadIdx.x + off];
+            if (ov > sv[threadIdx.x] || (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) {
+                sv[threadIdx.x] = ov;
+                si[threadIdx.x] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[pos] = (unsigned int)si[0];
 }

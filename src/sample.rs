@@ -289,7 +289,7 @@ fn topk_indices(scores: &[f32], k: usize) -> Vec<usize> {
     heap.into_iter().map(|e| e.1).collect()
 }
 
-fn argmax(v: &[f32]) -> usize {
+pub fn argmax(v: &[f32]) -> usize {
     let mut best = 0;
     for (i, &x) in v.iter().enumerate() {
         if x > v[best] {

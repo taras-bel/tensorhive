@@ -75,6 +75,8 @@ struct FwdState {
     /// Compact logits staging for up to `cap_l` selected rows.
     logit_x: DevBuf,
     logit_y: DevBuf,
+    /// Device greedy-argmax output: one u32 token id per staged logits row.
+    ids: DevBuf,
     cap_l: usize,
     /// One int in device memory: the current position. Kernels read it so a
     /// captured CUDA graph stays valid for every token.
@@ -262,7 +264,8 @@ impl FwdState {
             tbl_multi: alloc((slots + 1) * max_blocks)?,
             table_dev,
             logit_x: alloc(cap_l * cfg.n_embd)?,
-            logit_y: alloc(cap_l * cfg.vocab)?,
+            logit_y: alloc(cap_l * ((cfg.vocab + 127) & !127))?,
+            ids: alloc(cap_l.max(64))?,
             cap_l,
             pos: alloc(1)?,
             graph: None,
@@ -2194,6 +2197,23 @@ pub struct Engine {
     /// Base position of the batch currently in flight (positions of its
     /// rows are base + row index; exact for single-sequence operation).
     trace_pos_base: usize,
+    /// DFlash tap capture: per-layer slot index (-1 = not tapped). Empty
+    /// means capture disabled. Tapped layers copy their input residual
+    /// stream into the scratch below during batched forwards.
+    dflash_tap_slot: Vec<i8>,
+    /// Tap scratch [caprows][5*n_embd] fp32, row-major per batch row.
+    dflash_tapbuf: Option<DevBuf>,
+    dflash_caprows: usize,
+    /// Verify-side greedy argmax mode: the batched forward runs argmax on
+    /// device and downloads one u32 per row instead of the full logits
+    /// matrix. Used by the dflash driver where acceptance only compares
+    /// greedy ids; any consumer of actual logits must keep this off.
+    batch_ids_mode: bool,
+    /// Result of the last ids-mode batched forward, one id per logit row.
+    pub batch_ids: Vec<u32>,
+    /// Row-padded copy of the LM head weights (rows % 128) for tensor-core
+    /// batched gemm, plus the padded row count. Built lazily on first use.
+    head_pad: Option<(DevBuf, usize)>,
 }
 
 /// True when an existing prefill-sized workspace should be replaced by a
@@ -2717,6 +2737,12 @@ impl Engine {
                 weight_prefetch_bytes: 0,
                 trace: None,
                 trace_pos_base: 0,
+                dflash_tap_slot: Vec::new(),
+                dflash_tapbuf: None,
+                dflash_caprows: 0,
+                batch_ids_mode: false,
+                batch_ids: Vec::new(),
+                head_pad: None,
                 ram_shared: std::sync::Arc::new(std::sync::Mutex::new(
                     std::collections::HashMap::new(),
                 )),
@@ -7287,6 +7313,36 @@ impl Engine {
                 }
                 { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", format!("layer {l} entry"), st); capbad = true; } } }
                 let t_attn_seg = std::time::Instant::now();
+                // DFlash tap: the layer input residual stream feeds the draft
+                // model's feature encoder. Rows are batch-order; the caller
+                // maps them back to positions after download.
+                if l < self.dflash_tap_slot.len() {
+                    let slot = self.dflash_tap_slot[l];
+                    if slot >= 0 && batch <= self.dflash_caprows {
+                        if let Some(tb) = self.dflash_tapbuf.as_ref() {
+                            let mut a_s = b.x.ptr();
+                            let mut a_d = tb.ptr();
+                            let mut a_e = es as i32;
+                            let mut a_hc = 0i32;
+                            let mut a_np = batch as i32;
+                            let mut a_ts = slot as i32;
+                            let mut a_nt = 5i32;
+                            let mut args = [
+                                crate::cuda::Cuda::arg_ptr(&mut a_s),
+                                crate::cuda::Cuda::arg_ptr(&mut a_d),
+                                crate::cuda::Cuda::arg_i32(&mut a_e),
+                                crate::cuda::Cuda::arg_i32(&mut a_hc),
+                                crate::cuda::Cuda::arg_i32(&mut a_np),
+                                crate::cuda::Cuda::arg_i32(&mut a_ts),
+                                crate::cuda::Cuda::arg_i32(&mut a_nt),
+                            ];
+                            let total = batch * es;
+                            if !cu.launch("tapcopy", ((total + 255) / 256) as u32, 256, 0, &mut args) {
+                                bail!("dflash tapcopy failed at layer {l}");
+                            }
+                        }
+                    }
+                }
                 if !cu.rmsnorm_batch(&b.x, &f.attn_norm[l], &b.norm, es, batch, cfg.eps) {
                     bail!("rmsnorm_batch failed at layer {l}");
                 }
@@ -7744,14 +7800,46 @@ impl Engine {
                         bail!("final rmsnorm failed");
                     }
                 }
+                // Row-padded tensor-core path for vocab sizes that are not a
+                // multiple of the MMQ tile: dp4a batch kernels are compute-bound
+                // at batch >= 8 (measured ~200 GB/s-effective regardless of
+                // weight traffic), MMQ moves the multiply work to tensor cores.
+                let use_padmmq = n >= 8
+                    && rows_h % 128 != 0
+                    && tt.dtype == crate::quant::GGML_TYPE_Q4_K
+                    && std::env::var("TENSORHIVE_NO_MMQ").is_err()
+                    && cu.mmq4_available();
+                let vstride = if use_padmmq { (rows_h + 127) & !127 } else { vocab };
                 let xl = FwdBatch::at_rows(&f.logit_x, 0, n, es);
-                let yl = FwdBatch::at_rows(&f.logit_y, 0, n, vocab);
+                let yl = FwdBatch::at_rows(&f.logit_y, 0, n, vstride);
                                 { if captrace && !capbad { let st = cu.capture_status(); if st != 1 { eprintln!("[captrace] capture broken before {} st={}", "head gemv".to_string(), st); capbad = true; } } }
-                if !cu.gemv_dev_batch(head, rows_h, cols, tt.dtype, data, &xl, &yl, n) {
+                let mut head_ok = false;
+                if use_padmmq {
+                    if self.head_pad.is_none() {
+                        let rp = (rows_h + 127) & !127;
+                        let rb = (cols / 256) * 144;
+                        if let Some(buf) = cu.alloc_buf(rp * rb) {
+                            let mut good = cu.upload_bytes(&buf, data);
+                            if good && rp > rows_h {
+                                let tail = (rp - rows_h) * rb;
+                                let zeros = vec![0u8; tail];
+                                let dst = unsafe { (buf.ptr() as *mut u8).add(rows_h * rb) as *mut std::ffi::c_void };
+                                good = cu.upload_bytes_raw(dst, &zeros);
+                            }
+                            if good {
+                                self.head_pad = Some((buf, rp));
+                            }
+                        }
+                    }
+                    if let Some((pb, rp)) = self.head_pad.as_ref() {
+                        head_ok = cu.mmq_gemv_q4k_ptr(pb.ptr(), xl.ptr(), yl.ptr(), *rp, cols, n);
+                    }
+                }
+                if !head_ok && !cu.gemv_dev_batch(head, rows_h, cols, tt.dtype, data, &xl, &yl, n) {
                     bail!("head GEMV failed");
                 }
                 if (cfg.logit_scale != 1.0 || cfg.final_logit_softcapping != 0.0)
-                    && !cu.logit_transform_dev(&yl, n * vocab, cfg.logit_scale, cfg.final_logit_softcapping)
+                    && !cu.logit_transform_dev(&yl, n * vstride, cfg.logit_scale, cfg.final_logit_softcapping)
                 {
                     bail!("batch logit transform kernel failed");
                 }
@@ -7785,18 +7873,41 @@ impl Engine {
                 if capture_retry {
                     break;
                 }
+                if self.batch_ids_mode {
+                    // Greedy argmax on device, enqueued before the sync so it
+                    // overlaps the gemm tail; the download is 4 bytes per row
+                    // instead of the whole vocab matrix (12.9MB at width 16).
+                    if !cu.argmax_rows_dev(&yl, &f.ids, vocab, n, vstride) {
+                        bail!("argmax_rows kernel failed");
+                    }
+                }
                 if !cu.sync_dev() {
                     bail!("GPU sync failed");
                 }
                 if phase {
                     phase_readout(cu, &mut b, cfg.n_layer);
                 }
-                let mut flat = vec![0f32; n * vocab];
+                if self.batch_ids_mode {
+                    let mut idb = vec![0u8; n * 4];
+                    if !cu.download_ptr(f.ids.ptr(), &mut idb) {
+                        bail!("ids download failed");
+                    }
+                    self.batch_ids = idb
+                        .chunks_exact(4)
+                        .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+                        .collect();
+                    for _ in 0..n {
+                        out.push(Vec::new());
+                    }
+                    done += n;
+                    continue;
+                }
+                let mut flat = vec![0f32; n * vstride];
                 if !cu.download(&yl, &mut flat) {
                     bail!("GPU logits download failed");
                 }
                 for k in 0..n {
-                    out.push(flat[k * vocab..(k + 1) * vocab].to_vec());
+                    out.push(flat[k * vstride..k * vstride + vocab].to_vec());
                 }
                 done += n;
             }
@@ -8026,6 +8137,286 @@ impl Engine {
             stats.gpu_resident_bytes = c.used;
         }
         pop_save(&self.model);
+    }
+
+    /// Enable DFlash tap capture for the five target layers (their inputs,
+    /// in ascending layer order). `caprows` bounds the batch width the
+    /// scratch can hold; wider batches skip capture silently.
+    pub fn enable_dflash_taps(&mut self, layers: &[usize; 5], caprows: usize) -> Result<()> {
+        let cfg = self.model.cfg.clone();
+        let cu = match self.model.gpu.as_ref() {
+            Some(Gpu::Cuda(c)) => c,
+            _ => bail!("dflash taps require CUDA"),
+        };
+        for &l in layers {
+            if l >= cfg.n_layer {
+                bail!("dflash tap layer {l} out of range {}", cfg.n_layer);
+            }
+        }
+        let mut slots = vec![-1i8; cfg.n_layer];
+        for (s, &l) in layers.iter().enumerate() {
+            slots[l] = s as i8;
+        }
+        let bytes = caprows * 5 * cfg.n_embd * 4;
+        let buf = cu
+            .alloc_buf(bytes)
+            .ok_or_else(|| anyhow::anyhow!("dflash tap scratch allocation failed ({bytes} bytes)"))?;
+        self.dflash_tapbuf = Some(buf);
+        self.dflash_caprows = caprows;
+        self.dflash_tap_slot = slots;
+        Ok(())
+    }
+
+    /// Device pointer of the tap capture scratch, for device-side commit.
+    pub fn dflash_tapbuf_ptr(&self) -> Option<*const std::ffi::c_void> {
+        self.dflash_tapbuf.as_ref().map(|b| b.ptr() as *const std::ffi::c_void)
+    }
+
+    /// Download the last batched forward's captured taps as row-major
+    /// [nrows][5*n_embd] f32. Valid after the forward's sync point; the next
+    /// batched forward overwrites it.
+    pub fn dflash_taps(&self, nrows: usize) -> Option<Vec<f32>> {
+        let buf = self.dflash_tapbuf.as_ref()?;
+        if nrows == 0 || nrows > self.dflash_caprows {
+            return None;
+        }
+        let cu = match self.model.gpu.as_ref() {
+            Some(Gpu::Cuda(c)) => c,
+            _ => return None,
+        };
+        let width = 5 * self.model.cfg.n_embd;
+        let mut out = vec![0f32; nrows * width];
+        if cu.download(buf, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Device pointer of the target's quantized output head, uploading it on
+    /// first use. The DFlash drafter shares the head for candidate logits.
+    /// Returns (device_ptr, rows, cols).
+    pub fn dflash_head_device(&self) -> Option<(*mut std::ffi::c_void, usize, usize)> {
+        let cu = match self.model.gpu.as_ref() {
+            Some(Gpu::Cuda(c)) => c,
+            _ => return None,
+        };
+        let name = if self.model.has("output.weight") {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let t = self.model.tensor(name).ok()?;
+        let cols = t.dims[0] as usize;
+        let rows: usize = t.dims[1..].iter().product::<u64>() as usize;
+        let data = self.model.gguf.tensor_bytes(t).ok()?;
+        let ptr = cu.quant_weight_ptr(name, rows, cols, t.dtype, data)?;
+        Some((ptr, rows, cols))
+    }
+
+    /// Greedy decoding with a native DFlash2 block-diffusion drafter.
+    ///
+    /// Each round drafts a 15-token continuation of the anchor token with the
+    /// small block-diffusion model, verifies the whole 16-position window in
+    /// one batched target forward (weight traffic amortized across positions),
+    /// commits the accepted prefix plus the correction token, and rolls the
+    /// KV cache back to the committed length. Output is token-identical to
+    /// plain greedy decoding for the same reason as prompt-lookup: accepted
+    /// drafts must equal the greedy target and corrections are the greedy
+    /// target.
+    pub fn generate_dflash<F: FnMut(u32, &[u8])>(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        df: &crate::musedflash::MuseDflash,
+        mut on_token: F,
+    ) -> Result<GenStats> {
+        use crate::sample::greedy;
+        let start = Instant::now();
+        let mut stats = GenStats::default();
+        stats.prompt_tokens = prompt.len();
+        let block = df.cfg.block;
+        let ndraft = block - 1;
+        // Tap capture covers the prompt prefill chunks and the verify windows.
+        let pfchunk = std::env::var("TENSORHIVE_DFLASH_PFCHUNK")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(128usize).max(16);
+        let caprows = pfchunk.max(block) + 16;
+        let layers: [usize; 5] = df.cfg.target_layers.as_slice().try_into()
+            .map_err(|_| anyhow::anyhow!("dflash target_layers len != 5"))?;
+        self.enable_dflash_taps(&layers, caprows)?;
+        let penalties_off = params.repeat_penalty == 1.0 || params.repeat_last_n == 0;
+        let model = self.model.clone();
+        let cu = match model.gpu.as_ref() {
+            Some(Gpu::Cuda(c)) => c,
+            _ => bail!("dflash generation requires CUDA"),
+        };
+        // Prefill in chunks small enough for the tap scratch; every chunk is
+        // committed into the draft K/V rings before generation starts.
+        let t_pf = Instant::now();
+        let mut logits = Vec::new();
+        let tap_ptr = self.dflash_tapbuf_ptr()
+            .ok_or_else(|| anyhow::anyhow!("dflash tap buffer unavailable"))?;
+        for part in prompt.chunks(pfchunk) {
+            let pos0 = self.pos;
+            logits = self.forward_batch(part)?;
+            df.commit_dev(cu, tap_ptr, pos0, part.len())?;
+        }
+        // Ids mode starts after prefill: the prefill itself needs real logits
+        // rows for the first anchor pick.
+        self.batch_ids_mode = penalties_off;
+        stats.prefill_ms = t_pf.elapsed().as_secs_f32() * 1000.0;
+        let decode_start = Instant::now();
+        if logits.is_empty() {
+            bail!("empty prompt");
+        }
+        let eos = self.model.tok.eos;
+        let mut history: Vec<u32> = prompt.to_vec();
+        let mut stopf = crate::sample::StopFilter::new(&params.stop);
+        let mut stop_iter = false;
+        let mut x0 = greedy(&logits, params, &history);
+        let width = 5 * self.model.cfg.n_embd;
+        while stats.generated < params.max_tokens {
+            if Self::cancelled(&params) || stop_iter {
+                break;
+            }
+            stats.iterations += 1;
+            let token_start = Instant::now();
+            let gen_before = stats.generated;
+            // Emit the anchor token: it was chosen at the end of the previous
+            // round (or right after prefill) and is final.
+            {
+                let t = x0;
+                history.push(t);
+                stats.generated += 1;
+                let piece = self.model.tok.decode_bytes(&[t]);
+                let out = stopf.push(&piece);
+                if !out.is_empty() || self.model.tok.is_control(t) {
+                    on_token(t, &out);
+                }
+                if Some(t) == eos || stopf.hit() || self.model.tok.is_stop(t) {
+                    stop_iter = true;
+                }
+            }
+            if stop_iter || stats.generated >= params.max_tokens {
+                break;
+            }
+            // Draft 15 tokens anchored at the last emitted token. The anchor
+            // sits at self.pos: its target K/V is committed but it has not
+            // been forwarded as input yet — exactly the noise block layout.
+            let emb = self.model.embedding(x0)?;
+            let pos_anchor = self.pos;
+            let t_draft = std::time::Instant::now();
+            let mut drafts = df.draft(cu, x0, &emb, pos_anchor)?;
+            let draft_ms = t_draft.elapsed().as_secs_f32() * 1000.0;
+            stats.draft_proposed += 0; // accounted per-token below
+            // Trim the window at the context boundary: positions
+            // pos_anchor .. pos_anchor+window-1 must fit.
+            let avail = self.ctx.saturating_sub(pos_anchor);
+            if avail < 2 {
+                break;
+            }
+            let wcap = std::env::var("TENSORHIVE_DFLASH_WIDTH")
+                .ok().and_then(|v| v.parse().ok()).unwrap_or(block).max(2);
+            let wlen = (avail).min(block).min(wcap);
+            drafts.truncate(wlen - 1);
+            while drafts.len() < wlen - 1 {
+                drafts.push(x0);
+            }
+            let mut window = Vec::with_capacity(wlen);
+            window.push(x0);
+            window.extend_from_slice(&drafts);
+            let pos0 = self.pos;
+            let npos = window.len();
+            let t_ver = std::time::Instant::now();
+            let blogits = self.forward_batch_logits(&window)?;
+            let verify_ms = t_ver.elapsed().as_secs_f32() * 1000.0;
+            if blogits.len() != npos {
+                bail!("dflash verify batch returned {}/{} rows", blogits.len(), npos);
+            }
+            // Acceptance walk with exact greedy semantics; committed_new
+            // closes with the correction or bonus token. In ids mode the
+            // device already computed greedy argmax per row.
+            let mut committed_new: Vec<u32> = Vec::with_capacity(npos);
+            if self.batch_ids_mode {
+                if self.batch_ids.len() < npos {
+                    bail!("dflash ids row count {}/{}", self.batch_ids.len(), npos);
+                }
+                for i in 0..npos {
+                    let v = self.batch_ids[i];
+                    committed_new.push(v);
+                    if i + 1 < npos && v != window[i + 1] {
+                        break;
+                    }
+                }
+            } else {
+                for i in 0..npos {
+                    let mut ctx: Vec<u32> = history.clone();
+                    ctx.extend_from_slice(&committed_new);
+                    let v = greedy(&blogits[i], params, &ctx);
+                    committed_new.push(v);
+                    if i + 1 < npos && v != window[i + 1] {
+                        break;
+                    }
+                }
+            }
+            stats.draft_proposed += (npos - 1) as u64;
+            stats.draft_accepted += (committed_new.len() - 1) as u64;
+            let keep = committed_new.len();
+            if std::env::var("TENSORHIVE_DFLASH_PHASE").is_ok() {
+                eprintln!("[dfphase] round {} pos {} draft {:.1}ms verify {:.1}ms keep {}",
+                    stats.iterations, pos0, draft_ms, verify_ms, keep);
+            }
+            if std::env::var("TENSORHIVE_DFLASH_DEBUG").is_ok() {
+                let dtxt: Vec<String> = window[1..].iter().map(|&t| {
+                    String::from_utf8_lossy(&self.model.tok.decode_bytes(&[t])).replace(char::from(10), "~")
+                }).collect();
+                eprintln!(
+                    "[dfdbg] round {} pos {} keep {}/{} drafts: {}",
+                    stats.iterations, pos0, keep - 1, npos - 1,
+                    dtxt.join("|")
+                );
+            }
+            // Commit the hidden taps of the finalized positions into the
+            // draft K/V rings, then roll the target K/V back to them.
+            let _ = width;
+            df.commit_dev(cu, tap_ptr, pos0, keep)?;
+            self.pos -= npos - keep;
+            // Emit all but the last committed token now; the last one is
+            // the next round's anchor and is emitted at its top.
+            let lasti = committed_new.len() - 1;
+            for (ci, &t) in committed_new.iter().enumerate() {
+                x0 = t;
+                if ci == lasti {
+                    break;
+                }
+                history.push(t);
+                stats.generated += 1;
+                let piece = self.model.tok.decode_bytes(&[t]);
+                let out = stopf.push(&piece);
+                if !out.is_empty() || self.model.tok.is_control(t) {
+                    on_token(t, &out);
+                }
+                if Some(t) == eos || stopf.hit() || self.model.tok.is_stop(t) {
+                    stop_iter = true;
+                }
+                if stop_iter || stats.generated >= params.max_tokens {
+                    break;
+                }
+            }
+            // eos/stop can also fire on the anchor-to-be: checked at loop top.
+            let busy_ms = token_start.elapsed().as_secs_f32() * 1000.0;
+            let k = stats.generated - gen_before;
+            if k > 0 {
+                let per = busy_ms / k as f32;
+                for _ in 0..k {
+                    stats.token_ms.push(per);
+                }
+            } else {
+                stats.token_ms.push(busy_ms);
+            }
+        }
+        self.finalize_stats(&mut stats, start, decode_start);
+        Ok(stats)
     }
 
     /// Greedy decoding with prompt-lookup speculative drafts.

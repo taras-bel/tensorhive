@@ -2391,7 +2391,87 @@ fn generate(
     let muse_filter = matches!(chat_template.to_lowercase().as_str(), "muse" | "muse-glimmer")
         .then(|| tensorhive::tokenizer::MuseOutputFilter::new(&eng.model.tok));
     let mut muse_filter = muse_filter;
-    let stats = if params.speculative && params.temperature <= 0.0 {
+    // Native DFlash2 drafting: explicit env path or a sibling dflash-*.gguf
+    // next to the target model. Greedy-only like prompt-lookup speculation.
+    let dflash_path: Option<PathBuf> = if params.speculative && params.temperature <= 0.0
+        && std::env::var_os("TENSORHIVE_NO_DFLASH").is_none()
+    {
+        let explicit = std::env::var("TENSORHIVE_DFLASH_GGUF").ok().map(PathBuf::from);
+        explicit.or_else(|| {
+            let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let stem = path.file_name()?.to_string_lossy().to_string();
+            let want = format!("dflash-{stem}");
+            let cand = dir.join(&want);
+            if cand.exists() {
+                Some(cand)
+            } else {
+                // the aria2/resumed download lands under a different name
+                let alt = dir.join("dflash-aria2.gguf");
+                if alt.exists() && stem.contains("Muse") {
+                    Some(alt)
+                } else {
+                    std::fs::read_dir(dir).ok()?.find_map(|e| {
+                        let e = e.ok()?;
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if n.starts_with("dflash-") && n.ends_with(".gguf") && !n.contains(".part") {
+                            Some(e.path())
+                        } else {
+                            None
+                        }
+                    })
+                }
+            }
+        })
+    } else {
+        None
+    };
+    let mut dflash: Option<tensorhive::musedflash::MuseDflash> = None;
+    if let Some(dpath) = dflash_path.as_ref() {
+        if dpath.exists() {
+            let t_df = std::time::Instant::now();
+            match (|| -> Result<tensorhive::musedflash::MuseDflash> {
+                let cu = match eng.model.gpu.as_ref() {
+                    Some(tensorhive::gpu::Gpu::Cuda(c)) => c,
+                    _ => anyhow::bail!("dflash requires CUDA"),
+                };
+                let (head_ptr, head_rows, _cols) = eng
+                    .dflash_head_device()
+                    .ok_or_else(|| anyhow::anyhow!("output head device upload failed"))?;
+                let vocab = eng.model.cfg.vocab;
+                let arch_ok = tensorhive::gguf::Gguf::open(dpath)
+                    .and_then(|g| tensorhive::musedflash::MuseDfConfig::from_gguf(&g).map(|c| (g, c)));
+                let (_g, dfcfg) = arch_ok.with_context(|| format!("reading dflash metadata {}", dpath.display()))?;
+                let mask_embed = eng.model.embedding(dfcfg.mask_token)?;
+                let df = tensorhive::musedflash::MuseDflash::load(cu, dpath, head_ptr, vocab, mask_embed)
+                    .with_context(|| format!("loading dflash drafter {}", dpath.display()))?;
+                let _ = head_rows;
+                Ok(df)
+            })() {
+                Ok(df) => {
+                    eprintln!(
+                        "[spec] native DFlash2 loaded in {:.1}s ({} layers, block {})",
+                        t_df.elapsed().as_secs_f32(),
+                        df.cfg.layers,
+                        df.cfg.block
+                    );
+                    dflash = Some(df);
+                }
+                Err(e) => {
+                    eprintln!("[spec] dflash unavailable: {e:#} — falling back");
+                }
+            }
+        }
+    }
+    let stats = if let Some(df) = dflash.as_ref() {
+        eng.generate_dflash(&ids, &params, df, |tokid, piece| {
+            if let Some(f) = muse_filter.as_mut() {
+                let out = f.push(tokid, piece);
+                emit_utf8(&mut pending, &out);
+            } else {
+                emit_utf8(&mut pending, piece);
+            }
+        })?
+    } else if params.speculative && params.temperature <= 0.0 {
         eng.generate_speculative(&ids, &params, params.draft_n, params.draft_k, |tokid, piece| {
             if let Some(f) = muse_filter.as_mut() {
                 let out = f.push(tokid, piece);
