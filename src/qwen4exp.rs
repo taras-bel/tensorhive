@@ -10620,6 +10620,425 @@ impl Q4Exp {
     /// on any capability mismatch so the caller falls back to the per-position
     /// loop. Requires: dp4a-compatible dtypes (gate/up q4k, down q6k, shared
     /// q8_0), npos in 2..=4, ff%256==0, embd%256==0.
+    /// Position-parallel windowed MoE chain (MOEWINB). Resolves every
+    /// position's experts host-side exactly like the serial chain (verbatim
+    /// ensure/spin/table-build), writes per-position packed tables into the
+    /// pinned slots, then runs the whole window's expert compute as five
+    /// position-folded launches instead of ~5*npos serialized ones. Every
+    /// kernel clones the single-position lane math, so each position's
+    /// output is bit-identical to the serial chain.
+    fn moe_win_pospar(
+        &self,
+        ww: &WinWorkspace,
+        cu: &crate::cuda::Cuda,
+        l: usize,
+        routes: &[(f32, Vec<f32>, Vec<usize>, f32)],
+        npos: usize,
+    ) -> bool {
+        let cfg = &self.cfg;
+        let embd = cfg.n_embd;
+        let ff = cfg.ff_exp;
+        if npos < 2 || npos > 8 || ff % 256 != 0 || embd % 256 != 0 {
+            return false;
+        }
+        if !(cu.has_kernel("tab_copy_win")
+            && cu.has_kernel("exp_phasea_q4k_win")
+            && cu.has_kernel("silu_quant_multi_win")
+            && cu.has_kernel("exp_downcomb_q6k_win")
+            && cu.has_kernel("hc_combine_win"))
+        {
+            return false;
+        }
+        let (Some(wmw), Some(_ews)) = (&self.winmoe, &self.expws) else {
+            return false;
+        };
+
+        struct Mat {
+            dtype: u32,
+            rb: usize,
+            nb: usize,
+        }
+        let load_mat = |t: &TensorInfo, cols: usize| -> Option<Mat> {
+            let mut rb = quant::nbytes(t.dtype, cols).ok()?;
+            let mut dtype = t.dtype;
+            if quant::needs_q8_requant(dtype) {
+                dtype = quant::GGML_TYPE_Q8_0;
+                rb = cols / 32 * 34;
+            }
+            let bb = match dtype {
+                quant::GGML_TYPE_Q8_0 => 34,
+                quant::GGML_TYPE_Q4_K => 144,
+                quant::GGML_TYPE_Q6_K => 210,
+                _ => return None,
+            };
+            if rb % bb != 0 {
+                return None;
+            }
+            Some(Mat { dtype, rb, nb: rb / bb })
+        };
+        let (Ok(gate_t), Ok(up_t), Ok(down_t)) = (
+            self.w.t(&format!("blk.{l}.ffn_gate_exps.weight")),
+            self.w.t(&format!("blk.{l}.ffn_up_exps.weight")),
+            self.w.t(&format!("blk.{l}.ffn_down_exps.weight")),
+        ) else {
+            return false;
+        };
+        let (Ok(sg_t), Ok(su_t), Ok(sd_t)) = (
+            self.w.t(&format!("blk.{l}.ffn_gate_shexp.weight")),
+            self.w.t(&format!("blk.{l}.ffn_up_shexp.weight")),
+            self.w.t(&format!("blk.{l}.ffn_down_shexp.weight")),
+        ) else {
+            return false;
+        };
+        let (Some(gm), Some(um), Some(dm), Some(sgm), Some(sum_), Some(sdm)) = (
+            load_mat(gate_t, embd),
+            load_mat(up_t, embd),
+            load_mat(down_t, ff),
+            load_mat(sg_t, embd),
+            load_mat(su_t, embd),
+            load_mat(sd_t, ff),
+        ) else {
+            return false;
+        };
+        // the win kernels cover exactly the production dtype combination:
+        // uniform q4k routed pairs, q8_0 shared pair, q6k downs
+        if gm.dtype != quant::GGML_TYPE_Q4_K || um.dtype != quant::GGML_TYPE_Q4_K
+            || dm.dtype != quant::GGML_TYPE_Q6_K
+            || sgm.dtype != quant::GGML_TYPE_Q8_0 || sum_.dtype != quant::GGML_TYPE_Q8_0
+            || gm.rb % 16 != 0 || um.rb % 16 != 0
+        {
+            return false;
+        }
+        let (Ok(gfull), Ok(ufull), Ok(dfull)) = (
+            self.w.g.tensor_bytes(gate_t),
+            self.w.g.tensor_bytes(up_t),
+            self.w.g.tensor_bytes(down_t),
+        ) else {
+            return false;
+        };
+        let (Ok(sgfull), Ok(sufull), Ok(sdfull)) = (
+            self.w.g.tensor_bytes(sg_t),
+            self.w.g.tensor_bytes(su_t),
+            self.w.g.tensor_bytes(sd_t),
+        ) else {
+            return false;
+        };
+        let (Ok(grb_src), Ok(drb_src)) = (
+            quant::nbytes(gate_t.dtype, embd),
+            quant::nbytes(down_t.dtype, ff),
+        ) else {
+            return false;
+        };
+        let urb_src = match quant::nbytes(up_t.dtype, embd) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let g_rows = gate_t.dims[1] as usize;
+        let d_rows = down_t.dims[1] as usize;
+        let nexp = 9usize; // 8 routed + shared pseudo-expert, as the serial chain
+        let routed = nexp - 1;
+
+        // ---- per-position resolution + packed table writes ----------------
+        // verbatim copy of the serial chain's ensure/spin/table-build per
+        // position; only the kernel launches are deferred and batched.
+        for p in 0..npos {
+            let (gate_logit, router, order, renorm) = &routes[p];
+            let shared_w = sigmoid(*gate_logit);
+            let mut ev = match &self.expv {
+                Some(e) => e.lock().unwrap(),
+                None => return false,
+            };
+            let mut ptrs: Vec<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void)> =
+                Vec::with_capacity(nexp);
+            let mut wgts: Vec<f32> = Vec::with_capacity(nexp);
+            let mut pending_flags: Vec<std::sync::Arc<std::sync::atomic::AtomicU8>> = Vec::new();
+            let mut pending_keys: Vec<(usize, usize)> = Vec::new();
+            for &e in order.iter() {
+                if order.len() != 8 {
+                    return false;
+                }
+                let gb = &gfull[e * g_rows * grb_src..(e + 1) * g_rows * grb_src];
+                let ub = &ufull[e * g_rows * urb_src..(e + 1) * g_rows * urb_src];
+                let db = &dfull[e * d_rows * drb_src..(e + 1) * d_rows * drb_src];
+                let spec = [
+                    (gate_t.dtype, embd),
+                    (up_t.dtype, embd),
+                    (down_t.dtype, ff),
+                ];
+                let fpos = [
+                    self.piece_fpos(gate_t, e * g_rows * grb_src),
+                    self.piece_fpos(up_t, e * g_rows * urb_src),
+                    self.piece_fpos(down_t, e * d_rows * drb_src),
+                ];
+                match ev.ensure((l, e), gb, ub, db, spec, fpos, false) {
+                    Some((g, u, d, flag)) => {
+                        if let Some(f) = flag {
+                            pending_flags.push(f);
+                            pending_keys.push((l, e));
+                        }
+                        ptrs.push((g, u, d));
+                        wgts.push(router[e] / renorm);
+                    }
+                    None => return false,
+                }
+            }
+            let sspec = [
+                (sg_t.dtype, embd),
+                (su_t.dtype, embd),
+                (sd_t.dtype, ff),
+            ];
+            {
+                let sfpos = [
+                    self.piece_fpos(sg_t, 0),
+                    self.piece_fpos(su_t, 0),
+                    self.piece_fpos(sd_t, 0),
+                ];
+                match ev.ensure((l, usize::MAX), sgfull, sufull, sdfull, sspec, sfpos, false) {
+                    Some((g, u, d, flag)) => {
+                        if let Some(f) = flag {
+                            pending_flags.push(f);
+                            pending_keys.push((l, usize::MAX));
+                        }
+                        ptrs.push((g, u, d));
+                        wgts.push(shared_w);
+                    }
+                    None => return false,
+                }
+            }
+            let pinwaits: Vec<Option<(usize, u32)>> = pending_keys
+                .iter()
+                .map(|k| ev.pending_pin.get(k).copied())
+                .collect();
+            drop(ev);
+            // host spin, verbatim from the serial chain
+            for (fi, f) in pending_flags.iter().enumerate() {
+                let _ = fi;
+                loop {
+                    match f.load(std::sync::atomic::Ordering::Acquire) {
+                        0 => {
+                            if let Some(Some((addr, seq))) = pinwaits.get(fi) {
+                                let v = unsafe { std::ptr::read_volatile(*addr as *const u32) };
+                                if v >= *seq {
+                                    f.store(1, std::sync::atomic::Ordering::Release);
+                                }
+                            }
+                            std::hint::spin_loop()
+                        }
+                        1 => break,
+                        _ => return false,
+                    }
+                }
+            }
+            // packed table: phaseA interleaved [0..144), downs [144..216),
+            // weights f32 [216..252) — byte-identical to the serial build
+            let mut tb = [0u8; 256];
+            for e in 0..nexp {
+                let (g, u, d) = ptrs[e];
+                if e < routed {
+                    tb[e * 16..e * 16 + 8].copy_from_slice(&(g as u64).to_le_bytes());
+                    tb[e * 16 + 8..e * 16 + 16].copy_from_slice(&(u as u64).to_le_bytes());
+                } else {
+                    tb[128..136].copy_from_slice(&(g as u64).to_le_bytes());
+                    tb[136..144].copy_from_slice(&(u as u64).to_le_bytes());
+                }
+                tb[144 + e * 8..144 + e * 8 + 8].copy_from_slice(&(d as u64).to_le_bytes());
+                tb[216 + e * 4..216 + e * 4 + 4].copy_from_slice(&wgts[e].to_le_bytes());
+            }
+            let Some(slot) = Self::pin_tab_slot(cu, l, p) else {
+                return false;
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(tb.as_ptr(), slot, 252);
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
+
+        // ---- batched device chain: five launches for the whole window ------
+        // 1. table copies: pinned slots are consecutive per position at
+        //    PIN_TAB_STRIDE bytes; device slices at 256 bytes in wmw.table
+        {
+            let src = match Self::pin_tab_slot(cu, l, 0) {
+                Some(s) => s as *const std::ffi::c_void,
+                None => return false,
+            };
+            let mut a_s = src as *mut std::ffi::c_void;
+            let mut a_ss = PIN_TAB_STRIDE as i64;
+            let mut a_d = wmw.table.ptr();
+            let mut a_ds = 256i64;
+            let mut a_n = 252i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_s),
+                crate::cuda::Cuda::arg_i64(&mut a_ss),
+                crate::cuda::Cuda::arg_ptr(&mut a_d),
+                crate::cuda::Cuda::arg_i64(&mut a_ds),
+                crate::cuda::Cuda::arg_i32(&mut a_n),
+            ];
+            if !cu.launch_xy("tab_copy_win", 1, npos as u32, 256, 0, &mut args) {
+                return false;
+            }
+        }
+        // 2. input quantization: mixed_w is [npos][embd] contiguous —
+        //    one batch quantize covers every position, no dcopies
+        if !cu.quantize_q8_batch_to(&ww.mixed_w, npos, embd, wmw.q8x.ptr(), wmw.q8xd.ptr()) {
+            return false;
+        }
+        // 3. phase A fused, positions in grid.y
+        {
+            let q8pos = embd as i64;
+            let q8dpos = (embd / 32) as i64;
+            let gupos = (66 * ff) as i64;
+            let mut a_t = wmw.table.ptr();
+            let mut a_tb = 256i64;
+            let mut a_q8 = wmw.q8x.ptr();
+            let mut a_q8p = q8pos;
+            let mut a_q8d = wmw.q8xd.ptr();
+            let mut a_q8dp = q8dpos;
+            let mut a_y = wmw.gu.ptr();
+            let mut a_yp = gupos;
+            let mut a_rp = ff as i32;
+            let mut a_cols = embd as i32;
+            let mut a_rb = gm.rb as i32;
+            let mut a_nb = gm.nb as i32;
+            let mut a_sq8 = 0i32;
+            let mut a_sd = 0i32;
+            let mut a_oms = ff as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_t),
+                crate::cuda::Cuda::arg_i64(&mut a_tb),
+                crate::cuda::Cuda::arg_ptr(&mut a_q8),
+                crate::cuda::Cuda::arg_i64(&mut a_q8p),
+                crate::cuda::Cuda::arg_ptr(&mut a_q8d),
+                crate::cuda::Cuda::arg_i64(&mut a_q8dp),
+                crate::cuda::Cuda::arg_ptr(&mut a_y),
+                crate::cuda::Cuda::arg_i64(&mut a_yp),
+                crate::cuda::Cuda::arg_i32(&mut a_rp),
+                crate::cuda::Cuda::arg_i32(&mut a_cols),
+                crate::cuda::Cuda::arg_i32(&mut a_rb),
+                crate::cuda::Cuda::arg_i32(&mut a_nb),
+                crate::cuda::Cuda::arg_i32(&mut a_sq8),
+                crate::cuda::Cuda::arg_i32(&mut a_sd),
+                crate::cuda::Cuda::arg_i32(&mut a_oms),
+            ];
+            let rows_total = 2 * nexp * ff;
+            let blk = 128u32;
+            let wpb = (blk / 32) as usize;
+            let gx = ((rows_total + wpb - 1) / wpb).max(1) as u32;
+            if !cu.launch_xy("exp_phasea_q4k_win", gx, npos as u32, blk, 0, &mut args) {
+                return false;
+            }
+        }
+        // 4. silu+quantize fused, positions folded into the flat warp space
+        {
+            let mut a_g = wmw.gu.ptr();
+            let mut a_gp = (66 * ff) as i64;
+            let mut a_q = wmw.q8a.ptr();
+            let mut a_qp = (33 * ff) as i64;
+            let mut a_d = wmw.q8ad.ptr();
+            let mut a_dp = (33 * (ff / 32)) as i64;
+            let mut a_ff = ff as i32;
+            let mut a_ne = nexp as i32;
+            let mut a_np = npos as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_g),
+                crate::cuda::Cuda::arg_i64(&mut a_gp),
+                crate::cuda::Cuda::arg_ptr(&mut a_q),
+                crate::cuda::Cuda::arg_i64(&mut a_qp),
+                crate::cuda::Cuda::arg_ptr(&mut a_d),
+                crate::cuda::Cuda::arg_i64(&mut a_dp),
+                crate::cuda::Cuda::arg_i32(&mut a_ff),
+                crate::cuda::Cuda::arg_i32(&mut a_ne),
+                crate::cuda::Cuda::arg_i32(&mut a_np),
+            ];
+            let groups = npos * nexp * (ff / 32);
+            if !cu.launch("silu_quant_multi_win", ((groups + 3) / 4) as u32, 128, 0, &mut args) {
+                return false;
+            }
+        }
+        // 5. fused down+combine, positions in grid.y — table slices carry
+        //    down entries at byte 144 and weights at byte 216
+        {
+            let tb_down = unsafe { wmw.table.ptr().add(144) };
+            let tw = unsafe { wmw.table.ptr().add(216) };
+            let mut a_t = tb_down;
+            let mut a_tb = 256i64;
+            let mut a_q8 = wmw.q8a.ptr();
+            let mut a_q8p = (33 * ff) as i64;
+            let mut a_q8d = wmw.q8ad.ptr();
+            let mut a_q8dp = (33 * (ff / 32)) as i64;
+            let mut a_we = tw;
+            let mut a_wp = 64i64; // 256 bytes = 64 f32
+            let mut a_out = wmw.moeout.ptr();
+            let mut a_op = embd as i64;
+            let mut a_embd = embd as i32;
+            let mut a_cols = ff as i32;
+            let mut a_rb = dm.rb as i32;
+            let mut a_nb = dm.nb as i32;
+            let mut a_sq8 = ff as i32;
+            let mut a_sd = (ff / 32) as i32;
+            let mut a_ne = nexp as i32;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_t),
+                crate::cuda::Cuda::arg_i64(&mut a_tb),
+                crate::cuda::Cuda::arg_ptr(&mut a_q8),
+                crate::cuda::Cuda::arg_i64(&mut a_q8p),
+                crate::cuda::Cuda::arg_ptr(&mut a_q8d),
+                crate::cuda::Cuda::arg_i64(&mut a_q8dp),
+                crate::cuda::Cuda::arg_ptr(&mut a_we),
+                crate::cuda::Cuda::arg_i64(&mut a_wp),
+                crate::cuda::Cuda::arg_ptr(&mut a_out),
+                crate::cuda::Cuda::arg_i64(&mut a_op),
+                crate::cuda::Cuda::arg_i32(&mut a_embd),
+                crate::cuda::Cuda::arg_i32(&mut a_cols),
+                crate::cuda::Cuda::arg_i32(&mut a_rb),
+                crate::cuda::Cuda::arg_i32(&mut a_nb),
+                crate::cuda::Cuda::arg_i32(&mut a_sq8),
+                crate::cuda::Cuda::arg_i32(&mut a_sd),
+                crate::cuda::Cuda::arg_i32(&mut a_ne),
+            ];
+            let blk = 128u32;
+            let wpb = (blk / 32) as usize;
+            let gx = ((embd + wpb - 1) / wpb).max(1) as u32;
+            if !cu.launch_xy("exp_downcomb_q6k_win", gx, npos as u32, blk, 0, &mut args) {
+                return false;
+            }
+        }
+        // 6. hyper-connection residual combine into res_w, positions folded
+        {
+            let hc = cfg.hc;
+            let hclr = cfg.hc_lr;
+            let hce = embd * hc;
+            let inv = 1.0 / hc as f32;
+            let inj_base = unsafe { (ww.lo_inj_w.ptr() as *mut u8).add(hclr * 4) as *mut std::ffi::c_void };
+            let mut a_r = ww.res_w.ptr();
+            let mut a_o = wmw.moeout.ptr();
+            let mut a_i = inj_base;
+            let mut a_e = embd as i32;
+            let mut a_hc = hc as i32;
+            let mut a_inv = inv;
+            let mut a_np = npos as i32;
+            let mut a_rs = hce as i64;
+            let mut a_os = embd as i64;
+            let mut a_is = 264i64;
+            let mut args = [
+                crate::cuda::Cuda::arg_ptr(&mut a_r),
+                crate::cuda::Cuda::arg_ptr(&mut a_o),
+                crate::cuda::Cuda::arg_ptr(&mut a_i),
+                crate::cuda::Cuda::arg_i32(&mut a_e),
+                crate::cuda::Cuda::arg_i32(&mut a_hc),
+                crate::cuda::Cuda::arg_f32(&mut a_inv),
+                crate::cuda::Cuda::arg_i32(&mut a_np),
+                crate::cuda::Cuda::arg_i64(&mut a_rs),
+                crate::cuda::Cuda::arg_i64(&mut a_os),
+                crate::cuda::Cuda::arg_i64(&mut a_is),
+            ];
+            let total = npos * hce;
+            if !cu.launch("hc_combine_win", ((total + 255) / 256) as u32, 256, 0, &mut args) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn moe_gpu_multi_win(
         &self,
         ww: &WinWorkspace,
@@ -11999,11 +12418,15 @@ impl Q4Exp {
                 let __tmoe = std::time::Instant::now();
                 wmark(192 + l);
                 wev_m3.set(wev_m3.get() | (1u64 << l));
-                // positions-batched MoE: one union-table chain covers the whole
-                // window — opt-in while validated (TENSORHIVE_Q4_WINBATCH=1)
-                let batched = std::env::var_os("TENSORHIVE_Q4_WINBATCH").is_some()
+                // position-parallel MoE: per-position tables, five folded
+                // launches cover the whole window (TENSORHIVE_Q4_MOEWINB=1)
+                let batched = (std::env::var_os("TENSORHIVE_Q4_MOEWINB").is_some()
+                    && self.moe_win_pospar(ww, cu, l, &routes, npos))
+                    // positions-batched MoE: one union-table chain covers the whole
+                    // window — opt-in while validated (TENSORHIVE_Q4_WINBATCH=1)
+                    || (std::env::var_os("TENSORHIVE_Q4_WINBATCH").is_some()
                     && std::env::var_os("TENSORHIVE_Q4_NOWINBATCH").is_none()
-                    && self.moe_gpu_multi_win(ww, cu, l, &routes, &union, npos);
+                    && self.moe_gpu_multi_win(ww, cu, l, &routes, &union, npos));
                 for p in 0..npos {
                     if batched { break; }
                     let (gate_logit, router, order, renorm) = &routes[p];
