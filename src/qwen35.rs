@@ -87,6 +87,19 @@ impl Q35Config {
     }
 }
 
+
+pub static P_GDN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static P_ATT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static P_FFN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static P_NORM_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static P_HEAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static P_TR_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static P_PROJ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static P_CONV_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static P_REC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static P_OUT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static P_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct Q35Weights {
     pub g: Gguf,
     pub cuda: Option<Arc<crate::cuda::Cuda>>,
@@ -159,9 +172,14 @@ impl Q35Weights {
                 if folded == 0 {
                     x
                 } else if folded == names.len() {
+                    let t_tr = std::time::Instant::now();
                     xt = h.transform(&names[0], x);
+                    P_TR_NS.fetch_add(t_tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     &xt[..]
                 } else {
+                    if std::env::var_os("TENSORHIVE_GPU_DEBUG").is_some() {
+                        eprintln!("[mv-mixed] {} folded of {} in batch starting {}", folded, names.len(), names[0]);
+                    }
                     return None;
                 }
             }
@@ -556,13 +574,32 @@ impl Q35Exp {
             names.extend([b_name.clone(), a_name.clone()]);
         }
 
-        let mut outs = match self.w.matvec_many(&names, x) {
-            Some(o) => o,
-            None => names
-                .iter()
-                .map(|n| self.w.matvec(n, x))
-                .collect::<Result<Vec<_>>>()?,
+        // Split by folding membership: folded weights need the Hadamard-transformed
+        // input, unfolded ones (ssm_beta/ssm_alpha) need it raw — one batch can
+        // never mix the two, and the mixed-batch refusal was silently dropping
+        // the huge qkv projection onto the CPU dequant path every layer.
+        let (folded, plain): (Vec<String>, Vec<String>) = match &self.w.had {
+            Some(h) => names.iter().cloned().partition(|n| h.names.contains(n.as_str())),
+            None => (Vec::new(), names.clone()),
         };
+        let mut outs: Vec<Option<Vec<f32>>> = vec![None; names.len()];
+        for group in [folded, plain] {
+            if group.is_empty() {
+                continue;
+            }
+            let res = match self.w.matvec_many(&group, x) {
+                Some(o) => o,
+                None => group
+                    .iter()
+                    .map(|n| self.w.matvec(n, x))
+                    .collect::<Result<Vec<_>>>()?,
+            };
+            for (n, o) in group.iter().zip(res) {
+                let idx = names.iter().position(|m| m == n).unwrap();
+                outs[idx] = Some(o);
+            }
+        }
+        let mut outs: Vec<Vec<f32>> = outs.into_iter().map(|o| o.unwrap()).collect();
         let mut next = || outs.remove(0);
         let (qkv, z) = if qcat {
             let qkvz = next();
@@ -595,7 +632,10 @@ impl Q35Exp {
         if val_dim != hd * nvh {
             bail!("qwen35: unsupported GDN inner geometry inner={val_dim} heads={nvh} hd={hd}");
         }
+        let t_proj = std::time::Instant::now();
         let (qkv, z, ba) = self.gdn_projections(l, x, conv_ch, val_dim, nvh)?;
+        P_PROJ_NS.fetch_add(t_proj.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t_conv = std::time::Instant::now();
         let gtr = std::env::var("TENSORHIVE_Q35_TRACE").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(-1) == l as i64 && st.pos == 0;
         if gtr {
             trace_vec(&format!("l{l}.qkv"), &qkv);
@@ -622,6 +662,7 @@ impl Q35Exp {
             hist[c * (dc - 1) + dc - 2] = qkv[c];
         }
 
+        P_CONV_NS.fetch_add(t_conv.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let epsn = cfg.eps;
         let l2 = |v: &mut [f32]| {
             for row in v.chunks_mut(hd) {
@@ -650,6 +691,7 @@ impl Q35Exp {
 
         let beta_in = &ba[..nvh];
         let alpha_in = &ba[nvh..];
+        let t_rec = std::time::Instant::now();
         let state = &mut st.gdn_state[l];
         let scale = 1.0 / (hd as f32).sqrt();
         let ssm_dt = &self.ssm_dt[l];
@@ -688,6 +730,7 @@ impl Q35Exp {
                 o
             })
             .collect();
+        P_REC_NS.fetch_add(t_rec.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if gtr {
             trace_vec(&format!("l{l}.head_out"), &head_out);
         }
@@ -710,7 +753,10 @@ impl Q35Exp {
         if gtr {
             trace_vec(&format!("l{l}.gated_normed"), &out);
         }
-        self.w.matvec_auto(&format!("blk.{l}.ssm_out.weight"), &out)
+        let t_out = std::time::Instant::now();
+        let r = self.w.matvec_auto(&format!("blk.{l}.ssm_out.weight"), &out);
+        P_OUT_NS.fetch_add(t_out.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
     }
 
     fn attention_step(&self, st: &mut Q35State, l: usize, x: &[f32], pos: usize) -> Result<Vec<f32>> {
@@ -798,11 +844,17 @@ impl Q35Exp {
                 trace_vec(&format!("l{l}.attn_norm"), &xn);
                 trace_vec(&format!("l{l}.inpSA"), &x);
             }
+            let t_att = std::time::Instant::now();
             let att = if self.cfg.recurrent[l] {
                 self.gdn_step(st, l, &xn)?
             } else {
                 self.attention_step(st, l, &xn, pos)?
             };
+            if self.cfg.recurrent[l] {
+                P_GDN_NS.fetch_add(t_att.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                P_ATT_NS.fetch_add(t_att.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             if tr {
                 trace_vec(&format!("l{l}.attn_out"), &att);
             }
@@ -815,6 +867,7 @@ impl Q35Exp {
             if tr {
                 trace_vec(&format!("l{l}.post_norm"), &xn);
             }
+            let t_ffn = std::time::Instant::now();
             let gname = format!("blk.{l}.ffn_gate.weight");
             let uname = format!("blk.{l}.ffn_up.weight");
             let (gate, up) = if let Some(mut outs) = self.w.matvec_many(&[gname.clone(), uname.clone()], &xn) {
@@ -838,17 +891,21 @@ impl Q35Exp {
                 trace_vec(&format!("l{l}.ffn_downout"), &down);
             }
             Self::add_inplace(&mut x, &down);
+            P_FFN_NS.fetch_add(t_ffn.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             if tr {
                 trace_vec(&format!("l{l}.l_out"), &x);
             }
         }
         st.pos += 1;
+        P_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let t_head = std::time::Instant::now();
         let xn = rms_norm(&x, &self.output_norm, self.cfg.eps);
         let logits = if self.w.t("output.weight").is_ok() {
             self.w.matvec_auto("output.weight", &xn)?
         } else {
             self.w.matvec_auto("token_embd.weight", &xn)?
         };
+        P_HEAD_NS.fetch_add(t_head.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if std::env::var_os("TENSORHIVE_Q35_LOGITS").is_some() {
             // softmax logprob top-8 dump for reference comparison
             let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);

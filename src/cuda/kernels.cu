@@ -132,6 +132,220 @@ extern "C" __global__ void gemv_q4_0(const unsigned char *__restrict__ w,
 }
 
 // Q8_0: 32 int8 values per block, lane l reads qs[l].
+// TQ1_0 ternary gemv (256 weights/block: qs[48]+qh[4]+fp16 scale = 54 bytes).
+// Warp-per-row. Lane coverage per weight-block: all lanes decode qs[0..32)
+// (stage1, 5 trits each at positions n*32+lane), lanes 0-15 decode qs[32..48)
+// (stage2, positions 160+n*16+lane), lanes 0-3 decode qh[0..4) (positions
+// 240+n*4+lane). Trit extraction: q=(byte*pow3[n])&0xFF, xi=(q*3)>>8, t=xi-1.
+// Bench (D:/tmp/tq1bench.cu v6, RTX 5090): 226 GB/s fp32-activation path —
+// instruction-issue bound (decode arithmetic); memory ceiling would need
+// the dp4a/q8-activation route.
+// ================= qwen35 device-forward kernels =================
+
+// FWHT (unnormalized Walsh-Hadamard) per 1024-element chunk + scale + signs.
+// One CUDA block of 1024 threads per chunk; iterative passes in shared memory
+// with two alternating buffers. signs may be null (then scale only).
+extern "C" __global__ void fwht1024(const float *__restrict__ x,
+                                    const float *__restrict__ signs,
+                                    float *__restrict__ y, float scale) {
+    __shared__ float bufs[2][1024];
+    const int base = blockIdx.x * 1024;
+    const int tid = threadIdx.x;
+    int cur = 0;
+    bufs[0][tid] = x[base + tid];
+    __syncthreads();
+    #pragma unroll
+    for (int len = 1; len < 1024; len <<= 1) {
+        const float v0 = bufs[cur][tid & ~len];
+        const float v1 = bufs[cur][tid | len];
+        bufs[cur ^ 1][tid] = (tid & len) ? (v0 - v1) : (v0 + v1);
+        cur ^= 1;
+        __syncthreads();
+    }
+    const float sg = signs ? signs[base + tid] : 1.0f;
+    y[base + tid] = bufs[cur][tid] * scale * sg;
+}
+
+// tiled->grouped V-head permutation for ssm_out inputs, thread per element:
+// out[d + hd*(r + rep*k)] = in[d + hd*(k + nk*r)].
+extern "C" __global__ void perm_vhead(const float *__restrict__ in,
+                                      float *__restrict__ out,
+                                      int nk, int rep, int hd) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = nk * rep * hd;
+    if (idx >= total) return;
+    const int d = idx % hd;
+    const int r = (idx / hd) % rep;
+    const int k = idx / (hd * rep);
+    out[d + hd * (r + rep * k)] = in[d + hd * (k + nk * r)];
+}
+
+// depthwise causal conv: out[c] = silu(sum hist/x weighted) + history shift.
+// thread per channel. dc kernel size (4), hist holds dc-1 entries per channel.
+extern "C" __global__ void gdn_conv_step(const float *__restrict__ xin,
+                                         const float *__restrict__ w,
+                                         float *__restrict__ hist,
+                                         float *__restrict__ out,
+                                         int channels, int dc) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    float acc = 0.0f;
+    const int hlen = dc - 1;
+    for (int k = 0; k < hlen; k++) {
+        acc += w[k + dc * c] * hist[c * hlen + k];
+    }
+    acc += w[dc - 1 + dc * c] * xin[c];
+    out[c] = acc / (1.0f + expf(-acc));
+    for (int k = 0; k < hlen - 1; k++) {
+        hist[c * hlen + k] = hist[c * hlen + k + 1];
+    }
+    hist[c * hlen + hlen - 1] = xin[c];
+}
+
+// l2-normalize rows of length hd within v. one warp per row.
+extern "C" __global__ void l2norm_rows(float *__restrict__ v, int hd, int nrows, float eps) {
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= nrows) return;
+    const int lane = threadIdx.x & 31;
+    float *r = v + (long)row * hd;
+    float ss = 0.0f;
+    for (int i = lane; i < hd; i += 32) ss += r[i] * r[i];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    const float scale = 1.0f / sqrtf(ss + eps);
+    for (int i = lane; i < hd; i += 32) r[i] *= scale;
+}
+
+// GDN delta-net recurrence step, one CUDA block (128 threads) per value head.
+// Matches host reference ordering: decay, delta=(v-row.k)*beta, rank1 update,
+// output row.q*scale. alpha uses softplus with the >20 cutoff like the host.
+extern "C" __global__ void gdn_recurrence(float *__restrict__ state,
+                                          const float *__restrict__ q,
+                                          const float *__restrict__ k,
+                                          const float *__restrict__ v,
+                                          const float *__restrict__ ba,
+                                          const float *__restrict__ ssm_dt,
+                                          const float *__restrict__ ssm_a,
+                                          float *__restrict__ head_out,
+                                          int hd, int nvh, int nkh) {
+    const int vh = blockIdx.x;
+    if (vh >= nvh) return;
+    const int tid = threadIdx.x;
+    __shared__ float qs[128], ks[128], vs[128];
+    __shared__ float pars[3];
+    const int kh = vh % nkh;
+    for (int i = tid; i < hd; i += blockDim.x) {
+        qs[i] = q[kh * hd + i];
+        ks[i] = k[kh * hd + i];
+        vs[i] = v[vh * hd + i];
+    }
+    if (tid == 0) {
+        const float beta = 1.0f / (1.0f + expf(-ba[vh]));
+        const float ai = ba[nvh + vh] + ssm_dt[vh];
+        const float alpha = ai > 20.0f ? ai : logf(1.0f + expf(ai));
+        pars[0] = beta;
+        pars[1] = expf(alpha * ssm_a[vh]);
+        pars[2] = rsqrtf((float)hd);
+    }
+    __syncthreads();
+    const float beta = pars[0];
+    const float decay = pars[1];
+    const float scale = pars[2];
+    float *s = state + (long)vh * hd * hd;
+    for (int j = tid; j < hd; j += blockDim.x) {
+        float *row = s + (long)j * hd;
+        float acc_k = 0.0f;
+        #pragma unroll 4
+        for (int i = 0; i < hd; i++) {
+            row[i] *= decay;
+            acc_k += row[i] * ks[i];
+        }
+        const float delta = (vs[j] - acc_k) * beta;
+        float acc_q = 0.0f;
+        #pragma unroll 4
+        for (int i = 0; i < hd; i++) {
+            row[i] += ks[i] * delta;
+            acc_q += row[i] * qs[i];
+        }
+        head_out[vh * hd + j] = acc_q * scale;
+    }
+}
+
+// per-head rmsnorm + SiLU(z) gate for ssm output. one block per head.
+extern "C" __global__ void gdn_gated_norm(float *__restrict__ out,
+                                          const float *__restrict__ z,
+                                          const float *__restrict__ norm_w,
+                                          int hd, int nvh, float eps) {
+    const int vh = blockIdx.x;
+    if (vh >= nvh) return;
+    const int tid = threadIdx.x;
+    __shared__ float red[32];
+    float *row = out + vh * hd;
+    float ss = 0.0f;
+    for (int i = tid; i < hd; i += blockDim.x) ss += row[i] * row[i];
+    ss = warp_reduce(ss);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float vv = (tid < (int)(blockDim.x >> 5)) ? red[tid] : 0.0f;
+        vv = warp_reduce(vv);
+        if (tid == 0) red[0] = rsqrtf(vv / (float)hd + eps);
+    }
+    __syncthreads();
+    const float rscale = red[0];
+    for (int i = tid; i < hd; i += blockDim.x) {
+        const float zv = z[vh * hd + i];
+        row[i] = row[i] * rscale * norm_w[i] * (zv / (1.0f + expf(-zv)));
+    }
+}
+
+extern "C" __global__ void gemv_tq1_0(const unsigned char *__restrict__ w,
+                                      const float *__restrict__ x,
+                                      float *__restrict__ y, int rows, int cols,
+                                      int row_bytes, int nblocks) {
+    const int lane = threadIdx.x & 31;
+    const long row = (long)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const unsigned char *rp = w + row * (long)row_bytes;
+    const int pow3[5] = {1, 3, 9, 27, 81};
+    float acc = 0.0f;
+    for (int b = 0; b < nblocks; ++b) {
+        const unsigned char *blk = rp + (long)b * 54;
+        const float *xr = x + (long)b * 256;
+        float c = 0.0f;
+        {
+            const int byte = blk[lane];
+            #pragma unroll
+            for (int n = 0; n < 5; n++) {
+                const int q = (byte * pow3[n]) & 0xFF;
+                const int xi = ((unsigned)q * 3) >> 8;
+                c += (float)(xi - 1) * __ldg(xr + n * 32 + lane);
+            }
+        }
+        if (lane < 16) {
+            const int byte = blk[32 + lane];
+            #pragma unroll
+            for (int n = 0; n < 5; n++) {
+                const int q = (byte * pow3[n]) & 0xFF;
+                const int xi = ((unsigned)q * 3) >> 8;
+                c += (float)(xi - 1) * __ldg(xr + 160 + n * 16 + lane);
+            }
+        }
+        if (lane < 4) {
+            const int byte = blk[48 + lane];
+            #pragma unroll
+            for (int n = 0; n < 4; n++) {
+                const int q = (byte * pow3[n]) & 0xFF;
+                const int xi = ((unsigned)q * 3) >> 8;
+                c += (float)(xi - 1) * __ldg(xr + 240 + n * 4 + lane);
+            }
+        }
+        acc += c * h2f(blk + 52);
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = acc;
+}
+
 extern "C" __global__ void gemv_q8_0(const unsigned char *__restrict__ w,
                                      const float *__restrict__ x,
                                      float *__restrict__ y, int rows, int cols,

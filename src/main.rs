@@ -2109,6 +2109,29 @@ fn generate_gemma4(
     }
     std::io::stdout().flush().ok();
     println!();
+    {
+        use tensorhive::qwen35::*;
+        let steps = P_STEPS.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
+        if std::env::var_os("TENSORHIVE_Q35_PROF").is_some() {
+            eprintln!(
+                "[q35prof] per-step ms: gdn {:.2} attn {:.2} ffn {:.2} head {:.2} | proj {:.2} conv {:.2} rec {:.2} out {:.2} | mv upl {:.2} lch {:.2} sync {:.2} dnl {:.2} n {}",
+                P_GDN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_ATT_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_FFN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_HEAD_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_PROJ_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_CONV_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_REC_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_OUT_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                tensorhive::cuda::MV_UPL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                tensorhive::cuda::MV_LCH_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                tensorhive::cuda::MV_SYNC_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                tensorhive::cuda::MV_DNL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                tensorhive::cuda::MV_N.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps,
+            );
+            eprintln!("[q35prof] transform {:.2} ms/step", P_TR_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6);
+        }
+    }
     let decode_toks = generated.saturating_sub(1).max(1) as f64;
     eprintln!(
         "[+] {} tokens | prefill {} tok in {:.1}s ({:.2} tok/s) | decode {:.2} tok/s ({:.1} ms/tok)",
@@ -2213,6 +2236,29 @@ fn generate_qwen35(
     }
     std::io::stdout().flush().ok();
     println!();
+    {
+        use tensorhive::qwen35::*;
+        let steps = P_STEPS.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
+        if std::env::var_os("TENSORHIVE_Q35_PROF").is_some() {
+            eprintln!(
+                "[q35prof] per-step ms: gdn {:.2} attn {:.2} ffn {:.2} head {:.2} | proj {:.2} conv {:.2} rec {:.2} out {:.2} | mv upl {:.2} lch {:.2} sync {:.2} dnl {:.2} n {}",
+                P_GDN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_ATT_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_FFN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_HEAD_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_PROJ_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_CONV_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_REC_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                P_OUT_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                tensorhive::cuda::MV_UPL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                tensorhive::cuda::MV_LCH_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                tensorhive::cuda::MV_SYNC_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                tensorhive::cuda::MV_DNL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                tensorhive::cuda::MV_N.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps,
+            );
+            eprintln!("[q35prof] transform {:.2} ms/step", P_TR_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6);
+        }
+    }
     let decode_toks = generated.saturating_sub(1).max(1) as f64;
     eprintln!(
         "[+] {} tokens | prefill {} tok in {:.1}s ({:.2} tok/s) | decode {:.2} tok/s ({:.1} ms/tok)",

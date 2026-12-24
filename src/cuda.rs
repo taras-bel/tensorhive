@@ -525,6 +525,7 @@ fn kernel_name(dtype: u32) -> Option<(&'static str, usize)> {
         GGML_TYPE_Q5_K => ("gemv_q5_k", 176),
         GGML_TYPE_Q6_K => ("gemv_q6_k", 210),
         GGML_TYPE_Q8_K => ("gemv_q8_k", 292),
+        GGML_TYPE_TQ1_0 => ("gemv_tq1_0", 54),
         _ => return None,
     })
 }
@@ -851,6 +852,7 @@ impl Cuda {
                         quant::GGML_TYPE_Q5_K,
                         quant::GGML_TYPE_Q6_K,
                         quant::GGML_TYPE_Q8_K,
+                        quant::GGML_TYPE_TQ1_0,
                     ] {
                         if let Some((name, _)) = kernel_name(dtype) {
                             let cname = format!("{name}\0");
@@ -2847,13 +2849,24 @@ impl Cuda {
         let mut resolved: Vec<(DevTensor, *mut c_void, usize, usize, bool)> = Vec::with_capacity(reqs.len());
         let mut total_rows = 0usize;
         let mut max_cols = 0usize;
+        let dbg_mv = dbg_flag("TENSORHIVE_GPU_DEBUG");
         for &(name, rows, cols, dtype, bytes) in reqs {
             if x.len() != cols {
+                if dbg_mv { eprintln!("[mv-fail] {name}: x.len {} != cols {cols}", x.len()); }
                 return None;
             }
-            let (kname, block_bytes) = kernel_name(dtype)?;
-            let func = *self.kernels.get(kname)?;
-            let w = self.weight_ref(name, rows, cols, dtype, bytes, Kind::Quant)?;
+            let (kname, block_bytes) = match kernel_name(dtype) {
+                Some(v) => v,
+                None => { if dbg_mv { eprintln!("[mv-fail] {name}: no kernel dtype {dtype}"); } return None; }
+            };
+            let func = match self.kernels.get(kname) {
+                Some(f) => *f,
+                None => { if dbg_mv { eprintln!("[mv-fail] {name}: kernel {kname} not loaded"); } return None; }
+            };
+            let w = match self.weight_ref(name, rows, cols, dtype, bytes, Kind::Quant) {
+                Some(w) => w,
+                None => { if dbg_mv { eprintln!("[mv-fail] {name}: weight_ref failed"); } return None; }
+            };
             if w.rows != rows || w.cols != cols {
                 return None;
             }
@@ -2865,9 +2878,11 @@ impl Cuda {
         }
         let mut s = self.scratch.lock().ok()?;
         if !self.ensure_scratch(&mut s, max_cols, total_rows) {
+            if dbg_mv { eprintln!("[mv-fail] scratch alloc cols {max_cols} rows {total_rows}"); }
             return None;
         }
         // single activation upload
+        let t_upl = std::time::Instant::now();
         let rc = unsafe {
             (self.memcpy)(
                 s.x,
@@ -2876,9 +2891,11 @@ impl Cuda {
                 CUDA_MEMCPY_HOST_TO_DEVICE,
             )
         };
+        MV_UPL_NS.fetch_add(t_upl.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if rc != 0 {
             return None;
         }
+        let t_lch = std::time::Instant::now();
         let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         let mut y_off = 0usize;
         for (w, func, rows, cols, splitk) in resolved.iter().map(|(w, f, r, c, sk)| (w, *f, r, c, *sk)) {
@@ -2921,13 +2938,18 @@ impl Cuda {
                 )
             };
             if rc != 0 {
+                if dbg_mv { eprintln!("[mv-fail] launch rc={rc}"); }
                 return None;
             }
             y_off += rows;
         }
+        MV_LCH_NS.fetch_add(t_lch.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t_sync = std::time::Instant::now();
         if unsafe { (self.sync)() } != 0 {
             return None;
         }
+        MV_SYNC_NS.fetch_add(t_sync.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        let t_dnl = std::time::Instant::now();
         // single contiguous download, then split per request
         let mut flat = vec![0f32; total_rows];
         let rc = unsafe {
@@ -2938,6 +2960,8 @@ impl Cuda {
                 CUDA_MEMCPY_DEVICE_TO_HOST,
             )
         };
+        MV_DNL_NS.fetch_add(t_dnl.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        MV_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if rc != 0 {
             return None;
         }
@@ -2946,6 +2970,11 @@ impl Cuda {
         for (_, _, rows, _, _) in &resolved {
             outs.push(flat[off..off + rows].to_vec());
             off += rows;
+        }
+        if std::env::var("TENSORHIVE_GPU_CHECK").is_ok() {
+            for (i, &(name, rows, cols, dtype, bytes)) in reqs.iter().enumerate() {
+                self.check(name, rows, cols, dtype, bytes, x, &outs[i]);
+            }
         }
         Some(outs)
     }

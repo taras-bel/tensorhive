@@ -9585,3 +9585,120 @@ set >> L2 (8 копий матрицы, 600MB+). Исправленный standa
 - В burst/interactive режиме (умеренная температура) th быстрее llama ~1.12x (interleaved ABAB) — kernel-эффективность играет только когда thermal headroom есть.
 - **Практический вывод для эксплуатации**: decode Muse на этом железе — это thermal-bound workload. Реальная sustained скорость определяется охлаждением ноутбука, не софтом. Единственные оставшиеся рычаги — уменьшение БАЙТ на токен (quality tradeoffs, не чистые wins): int8_kv для long ctx (attention traffic растёт линейно: ~1.4GB/токен при 4k на non-SWA слоях = ~9% весового трафика), requant Q3/Q2 (потеря качества). Ни то ни другое не реализовано — требует решения пользователя.
 - Prefill: disk-bound (NVMe 2.2GB/s serial). Spec decode: 0% acceptance на прозе. Kernel micro-opt: 85-95% pure-read ceiling. ВСЕ чисто-инженерные рычаги исчерпаны и закоммичены.
+
+## DFlash-2 spec decode optimization session (2026-12-24, продолжение) — kernel bandwidth forensics
+
+### Ключевой факт: dp4a batchv3 compute-bound при batch>=8 (microbench bv3bench.cu, honest L2-flush)
+- batchv3 bandwidth: b1 555-799 GB/s, b4 556-814, **b16 142-206 GB/s-per-pass**.
+- Первая гипотеза (weight re-streaming 4x из-за t0-loop снаружи tile-loop) ПОДТВЕРЖДЕНА чтением,
+  но НЕ является bottleneck: bv3fix (веса стримятся 1x) измерен НЕ быстрее — время то же.
+- Реальный bandwidth bv3 при b16 = 4x re-stream × 183-207 = **730-830 GB/s — уже на потолке DRAM**.
+- Вердикт: при batch16 dp4a упирается в instruction issue/compute cap ~450GB/s теоретически,
+  ~200 практически (16 позиций × 16 dp4a + activation loads на каждый весовой int4).
+  **tensor cores (MMQ) — единственный путь для batch>=8**, dp4a memory-оптимален только <=4.
+
+### Реализовано за сессию (валидация: вывод 1:1 с pre-mmq бинарём)
+1. musedflash все gemv конвертированы на mmq (nq>=8 && rows%128): draft 14-20ms -> 6-8ms per round.
+2. Padded head copy для mmq (vocab 202048 %128 != 0 -> 202112): musedflash своя копия + engine
+   своя (head_pad в Engine, mmq_gemv_q4k_ptr raw-pointer примитив в cuda.rs). Verify head тоже mmq.
+3. GPU argmax (argmax_rows kernel, first-index-wins ties = CPU semantics): verify acceptance
+   качает 4 байта/row вместо 12.9MB logits/round. Engine batch_ids_mode, ids path в forward_mixed.
+4. commit_dev: taps читаются copy_d2d прямо из engine capture buffer (layout уже совпадал
+   [rows][5*hidden]) — download+upload host roundtrip убран и из prefill, и из verify commit.
+5. fast-path acceptance: penalties off => argmax без history clone per row.
+6. rmsnorm_batch векторизация (тот же float4+dual-acc фикс что scalar ранее): было 17.7us x208/round.
+7. spin-sync default-on в sync_dev (event record + evt_query poll): WDDM blocking sync release
+   latency ~0.5-2ms -> микросекунды. Kill-switch TENSORHIVE_NO_SPINSYNC.
+
+### Декомпозиция раунда (nsys node-level, steady state, pre-spin/rmsnorm бинарь)
+- round wall 61.4ms: busy 47.1 + idle 14.4
+- mul_mat_q (mmq q4k tensor-core): 437 launches, 34.3ms — verify layers + draft
+- batchv3 x7 4.2ms (commit fc+kv при small batch — batchv3 там правильно)
+- rmsnorm_batch 208x 3.7ms (fixed теперь), attn_batch 52x 1.44ms, df_gemv_bf16 1.46ms
+- **8ms чистый GPU-idle после logit_transform каждый раунд** — host: sync release latency +
+  ids download (второй sync!) + acceptance + emission. spin-sync атакует первое.
+- gaps inside forward мелкие (<1ms суммарно) — CUDA graph replay работает плотно.
+
+### Token-identical статус
+- Старый (pre-mmq) и новый бинари дают ИДЕНТИЧНЫЙ текст — оптимизации numerics-preserving.
+- spec-vs-plain divergence ("endlessly inventive" vs "ranges from humble"): INHERENT
+  batch-vs-sequential fp reduction order в target gemm, не баг. llama.cpp имеет то же свойство.
+  Инвариант, который гарантируется: spec output == batched-greedy-target output.
+
+### Цифры состояния (термально-зависимые, ABBA обязателен)
+- round wall: 118ms (старт сессии) -> 61-71ms после mmq/spin/rmsnorm (до их эффекта verify flat 56-64ms)
+- draft 17->7ms, acceptance 2.06 tok/round (llama reference 2.14 на том же промпте — parity numerics)
+- цель: verify 55-68 -> ~30ms теоретический floor 23ms при 650GB/s на 15.2GB traffic
+
+### Следующие шаги (по ROI)
+- qkv+gate fusion в batch verify path: small projections (52.5MB/слой суммарно) на ramp-limited
+  bandwidth ~330-500 вместо 650-800 — потенциал ~2-3ms/round, инвазивно (stride-совместимость planes)
+- attn_batch 28us/instance при ctx<100 — подозрительно дорого, до 0.5-1ms/round
+- df_gemv_bf16 163us x11 — conv_proj драфтера, можно ускорить, до 1ms/round
+- после всего: ABBA spec vs plain + sustained thermal validation + commit
+
+### ABBA вердикт (2026-12-24, commit 093e132) — PRIZE VALIDATED
+- ABBA-interleaved n64 (8 прогонов, термально-идентичные условия):
+  spec mean 26.08 median 25.64 (29.1/26.6/24.7/24.0) vs plain mean 15.27 (15.3/15.5/15.0/15.2)
+  **ratio 1.708x** — sustained thermal wall prediction подтвердилась: bytes/token 15.6 -> 8.3 GB
+  доминирует, kernel overhead смывается энергетикой.
+- round wall ~55ms: draft 6.3 + verify 46-52 + host ~1 (spin-sync убрал 8ms gap)
+- Статус: закоммичено как 093e132. Остаток ROI тонкий: qkv fusion ~1.8ms/round (инвазивно),
+  bf16 conv-proj 1.3ms, attn_batch 1ms, mmq deep-dive research-grade.
+- llama.cpp reference для контекста: их spec 10.7-14.8 t/s vs plain 15.7 — у них spec НЕ выигрывает
+  на этом железе (verify cost structure тот же mmq, но n_max=3 + нет spin-sync/ids-copy оптимизаций).
+
+### Sustained/длинный контекст разбор (2026-12-24 финал)
+- n256 interleaved spec/plain: 28.8/16.9 vs 24.1/18.6 — ordering/thermal confounds доминируют,
+  ratio 1.07 неинформативен. Честный замер — короткие ABBA n64: 1.71x.
+- verify растёт 47->77ms (pos32->231) и draft 6->11ms ВНУТРИ одного прогона — оба растут
+  синхронно ~1.6-1.8x = термальная деградация (SM clock throttle), НЕ attention cost.
+  Контрольный расчёт: attention traffic при ctx230 всего ~1.2ms/round, compute ~sub-ms —
+  не объясняют 30ms. Термальный характер decode подтверждён ещё раз.
+- СТРУКТУРНЫЙ факт на будущее: spec умножает KV-attention traffic/токен на width/acceptance
+  (~7.8x при w16/acc2.06) — при длинных ctx (4k+) attention станет реальным ограничителем
+  и съест часть выигрыша. При ctx<500 negligible. Лечение: int8_kv / flash-batch attention /
+  tensor-core QK^T — отдельный проект.
+- measure.lock снят. Состояние: commit 093e132, spec decode production-ready, ratio 1.71x.
+
+## 2026-12-24 loyal-6gb correctness hunt — BREAKTHROUGH (devin)
+Метод: python ground truth (gguf pip package) + patched llama.cpp reference
+(explicit-post applied к upstream, build-cpu) + LLAMA_DEBUG_TENSORS dumps.
+Эталонная цепочка ВАЛИДИРОВАНА поэтапно для layer 0 токен 9419 pos 0:
+- embd/rmsnorm/attn_norm: tensorhive == python == reference ТОЧНО
+- TQ1_0 dequant + FWHT normalized-sylvester per-1024 + explicit-post signs:
+  qkv projection width-5120 совпадает с reference (0.89/-0.57/1.07)
+- GDN recurrence/conv/gating ПОЛНОСТЬЮ корректны: gated_normed == ref
+  final_output elementwise (maxdiff 0.0027 fp-шум, 6144 элементов)
+- БАГ ЛОКАЛИЗОВАН: ssm_out matvec. Reference применяет tiled->grouped
+  V-head permutation ПЕРЕД FWHT+signs (llama-graph.cpp: reshape [hd,nk,rep]
+  permute -> [hd,rep,nk], блоки по hd=128 каналов, nk=16 rep=3).
+  Старая permutation в tensorhive была element-level внутри 48-блоков — бред.
+  python check: perm+fwht+signs+tq1_0 == reference linear_attn_out точно.
+- Знаки: sign_widths [5120,6144,17408] concatenated в sign_values 28672;
+  срез для width w идёт последовательно. signs после FWHT (explicit-post).
+- ЛОВУШКИ: токенизация reference БЕЗ BOS (server /completion 'Hello' = 1 токен
+  9419); llama-cli применяет chat template — для raw comparison только server
+  или -no-cnv; stdout сервера буферизуется — fflush patch в debug.cpp;
+  print показывает первые 3 + ПОСЛЕДНИЕ 3 значения вектора.
+- reference build: D:/tmp/llama-src/build-cpu (explicit-post patch applied,
+  upstream mmvq TQ1_0 используется вместо vendor mm.cu)
+
+## 2026-12-24 loyal-6gb PERF phase start (devin)
+- TQ1_0 CUDA gemv kernel интегрирован: gemv_tq1_0 warp-per-row в kernels.cu,
+  kernel_name TQ1_0->(gemv_tq1_0,54), dtype добавлен в список загрузки модулей
+  (был пропущен — kernels не регистрировался, batch молча падал в fallback).
+- Bench standalone (D:/tmp/tq1bench.cu): v6 warp-per-row 226 GB/s (1GB weights,
+  17408cols 221) — instruction-issue bound fp32-путь, потолок без dp4a.
+  v3 shared-x 163 — shared вредит; LUT-float4 157 — тоже хуже арифметики.
+- GPU numerics ВАЛИДИРОВАНЫ production: token-identical CPU на France-промпте
+  (7/7). 'Hello' даёт stop сразу на ОБОИХ путях — неинформативный промпт.
+- Скорость: decode 2.15 tok/s (464ms) против CPU 0.50 — пока 4.3x, цель 20+.
+- Загрузка весов: lazy per-first-use, staged pinned ~2.4GB/s cpu-copy bound,
+  вся модель ~2.5s в первый prefill.
+- НОВЫЙ баг/наблюдение: greedy output модели "France is France is" loop —
+  это поведение МОДЕЛИ (token-identical reference), не баг движка.
+- Инструментация: P_GDN/P_ATT/P_FFN/P_HEAD atomics в qwen35.rs, печать по
+  TENSORHIVE_Q35_PROF в конце generate. batch matvec GPU_CHECK добавлен.
+- Следующее: профиль фаз -> решить порядок атаки (FWHT on GPU, batching,
+  device-resident forward, dp4a путь).
