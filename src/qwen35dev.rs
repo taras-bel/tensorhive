@@ -14,6 +14,8 @@ use crate::quant;
 
 pub struct Q35Dev {
     trace_pos0: std::cell::Cell<bool>,
+    graph_state: std::cell::Cell<usize>, // 0 cold, 1 warmed, 2 ready, 3 disabled
+    graph_exec: std::cell::Cell<usize>,
     cu: Arc<Cuda>,
     recurrent: Vec<bool>,
     attn_index: Vec<i32>,
@@ -203,6 +205,8 @@ impl Q35Dev {
 
         let mut s = Self {
             trace_pos0: std::cell::Cell::new(false),
+            graph_state: std::cell::Cell::new(0),
+            graph_exec: std::cell::Cell::new(0),
             cu: cu.clone(),
             recurrent: cfg.recurrent.clone(),
             attn_index,
@@ -392,6 +396,51 @@ impl Q35Dev {
         if !self.cu.upload_bytes_raw(self.pos_buf.ptr(), posb) {
             return false;
         }
+        // Decode-step kernel sequence is position-independent (pos is read
+        // from device memory in-kernel), so after one imperative warm-up it
+        // captures into a CUDA graph and replays — collapsing ~1000 stream
+        // launches per step into one graph launch.
+        let nograph = std::env::var_os("TENSORHIVE_Q35DEV_NOGRAPH").is_some()
+            || std::env::var_os("TENSORHIVE_Q35DEV_TRACE").is_some();
+        match self.graph_state.get() {
+            2 if !nograph => return self.cu.launch_graph(self.graph_exec.get()),
+            3 => return self.step_kernels(),
+            _ => {}
+        }
+        if nograph || !self.cu.graphs_available() {
+            self.graph_state.set(3);
+            return self.step_kernels();
+        }
+        if self.graph_state.get() == 0 {
+            // first use: imperative — weights become resident, caches warm
+            self.graph_state.set(1);
+            return self.step_kernels();
+        }
+        let _guard = self.cu.capture_lock();
+        if !self.cu.begin_capture() {
+            eprintln!("[qwen35dev] graph begin_capture failed");
+            self.graph_state.set(3);
+            return self.step_kernels();
+        }
+        let rec_ok = self.step_kernels();
+        let exec = self.cu.end_capture_instantiate();
+        match exec {
+            Some(g) if rec_ok => {
+                self.graph_exec.set(g);
+                self.graph_state.set(2);
+                eprintln!("[qwen35dev] graph capture ok — replaying decode steps");
+                // capture does not execute — replay for this step's real output
+                self.cu.launch_graph(g)
+            }
+            _ => {
+                eprintln!("[qwen35dev] graph instantiate failed rec_ok={rec_ok}");
+                self.graph_state.set(3);
+                rec_ok
+            }
+        }
+    }
+
+    fn step_kernels(&self) -> bool {
         let ne = self.n_embd as i32;
         let width5 = self.n_embd;
         let width6 = self.val_dim;
@@ -401,7 +450,7 @@ impl Q35Dev {
             if !self.rmsnorm(self.x.ptr(), nw, self.xn.ptr(), ne) {
                 return false;
             }
-            if pos == 0 {
+            if self.trace_pos0.get() {
                 self.dbg_vec(&format!("l{l}.attn_norm"), self.xn.ptr(), self.n_embd);
             }
             if self.recurrent[l] {
@@ -425,7 +474,7 @@ impl Q35Dev {
             if !self.gemv(self.wup[l], self.n_ff, self.n_embd, self.tq, self.xt.ptr(), self.sb.ptr()) {
                 return false;
             }
-            if pos == 0 {
+            if self.trace_pos0.get() {
                 self.dbg_vec(&format!("l{l}.ffn_gate"), self.sa.ptr(), self.n_ff);
                 self.dbg_vec(&format!("l{l}.ffn_up"), self.sb.ptr(), self.n_ff);
             }
@@ -439,7 +488,7 @@ impl Q35Dev {
                     return false;
                 }
             }
-            if pos == 0 {
+            if self.trace_pos0.get() {
                 self.dbg_vec(&format!("l{l}.ffn_act"), self.sc.ptr(), self.n_ff);
             }
             if !self.fwht(self.sc.ptr(), &self.signs17, self.xt.ptr(), width17) {
@@ -448,7 +497,7 @@ impl Q35Dev {
             if !self.gemv(self.wdown[l], self.n_embd, self.n_ff, self.tq, self.xt.ptr(), self.sa.ptr()) {
                 return false;
             }
-            if pos == 0 {
+            if self.trace_pos0.get() {
                 self.dbg_vec(&format!("l{l}.ffn_downout"), self.sa.ptr(), self.n_embd);
             }
             let mut xv = self.x.ptr();
