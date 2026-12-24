@@ -225,6 +225,24 @@ fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     out
 }
 
+
+fn trace_vec(tag: &str, v: &[f32]) {
+    if std::env::var_os("TENSORHIVE_Q35_TRACE").is_none() {
+        return;
+    }
+    if let Ok(dir) = std::env::var("TENSORHIVE_Q35_FULLDUMP") {
+        if tag.contains("gated_normed") || tag.contains("attn_out") || tag.contains("conv_out") || tag.contains("l_out") {
+            let path = format!("{}/th_{}.txt", dir, tag.replace('.', "_"));
+            let body: Vec<String> = v.iter().map(|x| format!("{:.6}", x)).collect();
+            let _ = std::fs::write(&path, body.join(" "));
+        }
+    }
+    let sum: f32 = v.iter().sum();
+    let ss: f32 = v.iter().map(|x| x * x).sum();
+    let first: Vec<String> = v.iter().take(8).map(|x| format!("{:.5}", x)).collect();
+    eprintln!("[q35t] {} n{} sum{:.4} ss{:.4} [{}]", tag, v.len(), sum, ss, first.join(","));
+}
+
 fn silu(v: f32) -> f32 {
     v / (1.0 + (-v).exp())
 }
@@ -381,18 +399,22 @@ impl Hadamard {
         }
         let width = x.len();
         let mut v = x.to_vec();
-        // grouped-GDN permutation for ssm_out inputs: within each head block of
-        // dt_rank elements transpose the [n_group, rep] tile into [rep, n_group].
+        // tiled->grouped V-head permutation for ssm_out inputs, matching the
+        // reference (llama-graph.cpp set_gdn_v_perm): the recurrence produces V
+        // heads in tiled order [hd, nk, rep] but the folded weight expects the
+        // grouped [hd, rep, nk] order. Blocks of head_dim channels move as units:
+        // out[d + hd*(r + rep*k)] = in[d + hd*(k + nk*r)].
         if self.gdn_v_grouped && name.contains(".ssm_out.") && self.dt_rank > 0 && self.n_group > 0 {
             let nv = self.dt_rank;
             let nk = self.n_group;
             let rep = nv / nk;
-            if rep > 1 && width % nv == 0 {
+            let hd = width / nv;
+            if rep > 1 && nv % nk == 0 && width % nv == 0 {
                 let src = v.clone();
-                for hd in 0..width / nv {
-                    for k in 0..nk {
-                        for r in 0..rep {
-                            v[hd * nv + r * nk + k] = src[hd * nv + k * rep + r];
+                for k in 0..nk {
+                    for r in 0..rep {
+                        for d in 0..hd {
+                            v[d + hd * (r + rep * k)] = src[d + hd * (k + nk * r)];
                         }
                     }
                 }
@@ -574,6 +596,12 @@ impl Q35Exp {
             bail!("qwen35: unsupported GDN inner geometry inner={val_dim} heads={nvh} hd={hd}");
         }
         let (qkv, z, ba) = self.gdn_projections(l, x, conv_ch, val_dim, nvh)?;
+        let gtr = std::env::var("TENSORHIVE_Q35_TRACE").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(-1) == l as i64 && st.pos == 0;
+        if gtr {
+            trace_vec(&format!("l{l}.qkv"), &qkv);
+            trace_vec(&format!("l{l}.z"), &z);
+            trace_vec(&format!("l{l}.ba"), &ba);
+        }
 
         // causal depthwise conv; ggml weight layout is [kernel, channel]
         let conv_w = &self.ssm_conv[l];
@@ -607,11 +635,18 @@ impl Q35Exp {
                 }
             }
         };
+        if gtr {
+            trace_vec(&format!("l{l}.conv_out"), &conv_out);
+        }
         let mut q = conv_out[..key_dim].to_vec();
         let mut k = conv_out[key_dim..key_dim * 2].to_vec();
         let v = &conv_out[key_dim * 2..];
         l2(&mut q);
         l2(&mut k);
+        if gtr {
+            trace_vec(&format!("l{l}.q_l2"), &q);
+            trace_vec(&format!("l{l}.k_l2"), &k);
+        }
 
         let beta_in = &ba[..nvh];
         let alpha_in = &ba[nvh..];
@@ -653,6 +688,9 @@ impl Q35Exp {
                 o
             })
             .collect();
+        if gtr {
+            trace_vec(&format!("l{l}.head_out"), &head_out);
+        }
         let mut out = head_out;
 
         // qwen35's output gate is SiLU(z), unlike qwen4exp's sigmoid(z).
@@ -668,6 +706,9 @@ impl Q35Exp {
                 let zv = z[vh * hd + j];
                 row[j] = row[j] * rscale * norm_w[j] * silu(zv);
             }
+        }
+        if gtr {
+            trace_vec(&format!("l{l}.gated_normed"), &out);
         }
         self.w.matvec_auto(&format!("blk.{l}.ssm_out.weight"), &out)
     }
@@ -742,17 +783,38 @@ impl Q35Exp {
 
     pub fn forward(&self, st: &mut Q35State, tok: u32) -> Result<Vec<f32>> {
         let pos = st.pos;
+        let trace_l: i64 = std::env::var("TENSORHIVE_Q35_TRACE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(-1);
         let mut x = self.w.embedding_row(tok, self.cfg.n_embd)?;
+        if trace_l >= 0 && pos == 0 {
+            trace_vec("input_embed", &x);
+        }
         for l in 0..self.cfg.n_layer {
+            let tr = pos == 0 && l as i64 == trace_l;
             let xn = rms_norm(&x, &self.attn_norm[l], self.cfg.eps);
+            if tr {
+                trace_vec(&format!("l{l}.attn_norm"), &xn);
+                trace_vec(&format!("l{l}.inpSA"), &x);
+            }
             let att = if self.cfg.recurrent[l] {
                 self.gdn_step(st, l, &xn)?
             } else {
                 self.attention_step(st, l, &xn, pos)?
             };
+            if tr {
+                trace_vec(&format!("l{l}.attn_out"), &att);
+            }
             Self::add_inplace(&mut x, &att);
+            if tr {
+                trace_vec(&format!("l{l}.post_res1"), &x);
+            }
 
             let xn = rms_norm(&x, &self.post_norm[l], self.cfg.eps);
+            if tr {
+                trace_vec(&format!("l{l}.post_norm"), &xn);
+            }
             let gname = format!("blk.{l}.ffn_gate.weight");
             let uname = format!("blk.{l}.ffn_up.weight");
             let (gate, up) = if let Some(mut outs) = self.w.matvec_many(&[gname.clone(), uname.clone()], &xn) {
@@ -760,19 +822,53 @@ impl Q35Exp {
             } else {
                 (self.w.matvec(&gname, &xn)?, self.w.matvec(&uname, &xn)?)
             };
+            if tr {
+                trace_vec(&format!("l{l}.ffn_gate"), &gate);
+                trace_vec(&format!("l{l}.ffn_up"), &up);
+            }
             let mut act = vec![0f32; self.cfg.n_ff];
             for i in 0..self.cfg.n_ff {
                 act[i] = silu(gate[i]) * up[i];
             }
+            if tr {
+                trace_vec(&format!("l{l}.ffn_act"), &act);
+            }
             let down = self.w.matvec_auto(&format!("blk.{l}.ffn_down.weight"), &act)?;
+            if tr {
+                trace_vec(&format!("l{l}.ffn_downout"), &down);
+            }
             Self::add_inplace(&mut x, &down);
+            if tr {
+                trace_vec(&format!("l{l}.l_out"), &x);
+            }
         }
         st.pos += 1;
         let xn = rms_norm(&x, &self.output_norm, self.cfg.eps);
-        if self.w.t("output.weight").is_ok() {
-            self.w.matvec_auto("output.weight", &xn)
+        let logits = if self.w.t("output.weight").is_ok() {
+            self.w.matvec_auto("output.weight", &xn)?
         } else {
-            self.w.matvec_auto("token_embd.weight", &xn)
+            self.w.matvec_auto("token_embd.weight", &xn)?
+        };
+        if std::env::var_os("TENSORHIVE_Q35_LOGITS").is_some() {
+            // softmax logprob top-8 dump for reference comparison
+            let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0f32;
+            for &v in logits.iter() {
+                sum += (v - mx).exp();
+            }
+            let lse = mx + sum.ln();
+            let mut idx: Vec<usize> = (0..logits.len()).collect();
+            idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            let top: Vec<String> = idx
+                .iter()
+                .take(8)
+                .map(|&i| format!("{}:{:.4}", i, logits[i] - lse))
+                .collect();
+            eprintln!("[q35dump] pos {} tok {} xnorm {:.6} top {}", pos, tok, {
+                let s: f32 = x.iter().map(|v| v * v).sum();
+                (s / x.len() as f32).sqrt()
+            }, top.join(" "));
         }
+        Ok(logits)
     }
 }
