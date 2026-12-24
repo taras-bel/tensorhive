@@ -526,7 +526,7 @@ fn kernel_name(dtype: u32) -> Option<(&'static str, usize)> {
         GGML_TYPE_Q5_K => ("gemv_q5_k", 176),
         GGML_TYPE_Q6_K => ("gemv_q6_k", 210),
         GGML_TYPE_Q8_K => ("gemv_q8_k", 292),
-        GGML_TYPE_TQ1_0 => ("gemv_tq1_0_splitk", 54),
+        GGML_TYPE_TQ1_0 => if std::env::var_os("TENSORHIVE_TQ_RB1").is_some() { ("gemv_tq1_0_splitk", 54) } else { ("gemv_tq1_0_splitk_rb2", 54) },
         _ => return None,
     })
 }
@@ -902,7 +902,7 @@ impl Cuda {
                             "gemv_q6_k_q8v2",
                             "gemv_q2_k_q8v2",
                             "gemv_q3_k_q8v2",
-                            "gemv_tq1_0_splitk",
+                            "gemv_tq1_0_splitk_rb2",
                             "gemv_q5_k_q8v2",
                             "gemv_multi_q4k",
                             "gemv_q8_0_v2_rb2",
@@ -2709,7 +2709,11 @@ impl Cuda {
         let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         // Split-K kernels take one block per row; the others pack 4 rows per
         // block (one warp each).
-        let grid = if is_splitk(kname) {
+        // rb2 kernels pack two rows per 8-warp block: half the grid, 256 threads.
+        let rb2 = kname == "gemv_tq1_0_splitk_rb2";
+        let grid = if rb2 {
+            ((count as u32) + 1) / 2
+        } else if is_splitk(kname) {
             count as u32
         } else {
             ((count as u32) + warps - 1) / warps
@@ -2721,7 +2725,7 @@ impl Cuda {
                 grid,
                 1,
                 1,
-                warps * 32,
+                if rb2 { 256 } else { warps * 32 },
                 1,
                 1,
                 0,
@@ -4981,7 +4985,10 @@ pub fn gemv_batch_dp4a_raw(
         };
         let nblocks = row_bytes / block_bytes.max(1);
         let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
-        let grid = if is_splitk(kname) {
+        let tq_rb2 = kname == "gemv_tq1_0_splitk_rb2";
+        let grid = if tq_rb2 {
+            ((rows as u32) + 1) / 2
+        } else if is_splitk(kname) {
             rows as u32
         } else if rb2 {
             (((rows / 2) as u32) + warps - 1) / warps
@@ -5007,7 +5014,7 @@ pub fn gemv_batch_dp4a_raw(
         let mut args = args;
         unsafe {
             cu_launch(
-                func, grid, 1, 1, warps * 32, 1, 1, 0,
+                func, grid, 1, 1, if kname == "gemv_tq1_0_splitk_rb2" { 256 } else { warps * 32 }, 1, 1, 0,
                 self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
             ) == 0
         }
@@ -5051,7 +5058,10 @@ pub fn gemv_batch_dp4a_raw(
         };
         let nblocks = row_bytes / block_bytes.max(1);
         let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
-        let grid = if is_splitk(kname) {
+        let tq_rb2 = kname == "gemv_tq1_0_splitk_rb2";
+        let grid = if tq_rb2 {
+            ((rows as u32) + 1) / 2
+        } else if is_splitk(kname) {
             rows as u32
         } else if rb2 {
             (((rows / 2) as u32) + warps - 1) / warps
@@ -5077,7 +5087,7 @@ pub fn gemv_batch_dp4a_raw(
         let mut args = args;
         unsafe {
             cu_launch(
-                func, grid, 1, 1, warps * 32, 1, 1, 0,
+                func, grid, 1, 1, if kname == "gemv_tq1_0_splitk_rb2" { 256 } else { warps * 32 }, 1, 1, 0,
                 self.stream, args.as_mut_ptr(), std::ptr::null_mut(),
             ) == 0
         }
@@ -7404,7 +7414,10 @@ fn weight_ref(
         };
 
         let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
-        let grid = if is_splitk(kname) {
+        let tq_rb2 = kname == "gemv_tq1_0_splitk_rb2";
+        let grid = if tq_rb2 {
+            ((rows as u32) + 1) / 2
+        } else if is_splitk(kname) {
             rows as u32
         } else if rb2 {
             (((rows / 2) as u32) + warps - 1) / warps
@@ -7436,7 +7449,7 @@ fn weight_ref(
                 grid,
                 1,
                 1,
-                warps * 32,
+                if rb2 || tq_rb2 { 256 } else { warps * 32 },
                 1,
                 1,
                 0,
