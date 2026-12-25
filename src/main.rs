@@ -4290,7 +4290,23 @@ async fn q4_run_request(
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx).map(move |msg| {
         let event = match msg {
             StreamMsg::End => axum::response::sse::Event::default().data("[DONE]"),
-            StreamMsg::Done { finish, .. } | StreamMsg::Finish(finish) => {
+            StreamMsg::Done { finish, prompt_tokens, completion_tokens } => {
+                // usage rides the finish chunk: clients scanning any chunk
+                // for `usage` find it, and the extra keys are tolerated by
+                // stricter readers — wire order stays deltas → finish → [DONE]
+                let usage = serde_json::json!({
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens
+                });
+                let payload = if chat {
+                    serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage})
+                } else {
+                    serde_json::json!({"choices": [{"index": 0, "text": "", "finish_reason": finish}], "usage": usage})
+                };
+                axum::response::sse::Event::default().data(payload.to_string())
+            }
+            StreamMsg::Finish(finish) => {
                 let payload = if chat {
                     serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
                 } else {
