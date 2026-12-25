@@ -326,6 +326,48 @@ impl M5Weights {
     }
 }
 
+pub static ROUTE_HIST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, usize), u64>>> =
+    std::sync::OnceLock::new();
+
+pub fn route_hist_dump() {
+    // csv export for placement files — independent of stderr stats
+    if let Some(path) = std::env::var_os("TENSORHIVE_M5_ROUTE_OUT") {
+        if let Some(m) = ROUTE_HIST.get() {
+            if let Ok(h) = m.lock() {
+                let mut s = String::new();
+                for ((l, e), c) in h.iter() {
+                    s.push_str(&format!("{l},{e},{c}
+"));
+                }
+                let _ = std::fs::write(&path, s);
+            }
+        }
+    }
+    if std::env::var_os("TENSORHIVE_M5_ROUTE_STATS").is_none() {
+        return;
+    }
+    if let Some(m) = ROUTE_HIST.get() {
+        if let Ok(h) = m.lock() {
+            let mut per_layer: std::collections::BTreeMap<usize, Vec<(usize, u64)>> = std::collections::BTreeMap::new();
+            for ((l, e), c) in h.iter() {
+                per_layer.entry(*l).or_default().push((*e, *c));
+            }
+            for (l, mut v) in per_layer {
+                v.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+                let total: u64 = v.iter().map(|(_, c)| c).sum();
+                let top10: u64 = v.iter().take(10).map(|(_, c)| c).sum();
+                eprintln!(
+                    "[route] layer {l}: {} visits, {} distinct, top10 cover {:.1}%, top5 ids {:?}",
+                    total,
+                    v.len(),
+                    top10 as f64 * 100.0 / total.max(1) as f64,
+                    v.iter().take(5).map(|(e, _)| *e).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+}
+
 pub static T_GDP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static T_ATTN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static T_MOE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -510,8 +552,112 @@ impl M5ExpertGpu {
         let mut placed = 0usize;
         let mut off = 0usize;
         let mut layer_iter_state: Vec<usize> = vec![0; moe_layers.len()];
-        // round-robin: walk layers cyclically, placing the next unplaced
-        // expert of each until budget runs out or everything is resident.
+        // optional popularity-driven order: lines "layer,expert,count" sorted
+        // by count desc — greedy frequency placement. Falls back to round robin.
+        let mut pop_order: Vec<(usize, usize)> = Vec::new();
+        if let Some(path) = std::env::var_os("TENSORHIVE_M5_PLACE_FILE") {
+            if let Ok(txt) = std::fs::read_to_string(&path) {
+                let mut rows: Vec<(usize, usize, u64)> = txt
+                    .lines()
+                    .filter_map(|ln| {
+                        let mut it = ln.split(',');
+                        Some((
+                            it.next()?.trim().parse().ok()?,
+                            it.next()?.trim().parse().ok()?,
+                            it.next()?.trim().parse().ok()?,
+                        ))
+                    })
+                    .collect();
+                rows.sort_by_key(|r| std::cmp::Reverse(r.2));
+                pop_order = rows.into_iter().map(|(l, e, _)| (l, e)).collect();
+                eprintln!("[m5exp] popularity placement: {} entries", pop_order.len());
+            }
+        }
+        if !pop_order.is_empty() {
+            // frequency order — place until budget exhausted
+            for (il, e) in pop_order.iter().copied() {
+                if placed >= max_pairs {
+                    break;
+                }
+                let up_name = format!("blk.{il}.ffn_up_exps.weight");
+                let dn_name = format!("blk.{il}.ffn_down_exps.weight");
+                let (up_t, dn_t) = match (w.t(&up_name), w.t(&dn_name)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    _ => continue,
+                };
+                let up_cols = up_t.dims[0] as usize;
+                let dn_cols = dn_t.dims[0] as usize;
+                let (up_rb, dn_rb) = match (quant::nbytes(up_t.dtype, up_cols), quant::nbytes(dn_t.dtype, dn_cols)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    _ => continue,
+                };
+                let (up_data, dn_data) = match (w.g.tensor_bytes(up_t), w.g.tensor_bytes(dn_t)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    _ => continue,
+                };
+                let up_off = e * fe * up_rb;
+                let dn_off = e * ld * dn_rb;
+                if up_off + self.up_bytes > up_data.len() || dn_off + self.dn_bytes > dn_data.len() {
+                    continue;
+                }
+                let up_dst = unsafe { (slab.ptr() as *mut u8).add(off) } as *mut std::ffi::c_void;
+                let dn_dst = unsafe { (slab.ptr() as *mut u8).add(off + self.up_bytes) } as *mut std::ffi::c_void;
+                self.resident.insert((il, e), (up_dst, dn_dst));
+                off += pair_bytes;
+                placed += 1;
+            }
+            // skip the round-robin phase — jump straight to parallel upload
+            let bytes = placed * pair_bytes;
+            let jobs: Vec<((usize, usize), (*mut std::ffi::c_void, *mut std::ffi::c_void))> =
+                self.resident.iter().map(|(k, v)| (*k, *v)).collect();
+            #[derive(Clone, Copy)]
+            struct SendPtr2(*mut std::ffi::c_void);
+            unsafe impl Send for SendPtr2 {}
+            unsafe impl Sync for SendPtr2 {}
+            let n_fail = std::sync::atomic::AtomicUsize::new(0);
+            use rayon::prelude::*;
+            let par_jobs: Vec<(usize, usize, SendPtr2, SendPtr2)> = jobs
+                .iter()
+                .map(|((il, e), (up_dst, dn_dst))| (*il, *e, SendPtr2(*up_dst), SendPtr2(*dn_dst)))
+                .collect();
+            par_jobs.par_iter().for_each(|(il, e, up_dst, dn_dst)| {
+                let up_name = format!("blk.{il}.ffn_up_exps.weight");
+                let dn_name = format!("blk.{il}.ffn_down_exps.weight");
+                let (up_t, dn_t) = match (w.t(&up_name), w.t(&dn_name)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    _ => { n_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed); return; }
+                };
+                let up_cols = up_t.dims[0] as usize;
+                let dn_cols = dn_t.dims[0] as usize;
+                let (up_rb, dn_rb) = match (quant::nbytes(up_t.dtype, up_cols), quant::nbytes(dn_t.dtype, dn_cols)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    _ => { n_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed); return; }
+                };
+                let up_data = match w.g.tensor_bytes(up_t) { Ok(d) => d, Err(_) => { n_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed); return; } };
+                let dn_data = match w.g.tensor_bytes(dn_t) { Ok(d) => d, Err(_) => { n_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed); return; } };
+                let up_off = e * fe * up_rb;
+                let dn_off = e * ld * dn_rb;
+                if up_off + self.up_bytes > up_data.len() || dn_off + self.dn_bytes > dn_data.len() {
+                    n_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                if !self.cuda.upload_bytes_raw(up_dst.0, &up_data[up_off..up_off + self.up_bytes]) {
+                    n_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+                if !self.cuda.upload_bytes_raw(dn_dst.0, &dn_data[dn_off..dn_off + self.dn_bytes]) {
+                    n_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+            let fails = n_fail.load(std::sync::atomic::Ordering::Relaxed);
+            if fails > 0 {
+                eprintln!("[m5exp] WARNING: {fails} popularity uploads failed");
+            }
+            if bytes > 0 {
+                self.slab = Some(slab);
+            }
+            return (bytes, placed);
+        }
         'outer: loop {
             let mut progressed = false;
             for (li, &il) in moe_layers.iter().enumerate() {
@@ -1199,6 +1345,14 @@ impl M5Ctx {
         let dn_t = w.t(&format!("blk.{il}.ffn_down_exps.weight"))?.clone();
         let _ = (up_t, dn_t);
 
+        if std::env::var_os("TENSORHIVE_M5_ROUTE_STATS").is_some() {
+            let m = ROUTE_HIST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(mut h) = m.lock() {
+                for &e in ranked.iter() {
+                    *h.entry((il, e)).or_insert(0) += 1;
+                }
+            }
+        }
         let up_name = format!("blk.{il}.ffn_up_exps.weight");
         let dn_name = format!("blk.{il}.ffn_down_exps.weight");
         let mut routed_acc = vec![0f32; ld];

@@ -2320,6 +2320,7 @@ fn generate_mistral5(
         let _ = vocab;
     }
     tensorhive::mistral5::prof_dump();
+    tensorhive::mistral5::route_hist_dump();
     eprintln!(
         "
 [+] {} tokens | prefill {} tok in {:.1}s ({:.2} tok/s) | decode {:.2} tok/s ({:.1} ms/tok)",
