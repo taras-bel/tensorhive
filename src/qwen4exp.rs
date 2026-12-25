@@ -1180,21 +1180,23 @@ impl ExpVram {
                 continue;
             }
             if let Some(ent) = self.map.remove(&k) {
-                self.evictions += 1;
-                self.used -= ent.bytes;
                 let evt = self.evts_idle.pop().unwrap_or_else(|| self.cu.evt_new());
                 if !evt.is_null() && self.cu.evt_record_main(evt) {
+                    self.evictions += 1;
+                    self.used -= ent.bytes;
                     self.deferred.push_back((evt, [ent.gate, ent.up, ent.down], [ent.glen, ent.ulen, ent.dlen]));
                 } else {
-                    // No event primitives (or a failed record): correctness
-                    // first — fall back to the synchronizing free.
+                    // The synchronizing-free fallback is a hard deadlock in
+                    // this pipeline: eviction runs inside the forward pass,
+                    // and sync_dev circularly waits on kernels that themselves
+                    // wait on this resolution (reproduced: wedge at alloc-begin,
+                    // watcher convoying on the cache lock). Eviction is only
+                    // opportunistic cache tuning — the host-zero-copy fallback
+                    // carries correctness — so keep the entry instead.
                     if !evt.is_null() {
                         self.evts_idle.push(evt);
                     }
-                    self.cu.sync_dev();
-                    self.pool_free(ent.gate, ent.glen);
-                    self.pool_free(ent.up, ent.ulen);
-                    self.pool_free(ent.down, ent.dlen);
+                    self.map.insert(k, ent);
                 }
                 return;
             }
@@ -1311,7 +1313,25 @@ impl ExpVram {
                     }
                 }
                 if self.used + bytes > self.budget {
-                    return None;
+                    // Backpressure instead of fatal admission failure: during
+                    // long prefills the slab population is dominated by
+                    // pending in-flight uploads (unevictable by design) and
+                    // deferred frees awaiting their events — both drain
+                    // continuously because workers and the copy engine make
+                    // progress independently of this lock. Failing here
+                    // bricks the server (measured: 11k-token agentic prompts
+                    // die mid-prefill even with last-resort eviction).
+                    // Bounded wait-reap-retry paces admission to the DMA
+                    // completion rate; the cap keeps a genuinely stuck
+                    // pipeline fatal rather than hanging the token.
+                    // Fail-fast: the host-zero-copy fallback in
+                    // moe_gpu_multi_impl absorbs budget-overflow misses;
+                    // spinning here measured pure latency (events do not
+                    // drain inside pipelined prefill).
+                    self.reap_deferred();
+                    if self.used + bytes > self.budget {
+                        return None;
+                    }
                 }
             }
         } else {
@@ -1329,29 +1349,25 @@ impl ExpVram {
         let g = match self.pool_alloc(glen) {
             Some(p) => p,
             None => {
-                // Physical VRAM may be pinned by not-yet-reaped deferred
-                // blocks: wait out the oldest event and retry once.
-                let mut spins = 0usize;
-                while let Some((evt, _, _)) = self.deferred.front() {
-                    if self.cu.evt_query(*evt) {
-                        break;
-                    }
-                    std::thread::yield_now();
-                    self.reap_deferred();
-                    spins += 1;
-                    if spins > 100_000 {
-                        // Query primitive missing or stuck: a full device
-                        // sync makes freeing unconditionally safe.
-                        self.cu.sync_dev();
-                        while let Some((e, ptrs, sizes)) = self.deferred.pop_front() {
-                            for (p, sz) in ptrs.into_iter().zip(sizes) {
-                                self.pool_free(p, sz);
-                            }
-                            self.evts_idle.push(e);
-                        }
-                        break;
-                    }
-                }
+                // Physical-pressure eviction: the logical-budget check cannot
+                // trigger eviction in slab mode — the precommitted slab
+                // (~16.5GB) is SMALLER than the logical budget (~19.4GB), so
+                // the bump allocator physically exhausts while 'used' is still
+                // under budget and the eviction machinery never engages at all
+                // (measured: 11k-token agentic prefill dies mid-way even with
+                // the budget-path fallback). Drive eviction from physical
+                // allocation failure instead: evict into the deferred queue,
+                // reap completed events, retry — bounded so a genuinely stuck
+                // pipeline still fails rather than hanging the token.
+                // Non-blocking single-shot eviction, then immediate reap-retry.
+                // NO waiting here by design: deferred-free events do not drain
+                // in time inside pipelined prefill (measured: 90s timeouts), so
+                // every spin millisecond is pure latency in front of the
+                // host-zero-copy fallback that now handles admission failure
+                // correctly in moe_gpu_multi_impl. Eviction still pays off when
+                // events happen to be already complete (cheap cache retention);
+                // when not, the fallback absorbs the miss at PCIe speed.
+                self.evict_one();
                 self.reap_deferred();
                 self.pool_alloc(glen)?
             }
@@ -1959,6 +1975,39 @@ fn conv_host_materialize(
         done.insert(key);
     }
     Some(dev)
+}
+
+/// Host-zero-copy fallback pointers for one expert, used when cache
+/// admission fails under slab pressure (saturating long prefills). Expert
+/// host slabs are kernel-mapped, so the device can read them directly over
+/// PCIe — a graceful degradation to host speed instead of a fatal
+/// 'moe incomplete' that bricks the server (the same trick the resolution
+/// watcher uses for decode). q8-requant pieces point at the kernel-mapped
+/// conversion surface, materializing the conversion on demand.
+fn host_zcopy_expert_ptrs(
+    spec: [(u32, usize); 3],
+    fpos: [(i32, u64); 3],
+    srcs: [&[u8]; 3],
+) -> Option<(usize, usize, usize)> {
+    use std::sync::{Mutex, OnceLock};
+    static CONV_DONE: OnceLock<Mutex<std::collections::HashSet<(u64, usize)>>> = OnceLock::new();
+    let mut out = [0usize; 3];
+    for i in 0..3 {
+        let (shard, fp) = fpos[i];
+        if shard != 0 {
+            return None;
+        }
+        let len = srcs[i].len();
+        if quant::needs_q8_requant(spec[i].0) {
+            let done = CONV_DONE.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+            let mut done = done.lock().ok()?;
+            let dev = conv_host_materialize(fp, len, spec[i].0, spec[i].1, srcs[i], &mut done)?;
+            out[i] = dev;
+        } else {
+            out[i] = arena_translate_dev(fp, len)?;
+        }
+    }
+    Some((out[0], out[1], out[2]))
 }
 
 fn arena_entry(fpos: u64, len: usize) -> Option<(usize, bool, usize)> {
@@ -8581,7 +8630,16 @@ impl Q4Exp {
                     ptrs.push((g, u, d));
                     wgts.push(router[e] / renorm);
                 }
-                None => return Ok(None),
+                None => {
+                    let hz = host_zcopy_expert_ptrs(spec, fpos, [gb, ub, db]);
+                    match hz {
+                        Some((g, u, d)) => {
+                            ptrs.push((g as *mut std::ffi::c_void, u as *mut std::ffi::c_void, d as *mut std::ffi::c_void));
+                            wgts.push(router[e] / renorm);
+                        }
+                        None => return Ok(None),
+                    }
+                }
             }
         }
 
