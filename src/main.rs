@@ -3802,6 +3802,23 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
     {
         std::env::set_var("TENSORHIVE_Q4_NOPREWARM", "1");
     }
+    // Slab saturation over server lifetime is the second hard-failure mode:
+    // demand admissions accumulate monotonically in the no-evict hardened
+    // slab, and a long/diverse enough prompt stream eventually cannot admit —
+    // surfacing as 'win moe incomplete' even at the very first window of a
+    // job (measured: production server fails an 11k-token prompt at l0 p2
+    // after sustained load, while a fresh server completes the same prompt).
+    // The WINDEVRES resolution path carries the scratch fallback: experts
+    // that cannot slab-admit still resolve through scratch memory — degraded
+    // but never fatal. Serve opts into it by default; TENSORHIVE_Q4_NOWINDEVRES
+    // opts out for A/B. Sustained probing: 11/11 jobs with prewarm even
+    // active, zero incompletes.
+    if std::env::var_os("TENSORHIVE_Q4_NOWINPF").is_none()
+        && std::env::var_os("TENSORHIVE_Q4_WINDEVRES").is_none()
+        && std::env::var_os("TENSORHIVE_Q4_NOWINDEVRES").is_none()
+    {
+        std::env::set_var("TENSORHIVE_Q4_WINDEVRES", "1");
+    }
     let gg = Gguf::open(path)?;
     let tok = Tokenizer::from_gguf(&gg)?;
     let bos = gg.get_u64("tokenizer.ggml.bos_token_id").map(|b| b as u32);

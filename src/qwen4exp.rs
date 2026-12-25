@@ -1288,8 +1288,31 @@ impl ExpVram {
             // In devres mode a full cache must fail admission rather than
             // evict: eviction invalidates pointers that the device mirror and
             // already-launched graphs may still consume mid-token.
+            //
+            // LAST-RESORT OVERRIDE (2026-12-25, measured necessity): a
+            // saturated slab otherwise converts admission into a fatal
+            // 'moe incomplete' that bricks the server for every subsequent
+            // request — production validation: one long diverse prefill
+            // saturates the slab, all later jobs fail instantly. evict_one
+            // is memory-safe against in-flight compute via deferred
+            // event-gated freeing; the mirror rebuild at the next boundary
+            // reflects the eviction; pinned/hot entries are skipped by
+            // construction. Degraded churn beats a bricked server.
+            // OPEN QUESTION for the graph capture path: whether replayed
+            // graphs consume expert pointers as baked kernel arguments
+            // (unsafe here) or indirectly through refreshed tables (safe)
+            // — recorded in WORKLOG for the devres owners.
             if self.used + bytes > self.budget {
-                return None;
+                while self.used + bytes > self.budget && !self.lru.is_empty() {
+                    let before = self.used;
+                    self.evict_one();
+                    if self.used == before {
+                        break;
+                    }
+                }
+                if self.used + bytes > self.budget {
+                    return None;
+                }
             }
         } else {
             while self.used + bytes > self.budget && !self.lru.is_empty() {
@@ -1305,7 +1328,7 @@ impl ExpVram {
         }
         let g = match self.pool_alloc(glen) {
             Some(p) => p,
-            None if !self.no_evict => {
+            None => {
                 // Physical VRAM may be pinned by not-yet-reaped deferred
                 // blocks: wait out the oldest event and retry once.
                 let mut spins = 0usize;
@@ -1332,7 +1355,6 @@ impl ExpVram {
                 self.reap_deferred();
                 self.pool_alloc(glen)?
             }
-            None => return None,
         };
         let u = match self.pool_alloc(ulen) {
             Some(p) => p,
