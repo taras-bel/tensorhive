@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 /// then this crate.
 const ENGINE_EXE: &[u8] = include_bytes!("../../target/release/tensorhive.exe");
 const GUI_EXE: &[u8] = include_bytes!("../../desktop/target/release/tensorhive-gui.exe");
+/// CUDA runtime the engine dlopens at startup. cublas is deliberately NOT
+/// embedded: it is half a gigabyte of dlls that only accelerate wide-batch
+/// prefill — decode, the tensorhive specialty, never touches it.
+const CUDART_DLL: &[u8] = include_bytes!("../../redist/cudart64_13.dll");
 
 const REPO_ZIP: &str = "https://codeload.github.com/taras-bel/tensorhive/zip/refs/heads/main";
 
@@ -54,7 +58,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(Log)) -> Summary {
     }
 
     log(Log::Step("Бинарные файлы"));
-    for (bytes, name) in [(ENGINE_EXE, "tensorhive.exe"), (GUI_EXE, "tensorhive-gui.exe")] {
+    for (bytes, name) in [(ENGINE_EXE, "tensorhive.exe"), (GUI_EXE, "tensorhive-gui.exe"), (CUDART_DLL, "cudart64_13.dll")] {
         let dst = opts.dir.join(name);
         match std::fs::write(&dst, bytes) {
             Ok(()) => log(Log::Ok(format!("{} ({:.1} MB)", name, bytes.len() as f64 / 1e6))),

@@ -501,7 +501,11 @@ pub fn download(
 ) -> Result<PathBuf, String> {
     use std::io::Read;
     let id = format!("{repo}::{file}");
-    let dest = dest_dir.join(file);
+    // Flatten subdirectory paths: the model dir layout is flat, and the
+    // engine's companion discovery (dflash-*.gguf beside the target) only
+    // scans one directory level.
+    let flat = file.rsplit('/').next().unwrap_or(file);
+    let dest = dest_dir.join(flat);
     if dest.is_file() {
         progress(DownloadProgress {
             id, file: file.to_string(), downloaded: 0, total: 0,
@@ -509,7 +513,7 @@ pub fn download(
         });
         return Ok(dest);
     }
-    let part = dest_dir.join(format!("{file}.part"));
+    let part = dest_dir.join(format!("{flat}.part"));
     let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
     let agent = ureq::AgentBuilder::new()
@@ -634,7 +638,87 @@ pub fn download_set(
             primary = done;
         }
     }
+    // Speculative-decoding companions: upstream repos ship small dflash draft
+    // models next to the target. The engine auto-activates them when a
+    // dflash-*.gguf sits beside the model — so fetching one here is the
+    // difference between speculative decoding working out of the box and
+    // never existing for the user. Best-effort: a companion failure never
+    // fails the model download.
+    if let Some(comp) = pick_dflash_companion(repo, file) {
+        let base = comp.rsplit('/').next().unwrap_or(&comp).to_string();
+        if !dest_dir.join(&base).is_file() {
+            let _ = download(repo, &comp, dest_dir, &mut progress);
+        }
+    }
     Ok(primary)
+}
+
+/// Pick the best dflash companion for a just-downloaded model file.
+/// Matching: basename starts with dflash- and shares the model family stem;
+/// preference order: same quant tag as the model, then Q4_K_M, then any.
+/// Returns the repo-relative path (possibly inside a subdirectory — the
+/// engine only needs the flattened file beside the model).
+fn pick_dflash_companion(repo: &str, model_file: &str) -> Option<String> {
+    let agent = ureq::AgentBuilder::new()
+        .user_agent("tensorhive-shell/0.1")
+        .timeout(std::time::Duration::from_secs(20))
+        .build();
+    let all = hf_files(&agent, repo);
+    let model_base = model_file.rsplit('/').next().unwrap_or(model_file);
+    // family stem: model filename minus trailing quant-ish segments —
+    // "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf" strips BOTH "Q4_K" and "INT4",
+    // because dflash companions carry plain quant tags (Q4_K_M etc.) and the
+    // family match must not include the exotic quant prefix.
+    let stem = model_base.strip_suffix(".gguf")?;
+    let quantish = |s: &str| -> bool {
+        let u = s.to_ascii_uppercase();
+        (u.starts_with('Q') || u.starts_with("IQ") || u.starts_with("INT") || u.starts_with("BF") || u.starts_with('F'))
+            && u.chars().any(|c| c.is_ascii_digit())
+            && u.len() <= 8
+    };
+    let mut family_end = stem.len();
+    let mut quant_tag = "";
+    while let Some(pos) = stem[..family_end].rfind('-') {
+        let seg = &stem[pos + 1..family_end];
+        if quantish(seg) {
+            if quant_tag.is_empty() {
+                quant_tag = seg;
+            }
+            family_end = pos;
+        } else {
+            break;
+        }
+    }
+    let family = &stem[..family_end];
+    let mut cands: Vec<&String> = all
+        .iter()
+        .filter(|f| {
+            let b = f.rsplit('/').next().unwrap_or(f);
+            // MTP/ subdirectory drafters are llama.cpp-format — tensorhive's
+            // gguf companion runtime cannot consume them; downloading would
+            // be pure bandwidth waste
+            !f.starts_with("MTP/")
+                && b.starts_with("dflash-")
+                && b.contains(family)
+                && b.ends_with(".gguf")
+        })
+        .collect();
+    if cands.is_empty() {
+        return None;
+    }
+    let rank = |f: &&String| -> i32 {
+        if f.contains(quant_tag) && !quant_tag.is_empty() {
+            0
+        } else if f.contains("Q4_K_M") {
+            1
+        } else if f.contains("Q4_K") {
+            2
+        } else {
+            3
+        }
+    };
+    cands.sort_by_key(|f| rank(f));
+    Some(cands[0].clone())
 }
 
 #[cfg(test)]

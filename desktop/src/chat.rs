@@ -389,7 +389,7 @@ mod tests {
     use super::*;
 
     fn m(role: &str, content: &str) -> Msg {
-        Msg { role: role.into(), content: content.into(), reasoning: String::new() }
+        Msg { role: role.into(), content: content.into(), reasoning: String::new(), raw: String::new() }
     }
 
     #[test]
