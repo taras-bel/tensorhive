@@ -913,6 +913,7 @@ impl Cuda {
                             "m5_gated_rmsnorm_group",
                             "m5_sqrelu_inplace",
                             "m5_weighted_acc",
+                            "gemv_f32",
                             "m5_layernorm",
                             "m5_idx_append",
                             "m5_idx_score",

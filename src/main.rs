@@ -2203,7 +2203,7 @@ fn generate_mistral5(
     }
 
     let mut ctx = M5Ctx::new(cfg);
-    if std::env::var_os("TENSORHIVE_M5_DEV").is_some() {
+    if std::env::var_os("TENSORHIVE_M5_DEV").is_some() || std::env::var_os("TENSORHIVE_M5_DEVFULL").is_some() {
         if let Some(cu) = &w.cuda {
             ctx.dev = tensorhive::m5dev::M5Dev::new(cu.clone(), &ctx.cfg.clone(), &w);
             if ctx.dev.is_some() {
@@ -2211,7 +2211,7 @@ fn generate_mistral5(
             }
         }
     }
-    if std::env::var_os("TENSORHIVE_M5_GPUEXP").is_some() {
+    if std::env::var_os("TENSORHIVE_M5_GPUEXP").is_some() || std::env::var_os("TENSORHIVE_M5_DEVFULL").is_some() {
         if let Some(cu) = &w.cuda {
             // expert slice geometry from the first MoE block
             if let Some(il) = (0..ctx.cfg.n_layer).find(|&i| ctx.cfg.blocks[i].ffn == tensorhive::mistral5::FfnKind::Moe) {
@@ -2288,9 +2288,23 @@ fn generate_mistral5(
             }
         }
     };
+    let devfull = std::env::var_os("TENSORHIVE_M5_DEVFULL").is_some();
+    let devstrict = std::env::var_os("TENSORHIVE_M5_DEV_STRICT").is_some();
     for &t in &ids {
         let emb = w.embedding_row(t, n_embd)?;
-        logits = ctx.forward_step(&w, &emb, pos)?;
+        logits = if devfull {
+            match ctx.forward_step_dev(&w, &emb, pos) {
+                Some(l) => l,
+                None => {
+                    if devstrict {
+                        panic!("m5devfull strict: forward fell back at pos {pos}");
+                    }
+                    ctx.forward_step(&w, &emb, pos)?
+                }
+            }
+        } else {
+            ctx.forward_step(&w, &emb, pos)?
+        };
         dump_logits(&logits, &mut logit_dump);
         pos += 1;
     }
@@ -2322,7 +2336,19 @@ fn generate_mistral5(
             break;
         }
         let emb = w.embedding_row(next, n_embd)?;
-        logits = ctx.forward_step(&w, &emb, pos)?;
+        logits = if devfull {
+            match ctx.forward_step_dev(&w, &emb, pos) {
+                Some(l) => l,
+                None => {
+                    if devstrict {
+                        panic!("m5devfull strict: forward fell back at pos {pos}");
+                    }
+                    ctx.forward_step(&w, &emb, pos)?
+                }
+            }
+        } else {
+            ctx.forward_step(&w, &emb, pos)?
+        };
         pos += 1;
         decode_ms += t_step.elapsed().as_secs_f32() * 1000.0;
         let _ = vocab;

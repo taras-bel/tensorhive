@@ -990,6 +990,312 @@ impl M5Ctx {
         Some(out)
     }
 
+
+    /// Fully device-resident decode step: embeddings in, logits out, with host
+    /// intervention only for MoE router selection (data-dependent) and expert
+    /// miss uploads. Returns None when unavailable — caller falls back.
+    pub fn forward_step_dev(&mut self, w: &M5Weights, emb: &[f32], pos: usize) -> Option<Vec<f32>> {
+        let cfg = self.cfg.clone();
+        let Self { dev: dev_opt, exgpu: eg_opt, wcache, .. } = self;
+        let devr = dev_opt.as_ref()?;
+        let e = cfg.n_embd;
+        let cu = devr.cu.clone();
+        // init streams: r_k = emb for all k
+        let emb_bytes: Vec<u8> = emb.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        for k in 0..devr.wr_k {
+            let dst = unsafe { (devr.r_streams.ptr() as *mut u8).add(k * e * 4) } as *mut std::ffi::c_void;
+            if !cu.upload_bytes_raw(dst, &emb_bytes) {
+                return None;
+            }
+        }
+        for il in 0..cfg.n_layer {
+            let blk = cfg.blocks[il];
+            let glue = devr.glue.get(il).and_then(|g| g.as_ref())?;
+            let is_moe = blk.ffn == FfnKind::Moe;
+            // MoE hoist: rx/router/latent depend only on block-in streams
+            if is_moe {
+                let sc_read = glue.moe_sc_read.as_ref()?;
+                let sc_norm = glue.moe_sc_norm.as_ref()?;
+                if !devr.wr_mix_norm(sc_read, sc_norm, &devr.rx_buf) {
+                    return None;
+                }
+                if !devr.gemv_w(w, &format!("blk.{il}.ffn_gate_inp.weight"), devr.rx_buf.ptr(), devr.router_buf.ptr()) {
+                    return None;
+                }
+                if !devr.gemv_w(w, &format!("blk.{il}.moe_down_proj.weight"), devr.rx_buf.ptr(), devr.latent_buf.ptr()) {
+                    return None;
+                }
+            }
+            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} pre-mixer ok"); }
+            // mixer
+            if blk.mixer != Mixer::None {
+                let mix_read = glue.mix_read.as_ref()?;
+                let mix_norm = glue.mix_norm.as_ref()?;
+                if !devr.wr_mix_norm(mix_read, mix_norm, &devr.x_buf) {
+                    return None;
+                }
+                let ok = match blk.mixer {
+                    Mixer::Gdp => devr.gdp_layer(w, il, devr.x_buf.ptr(), devr.u_buf.ptr()),
+                    Mixer::Attn => devr.attn_layer(w, il, devr.x_buf.ptr(), devr.u_buf.ptr(), pos),
+                    Mixer::None => false,
+                };
+                if !ok {
+                    return None;
+                }
+                let mix_write = glue.mix_write.as_ref()?;
+                let mix_retain = glue.mix_retain.as_ref()?;
+                if !devr.wr_write(devr.u_buf.ptr(), mix_write, mix_retain) {
+                    return None;
+                }
+            }
+            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} mixer done"); }
+            // ffn
+            match blk.ffn {
+                FfnKind::Dense => {
+                    if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} dense enter"); }
+                    let fr = glue.ffn_read.as_ref()?;
+                    let fnm = glue.ffn_norm.as_ref()?;
+                    if !devr.wr_mix_norm(fr, fnm, &devr.x_buf) {
+                        return None;
+                    }
+                    if !devr.gemv_w(w, &format!("blk.{il}.ffn_up.weight"), devr.x_buf.ptr(), devr.sh_h.ptr()) {
+                        return None;
+                    }
+                    let up_t = w.t(&format!("blk.{il}.ffn_up.weight")).ok()?;
+                    let up_rows: usize = up_t.dims[1..].iter().product::<u64>() as usize;
+                    if !cu.launch_m5_sqrelu(devr.sh_h.ptr(), up_rows, cfg.sqrelu_clamp) {
+                        return None;
+                    }
+                    if !devr.gemv_w(w, &format!("blk.{il}.ffn_down.weight"), devr.sh_h.ptr(), devr.fu_buf.ptr()) {
+                        return None;
+                    }
+                    let fw = glue.ffn_write.as_ref()?;
+                    let frt = glue.ffn_retain.as_ref()?;
+                    if !devr.wr_write(devr.fu_buf.ptr(), fw, frt) {
+                        return None;
+                    }
+                }
+                FfnKind::Moe => {
+                    // router select on host (sync) — gemvs long since enqueued
+                    let ne = cfg.n_expert;
+                    cu.sync_dev();
+                    let mut logits = vec![0f32; ne];
+                    if !cu.download(&devr.router_buf, &mut logits) {
+                        if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} router download FAIL"); }
+                        return None;
+                    }
+                    if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} router downloaded"); }
+                    let bname = format!("blk.{il}.ffn_exp_probs_b");
+                    if !wcache.contains_key(&bname) {
+                        let v = w.vec_f32(&bname).ok()?;
+                        wcache.insert(bname.clone(), v);
+                    }
+                    let biases = match wcache.get(&bname) {
+                        Some(v) => v,
+                        None => {
+                            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} biases MISSING"); }
+                            return None;
+                        }
+                    };
+                    let mut sel: Vec<(f32, usize)> = (0..ne)
+                        .map(|ei| {
+                            let base = if cfg.bias_logit_space { logits[ei] } else { sigmoid(logits[ei]) };
+                            (base + biases[ei], ei)
+                        })
+                        .collect();
+                    sel.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+                    let topk = cfg.expert_used;
+                    let ranked: Vec<usize> = sel[..topk].iter().map(|t| t.1).collect();
+                    let lsigs: Vec<f32> = ranked.iter().map(|&ei| logsigmoid(logits[ei])).collect();
+                    let m_ls = lsigs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let exps: Vec<f32> = lsigs.iter().map(|v| (v - m_ls).exp()).collect();
+                    let denom: f32 = exps.iter().sum();
+                    let weights: Vec<f32> = exps.iter().map(|v| cfg.routed_scale * v / denom).collect();
+                    if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} router done"); }
+                    let up_name = format!("blk.{il}.ffn_up_exps.weight");
+                    let dn_name = format!("blk.{il}.ffn_down_exps.weight");
+                    let ok_chain = match (dev_opt.as_ref(), eg_opt.as_ref()) {
+                        (Some(dv), Some(egg)) => Self::moe_chain_dev_run(dv, egg, &cfg, il, w, &up_name, &dn_name, &ranked, &weights),
+                        _ => false,
+                    };
+                    if !ok_chain {
+                        return None;
+                    }
+                    // routed post-processing on device: rmsnorm then up-proj
+                    // straight into fu_buf (shared expert output added after)
+                    let up_norm = glue.moe_up_norm.as_ref()?;
+                    if !cu.rmsnorm_dev(&devr.routed_buf, up_norm, &devr.rx_buf, cfg.expert_latent, cfg.eps) {
+                        return None;
+                    }
+                    if !devr.gemv_w(w, &format!("blk.{il}.moe_up_proj.weight"), devr.rx_buf.ptr(), devr.fu_buf.ptr()) {
+                        return None;
+                    }
+                    if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} chain done"); }
+                    // shared expert in full space
+                    let fr = glue.ffn_read.as_ref()?;
+                    let fnm = glue.ffn_norm.as_ref()?;
+                    if !devr.wr_mix_norm(fr, fnm, &devr.sx_buf) {
+                        return None;
+                    }
+                    if !devr.gemv_w(w, &format!("blk.{il}.ffn_up_shexp.weight"), devr.sx_buf.ptr(), devr.sh_h.ptr()) {
+                        return None;
+                    }
+                    let sh_t = w.t(&format!("blk.{il}.ffn_up_shexp.weight")).ok()?;
+                    let sh_rows: usize = sh_t.dims[1..].iter().product::<u64>() as usize;
+                    if !cu.launch_m5_sqrelu(devr.sh_h.ptr(), sh_rows, cfg.sqrelu_clamp) {
+                        return None;
+                    }
+                    if !devr.gemv_w(w, &format!("blk.{il}.ffn_down_shexp.weight"), devr.sh_h.ptr(), devr.sh_out.ptr()) {
+                        return None;
+                    }
+                    if !cu.add_dev(&devr.fu_buf, &devr.sh_out, e) {
+                        return None;
+                    }
+                    let fw = glue.ffn_write.as_ref()?;
+                    let frt = glue.ffn_retain.as_ref()?;
+                    if !devr.wr_write(devr.fu_buf.ptr(), fw, frt) {
+                        return None;
+                    }
+                }
+                FfnKind::None => {}
+            }
+        }
+        if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] layers done"); }
+        // head
+        if !devr.wr_mix_norm(&devr.head_read, &devr.head_norm, &devr.x_buf) {
+            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head wr_mix FAIL"); }
+            return None;
+        }
+        if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head mix ok"); }
+        let out_t = w.t("output.weight").ok()?;
+        let vocab_out: usize = out_t.dims[1..].iter().product::<u64>() as usize;
+        if !devr.gemv_w(w, "output.weight", devr.x_buf.ptr(), devr.logits_buf.ptr()) {
+            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head gemv FAIL"); }
+            return None;
+        }
+        if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head gemv ok"); }
+        cu.sync_dev();
+        let mut logits = vec![0f32; vocab_out];
+        if !cu.download(&devr.logits_buf, &mut logits) {
+            return None;
+        }
+        Some(logits)
+    }
+
+    /// Device-native expert chain: latent already on device in dev.latent_buf,
+    /// weighted sum written on device into dev.routed_buf. Handles residency,
+    /// miss uploads and the two fused kernels.
+    fn moe_chain_dev_run(dev: &crate::m5dev::M5Dev, eg: &M5ExpertGpu, cfg: &M5Config, il: usize, w: &M5Weights, up_name: &str, dn_name: &str, ranked: &[usize], weights: &[f32]) -> bool {
+        let fe = cfg.expert_ff;
+        let ld = cfg.expert_latent;
+        let k = ranked.len();
+        if k > 16 || k == 0 {
+            return false;
+        }
+        let up_t = match w.t(up_name) {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        let dn_t = match w.t(dn_name) {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        if up_t.dtype != 10 || dn_t.dtype != 10 {
+            return false;
+        }
+        let up_cols = up_t.dims[0] as usize;
+        let dn_cols = dn_t.dims[0] as usize;
+        let up_rb = match quant::nbytes(up_t.dtype, up_cols) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let dn_rb = match quant::nbytes(dn_t.dtype, dn_cols) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let up_data = match w.g.tensor_bytes(up_t) {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        let dn_data = match w.g.tensor_bytes(dn_t) {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        let cu = &eg.cuda;
+        if !cu.upload(&eg.wgt_dev, weights) {
+            return false;
+        }
+        let slot_bytes = eg.up_bytes + eg.dn_bytes;
+        let mut table: Vec<u64> = Vec::with_capacity(k);
+        let mut miss_jobs: Vec<(usize, usize, usize)> = Vec::new();
+        let staged = eg.pinned_bytes >= slot_bytes && eg.pinned.len() >= 16 && !eg.upload_stream.is_null();
+        for &ex in ranked.iter() {
+            if let Some((up_ptr, _)) = eg.resident.get(&(il, ex)).copied() {
+                table.push(up_ptr as u64);
+                continue;
+            }
+            if miss_jobs.len() >= 16 {
+                return false;
+            }
+            let tp = table.len();
+            table.push(0);
+            miss_jobs.push((tp, ex, miss_jobs.len()));
+        }
+        if !miss_jobs.is_empty() {
+            if staged {
+                use rayon::prelude::*;
+                let jobs2: Vec<(usize, usize)> = miss_jobs.iter().map(|(_, ex, slot)| (*ex, *slot)).collect();
+                let pinned_usize: Vec<usize> = eg.pinned.iter().map(|p| *p as usize).collect();
+                let up_b = eg.up_bytes;
+                let dn_b = eg.dn_bytes;
+                jobs2.par_iter().for_each(|(ex, slot)| {
+                    let up_off = ex * fe * up_rb;
+                    let dn_off = ex * ld * dn_rb;
+                    let pin = pinned_usize[*slot] as *mut u8;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(up_data[up_off..].as_ptr(), pin, up_b);
+                        std::ptr::copy_nonoverlapping(dn_data[dn_off..].as_ptr(), pin.add(up_b), dn_b);
+                    }
+                });
+                for (tp, _ex, slot) in miss_jobs.iter().copied() {
+                    let slot_base = unsafe { (eg.up_scratch.ptr() as *mut u8).add(slot * slot_bytes) };
+                    let ud = slot_base as *mut std::ffi::c_void;
+                    let pin = eg.pinned[slot];
+                    if !cu.memcpy_async_htod(ud, pin as *const std::ffi::c_void, slot_bytes, eg.upload_stream) {
+                        return false;
+                    }
+                    table[tp] = ud as u64;
+                }
+                cu.sync_stream(eg.upload_stream);
+            } else {
+                for (tp, ex, slot) in miss_jobs.iter().copied() {
+                    let slot_base = unsafe { (eg.up_scratch.ptr() as *mut u8).add(slot * slot_bytes) };
+                    let ud = slot_base as *mut std::ffi::c_void;
+                    let dd = unsafe { slot_base.add(eg.up_bytes) } as *mut std::ffi::c_void;
+                    let up_off = ex * fe * up_rb;
+                    let dn_off = ex * ld * dn_rb;
+                    if !cu.upload_bytes_raw(ud, &up_data[up_off..up_off + eg.up_bytes]) {
+                        return false;
+                    }
+                    if !cu.upload_bytes_raw(dd, &dn_data[dn_off..dn_off + eg.dn_bytes]) {
+                        return false;
+                    }
+                    table[tp] = ud as u64;
+                }
+            }
+        }
+        let table_bytes: Vec<u8> = table.iter().flat_map(|p| p.to_le_bytes()).collect();
+        if !cu.upload_bytes_raw(eg.ptrs_dev.ptr(), &table_bytes) {
+            return false;
+        }
+        if !cu.launch_m5_moe_up(eg.h_dev.ptr(), dev.latent_buf.ptr(), eg.ptrs_dev.ptr(), k, fe, ld, cfg.sqrelu_clamp) {
+            return false;
+        }
+        // down kernel writes the weighted sum across slots into out[0..ld]
+        // (overwrite, no pre-zeroing needed)
+        cu.launch_m5_moe_down(dev.routed_buf.ptr(), eg.h_dev.ptr(), eg.ptrs_dev.ptr(), eg.wgt_dev.ptr(), k, fe, ld, eg.up_bytes)
+    }
+
     /// Device expert chain: upload missing expert slices    /// Device expert chain: upload missing expert slices    /// Device expert chain: upload missing expert slices, batched gemv on
     /// device, sqrelu/accumulate on device, one readback per layer.
     /// Returns false when the path is unavailable (caller falls back).

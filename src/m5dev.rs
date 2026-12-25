@@ -25,6 +25,21 @@ pub struct GdpDev {
 }
 
 
+
+pub struct LayerGlue {
+    pub mix_read: Option<DevBuf>,
+    pub mix_write: Option<DevBuf>,
+    pub mix_retain: Option<DevBuf>,
+    pub mix_norm: Option<DevBuf>,
+    pub ffn_read: Option<DevBuf>,
+    pub ffn_write: Option<DevBuf>,
+    pub ffn_retain: Option<DevBuf>,
+    pub ffn_norm: Option<DevBuf>,
+    pub moe_sc_read: Option<DevBuf>,
+    pub moe_sc_norm: Option<DevBuf>,
+    pub moe_up_norm: Option<DevBuf>,
+}
+
 pub struct AttnDev {
     pub kc: DevBuf,
     pub vc: DevBuf,
@@ -85,6 +100,25 @@ pub struct M5Dev {
     pub attn_out: DevBuf,
     pub idx_scores: DevBuf,
     pub e_dim: usize,
+    pub glue: Vec<Option<LayerGlue>>,
+    pub r_streams: DevBuf,
+    pub x_buf: DevBuf,
+    pub u_buf: DevBuf,
+    pub mix_buf: DevBuf,
+    pub rx_buf: DevBuf,
+    pub sx_buf: DevBuf,
+    pub latent_buf: DevBuf,
+    pub router_buf: DevBuf,
+    pub routed_buf: DevBuf,
+    pub routed_out: DevBuf,
+    pub sh_h: DevBuf,
+    pub sh_out: DevBuf,
+    pub fu_buf: DevBuf,
+    pub logits_buf: DevBuf,
+    pub head_read: DevBuf,
+    pub head_norm: DevBuf,
+    pub wr_k: usize,
+    pub max_forget: f32,
 }
 
 impl M5Dev {
@@ -169,7 +203,84 @@ impl M5Dev {
                 cap,
             }));
         }
+        let wr_k = cfg.wide_residual;
+        let e = cfg.n_embd;
+        let mut glue = Vec::with_capacity(cfg.n_layer);
+        for il in 0..cfg.n_layer {
+            let wv = |name: &str, n: usize| -> Option<DevBuf> {
+                let t = match w.t(name) {
+                    Ok(t) => t,
+                    Err(_) => return None,
+                };
+                let data = match w.g.tensor_bytes(t) {
+                    Ok(d) => d,
+                    Err(_) => return None,
+                };
+                let mut host = vec![0f32; n];
+                if crate::quant::dequant(t.dtype, data, &mut host).is_err() {
+                    return None;
+                }
+                let buf = cu.alloc_buf(n * 4)?;
+                if !cu.upload(&buf, &host) {
+                    return None;
+                }
+                Some(buf)
+            };
+            let is_moe = cfg.blocks[il].ffn == crate::mistral5::FfnKind::Moe;
+            let has_mixer = cfg.blocks[il].mixer != crate::mistral5::Mixer::None;
+            let has_ffn = cfg.blocks[il].ffn != crate::mistral5::FfnKind::None;
+            let g = LayerGlue {
+                mix_read: if has_mixer { Some(wv(&format!("blk.{il}.attn_read.weight"), wr_k)?) } else { None },
+                mix_write: if has_mixer { Some(wv(&format!("blk.{il}.attn_write.weight"), wr_k)?) } else { None },
+                mix_retain: if has_mixer { Some(wv(&format!("blk.{il}.attn_retain.weight"), wr_k)?) } else { None },
+                mix_norm: if has_mixer { Some(wv(&format!("blk.{il}.attn_norm.weight"), e)?) } else { None },
+                ffn_read: if has_ffn { Some(wv(&format!("blk.{il}.ffn_read.weight"), wr_k)?) } else { None },
+                ffn_write: if has_ffn { Some(wv(&format!("blk.{il}.ffn_write.weight"), wr_k)?) } else { None },
+                ffn_retain: if has_ffn { Some(wv(&format!("blk.{il}.ffn_retain.weight"), wr_k)?) } else { None },
+                ffn_norm: if has_ffn { Some(wv(&format!("blk.{il}.ffn_norm.weight"), e)?) } else { None },
+                moe_sc_read: if is_moe { Some(wv(&format!("blk.{il}.moe_sc_read.weight"), wr_k)?) } else { None },
+                moe_sc_norm: if is_moe { Some(wv(&format!("blk.{il}.moe_sc_norm.weight"), e)?) } else { None },
+                moe_up_norm: if is_moe { Some(wv(&format!("blk.{il}.moe_up_norm.weight"), cfg.expert_latent)?) } else { None },
+            };
+            glue.push(Some(g));
+        }
+        let vocab = w.t("output.weight").ok().map(|t| t.dims[1..].iter().product::<u64>() as usize).unwrap_or(1).max(1);
         let dev = Self {
+            glue,
+            r_streams: cu.alloc_buf(wr_k.max(1) * e * 4)?,
+            x_buf: cu.alloc_buf(e * 4)?,
+            u_buf: cu.alloc_buf(e * 4)?,
+            mix_buf: cu.alloc_buf(e * 4)?,
+            rx_buf: cu.alloc_buf(e * 4)?,
+            sx_buf: cu.alloc_buf(e * 4)?,
+            latent_buf: cu.alloc_buf(cfg.expert_latent.max(1) * 4)?,
+            router_buf: cu.alloc_buf(cfg.n_expert.max(1) * 4)?,
+            routed_buf: cu.alloc_buf(cfg.expert_latent.max(1) * 4)?,
+            routed_out: cu.alloc_buf(e * 4)?,
+            sh_h: cu.alloc_buf((cfg.expert_ff.max(1)).max(cfg.n_embd * 8) * 4)?,
+            sh_out: cu.alloc_buf(e * 4)?,
+            fu_buf: cu.alloc_buf(e * 4)?,
+            logits_buf: cu.alloc_buf(vocab * 4)?,
+            head_read: {
+                let t = w.t("output_wide_read.weight").ok()?;
+                let data = w.g.tensor_bytes(t).ok()?;
+                let mut host = vec![0f32; wr_k];
+                crate::quant::dequant(t.dtype, data, &mut host).ok()?;
+                let buf = cu.alloc_buf(wr_k.max(1) * 4)?;
+                if !cu.upload(&buf, &host) { return None; }
+                buf
+            },
+            head_norm: {
+                let t = w.t("output_norm.weight").ok()?;
+                let data = w.g.tensor_bytes(t).ok()?;
+                let mut host = vec![0f32; e];
+                crate::quant::dequant(t.dtype, data, &mut host).ok()?;
+                let buf = cu.alloc_buf(e * 4)?;
+                if !cu.upload(&buf, &host) { return None; }
+                buf
+            },
+            wr_k,
+            max_forget: cfg.wr_max_forget,
             attn,
             attn_dims: AttnDims {
                 n_head,
@@ -365,6 +476,9 @@ impl M5Dev {
         };
         let d = &self.attn_dims;
         let n_kv = 1usize;
+        if pos >= a.cap {
+            return false;
+        }
         let pos_host = (pos as i32).to_ne_bytes();
         if !cu.upload_bytes_raw(self.pos_buf.ptr(), &pos_host) {
             { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 2); }
@@ -534,5 +648,28 @@ impl M5Dev {
         }
         let _ = rows;
         cu.gemv_dev_raw_float_ptr(wp, rows, cols, dtype, self.attn_out.ptr(), out_e)
+    }
+
+    /// gemv against a named projection weight with explicit input/output.
+    pub fn gemv_w(&self, w: &M5Weights, name: &str, xin: *mut c_void, yout: *mut c_void) -> bool {
+        let (wp, rows, cols, dtype) = match self.dev_weight(w, name) {
+            Some(v) => v,
+            None => return false,
+        };
+        let _ = cols;
+        self.cu.gemv_dev_raw_float_ptr(wp, rows, cols, dtype, xin, yout)
+    }
+
+    /// wr mix + rmsnorm: out = rmsnorm(sum_k sigmoid(l_k) r_k, norm_w)
+    pub fn wr_mix_norm(&self, read_l: &DevBuf, norm_w: &DevBuf, out: &DevBuf) -> bool {
+        if !self.cu.launch_m5_wr_read(self.mix_buf.ptr(), self.r_streams.ptr(), read_l.ptr(), self.e_dim, self.wr_k) {
+            return false;
+        }
+        self.cu.rmsnorm_dev(&self.mix_buf, norm_w, out, self.e_dim, self.eps)
+    }
+
+    /// wr write: r_k = gamma_k r_k + w_k u
+    pub fn wr_write(&self, u: *mut c_void, write_l: &DevBuf, retain_l: &DevBuf) -> bool {
+        self.cu.launch_m5_wr_write(self.r_streams.ptr(), u, write_l.ptr(), retain_l.ptr(), self.e_dim, self.wr_k, self.max_forget)
     }
 }
