@@ -9321,3 +9321,144 @@ extern "C" __global__ void argmax_rows(const float *__restrict__ x,
     }
     if (threadIdx.x == 0) out[pos] = (unsigned int)si[0];
 }
+
+// ================= mistral5 attention / DSA kernels =================
+
+// layernorm with weight+bias (DSA indexer input prep), single row of n floats
+extern "C" __global__ void m5_layernorm(float *__restrict__ out, const float *__restrict__ x,
+                                        const float *__restrict__ w, const float *__restrict__ b,
+                                        int n, float eps) {
+    __shared__ float red[32];
+    const int tid = threadIdx.x;
+    float sum = 0.0f, sumsq = 0.0f;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float v = x[i];
+        sum += v;
+        sumsq += v * v;
+    }
+    // block reduce both
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_down_sync(0xffffffffu, sum, off);
+        sumsq += __shfl_down_sync(0xffffffffu, sumsq, off);
+    }
+    if ((tid & 31) == 0) { red[tid >> 5] = sum; }
+    __shared__ float red2[32];
+    if ((tid & 31) == 0) { red2[tid >> 5] = sumsq; }
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.0f, sq = 0.0f;
+        const int nw = (blockDim.x + 31) >> 5;
+        for (int i = 0; i < nw; i++) { s += red[i]; sq += red2[i]; }
+        red[0] = s;
+        red2[0] = sq;
+    }
+    __syncthreads();
+    const float mean = red[0] / (float)n;
+    const float var = red2[0] / (float)n - mean * mean;
+    const float inv = 1.0f / sqrtf(var + eps);
+    for (int i = tid; i < n; i += blockDim.x) {
+        out[i] = (x[i] - mean) * inv * w[i] + b[i];
+    }
+}
+
+// append one position to the idx_k cache (dsa_dim floats)
+extern "C" __global__ void m5_idx_append(const float *__restrict__ ki, float *__restrict__ cache,
+                                         const int *__restrict__ pos_ptr, int dsa_dim) {
+    const int pos = *pos_ptr;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < dsa_dim) {
+        cache[(long)pos * dsa_dim + i] = ki[i];
+    }
+}
+
+// DSA indexer scoring: for each position j, score = sum_h wi[h] * relu(qi[h*dim + :] . kj[:])
+// grid over positions; one warp per position for coalesced dim reads
+extern "C" __global__ void m5_idx_score(const float *__restrict__ qi, const float *__restrict__ wi,
+                                        const float *__restrict__ cache, float *__restrict__ scores,
+                                        const int *__restrict__ pos_ptr, int n_heads, int dim, float w_scale) {
+    const int pos = *pos_ptr;
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp > pos) return;
+    const float *kj = cache + (long)warp * dim;
+    float sc = 0.0f;
+    for (int h = 0; h < n_heads; h++) {
+        const float *qh = qi + h * dim;
+        float dot = 0.0f;
+        for (int d = lane; d < dim; d += 32) {
+            dot += qh[d] * kj[d];
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_down_sync(0xffffffffu, dot, off);
+        }
+        // broadcast lane0's reduced dot to the warp, accumulate in registers
+        dot = __shfl_sync(0xffffffffu, dot, 0);
+        if (dot > 0.0f) {
+            sc += wi[h] * dot;
+        }
+    }
+    if (lane == 0) {
+        scores[warp] = sc * w_scale;
+    }
+}
+
+// attention over an explicit selected-position list (DSA path).
+// Same math as attn() but positions come from sel[0..n_sel).
+extern "C" __global__ void m5_attn_idx(const float *__restrict__ q,
+                                       const float *__restrict__ kc,
+                                       const float *__restrict__ vc,
+                                       float *__restrict__ out, float *__restrict__ scores,
+                                       const int *__restrict__ sel, int n_sel,
+                                       int n_head, int n_kv, int hd, float scale) {
+    __shared__ float red[32];
+    const int h = blockIdx.x;
+    const int kvh = h / (n_head / n_kv);
+    const int tid = threadIdx.x;
+    const float *qh = q + h * hd;
+    float *sp = scores + h * (long)n_sel;
+    for (int si = tid; si < n_sel; si += blockDim.x) {
+        const int p = sel[si];
+        const float *kp = kc + ((long)p * n_kv + kvh) * hd;
+        float s = 0.0f;
+        for (int i = 0; i < hd; ++i) s += qh[i] * kp[i];
+        sp[si] = s * scale;
+    }
+    __syncthreads();
+    float lmax = -INFINITY;
+    for (int si = tid; si < n_sel; si += blockDim.x) lmax = fmaxf(lmax, sp[si]);
+    lmax = warp_max(lmax);
+    if ((tid & 31) == 0) red[tid >> 5] = lmax;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : -INFINITY;
+        v = warp_max(v);
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float mx = red[0];
+    float lsum = 0.0f;
+    for (int si = tid; si < n_sel; si += blockDim.x) {
+        const float e = expf(sp[si] - mx);
+        sp[si] = e;
+        lsum += e;
+    }
+    lsum = warp_reduce(lsum);
+    if ((tid & 31) == 0) red[tid >> 5] = lsum;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < (blockDim.x >> 5)) ? red[tid] : 0.0f;
+        v = warp_reduce(v);
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float denom = red[0];
+    for (int i = tid; i < hd; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int si = 0; si < n_sel; si++) {
+            const int p = sel[si];
+            acc += (sp[si] / denom) * vc[((long)p * n_kv + kvh) * hd + i];
+        }
+        out[h * hd + i] = acc;
+    }
+}
+

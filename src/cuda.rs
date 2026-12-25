@@ -913,6 +913,12 @@ impl Cuda {
                             "m5_gated_rmsnorm_group",
                             "m5_sqrelu_inplace",
                             "m5_weighted_acc",
+                            "m5_layernorm",
+                            "m5_idx_append",
+                            "m5_idx_score",
+                            "m5_attn_idx",
+                            "dev_zero",
+                            "kv_store",
                             "gemv_q5_k_q8v2",
                             "gemv_multi_q4k",
                             "gemv_q8_0_v2_rb2",
@@ -5769,6 +5775,80 @@ pub fn gemv_batch_dp4a_raw(
             Self::arg_i32(&mut a_ss),
         ];
         self.launch("attn", n_head as u32, 128, 0, &mut args)
+    }
+
+
+    /// LayerNorm with weight+bias, single row of n floats (m5 DSA indexer).
+    pub fn launch_m5_layernorm(&self, out: *mut std::ffi::c_void, x: *mut std::ffi::c_void,
+                               w: *mut std::ffi::c_void, b: *mut std::ffi::c_void, n: usize, eps: f32) -> bool {
+        let (mut a_o, mut a_x, mut a_w, mut a_b) = (out, x, w, b);
+        let mut a_n = n as i32;
+        let mut a_eps = eps;
+        let mut args = [
+            Self::arg_ptr(&mut a_o), Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_w), Self::arg_ptr(&mut a_b),
+            Self::arg_i32(&mut a_n), Self::arg_f32(&mut a_eps),
+        ];
+        self.launch("m5_layernorm", 1, 256, 0, &mut args)
+    }
+
+    /// Append one position to the idx_k cache.
+    pub fn launch_m5_idx_append(&self, ki: *mut std::ffi::c_void, cache: *mut std::ffi::c_void,
+                                pos: *mut std::ffi::c_void, dsa_dim: usize) -> bool {
+        let (mut a_ki, mut a_c, mut a_p) = (ki, cache, pos);
+        let mut a_d = dsa_dim as i32;
+        let mut args = [
+            Self::arg_ptr(&mut a_ki), Self::arg_ptr(&mut a_c),
+            Self::arg_ptr(&mut a_p), Self::arg_i32(&mut a_d),
+        ];
+        self.launch("m5_idx_append", ((dsa_dim + 255) / 256) as u32, 256, 0, &mut args)
+    }
+
+    /// DSA indexer scoring over positions 0..=pos. scores must be pre-zeroed.
+    pub fn launch_m5_idx_score(&self, qi: *mut std::ffi::c_void, wi: *mut std::ffi::c_void,
+                               cache: *mut std::ffi::c_void, scores: *mut std::ffi::c_void,
+                               pos: *mut std::ffi::c_void, n_heads: usize, dim: usize, max_pos: usize, w_scale: f32) -> bool {
+        let (mut a_q, mut a_w, mut a_c, mut a_s, mut a_p) = (qi, wi, cache, scores, pos);
+        let mut a_nh = n_heads as i32;
+        let mut a_d = dim as i32;
+        let mut a_ws = w_scale;
+        let mut args = [
+            Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_c), Self::arg_ptr(&mut a_s),
+            Self::arg_ptr(&mut a_p), Self::arg_i32(&mut a_nh), Self::arg_i32(&mut a_d),
+            Self::arg_f32(&mut a_ws),
+        ];
+        let warps = max_pos + 1;
+        let threads = 128u32;
+        let blocks = ((warps as u32 * 32) + threads - 1) / threads;
+        self.launch("m5_idx_score", blocks.max(1), threads, 0, &mut args)
+    }
+
+    /// Attention over an explicit selected-position list (DSA path).
+    pub fn launch_m5_attn_idx(&self, q: *mut std::ffi::c_void, kc: *mut std::ffi::c_void,
+                              vc: *mut std::ffi::c_void, out: *mut std::ffi::c_void,
+                              scores: *mut std::ffi::c_void, sel: *mut std::ffi::c_void,
+                              n_sel: usize, n_head: usize, n_kv: usize, hd: usize, scale: f32) -> bool {
+        let (mut a_q, mut a_kc, mut a_vc, mut a_o, mut a_s, mut a_sel) = (q, kc, vc, out, scores, sel);
+        let (mut a_ns, mut a_nh, mut a_nkv, mut a_hd) = (n_sel as i32, n_head as i32, n_kv as i32, hd as i32);
+        let mut a_scale = scale;
+        let mut args = [
+            Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_kc),
+            Self::arg_ptr(&mut a_vc), Self::arg_ptr(&mut a_o),
+            Self::arg_ptr(&mut a_s), Self::arg_ptr(&mut a_sel),
+            Self::arg_i32(&mut a_ns), Self::arg_i32(&mut a_nh),
+            Self::arg_i32(&mut a_nkv), Self::arg_i32(&mut a_hd),
+            Self::arg_f32(&mut a_scale),
+        ];
+        self.launch("m5_attn_idx", n_head as u32, 128, 0, &mut args)
+    }
+
+    /// Zero a device float buffer (n floats).
+    pub fn dev_zero_f32(&self, ptr: *mut std::ffi::c_void, n: usize) -> bool {
+        let mut a_p = ptr;
+        let mut a_n = n as i32;
+        let mut args = [Self::arg_ptr(&mut a_p), Self::arg_i32(&mut a_n)];
+        self.launch("dev_zero", ((n + 255) / 256) as u32, 256, 0, &mut args)
     }
 
     /// Append one position to the int8 K/V caches with per-head scales.

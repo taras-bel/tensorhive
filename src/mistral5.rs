@@ -967,7 +967,30 @@ impl M5Ctx {
         Some(out)
     }
 
-    /// Device expert chain: upload missing expert slices    /// Device expert chain: upload missing expert slices, batched gemv on
+    /// Device-resident attention sublayer with host glue at the boundary.
+    fn attn_step_dev(&mut self, w: &M5Weights, il: usize, x: &[f32], pos: usize) -> Option<Vec<f32>> {
+        let dev = self.dev.as_ref()?;
+        let e = x.len();
+        if pos >= 8192 {
+            return None;
+        }
+        let xbuf = dev.cu.alloc_buf(e * 4)?;
+        let obuf = dev.cu.alloc_buf(e * 4)?;
+        if !dev.cu.upload(&xbuf, x) {
+            return None;
+        }
+        if !dev.attn_layer(w, il, xbuf.ptr(), obuf.ptr(), pos) {
+            return None;
+        }
+        dev.cu.sync_dev();
+        let mut out = vec![0f32; e];
+        if !dev.cu.download(&obuf, &mut out) {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Device expert chain: upload missing expert slices    /// Device expert chain: upload missing expert slices    /// Device expert chain: upload missing expert slices, batched gemv on
     /// device, sqrelu/accumulate on device, one readback per layer.
     /// Returns false when the path is unavailable (caller falls back).
     fn moe_experts_gpu(
@@ -1109,6 +1132,17 @@ impl M5Ctx {
     }
 
     fn attn_step(&mut self, w: &M5Weights, il: usize, x: &[f32], pos: usize) -> Result<Vec<f32>> {
+        if self.dev.is_some() && std::env::var_os("TENSORHIVE_M5_DEV").is_some() {
+            if let Some(out) = self.attn_step_dev(w, il, x, pos) {
+                return Ok(out);
+            }
+            if std::env::var_os("TENSORHIVE_M5_DEV_STRICT").is_some() {
+                panic!("m5dev strict: attn layer {il} fell back to host");
+            }
+            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() {
+                eprintln!("[m5dev] attn layer {il} device path failed — host fallback");
+            }
+        }
         let cfg = self.cfg.clone();
         let cfg = &cfg;
         let h = cfg.n_head;
@@ -1218,6 +1252,9 @@ impl M5Ctx {
         if self.dev.is_some() && std::env::var_os("TENSORHIVE_M5_DEV").is_some() {
             if let Some(out) = self.gdp_step_dev(w, il, x) {
                 return Ok(out);
+            }
+            if std::env::var_os("TENSORHIVE_M5_DEV_STRICT").is_some() {
+                panic!("m5dev strict: gdp layer {il} fell back to host");
             }
             if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() {
                 eprintln!("[m5dev] gdp layer {il} device path failed — host fallback");

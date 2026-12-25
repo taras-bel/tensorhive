@@ -24,6 +24,28 @@ pub struct GdpDev {
     pub o_norm: DevBuf,
 }
 
+
+pub struct AttnDev {
+    pub kc: DevBuf,
+    pub vc: DevBuf,
+    pub idx_cache: DevBuf,
+    pub qn_w: DevBuf,
+    pub qn_b: DevBuf,
+    pub kn_w: DevBuf,
+    pub kn_b: DevBuf,
+    pub scores: DevBuf,
+    pub sel: DevBuf,
+    pub cap: usize,
+}
+
+pub struct AttnDims {
+    pub n_head: usize,
+    pub hd: usize,
+    pub dsa_heads: usize,
+    pub dsa_dim: usize,
+    pub dsa_topk: usize,
+}
+
 pub struct M5Dev {
     pub cu: Arc<Cuda>,
     pub qk_heads: usize,
@@ -50,6 +72,19 @@ pub struct M5Dev {
     pub norm_buf: DevBuf,
     // device weight-pointer cache for projections (raw bytes uploaded once)
     pub wcache: std::sync::Mutex<std::collections::HashMap<String, *mut c_void>>,
+    pub attn: Vec<Option<AttnDev>>,
+    pub attn_dims: AttnDims,
+    pub pos_buf: DevBuf,
+    pub xq: DevBuf,
+    pub xk: DevBuf,
+    pub xv: DevBuf,
+    pub lnbuf: DevBuf,
+    pub lnbuf2: DevBuf,
+    pub qi_buf: DevBuf,
+    pub wi_buf: DevBuf,
+    pub attn_out: DevBuf,
+    pub idx_scores: DevBuf,
+    pub e_dim: usize,
 }
 
 impl M5Dev {
@@ -96,7 +131,64 @@ impl M5Dev {
                 o_norm: wv(&format!("blk.{il}.gdp_o_norm.weight"), v_dim)?,
             }));
         }
+        let n_head = cfg.n_head;
+        let hd = cfg.head_dim;
+        let dsa_heads = cfg.dsa_heads;
+        let dsa_dim = cfg.dsa_dim;
+        let dsa_topk = cfg.dsa_topk;
+        let cap: usize = 8192;
+        let mut attn = Vec::with_capacity(cfg.n_layer);
+        for il in 0..cfg.n_layer {
+            let is_attn = cfg.blocks[il].mixer == crate::mistral5::Mixer::Attn;
+            if !is_attn {
+                attn.push(None);
+                continue;
+            }
+            let wv = |name: &str, n: usize| -> Option<DevBuf> {
+                let t = w.t(name).ok()?;
+                let data = w.g.tensor_bytes(t).ok()?;
+                let mut host = vec![0f32; n];
+                crate::quant::dequant(t.dtype, data, &mut host).ok()?;
+                let buf = cu.alloc_buf(n * 4)?;
+                if !cu.upload(&buf, &host) {
+                    return None;
+                }
+                Some(buf)
+            };
+            let e = cfg.n_embd;
+            attn.push(Some(AttnDev {
+                kc: cu.alloc_buf(cap * hd.max(1) * 4)?,
+                vc: cu.alloc_buf(cap * hd.max(1) * 4)?,
+                idx_cache: cu.alloc_buf(cap * dsa_dim.max(1) * 4)?,
+                qn_w: wv(&format!("blk.{il}.idx_q_norm.weight"), e)?,
+                qn_b: wv(&format!("blk.{il}.idx_q_norm.bias"), e)?,
+                kn_w: wv(&format!("blk.{il}.idx_k_norm.weight"), dsa_dim)?,
+                kn_b: wv(&format!("blk.{il}.idx_k_norm.bias"), dsa_dim)?,
+                scores: cu.alloc_buf(n_head.max(1) * cap * 4)?,
+                sel: cu.alloc_buf(cap * 4)?,
+                cap,
+            }));
+        }
         let dev = Self {
+            attn,
+            attn_dims: AttnDims {
+                n_head,
+                hd,
+                dsa_heads,
+                dsa_dim,
+                dsa_topk,
+            },
+            pos_buf: cu.alloc_buf(4)?,
+            xq: cu.alloc_buf(n_head.max(1) * hd.max(1) * 4)?,
+            xk: cu.alloc_buf(hd.max(1) * 4)?,
+            xv: cu.alloc_buf(hd.max(1) * 4)?,
+            lnbuf: cu.alloc_buf(cfg.n_embd * 4)?,
+            lnbuf2: cu.alloc_buf((dsa_heads * dsa_dim).max(1) * 4)?,
+            qi_buf: cu.alloc_buf((dsa_heads * dsa_dim).max(1) * 4)?,
+            wi_buf: cu.alloc_buf(dsa_heads.max(1) * 4)?,
+            attn_out: cu.alloc_buf(n_head.max(1) * hd.max(1) * 4)?,
+            idx_scores: cu.alloc_buf(cap * 4)?,
+            e_dim: cfg.n_embd,
             qbuf: cu.alloc_buf(q_dim.max(1) * 4)?,
             kbuf: cu.alloc_buf(k_dim.max(1) * 4)?,
             vbuf: cu.alloc_buf(vp_dim.max(1) * 4)?,
@@ -257,5 +349,190 @@ impl M5Dev {
         }
         let _ = rows;
         cu.gemv_dev_raw_float_ptr(wp, rows, cols, dtype, self.norm_buf.ptr(), out_e)
+    }
+
+    /// Device-resident attention sublayer for one token, with DSA indexer.
+    /// Only when n_keys exceeds dsa_topk does this sync to download indexer
+    /// scores and re-upload the selection; otherwise it is fully device-side.
+    pub fn attn_layer(&self, w: &M5Weights, il: usize, x_dev: *mut c_void, out_e: *mut c_void, pos: usize) -> bool {
+        let cu = &self.cu;
+        let a = match self.attn.get(il).and_then(|v| v.as_ref()) {
+            Some(a) => a,
+            None => {
+                if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@1 no-attndev", il); }
+                return false;
+            }
+        };
+        let d = &self.attn_dims;
+        let n_kv = 1usize;
+        let pos_host = (pos as i32).to_ne_bytes();
+        if !cu.upload_bytes_raw(self.pos_buf.ptr(), &pos_host) {
+            { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 2); }
+            return false;
+            }
+        }
+        let gemv_in = |name: &str, xin: *mut c_void, y: *mut c_void, expect_rows: usize| -> bool {
+            let (wp, rows, cols, dtype) = match self.dev_weight(w, name) {
+                Some(v) => v,
+            None => return false,
+            };
+            if rows != expect_rows {
+                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 4); }
+                return false;
+                }
+            }
+            cu.gemv_dev_raw_float_ptr(wp, rows, cols, dtype, xin, y)
+        };
+        if !gemv_in(&format!("blk.{il}.attn_q.weight"), x_dev, self.xq.ptr(), d.n_head * d.hd) {
+            { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 5); }
+            return false;
+            }
+        }
+        if !gemv_in(&format!("blk.{il}.attn_k.weight"), x_dev, self.xk.ptr(), n_kv * d.hd) {
+            { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 6); }
+            return false;
+            }
+        }
+        if !gemv_in(&format!("blk.{il}.attn_v.weight"), x_dev, self.xv.ptr(), n_kv * d.hd) {
+            { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 7); }
+            return false;
+            }
+        }
+        if !cu.kv_store_dev(&self.xk, &self.xv, &a.kc, &a.vc, &self.pos_buf, n_kv, d.hd) {
+            { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 8); }
+            return false;
+            }
+        }
+        let n_keys = pos + 1;
+        let use_dsa = d.dsa_heads > 0 && d.dsa_dim > 0;
+        let scale = 1.0 / (d.hd as f32).sqrt();
+        if use_dsa && n_keys > d.dsa_topk {
+            // indexer path — selection active
+            let e_dim = d.n_head * d.hd; // not used; layernorm width is the model dim — recovered from qn_w upload length
+            let _ = e_dim;
+            if !cu.launch_m5_layernorm(self.lnbuf.ptr(), x_dev, a.qn_w.ptr(), a.qn_b.ptr(), self.e_dim, 1e-6) {
+                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 9); }
+                return false;
+                }
+            }
+            if !gemv_in(&format!("blk.{il}.idx_wq_b.weight"), self.lnbuf.ptr(), self.qi_buf.ptr(), d.dsa_heads * d.dsa_dim) {
+                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 10); }
+                return false;
+                }
+            }
+            if !gemv_in(&format!("blk.{il}.idx_wk.weight"), x_dev, self.lnbuf2.ptr(), d.dsa_dim) {
+                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 11); }
+                return false;
+                }
+            }
+            // LN of ki in place is unsafe — lnbuf2 holds raw ki, normalize into a second scratch
+            if !cu.launch_m5_layernorm(self.attn_out.ptr(), self.lnbuf2.ptr(), a.kn_w.ptr(), a.kn_b.ptr(), d.dsa_dim, 1e-6) {
+                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 12); }
+                return false;
+                }
+            }
+            if !gemv_in(&format!("blk.{il}.idx_weights.weight"), x_dev, self.wi_buf.ptr(), d.dsa_heads) {
+                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 13); }
+                return false;
+                }
+            }
+            // append normalized ki (currently in attn_out scratch) to idx cache
+            if !cu.launch_m5_idx_append(self.attn_out.ptr(), a.idx_cache.ptr(), self.pos_buf.ptr(), d.dsa_dim) {
+                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 14); }
+                return false;
+                }
+            }
+            // score positions 0..=pos
+            if !cu.launch_m5_idx_score(
+                self.qi_buf.ptr(),
+                self.wi_buf.ptr(),
+                a.idx_cache.ptr(),
+                self.idx_scores.ptr(),
+                self.pos_buf.ptr(),
+                d.dsa_heads,
+                d.dsa_dim,
+                pos,
+                1.0 / ((d.dsa_dim * d.dsa_heads) as f32).sqrt(),
+            ) {
+                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 15); }
+                return false;
+                }
+            }
+            cu.sync_dev();
+            let mut sc = vec![0f32; n_keys];
+            if !cu.download(&self.idx_scores, &mut sc) {
+                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 16); }
+                return false;
+                }
+            }
+            // host top-k with exact host tie-break semantics
+            let mut scored: Vec<(f32, usize)> = sc.iter().cloned().zip(0..n_keys).collect();
+            scored.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap().then(x.1.cmp(&y.1)));
+            let mut sel: Vec<i32> = scored[..d.dsa_topk].iter().map(|t| t.1 as i32).collect();
+            sel.sort_unstable();
+            let sel_bytes: Vec<u8> = sel.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            if !cu.upload_bytes_raw(a.sel.ptr(), &sel_bytes) {
+                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 17); }
+                return false;
+                }
+            }
+            if !cu.launch_m5_attn_idx(
+                self.xq.ptr(),
+                a.kc.ptr(),
+                a.vc.ptr(),
+                self.attn_out.ptr(),
+                a.scores.ptr(),
+                a.sel.ptr(),
+                sel.len(),
+                d.n_head,
+                n_kv,
+                d.hd,
+                scale,
+            ) {
+                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 18); }
+                return false;
+                }
+            }
+        } else {
+            // dense causal attention over all positions
+            if use_dsa {
+                // still must maintain the idx_k cache for future steps
+                if !cu.launch_m5_layernorm(self.lnbuf.ptr(), x_dev, a.qn_w.ptr(), a.qn_b.ptr(), self.e_dim, 1e-6) {
+                    { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 19); }
+                    return false;
+                    }
+                }
+                if !gemv_in(&format!("blk.{il}.idx_wk.weight"), x_dev, self.lnbuf2.ptr(), d.dsa_dim) {
+                    { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 20); }
+                    return false;
+                    }
+                }
+                if !cu.launch_m5_layernorm(self.qi_buf.ptr(), self.lnbuf2.ptr(), a.kn_w.ptr(), a.kn_b.ptr(), d.dsa_dim, 1e-6) {
+                    { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 21); }
+                    return false;
+                    }
+                }
+                if !cu.launch_m5_idx_append(self.qi_buf.ptr(), a.idx_cache.ptr(), self.pos_buf.ptr(), d.dsa_dim) {
+                    { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 22); }
+                    return false;
+                    }
+                }
+            }
+            if !cu.attn_dev(&self.xq, &a.kc, &a.vc, &self.attn_out, &a.scores, &self.pos_buf, d.n_head, n_kv, d.hd, scale, a.cap) {
+                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 23); }
+                return false;
+                }
+            }
+        }
+        // output projection: rows = E, cols = n_head*hd
+        let (wp, rows, cols, dtype) = match self.dev_weight(w, &format!("blk.{il}.attn_output.weight")) {
+            Some(v) => v,
+            None => return false,
+        };
+        if cols != d.n_head * d.hd {
+            return false;
+        }
+        let _ = rows;
+        cu.gemv_dev_raw_float_ptr(wp, rows, cols, dtype, self.attn_out.ptr(), out_e)
     }
 }
