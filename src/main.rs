@@ -3542,6 +3542,12 @@ struct Q4Session {
     /// diverge even when the conversation text is byte-identical, and the
     /// id-level LCP then throws away a perfectly reusable session.
     text_form: Vec<u8>,
+    /// Prompt-end rewind checkpoint captured when the last prefill finished.
+    /// Agentic clients do not byte-echo the generation (think re-channeling,
+    /// markup normalization), so full-text alignment almost never engages
+    /// for them — but their static prefix is stable, and rewinding to the
+    /// prompt end re-prefills only the generation echo + new content.
+    ckpt: Option<tensorhive::qwen4exp::PromptCkpt>,
 }
 
 struct Q4Job {
@@ -3840,6 +3846,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
                 st: Q4State::new(&eng.cfg),
                 processed: Vec::new(),
                 text_form: Vec::new(),
+                ckpt: None,
             };
             eprintln!("[qwen4exp-server] driver ready");
             let gg2 = Gguf::open(&path2).expect("reopening gguf for driver tokenizer");
@@ -3958,9 +3965,35 @@ fn q4_drive(
                 String::from_utf8_lossy(&prompt_text[lo..(d + 12).min(prompt_text.len())]));
         }
     }
-    if !sess.processed.is_empty()
+    // Maximal alignment: the whole text form (prompt + generation echo) is a
+    // byte-prefix of the new prompt — byte-exact clients (the GUI) append
+    // directly at the generation end. Checkpoint alignment: only the static
+    // prompt prefix matches — the normal shape for agentic clients that
+    // re-render history — rewind the recurrent state to the prompt end and
+    // re-prefill just the generation echo + new content.
+    let mut rewind_ckpt = false;
+    let align: Option<(usize, usize)> = if !sess.processed.is_empty()
         && sess.text_form.len() < prompt_text.len()
         && prompt_text.starts_with(&sess.text_form)
+    {
+        Some((sess.text_form.len(), sess.processed.len()))
+    } else if !sess.processed.is_empty() {
+        match &sess.ckpt {
+            Some(ckpt) => {
+                let pb = ckpt.prompt_bytes.min(sess.text_form.len());
+                if pb > 0 && pb < prompt_text.len() && prompt_text.starts_with(&sess.text_form[..pb]) {
+                    rewind_ckpt = true;
+                    Some((pb, ckpt.prompt_tokens))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    if let Some((want, tok_start)) = align
     {
         // locate the segment boundary at the aligned length. The assistant
         // content always ends where template markup resumes, so a proper
@@ -3968,7 +4001,6 @@ fn q4_drive(
         // prompts are a single literal segment — splitting inside one is
         // sound because literal text carries no control-token structure, and
         // the regenerated suffix still decodes to exactly the prompt bytes.
-        let want = sess.text_form.len();
         let mut acc = 0usize;
         let mut boundary: Option<usize> = None;
         let mut split: Option<(usize, usize)> = None; // (segment idx, byte offset)
@@ -4012,7 +4044,7 @@ fn q4_drive(
             }
             if !suf.is_empty() {
                 suffix_ids = Some(suf);
-                delta_start = sess.processed.len();
+                delta_start = tok_start;
             }
         }
     }
@@ -4036,6 +4068,24 @@ fn q4_drive(
         sess.st = tensorhive::qwen4exp::Q4State::new(&eng.cfg);
         sess.processed.clear();
         sess.text_form.clear();
+        sess.ckpt = None;
+    } else if rewind_ckpt {
+        if let Some(ckpt) = sess.ckpt.take() {
+            match eng.restore_prompt_ckpt(&mut sess.st, &ckpt) {
+                Ok(()) => {
+                    sess.processed.truncate(ckpt.prompt_tokens);
+                    eprintln!("[q4job] ckpt-rewind to {} tokens ({} bytes)", ckpt.prompt_tokens, ckpt.prompt_bytes);
+                }
+                Err(e) => {
+                    eprintln!("[q4job] ckpt-rewind failed: {e} — full reset");
+                    sess.st = tensorhive::qwen4exp::Q4State::new(&eng.cfg);
+                    sess.processed.clear();
+                    sess.text_form.clear();
+                    delta_start = 0;
+                    suffix_ids = None;
+                }
+            }
+        }
     }
     let reused = delta_start;
     // the token sequence this drive will prefill: normally the tail of the
@@ -4092,6 +4142,14 @@ fn q4_drive(
     // the consumed prompt stream's text form is exactly the incoming prompt
     // text — the representation future reconstructions will byte-match against
     sess.text_form = prompt_text.clone();
+    // capture the prompt-end rewind checkpoint: the recurrent state as of the
+    // end of THIS prompt, before generation advances it. Next turn's static
+    // prefix alignment rewinds here instead of re-prefilling everything.
+    sess.ckpt = eng.capture_prompt_ckpt(&sess.st).map(|mut c| {
+        c.prompt_bytes = prompt_text.len();
+        c.prompt_tokens = sess.processed.len();
+        c
+    });
     if ids.is_empty() {
         anyhow::bail!("empty prompt");
     }

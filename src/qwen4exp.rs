@@ -296,6 +296,24 @@ unsafe impl Sync for EvtSync {}
 static LAYER_EVTS: std::sync::OnceLock<std::sync::Mutex<Vec<EvtSync>>> = std::sync::OnceLock::new();
 
 
+/// Prompt-end rewind checkpoint: host copies of the device recurrent state
+/// plus attention bookkeeping lengths, captured when prefill finishes.
+/// `prompt_bytes`/`prompt_tokens` are filled in by the serve driver — the
+/// engine only owns the state snapshot itself.
+pub struct PromptCkpt {
+    pub gdn_state: Vec<(usize, Vec<f32>)>,
+    pub gdn_hist: Vec<(usize, Vec<f32>)>,
+    pub ple_convst: Option<Vec<f32>>,
+    pub ple_dev_steps: u64,
+    pub ple_host_steps: u64,
+    pub ple_dev_seeded: bool,
+    pub ple_conv: Vec<f32>,
+    pub kv_len: Vec<usize>,
+    pub pos: usize,
+    pub prompt_bytes: usize,
+    pub prompt_tokens: usize,
+}
+
 pub struct Q4State {
     pub pos: usize,
     pub tokens: Vec<u32>,
@@ -12931,6 +12949,113 @@ impl Q4Exp {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Capture the full rewindable state at the current position: recurrent
+    /// device state, PLE conv state and the attention bookkeeping lengths.
+    /// Agentic clients re-render the conversation with the assistant turn
+    /// embedded, and byte-exact echo of the generation is not guaranteed
+    /// (think re-channeling, markup normalization) — but the static prefix
+    /// is stable. Rewinding to prompt end lets the generation echo + new
+    /// content re-encode and prefill in a few hundred tokens instead of
+    /// re-prefilling the whole conversation.
+    pub fn capture_prompt_ckpt(&self, st: &Q4State) -> Option<PromptCkpt> {
+        let cu = self.w.cuda.as_ref()?;
+        if self.gdndev.is_empty() {
+            return None;
+        }
+        let cfg = &self.cfg;
+        let hd = cfg.ssm_d_state;
+        let nvh = cfg.ssm_dt_rank;
+        let conv_ch = cfg.ssm_d_state * cfg.ssm_n_group * 2 + cfg.ssm_d_state * cfg.ssm_dt_rank;
+        let dc = cfg.ssm_d_conv;
+        let hfloats = conv_ch * (dc - 1);
+        let mut gdn_state = Vec::new();
+        let mut gdn_hist = Vec::new();
+        for l in 0..cfg.n_layer {
+            if !cfg.recurrent[l] {
+                continue;
+            }
+            let gd = self.gdndev.get(l).and_then(|g| g.as_ref())?;
+            let mut sbuf = vec![0f32; nvh * hd * hd];
+            if !cu.download(&gd.state, &mut sbuf) {
+                return None;
+            }
+            let mut hbuf = vec![0f32; hfloats];
+            if !cu.download(&gd.hist, &mut hbuf) {
+                return None;
+            }
+            gdn_state.push((l, sbuf));
+            gdn_hist.push((l, hbuf));
+        }
+        let ple_convst = if st.ple_dev_seeded {
+            let pd = self.pledev.as_ref()?;
+            let floats = cfg.n_embd * cfg.hc * pd.hist;
+            let mut buf = vec![0f32; floats];
+            if !cu.download(&pd.convst, &mut buf) {
+                return None;
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        Some(PromptCkpt {
+            gdn_state,
+            gdn_hist,
+            ple_convst,
+            ple_dev_steps: st.ple_dev_steps,
+            ple_host_steps: st.ple_host_steps,
+            ple_dev_seeded: st.ple_dev_seeded,
+            ple_conv: st.ple_conv.clone(),
+            kv_len: st.kv_len.clone(),
+            pos: st.pos,
+            prompt_bytes: 0,
+            prompt_tokens: 0,
+        })
+    }
+
+    /// Rewind the session to a captured prompt-end checkpoint: device
+    /// recurrent state copied back, attention lengths truncated (positional
+    /// caches need no content restore — positions inside the kept prefix
+    /// were never touched by generation, and positions beyond the rewind
+    /// point are dead until re-prefill overwrites them).
+    pub fn restore_prompt_ckpt(&self, st: &mut Q4State, ckpt: &PromptCkpt) -> Result<()> {
+        let cu_arc = self.w.cuda.as_ref().ok_or_else(|| anyhow::anyhow!("no cuda"))?.clone();
+        let cu = &*cu_arc;
+        for (l, buf) in &ckpt.gdn_state {
+            let gd = self.gdndev.get(*l).and_then(|g| g.as_ref())
+                .ok_or_else(|| anyhow::anyhow!("ckpt restore missing gdndev l{l}"))?;
+            if !cu.upload(&gd.state, buf) {
+                anyhow::bail!("ckpt restore state upload l{l}");
+            }
+        }
+        for (l, buf) in &ckpt.gdn_hist {
+            let gd = self.gdndev.get(*l).and_then(|g| g.as_ref())
+                .ok_or_else(|| anyhow::anyhow!("ckpt restore missing gdndev l{l}"))?;
+            if !cu.upload(&gd.hist, buf) {
+                anyhow::bail!("ckpt restore hist upload l{l}");
+            }
+        }
+        if let Some(buf) = &ckpt.ple_convst {
+            let pd = self.pledev.as_ref().ok_or_else(|| anyhow::anyhow!("ckpt restore missing pledev"))?;
+            if !cu.upload(&pd.convst, buf) {
+                anyhow::bail!("ckpt restore ple convst upload");
+            }
+        }
+        st.ple_dev_steps = ckpt.ple_dev_steps;
+        st.ple_host_steps = ckpt.ple_host_steps;
+        st.ple_dev_seeded = ckpt.ple_dev_seeded;
+        if st.ple_conv.len() == ckpt.ple_conv.len() {
+            st.ple_conv.copy_from_slice(&ckpt.ple_conv);
+        }
+        st.kv_len.copy_from_slice(&ckpt.kv_len);
+        st.pos = ckpt.pos;
+        st.tokens.truncate(ckpt.pos);
+        // per-position PLE snapshots and pooled indexer entries beyond the
+        // rewind point are stale; both are keyed by position/block index and
+        // get overwritten as re-prefill re-completes them, so no explicit
+        // truncation is required — same invariant spec_rollback relies on.
+        Ok(())
     }
 
     pub fn spec_rollback_cap(&self) -> usize {
