@@ -2217,6 +2217,13 @@ fn generate_mistral5(
             if let Some(il) = (0..ctx.cfg.n_layer).find(|&i| ctx.cfg.blocks[i].ffn == tensorhive::mistral5::FfnKind::Moe) {
                 let fe = ctx.cfg.expert_ff;
                 let ld = ctx.cfg.expert_latent;
+                if std::env::var_os("TENSORHIVE_M5_DEVFULL").is_some() {
+                    if let Some(dv) = &ctx.dev {
+                        let t_pw = std::time::Instant::now();
+                        let nw = dv.prewarm_weights(&w, ctx.cfg.n_layer);
+                        eprintln!("[mistral5] prewarmed {} dense projections in {:.1}s", nw, t_pw.elapsed().as_secs_f64());
+                    }
+                }
                 if let (Ok(up_t), Ok(dn_t)) = (
                     w.t(&format!("blk.{il}.ffn_up_exps.weight")),
                     w.t(&format!("blk.{il}.ffn_down_exps.weight")),
@@ -2293,9 +2300,18 @@ fn generate_mistral5(
     for &t in &ids {
         let emb = w.embedding_row(t, n_embd)?;
         logits = if devfull {
-            match ctx.forward_step_dev(&w, &emb, pos) {
+            let r = ctx.forward_step_dev(&w, &emb, pos);
+            if pos == 1 {
+                if let Some(cu) = &w.cuda {
+                    eprintln!("[m5mem] free after first step: {:.2} GB", cu.free_vram_bytes() as f64 / 1e9);
+                }
+            }
+            match r {
                 Some(l) => l,
                 None => {
+                    if let Some(cu) = &w.cuda {
+                        eprintln!("[m5mem] fallback at pos {pos}: free {:.2} GB", cu.free_vram_bytes() as f64 / 1e9);
+                    }
                     if devstrict {
                         panic!("m5devfull strict: forward fell back at pos {pos}");
                     }
@@ -2340,6 +2356,9 @@ fn generate_mistral5(
             match ctx.forward_step_dev(&w, &emb, pos) {
                 Some(l) => l,
                 None => {
+                    if let Some(cu) = &w.cuda {
+                        eprintln!("[m5mem] fallback at pos {pos}: free {:.2} GB", cu.free_vram_bytes() as f64 / 1e9);
+                    }
                     if devstrict {
                         panic!("m5devfull strict: forward fell back at pos {pos}");
                     }

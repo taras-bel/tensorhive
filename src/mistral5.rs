@@ -372,7 +372,13 @@ pub static T_GDP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 pub static T_ATTN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static T_MOE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static T_MOE_ROUTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub static T_MOE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static T_DEV_MIX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static T_DEV_FFN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static T_DEV_ROUTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static T_DEV_CHAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static T_DEV_HEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static T_DEV_SYNCWAIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_MOE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static T_DENSE_FFN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static T_HEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static T_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -384,6 +390,10 @@ pub fn prof_dump() {
     eprintln!(
         "[m5prof] per-step ms: gdp {:.2} attn {:.2} moe {:.2} (router {:.2} experts {:.2}) denseffn {:.2} head {:.2}",
         f(&T_GDP), f(&T_ATTN), f(&T_MOE), f(&T_MOE_ROUTER), f(&T_MOE_EXPERTS), f(&T_DENSE_FFN), f(&T_HEAD)
+    );
+    eprintln!(
+        "[m5dev] per-step ms: syncwait {:.2} chain {:.2} headsync {:.2}",
+        f(&T_DEV_SYNCWAIT), f(&T_DEV_CHAIN), f(&T_DEV_HEAD)
     );
 }
 
@@ -503,6 +513,7 @@ pub struct M5ExpertGpu {
     // up and down slices of one expert are placed adjacently.
     pub resident: std::collections::HashMap<(usize, usize), (*mut std::ffi::c_void, *mut std::ffi::c_void)>,
     pub slab: Option<crate::cuda::DevBuf>,
+    pub slabs: Vec<crate::cuda::DevBuf>,
 }
 
 impl M5ExpertGpu {
@@ -517,6 +528,7 @@ impl M5ExpertGpu {
             ptrs_dev: cuda.alloc_buf(n_exp_slot * 8)?,
             up_bytes,
             dn_bytes,
+            slabs: Vec::new(),
             pinned: Vec::new(),
             pinned_bytes: 0,
             upload_stream: std::ptr::null_mut(),
@@ -544,13 +556,54 @@ impl M5ExpertGpu {
         if pair_bytes == 0 || budget < pair_bytes {
             return (0, 0);
         }
-        let max_pairs = budget / pair_bytes;
-        let slab = match self.cuda.alloc_buf(max_pairs * pair_bytes) {
-            Some(s) => s,
-            None => return (0, 0),
+        // dynamic floor: never consume VRAM needed for the dense working set
+        // (weights upload lazily during the first forward pass) — reserve
+        // floor bytes, env-tunable.
+        let reserve_mb: usize = std::env::var("TENSORHIVE_M5_VRAM_RESERVE_MB")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(7000);
+        let free = self.cuda.free_vram_bytes();
+        let avail = free.saturating_sub(reserve_mb * 1024 * 1024);
+        let eff_budget = budget.min(avail);
+        eprintln!("[m5exp] placement: free {:.1} GB reserve {} MB -> budget {:.1} GB",
+            free as f64 / 1e9, reserve_mb, eff_budget as f64 / 1e9);
+        if eff_budget < pair_bytes {
+            return (0, 0);
+        }
+        let max_pairs = eff_budget / pair_bytes;
+        // segmented slab: WDDM fragments the address space once the dense
+        // weights are resident, so a single multi-GB contiguous allocation
+        // fails even with gigabytes free. Allocate ~512MB segments up front,
+        // stop gracefully at the first failed segment.
+        let seg_pairs = (512 * 1024 * 1024usize / pair_bytes).max(1);
+        let n_segs = max_pairs.div_ceil(seg_pairs);
+        let mut segs: Vec<crate::cuda::DevBuf> = Vec::new();
+        let mut cap_pairs = 0usize;
+        for _ in 0..n_segs {
+            let pairs = seg_pairs.min(max_pairs - cap_pairs);
+            if pairs == 0 {
+                break;
+            }
+            match self.cuda.alloc_buf(pairs * pair_bytes) {
+                Some(s) => {
+                    cap_pairs += pairs;
+                    segs.push(s);
+                }
+                None => break,
+            }
+        }
+        if cap_pairs == 0 {
+            return (0, 0);
+        }
+        // slot arithmetic: pair index -> (segment, byte offset inside)
+        let slot_ptr = |segs: &[crate::cuda::DevBuf], idx: usize| -> (*mut std::ffi::c_void, *mut std::ffi::c_void, usize) {
+            let seg = idx / seg_pairs;
+            let within = idx % seg_pairs;
+            let off = within * pair_bytes;
+            let base = unsafe { (segs[seg].ptr() as *mut u8).add(off) } as *mut std::ffi::c_void;
+            (base, unsafe { (base as *mut u8).add(0) } as *mut std::ffi::c_void, off)
         };
+        let _ = slot_ptr;
         let mut placed = 0usize;
-        let mut off = 0usize;
         let mut layer_iter_state: Vec<usize> = vec![0; moe_layers.len()];
         // optional popularity-driven order: lines "layer,expert,count" sorted
         // by count desc — greedy frequency placement. Falls back to round robin.
@@ -576,7 +629,7 @@ impl M5ExpertGpu {
         if !pop_order.is_empty() {
             // frequency order — place until budget exhausted
             for (il, e) in pop_order.iter().copied() {
-                if placed >= max_pairs {
+                if placed >= cap_pairs {
                     break;
                 }
                 let up_name = format!("blk.{il}.ffn_up_exps.weight");
@@ -600,10 +653,13 @@ impl M5ExpertGpu {
                 if up_off + self.up_bytes > up_data.len() || dn_off + self.dn_bytes > dn_data.len() {
                     continue;
                 }
-                let up_dst = unsafe { (slab.ptr() as *mut u8).add(off) } as *mut std::ffi::c_void;
-                let dn_dst = unsafe { (slab.ptr() as *mut u8).add(off + self.up_bytes) } as *mut std::ffi::c_void;
+                let pair_idx = placed;
+                let seg = pair_idx / seg_pairs;
+                let within = pair_idx % seg_pairs;
+                let soff = within * pair_bytes;
+                let up_dst = unsafe { (segs[seg].ptr() as *mut u8).add(soff) } as *mut std::ffi::c_void;
+                let dn_dst = unsafe { (segs[seg].ptr() as *mut u8).add(soff + self.up_bytes) } as *mut std::ffi::c_void;
                 self.resident.insert((il, e), (up_dst, dn_dst));
-                off += pair_bytes;
                 placed += 1;
             }
             // skip the round-robin phase — jump straight to parallel upload
@@ -654,7 +710,7 @@ impl M5ExpertGpu {
                 eprintln!("[m5exp] WARNING: {fails} popularity uploads failed");
             }
             if bytes > 0 {
-                self.slab = Some(slab);
+                self.slabs = segs;
             }
             return (bytes, placed);
         }
@@ -689,13 +745,16 @@ impl M5ExpertGpu {
                     layer_iter_state[li] = n_expert;
                     continue;
                 }
-                let up_dst = unsafe { (slab.ptr() as *mut u8).add(off) } as *mut std::ffi::c_void;
-                let dn_dst = unsafe { (slab.ptr() as *mut u8).add(off + self.up_bytes) } as *mut std::ffi::c_void;
+                let pair_idx = placed;
+                let seg = pair_idx / seg_pairs;
+                let within = pair_idx % seg_pairs;
+                let soff = within * pair_bytes;
+                let up_dst = unsafe { (segs[seg].ptr() as *mut u8).add(soff) } as *mut std::ffi::c_void;
+                let dn_dst = unsafe { (segs[seg].ptr() as *mut u8).add(soff + self.up_bytes) } as *mut std::ffi::c_void;
                 self.resident.insert((il, e), (up_dst, dn_dst));
-                off += pair_bytes;
                 placed += 1;
                 layer_iter_state[li] += 1;
-                if placed >= max_pairs {
+                if placed >= cap_pairs {
                     break 'outer;
                 }
             }
@@ -760,7 +819,7 @@ impl M5ExpertGpu {
         }
         let bytes = placed * pair_bytes;
         if bytes > 0 {
-            self.slab = Some(slab);
+            self.slabs = segs;
         }
         (bytes, placed)
     }
@@ -1078,7 +1137,9 @@ impl M5Ctx {
                 FfnKind::Moe => {
                     // router select on host (sync) — gemvs long since enqueued
                     let ne = cfg.n_expert;
+                    let t_sync = std::time::Instant::now();
                     cu.sync_dev();
+                    T_DEV_SYNCWAIT.fetch_add(t_sync.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     let mut logits = vec![0f32; ne];
                     if !cu.download(&devr.router_buf, &mut logits) {
                         if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} router download FAIL"); }
@@ -1114,6 +1175,7 @@ impl M5Ctx {
                     if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} router done"); }
                     let up_name = format!("blk.{il}.ffn_up_exps.weight");
                     let dn_name = format!("blk.{il}.ffn_down_exps.weight");
+                    let t_chain = std::time::Instant::now();
                     let ok_chain = match (dev_opt.as_ref(), eg_opt.as_ref()) {
                         (Some(dv), Some(egg)) => Self::moe_chain_dev_run(dv, egg, &cfg, il, w, &up_name, &dn_name, &ranked, &weights),
                         _ => false,
@@ -1121,6 +1183,7 @@ impl M5Ctx {
                     if !ok_chain {
                         return None;
                     }
+                    T_DEV_CHAIN.fetch_add(t_chain.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     // routed post-processing on device: rmsnorm then up-proj
                     // straight into fu_buf (shared expert output added after)
                     let up_norm = glue.moe_up_norm.as_ref()?;
@@ -1174,7 +1237,10 @@ impl M5Ctx {
             return None;
         }
         if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head gemv ok"); }
+        let t_hsync = std::time::Instant::now();
         cu.sync_dev();
+        T_DEV_HEAD.fetch_add(t_hsync.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        T_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut logits = vec![0f32; vocab_out];
         if !cu.download(&devr.logits_buf, &mut logits) {
             return None;

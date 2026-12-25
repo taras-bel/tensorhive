@@ -672,4 +672,29 @@ impl M5Dev {
     pub fn wr_write(&self, u: *mut c_void, write_l: &DevBuf, retain_l: &DevBuf) -> bool {
         self.cu.launch_m5_wr_write(self.r_streams.ptr(), u, write_l.ptr(), retain_l.ptr(), self.e_dim, self.wr_k, self.max_forget)
     }
+
+    /// Upload all projection weights up-front so the expert placement slab
+    /// allocates after the dense working set — deterministic memory layout,
+    /// no late cudaMalloc failures mid-step.
+    pub fn prewarm_weights(&self, w: &M5Weights, n_layer: usize) -> usize {
+        let mut n = 0usize;
+        let names: [&str; 13] = [
+            "gdp_q", "gdp_k", "gdp_v", "gdp_decay", "gdp_beta", "gdp_gate", "gdp_out",
+            "attn_q", "attn_k", "attn_v", "attn_output", "idx_wq_b", "idx_wk",
+        ];
+        for il in 0..n_layer {
+            for base in names.iter() {
+                let name = format!("blk.{il}.{base}.weight");
+                if self.dev_weight(w, &name).is_some() {
+                    n += 1;
+                }
+            }
+            for extra in ["idx_weights", "ffn_gate_inp", "moe_down_proj", "moe_up_proj", "ffn_up", "ffn_down", "ffn_up_shexp", "ffn_down_shexp"].iter() {
+                let name = format!("blk.{il}.{extra}.weight");
+                let _ = self.dev_weight(w, &name);
+            }
+        }
+        let _ = self.dev_weight(w, "output.weight");
+        n
+    }
 }
