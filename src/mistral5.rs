@@ -580,7 +580,8 @@ impl M5ExpertGpu {
         // weights are resident, so a single multi-GB contiguous allocation
         // fails even with gigabytes free. Allocate ~512MB segments up front,
         // stop gracefully at the first failed segment.
-        let seg_pairs = (512 * 1024 * 1024usize / pair_bytes).max(1);
+        let seg_mb: usize = std::env::var("TENSORHIVE_M5_SEG_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+        let seg_pairs = (seg_mb * 1024 * 1024usize / pair_bytes).max(1);
         let n_segs = max_pairs.div_ceil(seg_pairs);
         let mut segs: Vec<crate::cuda::DevBuf> = Vec::new();
         let mut cap_pairs = 0usize;
