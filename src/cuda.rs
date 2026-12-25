@@ -905,6 +905,7 @@ impl Cuda {
                             "gemv_tq1_0_splitk_rb2",
                             "m5_moe_up_sqrelu_q2k",
                             "m5_moe_down_accum_q2k",
+                            "m5_moe_down_reduce",
                             "m5_wr_read",
                             "m5_wr_write",
                             "m5_conv_step",
@@ -5516,7 +5517,7 @@ pub fn gemv_batch_dp4a_raw(
             Self::arg_i32(&mut a_ld),
             Self::arg_f32(&mut a_c),
         ];
-        self.launch_2d("m5_moe_up_sqrelu_q2k", ((fe as u32) + 3) / 4, k as u32, 128, &mut args)
+        self.launch_2d("m5_moe_up_sqrelu_q2k", ((fe as u32) + 127) / 128, k as u32, 128, &mut args)
     }
 
     /// mistral5 fused multi-expert down projection + weighted accumulate (q2_k).
@@ -5535,7 +5536,22 @@ pub fn gemv_batch_dp4a_raw(
             Self::arg_i32(&mut a_ld),
             Self::arg_i32(&mut a_ub),
         ];
-        self.launch("m5_moe_down_accum_q2k", ((ld as u32) + 1) / 2, 128, 0, &mut args)
+        // hmm — caller passes out=partials scratch here; see launch_m5_moe_down_reduce
+        self.launch_2d("m5_moe_down_accum_q2k", ((ld as u32) + 127) / 128, k as u32, 128, &mut args)
+    }
+
+    /// deterministic reduction of expert partials into the final routed vector
+    pub fn launch_m5_moe_down_reduce(&self, out: *mut std::ffi::c_void, part: *mut std::ffi::c_void,
+                                     k: usize, ld: usize) -> bool {
+        let (mut a_o, mut a_p) = (out, part);
+        let (mut a_k, mut a_l) = (k as i32, ld as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_o),
+            Self::arg_ptr(&mut a_p),
+            Self::arg_i32(&mut a_k),
+            Self::arg_i32(&mut a_l),
+        ];
+        self.launch("m5_moe_down_reduce", ((ld as u32) + 255) / 256, 256, 0, &mut args)
     }
 
     /// mistral5 wide-residual read: out[d] = sum_k sigmoid(logits[k]) r[k][d]

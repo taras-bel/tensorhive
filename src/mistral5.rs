@@ -1395,9 +1395,12 @@ impl M5Ctx {
         if !cu.launch_m5_moe_up(eg.h_dev.ptr(), dev.latent_buf.ptr(), eg.ptrs_dev.ptr(), k, fe, ld, cfg.sqrelu_clamp) {
             return false;
         }
-        // down kernel writes the weighted sum across slots into out[0..ld]
-        // (overwrite, no pre-zeroing needed)
-        cu.launch_m5_moe_down(dev.routed_buf.ptr(), eg.h_dev.ptr(), eg.ptrs_dev.ptr(), eg.wgt_dev.ptr(), k, fe, ld, eg.up_bytes)
+        // down projection: weighted partials per expert into y_dev, then a
+        // deterministic fixed-order reduction into routed_buf
+        if !cu.launch_m5_moe_down(eg.y_dev.ptr(), eg.h_dev.ptr(), eg.ptrs_dev.ptr(), eg.wgt_dev.ptr(), k, fe, ld, eg.up_bytes) {
+            return false;
+        }
+        cu.launch_m5_moe_down_reduce(dev.routed_buf.ptr(), eg.y_dev.ptr(), k, ld)
     }
 
     /// Device expert chain: upload missing expert slices    /// Device expert chain: upload missing expert slices    /// Device expert chain: upload missing expert slices, batched gemv on

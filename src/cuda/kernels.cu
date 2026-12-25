@@ -574,25 +574,79 @@ __device__ __forceinline__ float m5_q2k_warp_dot(const unsigned char *__restrict
     return acc;
 }
 
+
+// lane-per-row q2k dot: one lane processes a whole row, 32 rows per warp in
+// flight. The rows here are short (3-4 superblocks), so the warp-cooperative
+// split leaves 28-29 of 32 lanes idle; this layout keeps every lane busy.
+// Weights load as uint32 (rows are 4-aligned), dequant math identical to the
+// scalar reference: value P of 256 lives in quant byte (P/128)*32 + (P%128%32)
+// hmm — see layout comment inside. fp32 accumulation order matches the
+// reference exactly so numerical drift stays at reorder-noise level.
+__device__ __forceinline__ float m5_q2k_lane_dot(const unsigned char *__restrict__ rp,
+                                                 const float *__restrict__ x,
+                                                 int nblocks) {
+    float acc = 0.0f;
+    for (int b = 0; b < nblocks; b++) {
+        const unsigned int *blk = (const unsigned int *)(rp + (long)b * 84);
+        // superblock = 84 bytes = 21 words: bytes 0-15 scales, 16-79 quants,
+        // 80-81 fp16 d, 82-83 fp16 dmin
+        const unsigned int dw = blk[20];
+        const float d = h2f((const unsigned char *)&dw);
+        const float dmin = h2f((const unsigned char *)&dw + 2);
+        const float *xb = x + b * 256;
+        int is = 0;
+#pragma unroll
+        for (int n = 0; n < 256; n += 128) {
+            const int qbase = (n == 0) ? 0 : 32; // quant byte offset of this half
+            int pos = n;
+            int shift = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const int qb = qbase + half * 16; // first quant byte of these 16 values
+                    // scales are consumed in strict order 0..15 independent of halves
+                    float dl, ml;
+                    {
+                        const unsigned char *scb = (const unsigned char *)blk;
+                        const unsigned char sv = scb[is];
+                        dl = d * (float)(sv & 0xF);
+                        ml = dmin * (float)(sv >> 4);
+                        is += 1;
+                    }
+#pragma unroll
+                    for (int l = 0; l < 16; ++l) {
+                        const int byteidx = 16 + qb + l; // within the 84-byte block
+                        const unsigned int wv = blk[byteidx / 4];
+                        const unsigned int qv = (wv >> (8 * (byteidx & 3) + shift)) & 3;
+                        acc += (dl * (float)qv - ml) * xb[pos + l];
+                    }
+                    pos += 16;
+                }
+                shift += 2;
+            }
+        }
+    }
+    return acc;
+}
+
 // up projection + clamped squared relu, fused.
 // grid: (ceil(FE/4), K); block 128 = 4 warps, warp per row.
 extern "C" __global__ void m5_moe_up_sqrelu_q2k(
         float *__restrict__ h_out, const float *__restrict__ latent,
         const unsigned long long *__restrict__ ptrs, int K, int FE, int LD,
         float clamp_scale) {
-    const int warp = threadIdx.x >> 5;
-    const int row = blockIdx.x * 4 + warp;
+    // lane-per-row: each lane owns one output row end-to-end
+    const int row = (blockIdx.x * blockDim.x) + threadIdx.x;
     const int ki = blockIdx.y;
     if (ki >= K || row >= FE) return;
     const unsigned char *w = (const unsigned char *)ptrs[ki];
     const int row_bytes = (LD / 256) * 84;
     const unsigned char *rp = w + (long)row * row_bytes;
-    const float v = m5_q2k_warp_dot(rp, latent, LD / 256);
-    if ((threadIdx.x & 31) == 0) {
-        float out = v;
-        if (clamp_scale > 0.0f) out = clamp_scale * tanhf(out / clamp_scale);
-        h_out[ki * FE + row] = out > 0.0f ? out * out : 0.0f;
-    }
+    const float v = m5_q2k_lane_dot(rp, latent, LD / 256);
+    float out = v;
+    if (clamp_scale > 0.0f) out = clamp_scale * tanhf(out / clamp_scale);
+    h_out[ki * FE + row] = out > 0.0f ? out * out : 0.0f;
 }
 
 // down projection + weighted accumulation over experts, fused, deterministic.
@@ -602,35 +656,28 @@ extern "C" __global__ void m5_moe_down_accum_q2k(
         const unsigned long long *__restrict__ ptrs,
         const float *__restrict__ weights, int K, int FE, int LD,
         int up_bytes) {
-    const int row0 = blockIdx.x * 2;
-    if (row0 >= LD) return;
-    const bool has1 = (row0 + 1) < LD;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
+    // lane-per-row, expert dimension parallel too: partial products land in
+    // out[k * LD + row] and a deterministic fixed-order reduction follows.
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ki = blockIdx.y;
+    if (row >= LD || ki >= K) return;
     const int row_bytes = (FE / 256) * 84;
-    float acc0 = 0.0f, acc1 = 0.0f;
-    for (int k = warp; k < K; k += 4) {
-        const unsigned char *w = (const unsigned char *)ptrs[k] + up_bytes;
-        const float wk = weights[k];
-        const float *hk = h_in + k * FE;
-        const float v0 = m5_q2k_warp_dot(w + (long)row0 * row_bytes, hk, FE / 256);
-        acc0 = fmaf(wk, v0, acc0);
-        if (has1) {
-            const float v1 = m5_q2k_warp_dot(w + (long)(row0 + 1) * row_bytes, hk, FE / 256);
-            acc1 = fmaf(wk, v1, acc1);
-        }
-    }
-    __shared__ float sh0[4];
-    __shared__ float sh1[4];
-    if (lane == 0) {
-        sh0[warp] = acc0;
-        sh1[warp] = acc1;
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        out[row0] = (sh0[0] + sh0[1]) + (sh0[2] + sh0[3]);
-        if (has1) out[row0 + 1] = (sh1[0] + sh1[1]) + (sh1[2] + sh1[3]);
-    }
+    const unsigned char *w = (const unsigned char *)ptrs[ki] + up_bytes;
+    const float *hk = h_in + ki * FE;
+    const float v = m5_q2k_lane_dot(w + (long)row * row_bytes, hk, FE / 256);
+    out[ki * LD + row] = weights[ki] * v;
+}
+
+// deterministic weighted reduction over expert partials: out[r] =
+// sum_k part[k*LD + r] in ascending k — fixed order, fp32-identical every run.
+extern "C" __global__ void m5_moe_down_reduce(float *__restrict__ out,
+                                              const float *__restrict__ part,
+                                              int K, int LD) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= LD) return;
+    float acc = 0.0f;
+    for (int k = 0; k < K; k++) acc += part[k * LD + row];
+    out[row] = acc;
 }
 
 // ---------------------------------------------------------------------------
