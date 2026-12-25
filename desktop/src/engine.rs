@@ -157,9 +157,18 @@ pub fn load(
             &port.to_string(),
             "--ctx",
             "4096",
-            // Most templates render client-side; muse-glimmer auto-selects server-side.
+            // The GUI itself talks to /v1/completions with client-rendered
+            // prompts, so this flag never affects the GUI's own rendering —
+            // but external OpenAI clients (IDE integrations) hit
+            // /v1/chat/completions where the server renders, and plain
+            // concatenation destroys the turn structure of chatml-family
+            // models there. Pass the model family's template through when the
+            // server knows it; anything else keeps the old plain default.
             "--chat-template",
-            "plain",
+            match arch.split('|').next().unwrap_or("plain") {
+                "chatml" | "qwen4" | "qwen" => "chatml",
+                _ => "plain",
+            },
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
