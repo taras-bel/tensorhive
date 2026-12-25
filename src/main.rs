@@ -2233,6 +2233,28 @@ fn generate_mistral5(
                             "[mistral5] GPU expert path: {} experts resident ({:.1} GB) in {:.1}s",
                             placed, bytes as f64 / 1e9, t_pl.elapsed().as_secs_f64()
                         );
+                        // pinned staging + upload stream for the miss path
+                        {
+                            let slot_bytes = up_bytes + dn_bytes;
+                            let cu2 = cu.clone();
+                            let mut pinned = Vec::new();
+                            let mut ok = true;
+                            for _ in 0..16 {
+                                match cu2.alloc_pinned(slot_bytes) {
+                                    Some(p) => pinned.push(p),
+                                    None => { ok = false; break; }
+                                }
+                            }
+                            let stream = cu2.create_stream().unwrap_or(std::ptr::null_mut());
+                            if ok && !stream.is_null() {
+                                eg.pinned = pinned;
+                                eg.pinned_bytes = slot_bytes;
+                                eg.upload_stream = stream;
+                                eprintln!("[mistral5] pinned staging: 16 slots x {:.1} MB", slot_bytes as f64 / 1e6);
+                            } else {
+                                for p in pinned { cu2.free_pinned(p); }
+                            }
+                        }
                         ctx.exgpu = Some(eg);
                     }
                 }

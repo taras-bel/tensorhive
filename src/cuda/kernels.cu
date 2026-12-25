@@ -524,7 +524,116 @@ extern "C" __global__ void gemv_tq1_0_splitk_rb2(const unsigned char *__restrict
     }
 }
 
-// mistral5 expert-chain helpers: clamped squared relu in place, and
+// Fused multi-expert q2_k kernels for mistral5, after the ds4 reference
+// design: one launch handles all K routed experts of a layer. Expert slices
+// are located through a device pointer table so VRAM-resident and freshly
+// streamed slices mix freely. Table entries point at the up slice; the down
+// slice follows contiguously after up_bytes.
+//
+// q2_k block layout (84 bytes per 256 weights): scales[16], qs[64], d fp16,
+// dmin fp16 at offsets 80/82.
+__device__ __forceinline__ float m5_q2k_warp_dot(const unsigned char *__restrict__ rp,
+                                                 const float *__restrict__ x,
+                                                 int nblocks) {
+    float acc = 0.0f;
+    const int lane = threadIdx.x & 31;
+    for (int b = lane; b < nblocks; b += 32) {
+        const unsigned char *blk = rp + (long)b * 84;
+        const float d = h2f(blk + 80);
+        const float dmin = h2f(blk + 82);
+        const unsigned char *scales = blk;
+        const unsigned char *base = blk + 16;
+        const float *xb = x + b * 256;
+        int is = 0;
+#pragma unroll
+        for (int n = 0; n < 256; n += 128) {
+            const unsigned char *q = base + n / 4;
+            int pos = n;
+            int shift = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float dl = d * (float)(scales[is] & 0xF);
+                float ml = dmin * (float)(scales[is] >> 4);
+                is += 1;
+                for (int l = 0; l < 16; ++l)
+                    acc += (dl * (float)((q[l] >> shift) & 3) - ml) * xb[pos + l];
+                pos += 16;
+                dl = d * (float)(scales[is] & 0xF);
+                ml = dmin * (float)(scales[is] >> 4);
+                is += 1;
+                for (int l = 0; l < 16; ++l)
+                    acc += (dl * (float)((q[l + 16] >> shift) & 3) - ml) * xb[pos + l];
+                pos += 16;
+                shift += 2;
+            }
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    return acc;
+}
+
+// up projection + clamped squared relu, fused.
+// grid: (ceil(FE/4), K); block 128 = 4 warps, warp per row.
+extern "C" __global__ void m5_moe_up_sqrelu_q2k(
+        float *__restrict__ h_out, const float *__restrict__ latent,
+        const unsigned long long *__restrict__ ptrs, int K, int FE, int LD,
+        float clamp_scale) {
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * 4 + warp;
+    const int ki = blockIdx.y;
+    if (ki >= K || row >= FE) return;
+    const unsigned char *w = (const unsigned char *)ptrs[ki];
+    const int row_bytes = (LD / 256) * 84;
+    const unsigned char *rp = w + (long)row * row_bytes;
+    const float v = m5_q2k_warp_dot(rp, latent, LD / 256);
+    if ((threadIdx.x & 31) == 0) {
+        float out = v;
+        if (clamp_scale > 0.0f) out = clamp_scale * tanhf(out / clamp_scale);
+        h_out[ki * FE + row] = out > 0.0f ? out * out : 0.0f;
+    }
+}
+
+// down projection + weighted accumulation over experts, fused, deterministic.
+// grid: (ceil(LD/2), 1); block 128 = 4 warps striding experts, 2 rows per block.
+extern "C" __global__ void m5_moe_down_accum_q2k(
+        float *__restrict__ out, const float *__restrict__ h_in,
+        const unsigned long long *__restrict__ ptrs,
+        const float *__restrict__ weights, int K, int FE, int LD,
+        int up_bytes) {
+    const int row0 = blockIdx.x * 2;
+    if (row0 >= LD) return;
+    const bool has1 = (row0 + 1) < LD;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row_bytes = (FE / 256) * 84;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int k = warp; k < K; k += 4) {
+        const unsigned char *w = (const unsigned char *)ptrs[k] + up_bytes;
+        const float wk = weights[k];
+        const float *hk = h_in + k * FE;
+        const float v0 = m5_q2k_warp_dot(w + (long)row0 * row_bytes, hk, FE / 256);
+        acc0 = fmaf(wk, v0, acc0);
+        if (has1) {
+            const float v1 = m5_q2k_warp_dot(w + (long)(row0 + 1) * row_bytes, hk, FE / 256);
+            acc1 = fmaf(wk, v1, acc1);
+        }
+    }
+    __shared__ float sh0[4];
+    __shared__ float sh1[4];
+    if (lane == 0) {
+        sh0[warp] = acc0;
+        sh1[warp] = acc1;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        out[row0] = (sh0[0] + sh0[1]) + (sh0[2] + sh0[3]);
+        if (has1) out[row0 + 1] = (sh1[0] + sh1[1]) + (sh1[2] + sh1[3]);
+    }
+}
+
+// mistral5 expert-chain helpers:// mistral5 expert-chain helpers: clamped squared relu in place, and
 // weighted accumulate of per-expert outputs into a latent accumulator.
 extern "C" __global__ void m5_sqrelu_inplace(float *__restrict__ x, int n, float clamp_scale) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

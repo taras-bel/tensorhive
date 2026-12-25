@@ -903,6 +903,8 @@ impl Cuda {
                             "gemv_q2_k_q8v2",
                             "gemv_q3_k_q8v2",
                             "gemv_tq1_0_splitk_rb2",
+                            "m5_moe_up_sqrelu_q2k",
+                            "m5_moe_down_accum_q2k",
                             "m5_sqrelu_inplace",
                             "m5_weighted_acc",
                             "gemv_q5_k_q8v2",
@@ -5486,7 +5488,44 @@ pub fn gemv_batch_dp4a_raw(
         self.launch("rmsnorm", 1, 256, 0, &mut args)
     }
 
-    /// mistral5 expert activation: clamped squared relu in place.
+    /// mistral5 fused multi-expert up projection + clamped sqrelu (q2_k).
+    pub fn launch_m5_moe_up(&self, h_out: *mut std::ffi::c_void, latent: *mut std::ffi::c_void,
+                            ptrs: *mut std::ffi::c_void, k: usize, fe: usize, ld: usize,
+                            clamp: f32) -> bool {
+        let (mut a_h, mut a_x, mut a_p) = (h_out, latent, ptrs);
+        let (mut a_k, mut a_fe, mut a_ld, mut a_c) = (k as i32, fe as i32, ld as i32, clamp);
+        let mut args = [
+            Self::arg_ptr(&mut a_h),
+            Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_p),
+            Self::arg_i32(&mut a_k),
+            Self::arg_i32(&mut a_fe),
+            Self::arg_i32(&mut a_ld),
+            Self::arg_f32(&mut a_c),
+        ];
+        self.launch_2d("m5_moe_up_sqrelu_q2k", ((fe as u32) + 3) / 4, k as u32, 128, &mut args)
+    }
+
+    /// mistral5 fused multi-expert down projection + weighted accumulate (q2_k).
+    pub fn launch_m5_moe_down(&self, out: *mut std::ffi::c_void, h_in: *mut std::ffi::c_void,
+                              ptrs: *mut std::ffi::c_void, weights: *mut std::ffi::c_void,
+                              k: usize, fe: usize, ld: usize, up_bytes: usize) -> bool {
+        let (mut a_o, mut a_h, mut a_p, mut a_w) = (out, h_in, ptrs, weights);
+        let (mut a_k, mut a_fe, mut a_ld, mut a_ub) = (k as i32, fe as i32, ld as i32, up_bytes as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_o),
+            Self::arg_ptr(&mut a_h),
+            Self::arg_ptr(&mut a_p),
+            Self::arg_ptr(&mut a_w),
+            Self::arg_i32(&mut a_k),
+            Self::arg_i32(&mut a_fe),
+            Self::arg_i32(&mut a_ld),
+            Self::arg_i32(&mut a_ub),
+        ];
+        self.launch("m5_moe_down_accum_q2k", ((ld as u32) + 1) / 2, 128, 0, &mut args)
+    }
+
+    /// mistral5 expert activation: clamped squared relu in place.    /// mistral5 expert activation: clamped squared relu in place.
     pub fn launch_m5_sqrelu(&self, x: *mut std::ffi::c_void, n: usize, clamp: f32) -> bool {
         let (mut a_x, mut a_n, mut a_c) = (x, n as i32, clamp);
         let mut args = [

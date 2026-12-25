@@ -449,10 +449,14 @@ pub struct M5ExpertGpu {
     pub h_dev: crate::cuda::DevBuf,   // sqrelu intermediates: 16 experts * 4096 f32
     pub y_dev: crate::cuda::DevBuf,   // down outputs: 16 * 768 f32
     pub wgt_dev: crate::cuda::DevBuf, // expert weights 16 f32
-    pub up_scratch: crate::cuda::DevBuf,  // 16 expert up slices
-    pub dn_scratch: crate::cuda::DevBuf,  // 16 expert down slices
+    pub up_scratch: crate::cuda::DevBuf,  // 16 combined slots: up then dn adjacent
+    pub dn_scratch: crate::cuda::DevBuf,  // legacy, unused in fused path
+    pub ptrs_dev: crate::cuda::DevBuf,    // device pointer table, 16 entries
     pub up_bytes: usize,
     pub dn_bytes: usize,
+    pub pinned: Vec<*mut std::ffi::c_void>,  // pinned staging slots, one per expert slot
+    pub pinned_bytes: usize,
+    pub upload_stream: *mut std::ffi::c_void,
     // static VRAM residency: (layer, expert) -> device pointer into slab.
     // up and down slices of one expert are placed adjacently.
     pub resident: std::collections::HashMap<(usize, usize), (*mut std::ffi::c_void, *mut std::ffi::c_void)>,
@@ -466,10 +470,14 @@ impl M5ExpertGpu {
             h_dev: cuda.alloc_buf(n_exp_slot * fe * 4)?,
             y_dev: cuda.alloc_buf(n_exp_slot * ld * 4)?,
             wgt_dev: cuda.alloc_buf(n_exp_slot * 4)?,
-            up_scratch: cuda.alloc_buf(n_exp_slot * up_bytes)?,
-            dn_scratch: cuda.alloc_buf(n_exp_slot * dn_bytes)?,
+            up_scratch: cuda.alloc_buf(n_exp_slot * (up_bytes + dn_bytes))?,
+            dn_scratch: cuda.alloc_buf(16)?,
+            ptrs_dev: cuda.alloc_buf(n_exp_slot * 8)?,
             up_bytes,
             dn_bytes,
+            pinned: Vec::new(),
+            pinned_bytes: 0,
+            upload_stream: std::ptr::null_mut(),
             cuda,
             resident: std::collections::HashMap::new(),
             slab: None,
@@ -829,62 +837,81 @@ impl M5Ctx {
         if !cu.upload(&eg.wgt_dev, weights) {
             return Ok(false);
         }
-        // resident hit: use slab pointer directly; miss: upload to scratch slot
+        // fused path requires q2_k experts (dtype 10); otherwise fall back
+        if up_t.dtype != 10 || dn_t.dtype != 10 {
+            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() {
+                eprintln!("[m5gpu] fallback: dtype {}/{}", up_t.dtype, dn_t.dtype);
+            }
+            return Ok(false);
+        }
+        if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() {
+            eprintln!("[m5gpu] fused path: layer {}", up_name);
+        }
+        // build pointer table: resident hit or freshly uploaded scratch slot
         let il: usize = up_name.split('.').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let slot_bytes = eg.up_bytes + eg.dn_bytes;
+        let mut table: Vec<u64> = Vec::with_capacity(k);
         let mut misses = 0usize;
-        for (ki, &e) in ranked.iter().enumerate() {
-            let resident = eg.resident.get(&(il, e)).copied();
-            let (up_dst, dn_dst) = match resident {
-                Some(ptrs) => ptrs,
-                None => {
-                    let up_off = e * fe * up_rb;
-                    let dn_off = e * ld * dn_rb;
-                    let ud = unsafe { (eg.up_scratch.ptr() as *mut u8).add(misses * eg.up_bytes) } as *mut std::ffi::c_void;
-                    let dd = unsafe { (eg.dn_scratch.ptr() as *mut u8).add(misses * eg.dn_bytes) } as *mut std::ffi::c_void;
-                    if misses >= 16 {
-                        return Ok(false);
-                    }
-                    if !cu.upload_bytes_raw(ud, &up_data[up_off..up_off + eg.up_bytes]) {
-                        return Ok(false);
-                    }
-                    if !cu.upload_bytes_raw(dd, &dn_data[dn_off..dn_off + eg.dn_bytes]) {
-                        return Ok(false);
-                    }
-                    misses += 1;
-                    (ud, dd)
+        for &e in ranked.iter() {
+            if let Some((up_ptr, _)) = eg.resident.get(&(il, e)).copied() {
+                table.push(up_ptr as u64);
+                continue;
+            }
+            if misses >= 16 {
+                return Ok(false);
+            }
+            let slot_base = unsafe { (eg.up_scratch.ptr() as *mut u8).add(misses * slot_bytes) };
+            let ud = slot_base as *mut std::ffi::c_void;
+            let up_off = e * fe * up_rb;
+            let dn_off = e * ld * dn_rb;
+            // pinned-staged path when available: host memcpy mmap->pinned then
+            // copy-engine DMA. Falls back to direct sync upload otherwise.
+            let staged = eg.pinned_bytes >= slot_bytes && !eg.pinned.is_empty() && !eg.upload_stream.is_null();
+            if staged {
+                let pin = eg.pinned[misses] as *mut u8;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(up_data[up_off..].as_ptr(), pin, eg.up_bytes);
+                    std::ptr::copy_nonoverlapping(dn_data[dn_off..].as_ptr(), pin.add(eg.up_bytes), eg.dn_bytes);
                 }
-            };
-            let h_ptr = unsafe { (eg.h_dev.ptr() as *mut u8).add(ki * fe * 4) } as *mut std::ffi::c_void;
-            let y_ptr = unsafe { (eg.y_dev.ptr() as *mut u8).add(ki * ld * 4) } as *mut std::ffi::c_void;
-            if !cu.gemv_dev_raw_float_ptr(up_dst, fe, up_cols, up_t.dtype, eg.x_dev.ptr(), h_ptr) {
-                return Ok(false);
+                if !cu.memcpy_async_htod(ud, pin as *const std::ffi::c_void, slot_bytes, eg.upload_stream) {
+                    return Ok(false);
+                }
+            } else {
+                let dd = unsafe { slot_base.add(eg.up_bytes) } as *mut std::ffi::c_void;
+                if !cu.upload_bytes_raw(ud, &up_data[up_off..up_off + eg.up_bytes]) {
+                    return Ok(false);
+                }
+                if !cu.upload_bytes_raw(dd, &dn_data[dn_off..dn_off + eg.dn_bytes]) {
+                    return Ok(false);
+                }
             }
-            // sqrelu on this expert's h slice
-            if !launch_m5_sqrelu(cu, h_ptr, fe, cfg.sqrelu_clamp) {
-                return Ok(false);
-            }
-            if !cu.gemv_dev_raw_float_ptr(dn_dst, ld, dn_cols, dn_t.dtype, h_ptr, y_ptr) {
-                return Ok(false);
-            }
+            table.push(ud as u64);
+            misses += 1;
         }
-        // download y rows and accumulate on host (v1 — small: k*ld floats)
+        if misses > 0 && !eg.upload_stream.is_null() {
+            cu.sync_stream(eg.upload_stream);
+        }
+        // upload pointer table + weights, launch the two fused kernels
+        let table_bytes: Vec<u8> = table.iter().flat_map(|p| p.to_le_bytes()).collect();
+        if !cu.upload_bytes_raw(eg.ptrs_dev.ptr(), &table_bytes) {
+            return Ok(false);
+        }
+        if !cu.upload(&eg.wgt_dev, weights) {
+            return Ok(false);
+        }
+        if !cu.launch_m5_moe_up(eg.h_dev.ptr(), eg.x_dev.ptr(), eg.ptrs_dev.ptr(), k, fe, ld, cfg.sqrelu_clamp) {
+            return Ok(false);
+        }
+        if !cu.launch_m5_moe_down(eg.y_dev.ptr(), eg.h_dev.ptr(), eg.ptrs_dev.ptr(), eg.wgt_dev.ptr(), k, fe, ld, eg.up_bytes) {
+            return Ok(false);
+        }
         cu.sync_dev();
-        let mut ys = vec![0f32; k * ld];
-        {
-            let byte_len = ys.len() * 4;
-            let mut buf = vec![0u8; byte_len];
-            if !cu.download_ptr(eg.y_dev.ptr(), &mut buf) {
-                return Ok(false);
-            }
-            for (i, ch) in buf.chunks_exact(4).enumerate() {
-                ys[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
-            }
+        let mut buf = vec![0u8; ld * 4];
+        if !cu.download_ptr(eg.y_dev.ptr(), &mut buf) {
+            return Ok(false);
         }
-        for ki in 0..k {
-            let wk = weights[ki];
-            for d in 0..ld {
-                routed_acc[d] += wk * ys[ki * ld + d];
-            }
+        for (d, ch) in buf.chunks_exact(4).enumerate() {
+            routed_acc[d] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
         }
         Ok(true)
     }
