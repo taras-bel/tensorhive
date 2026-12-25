@@ -18,6 +18,7 @@ pub mod opencl;
 pub mod passport;
 pub mod posread;
 pub mod quant;
+pub mod m5dev;
 pub mod mistral5;
 pub mod qwen35;
 pub mod qwen35dev;

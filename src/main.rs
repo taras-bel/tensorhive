@@ -2203,6 +2203,14 @@ fn generate_mistral5(
     }
 
     let mut ctx = M5Ctx::new(cfg);
+    if std::env::var_os("TENSORHIVE_M5_DEV").is_some() {
+        if let Some(cu) = &w.cuda {
+            ctx.dev = tensorhive::m5dev::M5Dev::new(cu.clone(), &ctx.cfg.clone(), &w);
+            if ctx.dev.is_some() {
+                eprintln!("[mistral5] device-resident GDP path enabled");
+            }
+        }
+    }
     if std::env::var_os("TENSORHIVE_M5_GPUEXP").is_some() {
         if let Some(cu) = &w.cuda {
             // expert slice geometry from the first MoE block

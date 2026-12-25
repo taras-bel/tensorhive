@@ -5531,7 +5531,96 @@ pub fn gemv_batch_dp4a_raw(
         self.launch("m5_moe_down_accum_q2k", ((ld as u32) + 1) / 2, 128, 0, &mut args)
     }
 
-    /// mistral5 expert activation: clamped squared relu in place.    /// mistral5 expert activation: clamped squared relu in place.
+    /// mistral5 wide-residual read: out[d] = sum_k sigmoid(logits[k]) r[k][d]
+    pub fn launch_m5_wr_read(&self, out: *mut std::ffi::c_void, r: *mut std::ffi::c_void,
+                             logits: *mut std::ffi::c_void, e: usize, k: usize) -> bool {
+        let (mut a_o, mut a_r, mut a_l) = (out, r, logits);
+        let (mut a_e, mut a_k) = (e as i32, k as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_o), Self::arg_ptr(&mut a_r), Self::arg_ptr(&mut a_l),
+            Self::arg_i32(&mut a_e), Self::arg_i32(&mut a_k),
+        ];
+        self.launch("m5_wr_read", ((e as u32) + 255) / 256, 256, 0, &mut args)
+    }
+
+    /// mistral5 wide-residual write
+    pub fn launch_m5_wr_write(&self, r: *mut std::ffi::c_void, u: *mut std::ffi::c_void,
+                              write_l: *mut std::ffi::c_void, retain_l: *mut std::ffi::c_void,
+                              e: usize, k: usize, max_forget: f32) -> bool {
+        let (mut a_r, mut a_u, mut a_w, mut a_rt) = (r, u, write_l, retain_l);
+        let (mut a_e, mut a_k, mut a_mf) = (e as i32, k as i32, max_forget);
+        let mut args = [
+            Self::arg_ptr(&mut a_r), Self::arg_ptr(&mut a_u), Self::arg_ptr(&mut a_w),
+            Self::arg_ptr(&mut a_rt), Self::arg_i32(&mut a_e), Self::arg_i32(&mut a_k),
+            Self::arg_f32(&mut a_mf),
+        ];
+        self.launch("m5_wr_write", ((e as u32) + 255) / 256, 256, 0, &mut args)
+    }
+
+    /// mistral5 causal depthwise conv step + silu + history shift
+    pub fn launch_m5_conv(&self, out: *mut std::ffi::c_void, hist: *mut std::ffi::c_void,
+                          x: *mut std::ffi::c_void, cw: *mut std::ffi::c_void,
+                          c_dim: usize, ck: usize) -> bool {
+        let (mut a_o, mut a_h, mut a_x, mut a_cw) = (out, hist, x, cw);
+        let (mut a_cd, mut a_ck) = (c_dim as i32, ck as i32);
+        let mut args = [
+            Self::arg_ptr(&mut a_o), Self::arg_ptr(&mut a_h), Self::arg_ptr(&mut a_x),
+            Self::arg_ptr(&mut a_cw), Self::arg_i32(&mut a_cd), Self::arg_i32(&mut a_ck),
+        ];
+        self.launch("m5_conv_step", ((c_dim as u32) + 255) / 256, 256, 0, &mut args)
+    }
+
+    /// mistral5 per-row l2 normalize; rows independent warps
+    pub fn launch_m5_l2norm(&self, x: *mut std::ffi::c_void, n_rows: usize, hd: usize, scale: f32, do_scale: bool) -> bool {
+        let mut a_x = x;
+        let (mut a_n, mut a_hd, mut a_sc, mut a_ds) = (n_rows as i32, hd as i32, scale, if do_scale { 1i32 } else { 0i32 });
+        let mut args = [
+            Self::arg_ptr(&mut a_x), Self::arg_i32(&mut a_n), Self::arg_i32(&mut a_hd),
+            Self::arg_f32(&mut a_sc), Self::arg_i32(&mut a_ds),
+        ];
+        self.launch("m5_l2norm_heads", n_rows as u32, 32, 0, &mut args)
+    }
+
+    /// mistral5 GDP delta-rule recurrence — one block per v-head
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_m5_gdp_recurrence(&self, s: *mut std::ffi::c_void, q: *mut std::ffi::c_void,
+                                    k: *mut std::ffi::c_void, v: *mut std::ffi::c_void,
+                                    beta: *mut std::ffi::c_void, dec: *mut std::ffi::c_void,
+                                    a_log: *mut std::ffi::c_void, dt_bias: *mut std::ffi::c_void,
+                                    o: *mut std::ffi::c_void, qk_d: usize, v_d: usize, nh: usize,
+                                    group_rep: usize, decay_lb: f32, v_heads: usize) -> bool {
+        let (mut a_s, mut a_q, mut a_k, mut a_v) = (s, q, k, v);
+        let (mut a_b, mut a_d, mut a_al, mut a_dt, mut a_o) = (beta, dec, a_log, dt_bias, o);
+        let (mut a_qd, mut a_vd, mut a_nh, mut a_gr, mut a_lb) =
+            (qk_d as i32, v_d as i32, nh as i32, group_rep as i32, decay_lb);
+        let mut args = [
+            Self::arg_ptr(&mut a_s), Self::arg_ptr(&mut a_q), Self::arg_ptr(&mut a_k),
+            Self::arg_ptr(&mut a_v), Self::arg_ptr(&mut a_b), Self::arg_ptr(&mut a_d),
+            Self::arg_ptr(&mut a_al), Self::arg_ptr(&mut a_dt), Self::arg_ptr(&mut a_o),
+            Self::arg_i32(&mut a_qd), Self::arg_i32(&mut a_vd), Self::arg_i32(&mut a_nh),
+            Self::arg_i32(&mut a_gr), Self::arg_f32(&mut a_lb),
+        ];
+        // one block per v-head, threads = v_d padded to a full warp so no
+        // thread exits before the syncthreads points
+        let threads = (((v_d as u32) + 31) / 32 * 32).max(32);
+        self.launch("m5_gdp_recurrence", v_heads as u32, threads, 0, &mut args)
+    }
+
+    /// mistral5 gated group rmsnorm
+    pub fn launch_m5_gated_rmsnorm(&self, out: *mut std::ffi::c_void, o: *mut std::ffi::c_void,
+                                   gate: *mut std::ffi::c_void, w: *mut std::ffi::c_void,
+                                   grp: usize, n_groups: usize, eps: f32) -> bool {
+        let (mut a_o, mut a_oo, mut a_g, mut a_w) = (out, o, gate, w);
+        let (mut a_grp, mut a_eps) = (grp as i32, eps);
+        let mut args = [
+            Self::arg_ptr(&mut a_o), Self::arg_ptr(&mut a_oo), Self::arg_ptr(&mut a_g),
+            Self::arg_ptr(&mut a_w), Self::arg_i32(&mut a_grp), Self::arg_f32(&mut a_eps),
+        ];
+        let shared = (grp * 4) as u32;
+        self.launch("m5_gated_rmsnorm_group", n_groups as u32, 128, shared, &mut args)
+    }
+
+    /// mistral5 expert activation: clamped squared relu in place.    /// mistral5 expert activation: clamped squared relu in place.    /// mistral5 expert activation: clamped squared relu in place.
     pub fn launch_m5_sqrelu(&self, x: *mut std::ffi::c_void, n: usize, clamp: f32) -> bool {
         let (mut a_x, mut a_n, mut a_c) = (x, n as i32, clamp);
         let mut args = [

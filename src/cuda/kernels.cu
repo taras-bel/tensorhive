@@ -669,17 +669,20 @@ extern "C" __global__ void m5_conv_step(float *__restrict__ out, float *__restri
                                         int c_dim, int ck) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= c_dim) return;
+    // cache x first — the kernel is used in-place (out == x) and the history
+    // shift must see the pre-conv value
+    const float xv = x[c];
     float s = 0.0f;
     for (int t = 0; t < ck - 1; t++) {
         s += cw[c * ck + t] * hist[t * c_dim + c];
     }
-    s += cw[c * ck + ck - 1] * x[c];
+    s += cw[c * ck + ck - 1] * xv;
     const float sg = 1.0f / (1.0f + expf(-s));
-    out[c] = s * sg;
     for (int t = 0; t < ck - 2; t++) {
         hist[t * c_dim + c] = hist[(t + 1) * c_dim + c];
     }
-    hist[(ck - 2) * c_dim + c] = x[c];
+    hist[(ck - 2) * c_dim + c] = xv;
+    out[c] = s * sg;
 }
 
 // per-row l2 normalize in place; one warp per row, block 32 threads.
