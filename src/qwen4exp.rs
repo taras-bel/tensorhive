@@ -5272,8 +5272,18 @@ impl Q4Exp {
         let mut skipped: u64 = 0;
         let mut arenas: Vec<(u64, std::sync::Arc<crate::tier::ArenaInner>, usize)> = Vec::new();
         let mut fill: Vec<(usize, u64, usize)> = Vec::new();
+        // Shared experts slab first: they serve every token of every layer,
+        // cost only a few hundred MB total, and are the worst possible piece
+        // to leave DMA-dependent — a shared-expert miss in a copy-starved
+        // machine state wedges the whole resolution pipeline, while a routed
+        // miss only stalls the tokens that route to it. Two passes so budget
+        // pressure can never starve a late layer's shared expert behind early
+        // routed coverage.
+        for pass in 0..2 {
         for l in 0..self.cfg.n_layer {
-            for kind in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+            for kind in ["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+                         "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                if (pass == 0) != kind.contains("shexp") { continue; }
                 let name = format!("blk.{l}.{kind}");
                 let Some(t) = self.w.g.tensor(&name) else { continue };
                 let Ok(len) = self.w.g.tensor_nbytes(t) else { continue };
@@ -5291,6 +5301,7 @@ impl Q4Exp {
                 fill.push((arenas.len(), fpos, len));
                 arenas.push((fpos, ar, len));
             }
+        }
         }
         let path = self.w.g.primary_path().to_path_buf();
         if !fill.is_empty() {
@@ -5598,20 +5609,60 @@ impl Q4Exp {
                     None => { admit_ok = false; break; }
                 }
             }
-            for f in &flags {
-                let mut spins = 0u32;
-                loop {
-                    match f.load(std::sync::atomic::Ordering::Acquire) {
-                        1 => break,
-                        0 => {
-                            spins += 1;
-                            if spins > 200_000_000 { admit_ok = false; break; }
-                            std::hint::spin_loop();
+            // Completion harvest: inline admissions signal through pinned
+            // memory, never through the Arc flag — only re-entering ensure()
+            // folds the pinned sequence into it (the watcher harvests the
+            // same way). Spinning on the bare flag therefore never observes
+            // completion and pre-admission always "failed", silently disabling
+            // the entire devres hardened path at startup. Re-ensure each key
+            // as the completion probe; worker-path completions also surface
+            // through the flag fold since the worker writes pinned too.
+            let _ = flags;
+            {
+                let mut incomplete: Vec<usize> = (0..self.cfg.n_layer).collect();
+                let t_wait = std::time::Instant::now();
+                while !incomplete.is_empty() && admit_ok {
+                    let mut still = Vec::new();
+                    for &l in &incomplete {
+                        let gt = self.w.t(&format!("blk.{l}.ffn_gate_shexp.weight")).ok();
+                        let ut = self.w.t(&format!("blk.{l}.ffn_up_shexp.weight")).ok();
+                        let dt = self.w.t(&format!("blk.{l}.ffn_down_shexp.weight")).ok();
+                        let done = match (gt, ut, dt) {
+                            (Some(gt), Some(ut), Some(dt)) => {
+                                match (self.w.g.tensor_bytes(gt), self.w.g.tensor_bytes(ut), self.w.g.tensor_bytes(dt)) {
+                                    (Ok(sg), Ok(su), Ok(sd)) => {
+                                        let sspec = [(gt.dtype, embd2), (ut.dtype, embd2), (dt.dtype, ff2)];
+                                        let sfpos = [
+                                            self.piece_fpos(gt, 0),
+                                            self.piece_fpos(ut, 0),
+                                            self.piece_fpos(dt, 0),
+                                        ];
+                                        let r = ev.lock().unwrap().ensure((l, usize::MAX), sg, su, sd, sspec, sfpos, false);
+                                        matches!(r, Some((_, _, _, None)))
+                                    }
+                                    _ => false,
+                                }
+                            }
+                            // missing shared-expert tensors stay fatal: the
+                            // resolve kernel trusts sptr unconditionally, so a
+                            // layer without a resident shared expert must never
+                            // be mirrored as covered
+                            _ => { admit_ok = false; break; }
+                        };
+                        if !done {
+                            still.push(l);
                         }
-                        _ => { admit_ok = false; break; }
                     }
+                    incomplete = still;
+                    if incomplete.is_empty() {
+                        break;
+                    }
+                    if t_wait.elapsed() > std::time::Duration::from_secs(120) {
+                        admit_ok = false;
+                        break;
+                    }
+                    std::hint::spin_loop();
                 }
-                if !admit_ok { break; }
             }
             if !admit_ok {
                 eprintln!("[qwen4exp] devres disabled: shared-expert pre-admission failed");

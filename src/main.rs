@@ -3774,6 +3774,19 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
     // state forever, and axum handlers communicate through channels. Jobs
     // queue in arrival order inside the channel — exactly the serialization
     // the single-user GUI shape needs, with no locking anywhere.
+    //
+    // Serve defaults to the devres deadlock-hardened cache mode (cb2c047):
+    // a long-running server cannot afford the eviction cache — eviction
+    // invalidates expert pointers that in-flight resolution still consumes,
+    // churn evicts even the pre-admitted shared experts (they then re-miss
+    // into DMA-starved uploads mid-token), and runtime cudaMalloc blocks
+    // behind spinning doorbells on WDDM. CLI/bench harnesses keep the
+    // opt-in semantics for A/B; explicit TENSORHIVE_Q4_NODEVRES opts out.
+    if std::env::var_os("TENSORHIVE_Q4_DEVRES").is_none()
+        && std::env::var_os("TENSORHIVE_Q4_NODEVRES").is_none()
+    {
+        std::env::set_var("TENSORHIVE_Q4_DEVRES", "1");
+    }
     let gg = Gguf::open(path)?;
     let tok = Tokenizer::from_gguf(&gg)?;
     let bos = gg.get_u64("tokenizer.ggml.bos_token_id").map(|b| b as u32);
