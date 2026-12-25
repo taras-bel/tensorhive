@@ -35,6 +35,10 @@ pub enum DType {
     Q8K,
     /// Signed int8 with scales — the tensor-core replica format.
     I8Rep,
+    /// Ternary 1.58-bit weights (bitnet/loyal tier).
+    TQ1_0,
+    /// Brain-float16 — dflash draft projections and bf16-native quants.
+    BF16,
 }
 
 /// Shape class axis: kernel support genuinely differs by width (decode GEMV
@@ -183,6 +187,14 @@ static ENTRIES: &[CapEntry] = &[
     // selected experts (qwen4exp chained MoE path); numerics validated
     // bit-exact against the sequential per-expert chain on-device ----
     e(Matvec, Q4K, Decode1, CudaDp4a, DeviceVerified, "gemv_multi_q4k", false, "multi-expert grouped launch; per-expert q8 activation strides via table"),
+    e(Matvec, Q4K, Decode1, CudaDp4a, DeviceVerified, "gemv_multi_q4k_tab", false, "table-driven variant: per-expert weight pointers passed via device array"),
+    e(Matvec, TQ1_0, Decode1, CudaDp4a, Accelerated, "gemv_tq1_0_splitk", false, "ternary 1-bit splitk gemv; loyal/deepseek tier"),
+    e(Matvec, TQ1_0, Decode1, CudaDp4a, DeviceVerified, "gemv_tq1_0_splitk_rb2", false, "rb2 variant, default in dispatcher"),
+    e(Matvec, Q8_0, Decode1, CudaDp4a, DeviceVerified, "gemv_q8_0_xf32_multi_w", false, "multi-row q8 weights vs f32 activations, warp-per-row"),
+    e(Matvec, Q8_0, Decode1, CudaDp4a, DeviceVerified, "gemv_q8_0_xf32_multi8_w", false, "8-row grouped variant of xf32 multi"),
+    e(Matvec, BF16, Decode1, CudaCustom, DeviceVerified, "df_gemv_bf16", false, "bf16 weights gemv for dflash draft projections"),
+    e(Matvec, BF16, Decode1, CudaCustom, DeviceVerified, "gemv_bf16", false, "bf16 weights gemv, generic engine path"),
+    e(Rope, F32, Decode1, CudaCustom, DeviceVerified, "rope_partial_q35", false, "partial rotary for qwen35 head layout"),
     e(Matvec, Q4K, Decode1, CudaDp4a, DeviceVerified, "gemv_multi_q4k_w", false, "windowed multi-row expert gemv; weight row read once per window"),
     e(Matvec, Q6K, Decode1, CudaDp4a, DeviceVerified, "gemv_multi_q6k_w", false, "windowed multi-row q6k gemv (expert down); lane math mirrors gemv_multi_q6k"),
     e(Matvec, Q8_0, Decode1, CudaDp4a, DeviceVerified, "gemv_multi_q8_0_w", false, "windowed multi-row q8_0 gemv"),
