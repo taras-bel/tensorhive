@@ -4474,7 +4474,7 @@ fn params_from(body: &serde_json::Value, util_cap: f32) -> GenParams {
         max_tokens: body
             .get("max_tokens")
             .and_then(|v| v.as_u64())
-            .unwrap_or(128) as usize,
+            .unwrap_or(4096) as usize,
         temperature: f("temperature", 0.8),
         top_p: f("top_p", 0.95),
         top_k: body.get("top_k").and_then(|v| v.as_u64()).unwrap_or(40) as usize,
