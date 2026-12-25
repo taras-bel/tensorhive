@@ -903,6 +903,8 @@ impl Cuda {
                             "gemv_q2_k_q8v2",
                             "gemv_q3_k_q8v2",
                             "gemv_tq1_0_splitk_rb2",
+                            "m5_sqrelu_inplace",
+                            "m5_weighted_acc",
                             "gemv_q5_k_q8v2",
                             "gemv_multi_q4k",
                             "gemv_q8_0_v2_rb2",
@@ -5484,7 +5486,18 @@ pub fn gemv_batch_dp4a_raw(
         self.launch("rmsnorm", 1, 256, 0, &mut args)
     }
 
-    /// x += y then out = rmsnorm(x) * w, in one kernel.
+    /// mistral5 expert activation: clamped squared relu in place.
+    pub fn launch_m5_sqrelu(&self, x: *mut std::ffi::c_void, n: usize, clamp: f32) -> bool {
+        let (mut a_x, mut a_n, mut a_c) = (x, n as i32, clamp);
+        let mut args = [
+            Self::arg_ptr(&mut a_x),
+            Self::arg_i32(&mut a_n),
+            Self::arg_f32(&mut a_c),
+        ];
+        self.launch("m5_sqrelu_inplace", ((n as u32) + 255) / 256, 256, 0, &mut args)
+    }
+
+    /// x += y then out = rmsnorm(x) * w, in one kernel.    /// x += y then out = rmsnorm(x) * w, in one kernel.
     pub fn rmsnorm_add_dev(&self, x: &DevBuf, y: &DevBuf, w: &DevBuf, out: &DevBuf,
                            n: usize, eps: f32) -> bool {
         let (mut a_x, mut a_y, mut a_w, mut a_o) = (x.ptr(), y.ptr(), w.ptr(), out.ptr());

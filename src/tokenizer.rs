@@ -188,7 +188,7 @@ impl Tokenizer {
             "qwen35" | "qwen4" => {
                 r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             }
-            "inkling2" => {
+            "inkling2" | "tekken" => {
                 // llama.cpp GPT4O/tekken words: ASCII case splits the two
                 // word shapes, while non-ASCII letters/marks can satisfy both
                 // sides. Expressed with per-char negative lookahead because

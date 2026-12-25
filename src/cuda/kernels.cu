@@ -524,7 +524,27 @@ extern "C" __global__ void gemv_tq1_0_splitk_rb2(const unsigned char *__restrict
     }
 }
 
-extern "C" __global__ void gemv_q8_0(const unsigned char *__restrict__ w,
+// mistral5 expert-chain helpers: clamped squared relu in place, and
+// weighted accumulate of per-expert outputs into a latent accumulator.
+extern "C" __global__ void m5_sqrelu_inplace(float *__restrict__ x, int n, float clamp_scale) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    if (clamp_scale > 0.0f) v = clamp_scale * tanhf(v / clamp_scale);
+    x[i] = v > 0.0f ? v * v : 0.0f;
+}
+
+// out[d] += sum_k weights[k] * ys[k*ld + d] — one block per output elem chunk
+extern "C" __global__ void m5_weighted_acc(float *__restrict__ out, const float *__restrict__ ys,
+                                           const float *__restrict__ weights, int k, int ld) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= ld) return;
+    float acc = out[d];
+    for (int i = 0; i < k; i++) acc += weights[i] * ys[i * ld + d];
+    out[d] = acc;
+}
+
+extern "C" __global__ void gemv_q8_0(extern "C" __global__ void gemv_q8_0(const unsigned char *__restrict__ w,
                                      const float *__restrict__ x,
                                      float *__restrict__ y, int rows, int cols,
                                      int row_bytes, int nblocks) {

@@ -2149,6 +2149,168 @@ fn generate_gemma4(
 /// first implementation is host-side correctness rather than a CUDA-specialized
 /// engine; prefill is token-by-token because the recurrent state is sequential.
 #[allow(clippy::too_many_arguments)]
+fn generate_mistral5(
+    path: &PathBuf,
+    prompt: &str,
+    params: GenParams,
+    bos: bool,
+    quiet: bool,
+    chat_template: &str,
+    ids_override: Option<Vec<u32>>,
+) -> Result<()> {
+    use tensorhive::mistral5::{M5Config, M5Ctx, M5Weights};
+    use tensorhive::sample::Sampler;
+
+    let t0 = std::time::Instant::now();
+    let gg = Gguf::open(path)?;
+    let cfg = M5Config::from_gguf(&gg).context("parsing mistral5 config")?;
+    let tok = Tokenizer::from_gguf(&gg)?;
+    let cuda = if std::env::var_os("TENSORHIVE_M5_NOGPU").is_some() {
+        None
+    } else {
+        tensorhive::cuda::Cuda::load().map(std::sync::Arc::new)
+    };
+    if cuda.is_some() {
+        eprintln!("[mistral5] CUDA dense offload enabled");
+    }
+    let w = M5Weights { g: Gguf::open(path)?, cuda };
+    let ids = match ids_override {
+        Some(v) => v,
+        None => {
+            let segments = wrap_segments(prompt, chat_template);
+            let mut ids = tok.encode_segments(&segments);
+            if bos {
+                if let Some(b) = gg.get_u64("tokenizer.ggml.bos_token_id") {
+                    ids.insert(0, b as u32);
+                }
+            }
+            ids
+        }
+    };
+    if ids.is_empty() {
+        anyhow::bail!("prompt produced no tokens");
+    }
+    eprintln!(
+        "[*] {} | mistral5 host engine | {} blocks | prompt {} tok | load {:.1}s",
+        path.display(),
+        cfg.n_layer,
+        ids.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    if !quiet {
+        print!("{}", prompt);
+        std::io::stdout().flush().ok();
+    }
+
+    let mut ctx = M5Ctx::new(cfg);
+    if std::env::var_os("TENSORHIVE_M5_GPUEXP").is_some() {
+        if let Some(cu) = &w.cuda {
+            // expert slice geometry from the first MoE block
+            if let Some(il) = (0..ctx.cfg.n_layer).find(|&i| ctx.cfg.blocks[i].ffn == tensorhive::mistral5::FfnKind::Moe) {
+                let fe = ctx.cfg.expert_ff;
+                let ld = ctx.cfg.expert_latent;
+                if let (Ok(up_t), Ok(dn_t)) = (
+                    w.t(&format!("blk.{il}.ffn_up_exps.weight")),
+                    w.t(&format!("blk.{il}.ffn_down_exps.weight")),
+                ) {
+                    let up_rb = tensorhive::quant::nbytes(up_t.dtype, up_t.dims[0] as usize).unwrap_or(0);
+                    let dn_rb = tensorhive::quant::nbytes(dn_t.dtype, dn_t.dims[0] as usize).unwrap_or(0);
+                    let up_bytes = fe * up_rb;
+                    let dn_bytes = ld * dn_rb;
+                    let eg = tensorhive::mistral5::M5ExpertGpu::new(cu.clone(), 16, fe, ld, up_bytes, dn_bytes);
+                    if let Some(mut eg) = eg {
+                        // static VRAM residency: budget from env, default 8GB
+                        let budget_mb: usize = std::env::var("TENSORHIVE_M5_VRAM_EXP_MB")
+                            .ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
+                        let moe_layers: Vec<usize> = (0..ctx.cfg.n_layer)
+                            .filter(|&i| ctx.cfg.blocks[i].ffn == tensorhive::mistral5::FfnKind::Moe)
+                            .collect();
+                        let t_pl = std::time::Instant::now();
+                        let (bytes, placed) = eg.place_residents(
+                            &w, &moe_layers, ctx.cfg.n_expert, fe, ld, budget_mb * 1024 * 1024,
+                        );
+                        eprintln!(
+                            "[mistral5] GPU expert path: {} experts resident ({:.1} GB) in {:.1}s",
+                            placed, bytes as f64 / 1e9, t_pl.elapsed().as_secs_f64()
+                        );
+                        ctx.exgpu = Some(eg);
+                    }
+                }
+            }
+        }
+    }
+    let vocab = w.t("output.weight")?.dims[1] as usize;
+    let n_embd = ctx.cfg.n_embd;
+    let mut sampler = Sampler::new(params.seed);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut recent: Vec<u32> = Vec::new();
+    let mut pos = 0usize;
+    let t_prefill = std::time::Instant::now();
+    let mut logits = Vec::new();
+    let mut logit_dump = std::env::var("TENSORHIVE_M5_LOGITDUMP").ok().map(|p| {
+        std::io::BufWriter::new(std::fs::File::create(p).expect("logitdump create"))
+    });
+    let mut dump_logits = |lg: &Vec<f32>, logit_dump: &mut Option<std::io::BufWriter<std::fs::File>>| {
+        if let Some(f) = logit_dump.as_mut() {
+            use std::io::Write;
+            for v in lg.iter() {
+                f.write_all(&v.to_le_bytes()).ok();
+            }
+        }
+    };
+    for &t in &ids {
+        let emb = w.embedding_row(t, n_embd)?;
+        logits = ctx.forward_step(&w, &emb, pos)?;
+        dump_logits(&logits, &mut logit_dump);
+        pos += 1;
+    }
+    let prefill_ms = t_prefill.elapsed().as_millis();
+
+    let mut generated = 0usize;
+    let mut decode_ms = 0f32;
+    let stop_bytes: Vec<Vec<u8>> = params.stop.iter().map(|s| s.clone().into_bytes()).collect();
+    let mut out_bytes: Vec<u8> = Vec::new();
+    for _ in 0..params.max_tokens {
+        let t_step = std::time::Instant::now();
+        let next = if params.temperature <= 0.0 {
+            tensorhive::sample::greedy(&logits, &params, &recent)
+        } else {
+            sampler.sample(&logits, &params, &recent)
+        };
+        if tok.is_stop(next) {
+            break;
+        }
+        let piece = tok.decode_bytes(&[next]);
+        out_bytes.extend_from_slice(&piece);
+        emit_utf8(&mut pending, &piece);
+        if stop_bytes.iter().any(|s| !s.is_empty() && out_bytes.len() >= s.len() && out_bytes.ends_with(s)) {
+            break;
+        }
+        recent.push(next);
+        generated += 1;
+        if generated >= params.max_tokens {
+            break;
+        }
+        let emb = w.embedding_row(next, n_embd)?;
+        logits = ctx.forward_step(&w, &emb, pos)?;
+        pos += 1;
+        decode_ms += t_step.elapsed().as_secs_f32() * 1000.0;
+        let _ = vocab;
+    }
+    tensorhive::mistral5::prof_dump();
+    eprintln!(
+        "
+[+] {} tokens | prefill {} tok in {:.1}s ({:.2} tok/s) | decode {:.2} tok/s ({:.1} ms/tok)",
+        generated,
+        ids.len(),
+        prefill_ms as f64 / 1000.0,
+        ids.len() as f64 / (prefill_ms as f64 / 1000.0).max(0.001),
+        if decode_ms > 0.0 { generated as f32 / (decode_ms / 1000.0) } else { 0.0 },
+        if generated > 0 { decode_ms / generated.max(1) as f32 } else { 0.0 },
+    );
+    Ok(())
+}
+
 fn generate_qwen35(
     path: &PathBuf,
     prompt: &str,
@@ -2425,6 +2587,7 @@ fn generate(
     match gguf_arch(path).as_deref() {
         Some("qwen4exp") => return generate_qwen4exp(path, prompt, params, bos, quiet, chat_template, ids_override),
         Some("qwen35") => return generate_qwen35(path, prompt, params, bos, quiet, chat_template, ids_override),
+        Some("mistral5") => return generate_mistral5(path, prompt, params, bos, quiet, chat_template, ids_override),
         Some("gemma4") => return generate_gemma4(path, prompt, params, bos, quiet, chat_template, ids_override),
         _ => {}
     }
