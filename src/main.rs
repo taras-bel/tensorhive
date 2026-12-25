@@ -3787,6 +3787,21 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
     {
         std::env::set_var("TENSORHIVE_Q4_DEVRES", "1");
     }
+    // Windowed prefill is incompatible with popularity auto-prewarm in the
+    // hardened slab cache: speculative admissions fill slab space that the
+    // window's demand-union experts then cannot be admitted into, surfacing
+    // as hard 'win moe incomplete' failures mid-prefill (measured: default
+    // config fails the very first large prompt; noprewarm sustains 100 tok/s
+    // prefill with zero failures). Serve therefore defaults prewarm off when
+    // windowed prefill is active; explicit TENSORHIVE_Q4_PREWARM re-enables
+    // it for operators pairing with the experimental WINDEVRES resolution
+    // path, whose scratch fallback tolerated prewarm in sustained probing.
+    if std::env::var_os("TENSORHIVE_Q4_NOWINPF").is_none()
+        && std::env::var_os("TENSORHIVE_Q4_NOPREWARM").is_none()
+        && std::env::var_os("TENSORHIVE_Q4_PREWARM").is_none()
+    {
+        std::env::set_var("TENSORHIVE_Q4_NOPREWARM", "1");
+    }
     let gg = Gguf::open(path)?;
     let tok = Tokenizer::from_gguf(&gg)?;
     let bos = gg.get_u64("tokenizer.ggml.bos_token_id").map(|b| b as u32);
@@ -4018,12 +4033,42 @@ fn q4_drive(
     eprintln!("[q4job] start: ids={} reused={} prefill={} processed={} textalign={}", ids.len(), reused, nprefill, sess.processed.len(), suffix_ids.is_some());
     let mut logits = Vec::new();
     let mut pf = 0usize;
-    for &t in &prefill_ids {
-        logits = eng.forward(&mut sess.st, t)?;
-        sess.processed.push(t);
-        pf += 1;
-        if pf % 32 == 0 {
-            eprintln!("[q4job] prefill {pf}/{nprefill} at {:.1}s", t_drive.elapsed().as_secs_f64());
+    // Windowed prefill: chunks of up to win_n positions through forward_win
+    // instead of the strictly-sequential loop. Besides the kernel-launch
+    // amortization, the windowed device attention path avoids the sequential
+    // host-side attention regime whose per-token cost grows with position —
+    // measured seq throughput halves from 635 to 2563 tokens of context while
+    // the windowed path holds. forward_win falls back to sequential internally
+    // when device workspaces are unavailable, so this is safe on every engine
+    // configuration. Opt out with TENSORHIVE_Q4_NOWINPF for A/B.
+    let winpf = std::env::var_os("TENSORHIVE_Q4_NOWINPF").is_none();
+    let win_n: usize = std::env::var("TENSORHIVE_Q4_WINN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4)
+        .clamp(1, 4); // hc_upmix_win register cap: npos <= 4
+    if winpf && nprefill > 1 {
+        let mut it = prefill_ids.as_slice();
+        while !it.is_empty() {
+            let n = it.len().min(win_n);
+            let (head, tail) = it.split_at(n);
+            let batch = eng.forward_win(&mut sess.st, head)?;
+            logits = batch.into_iter().last().unwrap_or_default();
+            sess.processed.extend_from_slice(head);
+            pf += head.len();
+            if pf % 64 == 0 || pf == nprefill {
+                eprintln!("[q4job] prefill {pf}/{nprefill} at {:.1}s", t_drive.elapsed().as_secs_f64());
+            }
+            it = tail;
+        }
+    } else {
+        for &t in &prefill_ids {
+            logits = eng.forward(&mut sess.st, t)?;
+            sess.processed.push(t);
+            pf += 1;
+            if pf % 32 == 0 {
+                eprintln!("[q4job] prefill {pf}/{nprefill} at {:.1}s", t_drive.elapsed().as_secs_f64());
+            }
         }
     }
     eprintln!("[q4job] prefill done in {:.1}s", t_drive.elapsed().as_secs_f64());
