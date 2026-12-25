@@ -997,45 +997,64 @@ impl M5Ctx {
         let il: usize = up_name.split('.').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         let slot_bytes = eg.up_bytes + eg.dn_bytes;
         let mut table: Vec<u64> = Vec::with_capacity(k);
-        let mut misses = 0usize;
+        let mut miss_jobs: Vec<(usize, usize, usize)> = Vec::new(); // (slot, e, table_pos)
+        let staged = eg.pinned_bytes >= slot_bytes && eg.pinned.len() >= 16 && !eg.upload_stream.is_null();
         for &e in ranked.iter() {
             if let Some((up_ptr, _)) = eg.resident.get(&(il, e)).copied() {
                 table.push(up_ptr as u64);
                 continue;
             }
-            if misses >= 16 {
+            if miss_jobs.len() >= 16 {
                 return Ok(false);
             }
-            let slot_base = unsafe { (eg.up_scratch.ptr() as *mut u8).add(misses * slot_bytes) };
-            let ud = slot_base as *mut std::ffi::c_void;
-            let up_off = e * fe * up_rb;
-            let dn_off = e * ld * dn_rb;
-            // pinned-staged path when available: host memcpy mmap->pinned then
-            // copy-engine DMA. Falls back to direct sync upload otherwise.
-            let staged = eg.pinned_bytes >= slot_bytes && !eg.pinned.is_empty() && !eg.upload_stream.is_null();
+            let tp = table.len();
+            table.push(0);
+            miss_jobs.push((tp, e, miss_jobs.len()));
+        }
+        if !miss_jobs.is_empty() {
             if staged {
-                let pin = eg.pinned[misses] as *mut u8;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(up_data[up_off..].as_ptr(), pin, eg.up_bytes);
-                    std::ptr::copy_nonoverlapping(dn_data[dn_off..].as_ptr(), pin.add(eg.up_bytes), eg.dn_bytes);
+                // parallel host memcpy mmap->pinned (RAM-bandwidth bound, scales
+                // with cores), then serial copy-engine DMA submissions.
+                use rayon::prelude::*;
+                let jobs2: Vec<(usize, usize)> = miss_jobs.iter().map(|(_, e, slot)| (*e, *slot)).collect();
+                let pinned_usize: Vec<usize> = eg.pinned.iter().map(|p| *p as usize).collect();
+                let up_b = eg.up_bytes;
+                let dn_b = eg.dn_bytes;
+                jobs2.par_iter().for_each(|(e, slot)| {
+                    let up_off = e * fe * up_rb;
+                    let dn_off = e * ld * dn_rb;
+                    let pin = pinned_usize[*slot] as *mut u8;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(up_data[up_off..].as_ptr(), pin, up_b);
+                        std::ptr::copy_nonoverlapping(dn_data[dn_off..].as_ptr(), pin.add(up_b), dn_b);
+                    }
+                });
+                for (tp, _e, slot) in miss_jobs.iter().copied() {
+                    let slot_base = unsafe { (eg.up_scratch.ptr() as *mut u8).add(slot * slot_bytes) };
+                    let ud = slot_base as *mut std::ffi::c_void;
+                    let pin = eg.pinned[slot];
+                    if !cu.memcpy_async_htod(ud, pin as *const std::ffi::c_void, slot_bytes, eg.upload_stream) {
+                        return Ok(false);
+                    }
+                    table[tp] = ud as u64;
                 }
-                if !cu.memcpy_async_htod(ud, pin as *const std::ffi::c_void, slot_bytes, eg.upload_stream) {
-                    return Ok(false);
-                }
+                cu.sync_stream(eg.upload_stream);
             } else {
-                let dd = unsafe { slot_base.add(eg.up_bytes) } as *mut std::ffi::c_void;
-                if !cu.upload_bytes_raw(ud, &up_data[up_off..up_off + eg.up_bytes]) {
-                    return Ok(false);
-                }
-                if !cu.upload_bytes_raw(dd, &dn_data[dn_off..dn_off + eg.dn_bytes]) {
-                    return Ok(false);
+                for (tp, e, slot) in miss_jobs.iter().copied() {
+                    let slot_base = unsafe { (eg.up_scratch.ptr() as *mut u8).add(slot * slot_bytes) };
+                    let ud = slot_base as *mut std::ffi::c_void;
+                    let dd = unsafe { slot_base.add(eg.up_bytes) } as *mut std::ffi::c_void;
+                    let up_off = e * fe * up_rb;
+                    let dn_off = e * ld * dn_rb;
+                    if !cu.upload_bytes_raw(ud, &up_data[up_off..up_off + eg.up_bytes]) {
+                        return Ok(false);
+                    }
+                    if !cu.upload_bytes_raw(dd, &dn_data[dn_off..dn_off + eg.dn_bytes]) {
+                        return Ok(false);
+                    }
+                    table[tp] = ud as u64;
                 }
             }
-            table.push(ud as u64);
-            misses += 1;
-        }
-        if misses > 0 && !eg.upload_stream.is_null() {
-            cu.sync_stream(eg.upload_stream);
         }
         // upload pointer table + weights, launch the two fused kernels
         let table_bytes: Vec<u8> = table.iter().flat_map(|p| p.to_le_bytes()).collect();
@@ -1058,6 +1077,9 @@ impl M5Ctx {
         }
         for (d, ch) in buf.chunks_exact(4).enumerate() {
             routed_acc[d] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        }
+        if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() {
+            eprintln!("[m5gpu] expert chain COMPLETED on device");
         }
         Ok(true)
     }

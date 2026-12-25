@@ -633,7 +633,168 @@ extern "C" __global__ void m5_moe_down_accum_q2k(
     }
 }
 
-// mistral5 expert-chain helpers:// mistral5 expert-chain helpers: clamped squared relu in place, and
+// ---------------------------------------------------------------------------
+// mistral5 device-resident forward kernels (decode, single token).
+
+// wide-residual read: out[d] = sum_k sigmoid(logits[k]) * r[k*E+d]
+extern "C" __global__ void m5_wr_read(float *__restrict__ out, const float *__restrict__ r,
+                                      const float *__restrict__ logits, int E, int K) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= E) return;
+    float acc = 0.0f;
+    for (int k = 0; k < K; k++) {
+        const float w = 1.0f / (1.0f + expf(-logits[k]));
+        acc += w * r[k * E + d];
+    }
+    out[d] = acc;
+}
+
+// wide-residual write per stream k
+extern "C" __global__ void m5_wr_write(float *__restrict__ r, const float *__restrict__ u,
+                                       const float *__restrict__ write_l, const float *__restrict__ retain_l,
+                                       int E, int K, float max_forget) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= E) return;
+    for (int k = 0; k < K; k++) {
+        const float gamma = 1.0f - max_forget / (1.0f + expf(retain_l[k]));
+        const float wr = 2.0f / (1.0f + expf(-write_l[k]));
+        r[k * E + d] = gamma * r[k * E + d] + wr * u[d];
+    }
+}
+
+// causal depthwise conv step with linear-shift history.
+// out[c] = silu(sum_t cw[c*ck+t] * seq[t][c]); seq = hist rows then x.
+extern "C" __global__ void m5_conv_step(float *__restrict__ out, float *__restrict__ hist,
+                                        const float *__restrict__ x, const float *__restrict__ cw,
+                                        int c_dim, int ck) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= c_dim) return;
+    float s = 0.0f;
+    for (int t = 0; t < ck - 1; t++) {
+        s += cw[c * ck + t] * hist[t * c_dim + c];
+    }
+    s += cw[c * ck + ck - 1] * x[c];
+    const float sg = 1.0f / (1.0f + expf(-s));
+    out[c] = s * sg;
+    for (int t = 0; t < ck - 2; t++) {
+        hist[t * c_dim + c] = hist[(t + 1) * c_dim + c];
+    }
+    hist[(ck - 2) * c_dim + c] = x[c];
+}
+
+// per-row l2 normalize in place; one warp per row, block 32 threads.
+extern "C" __global__ void m5_l2norm_heads(float *__restrict__ x, int n_rows, int hd, float scale, int do_scale) {
+    const int row = blockIdx.x;
+    if (row >= n_rows) return;
+    const int lane = threadIdx.x & 31;
+    float *xr = x + (long)row * hd;
+    float ss = 0.0f;
+    for (int d = lane; d < hd; d += 32) {
+        ss += xr[d] * xr[d];
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    __shared__ float total;
+    if (lane == 0) total = ss;
+    __syncthreads();
+    const float inv = 1.0f / sqrtf(total + 1e-6f);
+    const float m = do_scale ? scale : 1.0f;
+    for (int d = lane; d < hd; d += 32) {
+        xr[d] = xr[d] * inv * m;
+    }
+}
+
+// GDP delta-rule recurrence, one block per v-head.
+// thread j owns output column j (j < v_d). State row-major [qk_d][v_d].
+extern "C" __global__ void m5_gdp_recurrence(float *__restrict__ s, const float *__restrict__ q,
+                                             const float *__restrict__ k, const float *__restrict__ v,
+                                             const float *__restrict__ beta_raw, const float *__restrict__ dec_raw,
+                                             const float *__restrict__ a_log, const float *__restrict__ dt_bias,
+                                             float *__restrict__ o,
+                                             int qk_d, int v_d, int nh, int group_rep,
+                                             float decay_lb) {
+    const int hh = blockIdx.x;
+    const int qkh = hh / group_rep;
+    const int j = threadIdx.x;
+    if (j >= v_d) return;
+    float *sh = s + (long)hh * qk_d * v_d;
+    __shared__ float g_decay;
+    if (j == 0) {
+        const float xx = dec_raw[hh] + dt_bias[hh];
+        const float sp = xx > 20.0f ? xx : log1pf(expf(xx));
+        float ld = -expf(a_log[hh]) * sp;
+        if (decay_lb < 0.0f && ld < decay_lb) ld = decay_lb;
+        g_decay = expf(ld);
+    }
+    __syncthreads();
+    const float gd = g_decay;
+    for (int i = 0; i < qk_d; i++) {
+        sh[i * v_d + j] *= gd;
+    }
+    __syncthreads();
+    for (int u = 0; u < nh; u++) {
+        const float beta = 1.0f / (1.0f + expf(-beta_raw[hh * nh + u]));
+        const float *ku = k + (long)(qkh * nh + u) * qk_d;
+        const float *vu = v + (long)(hh * nh + u) * v_d;
+        float v_pred = 0.0f;
+        for (int i = 0; i < qk_d; i++) {
+            v_pred += sh[i * v_d + j] * ku[i];
+        }
+        __syncthreads();
+        const float diff = (vu[j] - v_pred) * beta;
+        for (int i = 0; i < qk_d; i++) {
+            sh[i * v_d + j] += ku[i] * diff;
+        }
+        __syncthreads();
+    }
+    const float *qh = q + (long)qkh * qk_d;
+    float acc = 0.0f;
+    for (int i = 0; i < qk_d; i++) {
+        acc += sh[i * v_d + j] * qh[i];
+    }
+    o[hh * v_d + j] = acc;
+}
+
+// gated rmsnorm in groups: buf = o * silu(gate); out = buf * rmsinv * w per group.
+extern "C" __global__ void m5_gated_rmsnorm_group(float *__restrict__ out, const float *__restrict__ o,
+                                                  const float *__restrict__ gate, const float *__restrict__ w,
+                                                  int grp, float eps) {
+    const int g = blockIdx.x;
+    const int gb = g * grp;
+    const int lane = threadIdx.x;
+    extern __shared__ float buf[];
+    for (int d = lane; d < grp; d += blockDim.x) {
+        const float gv = gate[gb + d];
+        const float sg = 1.0f / (1.0f + expf(-gv));
+        buf[d] = o[gb + d] * gv * sg;
+    }
+    __syncthreads();
+    float ss = 0.0f;
+    for (int d = lane; d < grp; d += blockDim.x) {
+        ss += buf[d] * buf[d];
+    }
+    __shared__ float red[32];
+    const int warp = lane >> 5;
+    const int lane32 = lane & 31;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+    if (lane32 == 0) red[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        const int nw = (blockDim.x + 31) / 32;
+        float t = lane32 < nw ? red[lane32] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) t += __shfl_down_sync(0xffffffffu, t, off);
+        if (lane32 == 0) red[0] = t;
+    }
+    __syncthreads();
+    const float inv = 1.0f / sqrtf(red[0] / (float)grp + eps);
+    for (int d = lane; d < grp; d += blockDim.x) {
+        out[gb + d] = buf[d] * inv * w[gb + d];
+    }
+}
+
+// mistral5 expert-chain helpers:// mistral5 expert-chain helpers:// mistral5 expert-chain helpers: clamped squared relu in place, and
 // weighted accumulate of per-expert outputs into a latent accumulator.
 extern "C" __global__ void m5_sqrelu_inplace(float *__restrict__ x, int n, float clamp_scale) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -653,7 +814,7 @@ extern "C" __global__ void m5_weighted_acc(float *__restrict__ out, const float 
     out[d] = acc;
 }
 
-extern "C" __global__ void gemv_q8_0(extern "C" __global__ void gemv_q8_0(const unsigned char *__restrict__ w,
+extern "C" __global__ void gemv_q8_0(const unsigned char *__restrict__ w,
                                      const float *__restrict__ x,
                                      float *__restrict__ y, int rows, int cols,
                                      int row_bytes, int nblocks) {
