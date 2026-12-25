@@ -329,6 +329,24 @@ impl M5Weights {
 pub static ROUTE_HIST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, usize), u64>>> =
     std::sync::OnceLock::new();
 
+/// Seed the routing histogram from a previously saved CSV ("layer,expert,count"
+/// lines) so this run's statistics accumulate on top of earlier runs — the
+/// popularity cache learns continuously instead of resetting per process.
+pub fn route_hist_preload(path: &std::path::Path) {
+    let Ok(txt) = std::fs::read_to_string(path) else { return };
+    let m = ROUTE_HIST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut h) = m.lock() {
+        for ln in txt.lines() {
+            let mut it = ln.split(',');
+            if let (Some(l), Some(e), Some(c)) = (it.next(), it.next(), it.next()) {
+                if let (Ok(l), Ok(e), Ok(c)) = (l.trim().parse::<usize>(), e.trim().parse::<usize>(), c.trim().parse::<u64>()) {
+                    *h.entry((l, e)).or_insert(0) += c;
+                }
+            }
+        }
+    }
+}
+
 pub fn route_hist_dump() {
     // csv export for placement files — independent of stderr stats
     if let Some(path) = std::env::var_os("TENSORHIVE_M5_ROUTE_OUT") {

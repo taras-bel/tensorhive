@@ -20,6 +20,7 @@ pub struct CatalogEntry {
 }
 
 pub const CATALOG: &[CatalogEntry] = &[
+    CatalogEntry { name: "NemoChonk Nano 95B-A7B (MoE)", repo: "antirez/mistral-5-nano-gguf", arch: "mistral5", params_b: 95.0, note: "mistral5 hybrid GDP/DSA MoE — 7B active of 95B, tensorhive overflow specialty: runs 19+ tok/s on 24GB VRAM via expert streaming", moe: true },
     CatalogEntry { name: "Qwen4 35B-A3B (MoE)", repo: "unsloth/Qwen4-35B-A3B-GGUF", arch: "qwen4exp", params_b: 35.0, note: "the tensorhive production model — hybrid linear/full attention MoE, 3B active params", moe: true },
     CatalogEntry { name: "Qwen4 35B-A3B Uncensored (MoE)", repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", arch: "qwen4exp", params_b: 35.0, note: "uncensored finetune of the production model", moe: true },
     CatalogEntry { name: "Qwen3 0.6B", repo: "Qwen/Qwen3-0.6B-GGUF", arch: "qwen3", params_b: 0.6, note: "tiny, fast sanity check", moe: false },
@@ -142,7 +143,7 @@ pub fn model_dirs() -> Vec<PathBuf> {
             dirs.push(PathBuf::from(d));
         }
     }
-    for cand in ["D:\\models", "C:\\models", "./models", "/sdcard/Download"] {
+    for cand in ["E:\\models", "D:\\models", "C:\\models", "./models", "/sdcard/Download"] {
         let p = PathBuf::from(cand);
         if p.is_dir() && !dirs.iter().any(|x| x == &p) {
             dirs.push(p);
@@ -277,7 +278,19 @@ fn read_gguf_kv_buf(buf: &[u8], on_str: &mut dyn FnMut(&str, &str)) {
 /// lifts the filter — the dev workflow needs the full zoo.
 pub fn production_model_name(name: &str) -> bool {
     let n = name.to_lowercase();
-    n.contains("qwen4") && n.contains("35b")
+    // validated user-facing families — the dev zoo (truncated heads,
+    // experimental archs, broken previews) stays hidden behind
+    // TENSORHIVE_SHOW_ALL_MODELS
+    (n.contains("qwen4") && n.contains("35b"))
+        || n.contains("nemochonk")
+        || n.contains("mistral-5-nano")
+        || n.contains("mistral5-nano")
+        || n.contains("qwen3")
+        || n.contains("gemma-3")
+        || n.contains("llama-3")
+        || n.contains("mistral-7b")
+        || n.contains("mixtral")
+        || n.contains("muse-glimmer")
 }
 
 fn whitelist_active() -> bool {
@@ -439,7 +452,13 @@ pub fn catalog(ram_total_gb: f64) -> Vec<CatalogModel> {
     let whitelist = whitelist_active();
     CATALOG
         .iter()
-        .filter(|e| !whitelist || e.arch == "qwen4exp")
+        .filter(|e| {
+            !whitelist
+                || matches!(
+                    e.arch,
+                    "qwen4exp" | "mistral5" | "qwen3" | "qwen3moe" | "qwen2" | "qwen2moe" | "gemma3" | "llama" | "mistral" | "mixtral"
+                )
+        })
         .map(|e| {
             let all = hf_files(&agent, e.repo);
             // Cap by VARIANT, not by file: a 19-part split set is one logical

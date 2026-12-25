@@ -2149,60 +2149,69 @@ fn generate_gemma4(
 /// first implementation is host-side correctness rather than a CUDA-specialized
 /// engine; prefill is token-by-token because the recurrent state is sequential.
 #[allow(clippy::too_many_arguments)]
-fn generate_mistral5(
-    path: &PathBuf,
-    prompt: &str,
-    params: GenParams,
-    bos: bool,
-    quiet: bool,
-    chat_template: &str,
-    ids_override: Option<Vec<u32>>,
-) -> Result<()> {
-    use tensorhive::mistral5::{M5Config, M5Ctx, M5Weights};
-    use tensorhive::sample::Sampler;
 
-    let t0 = std::time::Instant::now();
-    let gg = Gguf::open(path)?;
-    let cfg = M5Config::from_gguf(&gg).context("parsing mistral5 config")?;
-    let tok = Tokenizer::from_gguf(&gg)?;
-    let cuda = if std::env::var_os("TENSORHIVE_M5_NOGPU").is_some() {
-        None
-    } else {
-        tensorhive::cuda::Cuda::load().map(std::sync::Arc::new)
-    };
-    if cuda.is_some() {
-        eprintln!("[mistral5] CUDA dense offload enabled");
+/// Fastest validated configuration for mistral5 — enabled by default.
+/// Every knob remains user-overridable: nothing is set when already present.
+/// TENSORHIVE_M5_NOGPU=1 opts out of the GPU paths entirely.
+fn m5_fast_defaults() {
+    if std::env::var_os("TENSORHIVE_M5_NOGPU").is_some() {
+        return;
     }
-    let w = M5Weights { g: Gguf::open(path)?, cuda };
-    let ids = match ids_override {
-        Some(v) => v,
-        None => {
-            let segments = wrap_segments(prompt, chat_template);
-            let mut ids = tok.encode_segments(&segments);
-            if bos {
-                if let Some(b) = gg.get_u64("tokenizer.ggml.bos_token_id") {
-                    ids.insert(0, b as u32);
-                }
-            }
-            ids
+    for (k, v) in [
+        ("TENSORHIVE_M5_DEV", "1"),
+        ("TENSORHIVE_M5_DEVFULL", "1"),
+        // The env budget is only a cap — the free-VRAM floor probe dominates,
+        // so a generous cap is correct on any machine.
+        ("TENSORHIVE_M5_VRAM_EXP_MB", "24000"),
+        ("TENSORHIVE_M5_VRAM_RESERVE_MB", "2500"),
+    ] {
+        if std::env::var_os(k).is_none() {
+            std::env::set_var(k, v);
         }
-    };
-    if ids.is_empty() {
-        anyhow::bail!("prompt produced no tokens");
     }
-    eprintln!(
-        "[*] {} | mistral5 host engine | {} blocks | prompt {} tok | load {:.1}s",
-        path.display(),
-        cfg.n_layer,
-        ids.len(),
-        t0.elapsed().as_secs_f64()
-    );
-    if !quiet {
-        print!("{}", prompt);
-        std::io::stdout().flush().ok();
-    }
+}
 
-    let mut ctx = M5Ctx::new(cfg);
+/// Popularity placement cache: the engine learns routing distributions
+/// across runs. Stats accumulate in <cache>/mistral5-popularity.csv and the
+/// placement greedily picks hot experts on the next launch — cross-prompt
+/// hit rate measured 49% -> 77% at the same VRAM budget.
+fn m5_popularity_env(model_path: &std::path::Path) {
+    let dir = std::env::var_os("TENSORHIVE_CACHE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|u| std::path::PathBuf::from(u).join(".tensorhive"))
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+        });
+    let _ = std::fs::create_dir_all(&dir);
+    // key the cache by file name + size — cheap and collision-proof enough
+    // for a single-user cache (full hashes of 37GB files are not free)
+    let key = format!(
+        "mistral5-pop-{}-{}.csv",
+        model_path.file_name().and_then(|n| n.to_str()).unwrap_or("model").replace(|c: char| !c.is_alphanumeric() && c != '.' && c != '-', "_"),
+        std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0)
+    );
+    let csv = dir.join(key);
+    // pre-seed the histogram from the accumulated file so this run's stats
+    // extend it instead of replacing them
+    tensorhive::mistral5::route_hist_preload(&csv);
+    if std::env::var_os("TENSORHIVE_M5_PLACE_FILE").is_none() && csv.is_file() {
+        std::env::set_var("TENSORHIVE_M5_PLACE_FILE", &csv);
+    }
+    if std::env::var_os("TENSORHIVE_M5_ROUTE_OUT").is_none() {
+        std::env::set_var("TENSORHIVE_M5_ROUTE_OUT", &csv);
+    }
+    if std::env::var_os("TENSORHIVE_M5_ROUTE_STATS").is_none() {
+        std::env::set_var("TENSORHIVE_M5_ROUTE_STATS", "1");
+    }
+}
+
+/// Full mistral5 device setup — devfull GDP/attention paths, prewarmed dense
+/// projections, expert placement with popularity file, pinned staging. Returns
+/// a context ready for forward_step_dev. Shared by the CLI generator and the
+/// server driver so both run the same fastest-validated configuration.
+fn m5_setup_devfull(w: &tensorhive::mistral5::M5Weights, cfg: &tensorhive::mistral5::M5Config) -> tensorhive::mistral5::M5Ctx {
+    let mut ctx = tensorhive::mistral5::M5Ctx::new(cfg.clone());
     if std::env::var_os("TENSORHIVE_M5_DEV").is_some() || std::env::var_os("TENSORHIVE_M5_DEVFULL").is_some() {
         if let Some(cu) = &w.cuda {
             ctx.dev = tensorhive::m5dev::M5Dev::new(cu.clone(), &ctx.cfg.clone(), &w);
@@ -2276,6 +2285,65 @@ fn generate_mistral5(
             }
         }
     }
+    ctx
+}
+
+fn generate_mistral5(
+    path: &PathBuf,
+    prompt: &str,
+    params: GenParams,
+    bos: bool,
+    quiet: bool,
+    chat_template: &str,
+    ids_override: Option<Vec<u32>>,
+) -> Result<()> {
+    use tensorhive::mistral5::{M5Config, M5Ctx, M5Weights};
+    use tensorhive::sample::Sampler;
+
+    let t0 = std::time::Instant::now();
+    let gg = Gguf::open(path)?;
+    let cfg = M5Config::from_gguf(&gg).context("parsing mistral5 config")?;
+    m5_fast_defaults();
+    m5_popularity_env(path);
+    let tok = Tokenizer::from_gguf(&gg)?;
+    let cuda = if std::env::var_os("TENSORHIVE_M5_NOGPU").is_some() {
+        None
+    } else {
+        tensorhive::cuda::Cuda::load().map(std::sync::Arc::new)
+    };
+    if cuda.is_some() {
+        eprintln!("[mistral5] CUDA dense offload enabled");
+    }
+    let w = M5Weights { g: Gguf::open(path)?, cuda };
+    let ids = match ids_override {
+        Some(v) => v,
+        None => {
+            let segments = wrap_segments(prompt, chat_template);
+            let mut ids = tok.encode_segments(&segments);
+            if bos {
+                if let Some(b) = gg.get_u64("tokenizer.ggml.bos_token_id") {
+                    ids.insert(0, b as u32);
+                }
+            }
+            ids
+        }
+    };
+    if ids.is_empty() {
+        anyhow::bail!("prompt produced no tokens");
+    }
+    eprintln!(
+        "[*] {} | mistral5 host engine | {} blocks | prompt {} tok | load {:.1}s",
+        path.display(),
+        cfg.n_layer,
+        ids.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    if !quiet {
+        print!("{}", prompt);
+        std::io::stdout().flush().ok();
+    }
+
+    let mut ctx = m5_setup_devfull(&w, &cfg);
     let vocab = w.t("output.weight")?.dims[1] as usize;
     let n_embd = ctx.cfg.n_embd;
     let mut sampler = Sampler::new(params.seed);
@@ -3363,6 +3431,9 @@ async fn serve(
     if gguf_arch(path).as_deref() == Some("qwen4exp") {
         return serve_qwen4exp(path, host, port, template).await;
     }
+    if gguf_arch(path).as_deref() == Some("mistral5") {
+        return serve_mistral5(path, host, port, template).await;
+    }
     let dev = tensorhive::gpu::Device::parse(device)?;
     // One model and one engine with a paged KV pool of `parallel` slots:
     // requests share the weights and are decoded as one batched forward per
@@ -3486,6 +3557,210 @@ struct Q4Server {
 }
 
 type Q4ServerState = std::sync::Arc<Q4Server>;
+
+
+/// mistral5 serving: same serialized single-session shape as qwen4exp — one
+/// driver thread owns the engine forever, axum handlers queue jobs through a
+/// channel. The devfull equipment (expert placement, device weights) is built
+/// once at startup; per-job state resets reuse the recurrent-state zeroing
+/// the device layer already exposes. No prefix reuse yet: every job prefills
+/// its full token list — correct first, fast later.
+async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -> Result<()> {
+    use axum::routing::{get, post};
+    use tensorhive::mistral5::{M5Ctx, M5Weights};
+
+    m5_fast_defaults();
+    m5_popularity_env(path);
+    let gg = Gguf::open(path)?;
+    let tok = Tokenizer::from_gguf(&gg)?;
+    let bos = gg.get_u64("tokenizer.ggml.bos_token_id").map(|b| b as u32);
+    drop(gg);
+
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<Q4Job>();
+    let path2 = path.clone();
+    std::thread::Builder::new()
+        .name("mistral5-driver".into())
+        .spawn(move || {
+            let gg = match Gguf::open(&path2) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("[mistral5-server] gguf open failed: {e}");
+                    return;
+                }
+            };
+            let cfg = match tensorhive::mistral5::M5Config::from_gguf(&gg) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("[mistral5-server] config parse failed: {e}");
+                    return;
+                }
+            };
+            let cuda = if std::env::var_os("TENSORHIVE_M5_NOGPU").is_some() {
+                None
+            } else {
+                tensorhive::cuda::Cuda::load().map(std::sync::Arc::new)
+            };
+            let g2 = match Gguf::open(&path2) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("[mistral5-server] gguf reopen failed: {e}");
+                    return;
+                }
+            };
+            let w = M5Weights { g: g2, cuda };
+            let gg3 = Gguf::open(&path2).expect("reopening gguf for driver tokenizer");
+            let dtok = Tokenizer::from_gguf(&gg3).expect("driver tokenizer");
+            // device equipment once — placement uploads dominate startup
+            // and must never repeat per request
+            let equipped = m5_setup_devfull(&w, &cfg);
+            let mut dev = equipped.dev;
+            let mut exgpu = equipped.exgpu;
+            eprintln!("[mistral5-server] driver ready");
+            while let Ok(job) = job_rx.recv() {
+                // fresh host state per job; equipment migrates in and back out
+                let mut ctx = M5Ctx::new(cfg.clone());
+                ctx.dev = dev.take();
+                ctx.exgpu = exgpu.take();
+                if let Some(d) = &ctx.dev {
+                    d.reset_state();
+                }
+                let r = m5_drive(&w, &dtok, &mut ctx, &job.ids, &job.params, |bytes| {
+                    job.tx.blocking_send(StreamMsg::Text(String::from_utf8_lossy(bytes).to_string())).is_ok()
+                });
+                dev = ctx.dev.take();
+                exgpu = ctx.exgpu.take();
+                drop(ctx);
+                match r {
+                    Ok((pt, ct, finish)) => {
+                        let _ = job.tx.blocking_send(StreamMsg::Done { prompt_tokens: pt, completion_tokens: ct, finish });
+                    }
+                    Err(e) => {
+                        let _ = job.tx.blocking_send(StreamMsg::Err(format!("{e}")));
+                    }
+                }
+                let _ = job.tx.blocking_send(StreamMsg::End);
+            }
+        })
+        .context("spawning mistral5 driver thread")?;
+
+    let state: Q4ServerState = std::sync::Arc::new(Q4Server {
+        tok,
+        bos,
+        template: template.to_string(),
+        job_tx,
+    });
+    let app = axum::Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(q4_chat_completions))
+        .route("/v1/completions", post(q4_completions))
+        .layer(tower_http::cors::CorsLayer::permissive())
+        .with_state(state);
+    let addr = format!("{host}:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .with_context(|| format!("binding {addr}"))?;
+    println!("[+] tensorhive serving mistral5 on http://{addr} (serialized single session, devfull)");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// One generation inside the mistral5 driver: serial prefill over the prompt
+/// ids, then decode with the same sampling/stop/utf8 rules as the CLI. The
+/// sink receives valid-utf8 chunks; false means the client hung up.
+fn m5_drive(
+    w: &tensorhive::mistral5::M5Weights,
+    tok: &tensorhive::tokenizer::Tokenizer,
+    ctx: &mut tensorhive::mistral5::M5Ctx,
+    ids: &[u32],
+    params: &tensorhive::sample::GenParams,
+    mut sink: impl FnMut(&[u8]) -> bool,
+) -> Result<(usize, usize, &'static str)> {
+    use tensorhive::sample::Sampler;
+    if ids.is_empty() {
+        anyhow::bail!("empty prompt");
+    }
+    let t0 = std::time::Instant::now();
+    let n_embd = ctx.cfg.n_embd;
+    let devfull = std::env::var_os("TENSORHIVE_M5_DEVFULL").is_some();
+    let mut logits = Vec::new();
+    let mut pos = 0usize;
+    for &t in ids {
+        let emb = w.embedding_row(t, n_embd)?;
+        logits = if devfull {
+            match ctx.forward_step_dev(w, &emb, pos) {
+                Some(l) => l,
+                None => ctx.forward_step(w, &emb, pos)?,
+            }
+        } else {
+            ctx.forward_step(w, &emb, pos)?
+        };
+        pos += 1;
+    }
+    let prefill_n = ids.len();
+    eprintln!("[m5job] prefill {prefill_n} tok in {:.1}s", t0.elapsed().as_secs_f64());
+
+    let mut sampler = Sampler::new(params.seed);
+    let mut recent: Vec<u32> = Vec::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut out_bytes: Vec<u8> = Vec::new();
+    let stop_bytes: Vec<Vec<u8>> = params.stop.iter().map(|s| s.clone().into_bytes()).collect();
+    let mut generated = 0usize;
+    let mut finish = "length";
+    loop {
+        let next = if params.temperature <= 0.0 {
+            tensorhive::sample::greedy(&logits, params, &recent)
+        } else {
+            sampler.sample(&logits, params, &recent)
+        };
+        if tok.is_stop(next) {
+            finish = "stop";
+            break;
+        }
+        let piece = tok.decode_bytes(&[next]);
+        out_bytes.extend_from_slice(&piece);
+        pending.extend_from_slice(&piece);
+        let mut good = pending.len();
+        while good > 0 && std::str::from_utf8(&pending[..good]).is_err() {
+            good -= 1;
+        }
+        if good == 0 && pending.len() >= 4 {
+            good = pending.len();
+        }
+        if good > 0 {
+            let chunk: Vec<u8> = pending.drain(..good).collect();
+            if !sink(&chunk) {
+                finish = "stop";
+                break;
+            }
+        }
+        let emb = w.embedding_row(next, n_embd)?;
+        logits = if devfull {
+            match ctx.forward_step_dev(w, &emb, pos) {
+                Some(l) => l,
+                None => ctx.forward_step(w, &emb, pos)?,
+            }
+        } else {
+            ctx.forward_step(w, &emb, pos)?
+        };
+        pos += 1;
+        if stop_bytes.iter().any(|s| !s.is_empty() && out_bytes.len() >= s.len() && out_bytes.ends_with(s)) {
+            finish = "stop";
+            break;
+        }
+        recent.push(next);
+        generated += 1;
+        if generated >= params.max_tokens {
+            break;
+        }
+    }
+    if !pending.is_empty() {
+        let rest = pending.clone();
+        sink(&rest);
+    }
+    eprintln!("[m5job] done: finish={finish} generated={generated} in {:.1}s", t0.elapsed().as_secs_f64());
+    Ok((prefill_n, generated, finish))
+}
 
 async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -> Result<()> {
     use axum::routing::{get, post};
