@@ -382,6 +382,8 @@ static T_MOE_EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 pub static T_DENSE_FFN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static T_HEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static T_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static M5_HIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static M5_MISS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn prof_dump() {
     use std::sync::atomic::Ordering;
@@ -395,6 +397,10 @@ pub fn prof_dump() {
         "[m5dev] per-step ms: syncwait {:.2} chain {:.2} headsync {:.2}",
         f(&T_DEV_SYNCWAIT), f(&T_DEV_CHAIN), f(&T_DEV_HEAD)
     );
+    let hit = M5_HIT.load(Ordering::Relaxed) as f64;
+    let miss = M5_MISS.load(Ordering::Relaxed) as f64;
+    eprintln!("[m5exp] hit rate {:.1}% ({} hits {} misses, {:.1} misses/token)",
+        hit * 100.0 / (hit + miss).max(1.0), hit as u64, miss as u64, miss / steps as f64);
 }
 
 // ---------- scalar helpers (match reference exactly) ----------
@@ -1172,6 +1178,14 @@ impl M5Ctx {
                     let exps: Vec<f32> = lsigs.iter().map(|v| (v - m_ls).exp()).collect();
                     let denom: f32 = exps.iter().sum();
                     let weights: Vec<f32> = exps.iter().map(|v| cfg.routed_scale * v / denom).collect();
+                    if std::env::var_os("TENSORHIVE_M5_ROUTE_STATS").is_some() {
+                        let mm = ROUTE_HIST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                        if let Ok(mut h) = mm.lock() {
+                            for &e in ranked.iter() {
+                                *h.entry((il, e)).or_insert(0) += 1;
+                            }
+                        }
+                    }
                     if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} router done"); }
                     let up_name = format!("blk.{il}.ffn_up_exps.weight");
                     let dn_name = format!("blk.{il}.ffn_down_exps.weight");
@@ -1314,23 +1328,42 @@ impl M5Ctx {
                 let pinned_usize: Vec<usize> = eg.pinned.iter().map(|p| *p as usize).collect();
                 let up_b = eg.up_bytes;
                 let dn_b = eg.dn_bytes;
+                // per-slot pipeline: submit each slot's DMA immediately after its
+                // staging memcpy completes — the copy engine drains the queue while
+                // remaining slots are still being staged. cudaMemcpyAsync submission
+                // is thread-safe; ordering within the stream is submission order,
+                // which does not matter here (slots are disjoint).
+                struct SendUsize(usize);
+                unsafe impl Send for SendUsize {}
+                unsafe impl Sync for SendUsize {}
+                let scratch_base = SendUsize(eg.up_scratch.ptr() as usize);
+                let stream_us = SendUsize(eg.upload_stream as usize);
+                let n_dma_fail = std::sync::atomic::AtomicUsize::new(0);
                 jobs2.par_iter().for_each(|(ex, slot)| {
                     let up_off = ex * fe * up_rb;
                     let dn_off = ex * ld * dn_rb;
                     let pin = pinned_usize[*slot] as *mut u8;
-                    unsafe {
+                    let ok = unsafe {
                         std::ptr::copy_nonoverlapping(up_data[up_off..].as_ptr(), pin, up_b);
                         std::ptr::copy_nonoverlapping(dn_data[dn_off..].as_ptr(), pin.add(up_b), dn_b);
+                        let slot_base = (scratch_base.0 as *mut u8).add(slot * slot_bytes);
+                        cu.memcpy_async_htod(
+                            slot_base as *mut std::ffi::c_void,
+                            pin as *const std::ffi::c_void,
+                            slot_bytes,
+                            stream_us.0 as *mut std::ffi::c_void,
+                        )
+                    };
+                    if !ok {
+                        n_dma_fail.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 });
+                if n_dma_fail.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                    return false;
+                }
                 for (tp, _ex, slot) in miss_jobs.iter().copied() {
                     let slot_base = unsafe { (eg.up_scratch.ptr() as *mut u8).add(slot * slot_bytes) };
-                    let ud = slot_base as *mut std::ffi::c_void;
-                    let pin = eg.pinned[slot];
-                    if !cu.memcpy_async_htod(ud, pin as *const std::ffi::c_void, slot_bytes, eg.upload_stream) {
-                        return false;
-                    }
-                    table[tp] = ud as u64;
+                    table[tp] = slot_base as u64;
                 }
                 cu.sync_stream(eg.upload_stream);
             } else {
@@ -1349,6 +1382,11 @@ impl M5Ctx {
                     table[tp] = ud as u64;
                 }
             }
+        }
+        {
+            use std::sync::atomic::Ordering;
+            M5_HIT.fetch_add((ranked.len() - miss_jobs.len()) as u64, Ordering::Relaxed);
+            M5_MISS.fetch_add(miss_jobs.len() as u64, Ordering::Relaxed);
         }
         let table_bytes: Vec<u8> = table.iter().flat_map(|p| p.to_le_bytes()).collect();
         if !cu.upload_bytes_raw(eg.ptrs_dev.ptr(), &table_bytes) {
@@ -1476,6 +1514,11 @@ impl M5Ctx {
             }
         }
         // upload pointer table + weights, launch the two fused kernels
+        {
+            use std::sync::atomic::Ordering;
+            M5_HIT.fetch_add((ranked.len() - miss_jobs.len()) as u64, Ordering::Relaxed);
+            M5_MISS.fetch_add(miss_jobs.len() as u64, Ordering::Relaxed);
+        }
         let table_bytes: Vec<u8> = table.iter().flat_map(|p| p.to_le_bytes()).collect();
         if !cu.upload_bytes_raw(eg.ptrs_dev.ptr(), &table_bytes) {
             return Ok(false);
