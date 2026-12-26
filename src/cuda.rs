@@ -9484,4 +9484,59 @@ mod tests {
             );
         }
     }
+
+    /// T1-07: m5_moe_down writes K weighted partials laid out part[k*LD+row]
+    /// and the reduction must sum them in fixed order. The mistral5 expert
+    /// chain reduces IN-PLACE (out == part), which is only safe because every
+    /// thread reads all its inputs strictly before its single write — this
+    /// test proves both the arithmetic and the aliasing safety on hardware.
+    #[test]
+    fn m5_moe_down_reduce_matches_cpu_inplace_and_outofplace() {
+        let Some(cu) = Cuda::load() else {
+            return;
+        };
+        if !cu.device_ready() {
+            return;
+        }
+        let ld = 512usize;
+        for k in [4usize, 8] {
+            // deterministic pseudo-random partials — sin-mix like elsewhere
+            let part: Vec<f32> = (0..k * ld)
+                .map(|i| ((i as f32) * 0.37 + k as f32).sin() * 2.0)
+                .collect();
+            let want: Vec<f32> = (0..ld)
+                .map(|row| (0..k).map(|kk| part[kk * ld + row]).sum::<f32>())
+                .collect();
+            // out-of-place: reduce into a separate buffer
+            let dev_part = cu.alloc_buf(k * ld * 4).unwrap();
+            let dev_out = cu.alloc_buf(ld * 4).unwrap();
+            assert!(cu.upload(&dev_part, &part));
+            assert!(cu.launch_m5_moe_down_reduce(dev_out.ptr(), dev_part.ptr(), k, ld));
+            assert!(cu.sync_dev());
+            let mut got = vec![0f32; ld];
+            assert!(cu.download(&dev_out, &mut got));
+            for row in 0..ld {
+                assert!(
+                    (got[row] - want[row]).abs() < 1e-4,
+                    "out-of-place k{k} row{row}: want {} got {}",
+                    want[row],
+                    got[row]
+                );
+            }
+            // in-place: fresh upload, reduce onto itself, first ld floats
+            assert!(cu.upload(&dev_part, &part));
+            assert!(cu.launch_m5_moe_down_reduce(dev_part.ptr(), dev_part.ptr(), k, ld));
+            assert!(cu.sync_dev());
+            let mut got2 = vec![0f32; ld];
+            assert!(cu.download(&dev_part, &mut got2));
+            for row in 0..ld {
+                assert!(
+                    (got2[row] - want[row]).abs() < 1e-4,
+                    "in-place k{k} row{row}: want {} got {}",
+                    want[row],
+                    got2[row]
+                );
+            }
+        }
+    }
 }
