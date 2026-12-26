@@ -617,9 +617,8 @@ impl ReadPool {
                         let mut ok = false;
                         if t.fpos.0 >= 0 {
                             if let Some(f) = files.get(t.fpos.0 as usize) {
-                                use crate::posread::SeekRead;
                                 let dstd = std::slice::from_raw_parts_mut(t.dst, t.len);
-                                ok = f.seek_read(dstd, t.fpos.1).is_ok();
+                                ok = crate::posread::read_full_at(f, dstd, t.fpos.1).is_ok();
                             }
                         }
                         if !ok {
@@ -722,9 +721,8 @@ unsafe fn upload_piece(
         let mut direct = false;
         if fpos.0 >= 0 && !quant::needs_q8_requant(dtype) {
             if let Some(f) = shard_files.get(fpos.0 as usize) {
-                use crate::posread::SeekRead;
                 let dst = std::slice::from_raw_parts_mut(slot, eff_len);
-                if f.seek_read(dst, fpos.1).is_ok() {
+                if crate::posread::read_full_at(f, dst, fpos.1).is_ok() {
                     direct = true;
                 }
             }
@@ -860,9 +858,8 @@ unsafe fn upload_expert_pipelined(
                     }
                     if !direct && fpos.0 >= 0 {
                         if let Some(f) = shard_files.get(fpos.0 as usize) {
-                            use crate::posread::SeekRead;
                             let dstd = std::slice::from_raw_parts_mut(region, src_len);
-                            if f.seek_read(dstd, fpos.1).is_ok() {
+                            if crate::posread::read_full_at(f, dstd, fpos.1).is_ok() {
                                 direct = true;
                             }
                         }
