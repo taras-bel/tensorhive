@@ -3,7 +3,7 @@
 # this directory are valid only while every hash matches the source tree.
 # Regenerate on a CUDA machine with TENSORHIVE_PTX_REFRESH=1 in the
 # environment of `cargo build` and commit the updated prebuilt/ contents.
-# generator: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin\nvcc.exe (Cuda compilation tools, release 13.5, V13.5.37)
+# generator: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin\nvcc.exe (Cuda compilation tools, release 13.3, V13.3.73)
 818a71a6e26582b1b21e18e9d67dd49540cc4907adcf8613210ebcaa4f996e9a  src/cuda/kernels.cu
 c57791da31a3afc3429e5c2ea39e8973b9bf7e4a48095543caf8f07c22dc5422  src/cuda/mmq/common-arch.cuh
 748b955e013b834f90cc209c9d4e6e1471bea4867b1b2644ab8237f25593508a  src/cuda/mmq/common-context.cuh

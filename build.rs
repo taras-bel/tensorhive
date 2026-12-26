@@ -270,11 +270,10 @@ fn nvcc_binary_in(dir: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Scan installed CUDA toolkits, NEWEST first: forward compatibility of the
-/// emitted PTX comes from the explicit -arch=compute_XX flags (not from the
-/// toolkit version), while newer nvcc carries codegen fixes and supports
-/// newer host compilers.
-fn toolkit_nvcc() -> Option<PathBuf> {
+/// All toolkit nvcc binaries found in the standard roots, newest first by
+/// parsed version (lexical ordering breaks on v12 vs v13 comparisons once
+/// minor versions differ in width).
+fn toolkit_nvcc_all() -> Vec<PathBuf> {
     let roots = if cfg!(windows) {
         vec![PathBuf::from(
             r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA",
@@ -293,8 +292,77 @@ fn toolkit_nvcc() -> Option<PathBuf> {
             }
         }
     }
-    found.sort();
-    found.into_iter().next_back()
+    found.sort_by(|a, b| {
+        nvcc_version(b)
+            .cmp(&nvcc_version(a))
+    });
+    found
+}
+
+/// Parse "X.Y" following a marker in a version string.
+fn parse_version_after(text: &str, marker: &str) -> Option<(u32, u32)> {
+    let pos = text.find(marker)?;
+    let rest = text[pos + marker.len()..].trim_start();
+    let mut major = String::new();
+    let mut minor = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.peek() {
+        if c.is_ascii_digit() {
+            major.push(*c);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if chars.peek() != Some(&'.') {
+        return None;
+    }
+    chars.next();
+    while let Some(c) = chars.peek() {
+        if c.is_ascii_digit() {
+            minor.push(*c);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// (major, minor) of a nvcc binary, parsed from `nvcc --version`.
+fn nvcc_version(nvcc: &Path) -> Option<(u32, u32)> {
+    let o = Command::new(nvcc).arg("--version").output().ok()?;
+    let text = String::from_utf8_lossy(&o.stdout);
+    text.lines()
+        .find_map(|l| parse_version_after(l, "release "))
+}
+
+/// CUDA version the installed DRIVER supports (its JIT ceiling), parsed from
+/// nvidia-smi — "CUDA UMD Version: X.Y" in the new format, "CUDA Version: X.Y"
+/// in the classic one. None when no driver is present (CI build machines).
+///
+/// Why this matters: nvcc always stamps the embedded PTX with ITS OWN newest
+/// ISA version (a CUDA 13.5 toolkit writes .version 9.5 even when targeting
+/// compute_80), and the driver JIT refuses anything above its own CUDA level
+/// with CUDA_ERROR_UNSUPPORTED_PTX_VERSION (222). Picking "the newest
+/// toolkit" blind is exactly how a perfectly healthy machine ends up with a
+/// module that cannot load: toolkit 13.5 + driver UMD 13.3 = dead kernels.
+fn driver_cuda_version() -> Option<(u32, u32)> {
+    let exe = if cfg!(windows) { "nvidia-smi.exe" } else { "nvidia-smi" };
+    let out = Command::new(exe).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(v) = parse_version_after(line, "CUDA UMD Version:") {
+            return Some(v);
+        }
+        if let Some(v) = parse_version_after(line, "CUDA Version:") {
+            return Some(v);
+        }
+    }
+    None
 }
 
 fn nvcc_version_desc(nvcc: &Path) -> String {
@@ -322,25 +390,100 @@ fn find_nvcc() -> Option<PathBuf> {
     if env::var("TENSORHIVE_NO_NVCC").map(|v| v == "1").unwrap_or(false) {
         return None;
     }
+    // Candidates in priority order: explicit NVCC env, deliberate CUDA_HOME,
+    // installer-set CUDA_PATH, the toolkit scan (newest first), bare PATH.
+    // Every candidate is filtered against the DRIVER's CUDA level when one
+    // is installed: a toolkit newer than the driver emits PTX the driver
+    // JIT cannot load (CUDA_ERROR_UNSUPPORTED_PTX_VERSION), so "newest" is
+    // only right when the driver agrees. An explicit user pin that violates
+    // the ceiling is still honored — with a loud warning, because a broken
+    // GPU path that was at least announced is a different beast entirely.
+    let mut candidates: Vec<(PathBuf, String, bool)> = Vec::new();
     if let Ok(v) = env::var("NVCC") {
         let p = PathBuf::from(v);
         if p.exists() {
-            return Some(p);
+            candidates.push((p, "NVCC env (explicit pin)".to_string(), true));
         }
     }
-    for var in ["CUDA_PATH", "CUDA_HOME"] {
+    for (var, tag) in [("CUDA_HOME", "CUDA_HOME"), ("CUDA_PATH", "CUDA_PATH")] {
         if let Ok(v) = env::var(var) {
             if let Some(nvcc) = nvcc_binary_in(&PathBuf::from(v)) {
-                return Some(nvcc);
+                // CUDA_HOME is a deliberate pin; CUDA_PATH is set system-wide by the
+                // toolkit installer on Windows — ambient, not intent.
+                let deliberate = var == "CUDA_HOME";
+                candidates.push((nvcc, format!("{tag} env"), deliberate));
             }
         }
     }
-    if let Some(p) = toolkit_nvcc() {
-        return Some(p);
+    for nvcc in toolkit_nvcc_all() {
+        candidates.push((nvcc, "toolkit scan".to_string(), false));
     }
     let bare = PathBuf::from(if cfg!(windows) { "nvcc.exe" } else { "nvcc" });
     if Command::new(&bare).arg("--version").output().is_ok() {
-        return Some(bare);
+        candidates.push((bare, "PATH".to_string(), false));
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    // Dedupe identical paths, keep first (highest-priority) occurrence.
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|(p, _, _)| seen.insert(p.clone()));
+
+    let driver = driver_cuda_version();
+    if let Some((dmaj, dmin)) = driver {
+        println!("cargo:warning=driver CUDA ceiling: {dmaj}.{dmin} (JIT refuses PTX from newer toolkits)");
+    }
+    let versioned: Vec<(PathBuf, String, bool, Option<(u32, u32)>)> = candidates
+        .into_iter()
+        .map(|(p, tag, explicit)| {
+            let v = nvcc_version(&p);
+            (p, tag, explicit, v)
+        })
+        .collect();
+    let compatible = |(p, tag, explicit, v): &(PathBuf, String, bool, Option<(u32, u32)>)| -> bool {
+        match (driver, v) {
+            (Some(d), Some(tv)) if *tv > d => {
+                if *explicit {
+                    println!(
+                        "cargo:warning=WARNING: explicit {} nvcc {} is CUDA {:?}, ABOVE the driver ceiling {:?} — honored because you pinned it, but the embedded PTX will JIT-fail on THIS machine (fine when deploying elsewhere)",
+                        tag,
+                        p.display(),
+                        v,
+                        driver
+                    );
+                    true
+                } else {
+                    println!(
+                        "cargo:warning=skipping {} nvcc {} — CUDA {:?} emits PTX above the driver ceiling {:?}; it would JIT-fail at runtime",
+                        tag,
+                        p.display(),
+                        v,
+                        driver
+                    );
+                    false
+                }
+            }
+            _ => true,
+        }
+    };
+    if let Some((p, _, _, _)) = versioned.iter().find(|c| compatible(c)) {
+        return Some(p.clone());
+    }
+    // Every candidate is newer than the driver: take the LOWEST-version one —
+    // it has the best JIT odds — and shout about it, because the right fix is
+    // a driver update or a CUDA_HOME pin, not silent agreement.
+    if let Some((p, tag, _explicit, v)) = versioned
+        .iter()
+        .min_by(|a, b| a.3.cmp(&b.3))
+    {
+        println!(
+            "cargo:warning=all nvcc candidates exceed the driver CUDA ceiling {:?}; using lowest-version {} ({:?} via {}) — embedded PTX may still be too new, update the driver or pin CUDA_HOME",
+            driver,
+            p.display(),
+            v,
+            tag
+        );
+        return Some(p.clone());
     }
     None
 }
