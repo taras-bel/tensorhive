@@ -315,7 +315,13 @@ fn nvcc_version_desc(nvcc: &Path) -> String {
 /// Resolve the nvcc to use, most explicit first:
 /// NVCC env (exact binary) -> CUDA_PATH -> CUDA_HOME -> newest toolkit scan ->
 /// plain "nvcc" if it is actually runnable from PATH.
+/// TENSORHIVE_NO_NVCC=1 forces the vendored path even on toolkit machines —
+/// exists so the freshness contract itself is testable (and CI can exercise
+/// exactly what a toolkit-less user machine will hit).
 fn find_nvcc() -> Option<PathBuf> {
+    if env::var("TENSORHIVE_NO_NVCC").map(|v| v == "1").unwrap_or(false) {
+        return None;
+    }
     if let Ok(v) = env::var("NVCC") {
         let p = PathBuf::from(v);
         if p.exists() {
@@ -385,6 +391,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=TENSORHIVE_PTX_REFRESH");
+    println!("cargo:rerun-if-env-changed=TENSORHIVE_NO_NVCC");
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let hashes = source_hashes();
     let nvcc = find_nvcc();
