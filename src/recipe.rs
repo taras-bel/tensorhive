@@ -281,7 +281,12 @@ pub const KNOWN_ARCHS: &[&str] = &[
     "llama", "mistral", "mixtral", "qwen2", "qwen2moe", "qwen2vl", "qwen3",
     "qwen3moe", "gemma", "gemma2", "gemma3", "gptneox", "gptj", "gpt2",
     "falcon", "phi", "phi2", "phi3", "stablelm", "openelm", "olmo", "olmo2",
-    "grok", "deepseek2", "muse-glimmer",
+    "grok", "muse-glimmer",
+    // NOTE: "deepseek2" was removed — it passed semantic validation as
+    // "known" while MLA (multi-head latent attention, the defining feature
+    // of the architecture) is implemented nowhere in this engine. Running it
+    // through generic attention is not deepseek2 and produces silently wrong
+    // logits. validate() below carries an explicit defect with the reason.
 ];
 
 /// ggml dtype ids the operator plan can lower to a registry dtype. Mirror
@@ -341,11 +346,21 @@ impl CompatReport {
 pub fn validate(r: &Recipe) -> CompatReport {
     let mut rep = CompatReport::default();
 
+    if r.arch == "deepseek2" {
+        rep.semantic.push(
+            "deepseek2 requires MLA (multi-head latent attention) with absorbed \
+             projections; this engine implements no MLA path — generic attention \
+             over these weights is not deepseek2 and its logits are wrong by \
+             construction"
+                .to_string(),
+        );
+    }
     if r.arch == "qwen4exp" {
         rep.structural.push(
             "qwen4exp combines hybrid SSM/GDN layers, QSA compressed attention, \
-             hyper-connections and PLE n-gram embeddings; this engine can read \
-             and inspect the GGUF but does not implement that forward pass"
+             hyper-connections and PLE n-gram embeddings; the generic forward \
+             pass cannot execute that graph — use the dedicated qwen4exp engine \
+             (the engine implements it; this validator guards the generic path)"
                 .to_string(),
         );
     }
