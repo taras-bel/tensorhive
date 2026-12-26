@@ -8592,6 +8592,24 @@ mod tests {
     /// Split-K paged decode attention must match the reference single-block kernel.
     #[test]
     fn attn_paged_sk_matches_batch() {
+        // TENSORHIVE_NO_PSK gates the wrapper under test, so a leaked pin from
+        // a concurrently running engine test would fail the launch asserts
+        // rather than the numerics. Serialize and sanitize.
+        let _gpu = crate::engine::tests::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_psk = std::env::var("TENSORHIVE_NO_PSK").ok();
+        unsafe { std::env::remove_var("TENSORHIVE_NO_PSK") };
+        struct PskRestore(Option<String>);
+        impl Drop for PskRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(v) => std::env::set_var("TENSORHIVE_NO_PSK", v),
+                        None => std::env::remove_var("TENSORHIVE_NO_PSK"),
+                    }
+                }
+            }
+        }
+        let _psk = PskRestore(saved_psk);
         let Some(cu) = Cuda::load() else { return; };
         if !cu.device_ready() { return; }
         let (nh, nkv, hd, ctx) = (32usize, 2usize, 128usize, 4096usize);

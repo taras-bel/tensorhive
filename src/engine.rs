@@ -9119,6 +9119,7 @@ pub(crate) mod tests {
     /// Setting the cancel flag from the token callback must stop generation.
     #[test]
     fn cancel_flag_stops_generation() {
+        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
         if !path.exists() {
             return;
@@ -9202,6 +9203,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore]
     fn mixed_decode_timing_probe() {
+        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
         if !path.exists() { return; }
         let dev = crate::gpu::Device::parse("cuda").unwrap();

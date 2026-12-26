@@ -303,6 +303,12 @@ static LAYER_EVTS: std::sync::OnceLock<std::sync::Mutex<Vec<EvtSync>>> = std::sy
 pub struct PromptCkpt {
     pub gdn_state: Vec<(usize, Vec<f32>)>,
     pub gdn_hist: Vec<(usize, Vec<f32>)>,
+    // Host-side GDN mirrors (T1-06): the host fallback paths step these
+    // rather than the device copies, so a rewind must restore them too —
+    // otherwise the first host excursion after a restore continues from
+    // post-generation state.
+    pub host_gdn_state: Vec<Vec<f32>>,
+    pub host_gdn_conv: Vec<Vec<f32>>,
     pub ple_convst: Option<Vec<f32>>,
     pub ple_dev_steps: u64,
     pub ple_host_steps: u64,
@@ -409,6 +415,56 @@ enum UploadState {
     /// served or mirrored. The entry is owed cleanup and the expert a retry
     /// budget before permanent host-zcopy demotion.
     Failed,
+}
+
+/// Host-state truncation core (T1-06), free of the engine so tests can run
+/// it on synthetic state. See the method wrapper for the full contract.
+fn truncate_host_state_impl(cfg: &Q4Config, st: &mut Q4State, pos: usize) {
+    let nkv = cfg.n_head_kv;
+    let hd = cfg.head_dim;
+    let idx_dim = cfg.idx_dim;
+    let ratio = cfg.compress_ratio;
+    for l in 0..cfg.n_layer {
+        if cfg.recurrent.get(l).copied().unwrap_or(false) {
+            continue;
+        }
+        if l >= st.kv_k.len() {
+            break;
+        }
+        st.kv_k[l].truncate(pos * nkv * hd);
+        st.kv_v[l].truncate(pos * nkv * hd);
+        st.idx_raw[l].truncate(pos * idx_dim);
+        if ratio > 0 {
+            // Blocks fully below pos keep their pooled entry; the block
+            // straddling pos is recomputed when re-appended positions
+            // complete it again.
+            st.idx_pooled[l].truncate(pos / ratio);
+        } else {
+            st.idx_pooled[l].clear();
+        }
+        st.kv_len[l] = pos;
+    }
+}
+
+/// Route-table invariant (T1-02): a zero-miss resolution is only sound when
+/// every consumed pointer is non-null — the GEMV phase dereferences the table
+/// unconditionally, so a null entry means device-address-0 access and a dead
+/// CUDA context. The shared-expert triple is part of the contract: it is
+/// copied into the table without a miss check by design (the doorbell
+/// protocol covers ranked experts only), which is why shared experts are
+/// permanently pinned in the cache.
+fn route_table_shared_invariant(triple: &[u64]) -> bool {
+    triple.len() == 3 && triple[0] != 0 && triple[1] != 0 && triple[2] != 0
+}
+
+/// Full-table variant: nmiss == 0 implies every ranked triple and the shared
+/// triple are non-null. `triples` is the flat per-expert mirror content
+/// (3 u64 per expert, shared expert triple included as the last entry).
+fn route_table_zero_miss_invariant(triples: &[u64], nmiss: usize) -> bool {
+    if nmiss != 0 {
+        return true;
+    }
+    triples.chunks_exact(3).all(|t| route_table_shared_invariant(t))
 }
 
 fn classify_upload(flag: u8) -> UploadState {
@@ -2991,6 +3047,18 @@ impl Q4Exp {
                 }
             }
         }
+        // Shared experts are a correctness invariant, not an optimization:
+        // route_resolve copies their device pointers unconditionally, so an
+        // evicted shared expert means a null-pointer GEMV and a dead CUDA
+        // context. Pin every layer's shared expert permanently — independent
+        // of TENSORHIVE_Q4_NOPIN, which only governs the popularity heuristic.
+        if let Some(ev) = &e.expv {
+            if let Ok(mut cache) = ev.lock() {
+                for l in 0..e.cfg.n_layer {
+                    cache.pin_set.insert((l, usize::MAX));
+                }
+            }
+        }
         if std::env::var_os("TENSORHIVE_Q4_CENSUS").is_some() {
             let cfgc = &e.cfg;
             eprintln!("[census] layers{} embd{} heads{}/{} hd{} idxh{} idxd{} idxtop{} rec{} nexp{} used{} ffexp{} shexp{} vocab{} hc{} hclr{}",
@@ -5415,6 +5483,14 @@ impl Q4Exp {
             }
         }
         if changed {
+            if std::env::var_os("TENSORHIVE_DEBUG_INVARIANTS").is_some() {
+                for l in 0..nl {
+                    let base = (l * 257 + 256) * 3;
+                    if !route_table_shared_invariant(&host[base..base + 3]) {
+                        eprintln!("[invariant] shared expert l{l} has null device pointers in the route mirror — the GEMV phase would dereference device address 0 (shared experts are pinned; this indicates a cache-invariant bug)");
+                    }
+                }
+            }
             if let Some(cu) = self.w.cuda.as_ref() {
                 let bytes: &[u8] = unsafe {
                     std::slice::from_raw_parts(host.as_ptr() as *const u8, host.len() * 8)
@@ -13064,6 +13140,20 @@ impl Q4Exp {
     /// is stable. Rewinding to prompt end lets the generation echo + new
     /// content re-encode and prefill in a few hundred tokens instead of
     /// re-prefilling the whole conversation.
+    /// Truncate every host-side piece of cross-position state to exactly
+    /// `pos` committed positions (T1-06). The QSA host buffers are
+    /// append-only in `qsa_maintain_select`, so a rewind that leaves stale
+    /// entries behind corrupts everything appended afterwards: new positions
+    /// land after the stale rows while attention indexes them by absolute
+    /// position. Pooled indexer blocks straddling the rewind point must be
+    /// recomputed on re-append — dropping them here is what makes that
+    /// happen. `kv_len` is set unconditionally (including zero): attention
+    /// layers have exactly `pos` committed entries after a rewind, by
+    /// construction.
+    pub fn truncate_host_state(&self, st: &mut Q4State, pos: usize) {
+        truncate_host_state_impl(&self.cfg, st, pos);
+    }
+
     pub fn capture_prompt_ckpt(&self, st: &Q4State) -> Option<PromptCkpt> {
         let cu = self.w.cuda.as_ref()?;
         if self.gdndev.is_empty() {
@@ -13107,6 +13197,8 @@ impl Q4Exp {
         Some(PromptCkpt {
             gdn_state,
             gdn_hist,
+            host_gdn_state: st.gdn_state.clone(),
+            host_gdn_conv: st.gdn_conv.clone(),
             ple_convst,
             ple_dev_steps: st.ple_dev_steps,
             ple_host_steps: st.ple_host_steps,
@@ -13141,6 +13233,20 @@ impl Q4Exp {
                 anyhow::bail!("ckpt restore hist upload l{l}");
             }
         }
+        if st.gdn_state.len() == ckpt.host_gdn_state.len() {
+            for (dst, src) in st.gdn_state.iter_mut().zip(ckpt.host_gdn_state.iter()) {
+                if dst.len() == src.len() {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+        if st.gdn_conv.len() == ckpt.host_gdn_conv.len() {
+            for (dst, src) in st.gdn_conv.iter_mut().zip(ckpt.host_gdn_conv.iter()) {
+                if dst.len() == src.len() {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
         if let Some(buf) = &ckpt.ple_convst {
             let pd = self.pledev.as_ref().ok_or_else(|| anyhow::anyhow!("ckpt restore missing pledev"))?;
             if !cu.upload(&pd.convst, buf) {
@@ -13153,7 +13259,7 @@ impl Q4Exp {
         if st.ple_conv.len() == ckpt.ple_conv.len() {
             st.ple_conv.copy_from_slice(&ckpt.ple_conv);
         }
-        st.kv_len.copy_from_slice(&ckpt.kv_len);
+        self.truncate_host_state(st, ckpt.pos);
         st.pos = ckpt.pos;
         st.tokens.truncate(ckpt.pos);
         // per-position PLE snapshots and pooled indexer entries beyond the
@@ -13246,12 +13352,11 @@ impl Q4Exp {
         // kv bookkeeping: positions are contiguous, so every attention layer
         // has exactly pos0+keep committed entries. Device kv slots need no
         // data movement — they are indexed by absolute position and stale
-        // rows simply get overwritten by the next window
-        for l in 0..cfg.n_layer {
-            if !cfg.recurrent[l] && st.kv_len[l] > 0 {
-                st.kv_len[l] = pos0 + keep;
-            }
-        }
+        // rows simply get overwritten by the next window. Host-side buffers
+        // are append-only, so they must be truncated explicitly — including
+        // the pooled indexer blocks straddling the rewind point and the
+        // kv_len bookkeeping itself (unconditionally, zero included).
+        self.truncate_host_state(st, pos0 + keep);
         st.pos = pos0 + keep;
         st.tokens.truncate(pos0 + keep);
         Ok(())
@@ -13515,6 +13620,167 @@ impl Q4Session {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn synthetic_cfg(n_layer: usize) -> Q4Config {
+        Q4Config {
+            n_layer,
+            n_embd: 16,
+            hc: 1,
+            hc_lr: 1,
+            eps: 1e-5,
+            vocab: 32,
+            ssm_d_conv: 2,
+            ssm_d_inner: 4,
+            ssm_d_state: 2,
+            ssm_dt_rank: 2,
+            ssm_n_group: 1,
+            n_head: 2,
+            n_head_kv: 2,
+            head_dim: 4,
+            idx_heads: 1,
+            idx_dim: 4,
+            idx_top_k: 8,
+            compress_ratio: 4,
+            recurrent: vec![false; n_layer],
+            n_expert: 2,
+            n_expert_used: 1,
+            ff_exp: 8,
+            ff_shexp: 8,
+            rope_dim: 4,
+            rope_base: 10000.0,
+            ple_layer: None,
+            ple_heads: 1,
+            ple_head_dim: 4,
+            ple_ngram: 1,
+            ple_mult: Vec::new(),
+            ple_off: Vec::new(),
+            ple_vocab: Vec::new(),
+            ple_eos: 0,
+            ple_img: 0,
+            ple_conv_kern: 1,
+        }
+    }
+
+    /// Simulate the append-only host path: position p contributes a
+    /// deterministic row keyed by (layer, position) so any staleness or
+    /// misplacement is visible in the final buffers. Mirrors the append
+    /// semantics of qsa_maintain_select including pooled-block completion.
+    fn synth_append(cfg: &Q4Config, st: &mut Q4State, l: usize, pos: usize, tag: f32) {
+        let nkv = cfg.n_head_kv;
+        let hd = cfg.head_dim;
+        let rowlen = nkv * hd;
+        let val = tag * 1000.0 + pos as f32;
+        st.kv_k[l].extend_from_slice(&vec![val; rowlen]);
+        st.kv_v[l].extend_from_slice(&vec![val + 0.5; rowlen]);
+        st.kv_len[l] += 1;
+        st.idx_raw[l].extend_from_slice(&vec![val + 0.25; cfg.idx_dim]);
+        let ratio = cfg.compress_ratio;
+        if ratio > 0 && (pos + 1) % ratio == 0 {
+            let block = pos / ratio;
+            while st.idx_pooled[l].len() <= block {
+                st.idx_pooled[l].push(None);
+            }
+            st.idx_pooled[l][block] = Some(vec![val + 0.75; cfg.idx_dim]);
+        }
+    }
+
+    #[test]
+    fn truncate_host_state_rollback_matches_fresh_prefill() {
+        // spec'd shape: prefix 20 -> continuation A to 30 -> rollback to 20
+        // -> continuation B to 28; final host state must equal a fresh
+        // prefill of prefix+B token for token.
+        let cfg = synthetic_cfg(2);
+        let mut st = Q4State::new(&cfg);
+        let mut st_ref = Q4State::new(&cfg);
+        for l in 0..2 {
+            for p in 0..20 {
+                synth_append(&cfg, &mut st, l, p, 1.0);
+                synth_append(&cfg, &mut st_ref, l, p, 1.0);
+            }
+            // continuation A — rewound away entirely
+            for p in 20..30 {
+                synth_append(&cfg, &mut st, l, p, 2.0);
+            }
+        }
+        // One rewind across all layers, then the kept branch on each layer;
+        // the reference appends prefix+B directly.
+        truncate_host_state_impl(&cfg, &mut st, 20);
+        for l in 0..2 {
+            for p in 20..28 {
+                synth_append(&cfg, &mut st, l, p, 3.0);
+                synth_append(&cfg, &mut st_ref, l, p, 3.0);
+            }
+        }
+        for l in 0..2 {
+            assert_eq!(st.kv_k[l], st_ref.kv_k[l], "kv_k l{l} diverged after rollback");
+            assert_eq!(st.kv_v[l], st_ref.kv_v[l], "kv_v l{l} diverged after rollback");
+            assert_eq!(st.idx_raw[l], st_ref.idx_raw[l], "idx_raw l{l} diverged");
+            assert_eq!(st.kv_len[l], st_ref.kv_len[l], "kv_len l{l} diverged");
+            let pooled_st: Vec<&Option<Vec<f32>>> = st.idx_pooled[l].iter().collect();
+            let pooled_ref: Vec<&Option<Vec<f32>>> = st_ref.idx_pooled[l].iter().collect();
+            assert_eq!(pooled_st.len(), pooled_ref.len(), "pooled block count l{l}");
+            for (b, (a, r)) in pooled_st.iter().zip(pooled_ref.iter()).enumerate() {
+                assert_eq!(a.is_some(), r.is_some(), "pooled block {b} presence l{l}");
+                if let (Some(x), Some(y)) = (a, r) {
+                    assert_eq!(x, y, "pooled block {b} content l{l}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncate_host_state_zero_and_midblock() {
+        let cfg = synthetic_cfg(1);
+        let mut st = Q4State::new(&cfg);
+        for p in 0..11 {
+            synth_append(&cfg, &mut st, 0, p, 1.0);
+        }
+        // rollback to exactly zero: everything cleared, kv_len resets
+        let mut stz = Q4State::new(&cfg);
+        for p in 0..11 {
+            synth_append(&cfg, &mut stz, 0, p, 1.0);
+        }
+        truncate_host_state_impl(&cfg, &mut stz, 0);
+        assert!(stz.kv_k[0].is_empty() && stz.kv_v[0].is_empty() && stz.idx_raw[0].is_empty());
+        assert_eq!(stz.kv_len[0], 0, "rollback to zero must reset kv_len");
+        assert!(stz.idx_pooled[0].is_empty());
+        // rollback into the middle of block 1 (positions 4..7): block 0
+        // survives complete, block 1's pooled entry is dropped for recompute
+        truncate_host_state_impl(&cfg, &mut st, 6);
+        assert_eq!(st.kv_len[0], 6);
+        assert_eq!(st.kv_k[0].len(), 6 * cfg.n_head_kv * cfg.head_dim);
+        assert_eq!(st.idx_pooled[0].len(), 1, "only the fully-committed block survives");
+        assert!(st.idx_pooled[0][0].is_some());
+    }
+
+    #[test]
+    fn route_table_invariant_zero_miss_requires_nonnull() {
+        // full table, zero miss: all pointers set — holds
+        let full: Vec<u64> = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
+        assert!(route_table_zero_miss_invariant(&full, 0));
+        // zero in any triple with zero miss — violated
+        let mut bad = full.clone();
+        bad[4] = 0;
+        assert!(!route_table_zero_miss_invariant(&bad, 0));
+        // shared-expert triple (last) null with zero miss — violated
+        let mut bad_shared = full.clone();
+        bad_shared[8] = 0;
+        assert!(!route_table_zero_miss_invariant(&bad_shared, 0));
+        // nonzero miss tolerates nulls — the doorbell protocol covers them
+        assert!(route_table_zero_miss_invariant(&bad, 2));
+        assert!(route_table_zero_miss_invariant(&bad_shared, 1));
+    }
+
+    #[test]
+    fn route_table_shared_triple_invariant() {
+        assert!(route_table_shared_invariant(&[1, 1, 1]));
+        assert!(!route_table_shared_invariant(&[0, 1, 1]));
+        assert!(!route_table_shared_invariant(&[1, 0, 1]));
+        assert!(!route_table_shared_invariant(&[1, 1, 0]));
+        assert!(!route_table_shared_invariant(&[0, 0, 0]));
+        assert!(!route_table_shared_invariant(&[1, 2]));
+    }
     use super::*;
 
     /// T1-01: the upload flag wire format is 0/1/2 magic numbers written by
