@@ -1,17 +1,17 @@
 fn main() {
     let path = std::env::args().nth(1).expect("model path");
-    let model = tensorhive::model::Model::open(std::path::Path::new(&path)).expect("load");
+    let model = onyxine::model::Model::open(std::path::Path::new(&path)).expect("load");
     let cfg = &model.cfg;
     println!("arch {:?} layers {} moe {}", cfg.arch, cfg.n_layer, cfg.is_moe());
     let moe_ffn = cfg.is_moe() && model.has("blk.0.ffn_gate_exps.weight");
     println!("moe_ffn {}", moe_ffn);
-    let supported = |t: &tensorhive::gguf::TensorInfo| {
+    let supported = |t: &onyxine::gguf::TensorInfo| {
         t.dims.len() >= 2 && matches!(t.dtype,
-            tensorhive::quant::GGML_TYPE_Q4_K | tensorhive::quant::GGML_TYPE_Q6_K
-            | tensorhive::quant::GGML_TYPE_Q8_0 | tensorhive::quant::GGML_TYPE_Q2_K
-            | tensorhive::quant::GGML_TYPE_Q3_K | tensorhive::quant::GGML_TYPE_Q5_K
-            | tensorhive::quant::GGML_TYPE_Q4_0 | tensorhive::quant::GGML_TYPE_Q5_0
-            | tensorhive::quant::GGML_TYPE_Q5_1 | tensorhive::quant::GGML_TYPE_F16)
+            onyxine::quant::GGML_TYPE_Q4_K | onyxine::quant::GGML_TYPE_Q6_K
+            | onyxine::quant::GGML_TYPE_Q8_0 | onyxine::quant::GGML_TYPE_Q2_K
+            | onyxine::quant::GGML_TYPE_Q3_K | onyxine::quant::GGML_TYPE_Q5_K
+            | onyxine::quant::GGML_TYPE_Q4_0 | onyxine::quant::GGML_TYPE_Q5_0
+            | onyxine::quant::GGML_TYPE_Q5_1 | onyxine::quant::GGML_TYPE_F16)
     };
     let mut bad = 0;
     for l in 0..cfg.n_layer {

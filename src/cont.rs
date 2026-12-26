@@ -111,10 +111,10 @@ impl ContEngine {
         // the f16 weight replica fits together with KV and workspace.
         let f16 = engine.prefer_f16_fits();
         engine.set_prefer_f16(f16);
-        if std::env::var("TENSORHIVE_NO_PREFIX_CACHE").is_ok() {
+        if crate::envcfg::var("NO_PREFIX_CACHE").is_ok() {
             engine.set_prefix_cache(false);
         }
-        let prefill_chunk = std::env::var("TENSORHIVE_CONT_PREFILL_CHUNK")
+        let prefill_chunk = crate::envcfg::var("CONT_PREFILL_CHUNK")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(256usize).max(1);
         Self {
             engine,
@@ -134,7 +134,7 @@ impl ContEngine {
     }
 
     /// Override the per-step prompt chunk (default 256, also settable through
-    /// TENSORHIVE_CONT_PREFILL_CHUNK before construction).
+    /// ONYXINE_CONT_PREFILL_CHUNK before construction).
     pub fn set_prefill_chunk(&mut self, tokens: usize) {
         self.prefill_chunk = tokens.max(1);
     }
@@ -558,7 +558,7 @@ mod tests {
 
 
     /// Restore mutated process env at scope end: tests share one process, and
-    /// a leaked TENSORHIVE_* variable silently reconfigures the engines of
+    /// a leaked ONYXINE_* variable silently reconfigures the engines of
     /// later tests (the cancel-flag regression failure was exactly this).
     struct EnvGuard(Vec<(&'static str, Option<String>)>);
     impl EnvGuard {
@@ -626,9 +626,9 @@ mod tests {
         let params = GenParams { max_tokens: 24, temperature: 0.0, seed: 7, ..Default::default() };
         let run = |graphs: bool| -> Vec<String> {
             if graphs {
-                unsafe { std::env::remove_var("TENSORHIVE_NO_MIXED_GRAPH") };
+                unsafe { std::env::remove_var("ONYXINE_NO_MIXED_GRAPH") };
             } else {
-                unsafe { std::env::set_var("TENSORHIVE_NO_MIXED_GRAPH", "1") };
+                unsafe { std::env::set_var("ONYXINE_NO_MIXED_GRAPH", "1") };
             }
             let engine = Engine::new_batched(model.clone(), 256, 2, false, 0).unwrap();
             let mut cont = ContEngine::new(engine);
@@ -655,15 +655,15 @@ mod tests {
         // Prefill numerics must match the sibling test's integer path:
         // batched f16/cuBLAS prefill diverges from single-token decode at
         // fp tie-breaks, which is numerics noise, not batching error.
-        let _env = EnvGuard::set(&["TENSORHIVE_NO_PREFILL_F16", "TENSORHIVE_ATTN", "TENSORHIVE_NO_PSK", "TENSORHIVE_NO_MMQ"]);
-        unsafe { std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1") };
-        unsafe { std::env::set_var("TENSORHIVE_ATTN", "batch") };
+        let _env = EnvGuard::set(&["ONYXINE_NO_PREFILL_F16", "ONYXINE_ATTN", "ONYXINE_NO_PSK", "ONYXINE_NO_MMQ"]);
+        unsafe { std::env::set_var("ONYXINE_NO_PREFILL_F16", "1") };
+        unsafe { std::env::set_var("ONYXINE_ATTN", "batch") };
         // The fp tie-break noise noted above is exactly decomposed: split-K
         // decode attention (attn_paged_sk) and mmq tensor-core GEMM. Pinning
         // both off aligns reduction orders, making exact-text comparison a
         // true batching-correctness signal (see batch_prefill tests).
-        unsafe { std::env::set_var("TENSORHIVE_NO_PSK", "1") };
-        unsafe { std::env::set_var("TENSORHIVE_NO_MMQ", "1") };
+        unsafe { std::env::set_var("ONYXINE_NO_PSK", "1") };
+        unsafe { std::env::set_var("ONYXINE_NO_MMQ", "1") };
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
@@ -716,20 +716,20 @@ mod tests {
     #[test]
     fn decode_batch_wider_than_scap() {
         let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _env = EnvGuard::set(&["TENSORHIVE_NO_PREFILL_F16", "TENSORHIVE_ATTN", "TENSORHIVE_ATTN_SCAP", "TENSORHIVE_NO_PSK", "TENSORHIVE_NO_MMQ"]);
-        unsafe { std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1") };
-        unsafe { std::env::set_var("TENSORHIVE_ATTN", "batch") };
+        let _env = EnvGuard::set(&["ONYXINE_NO_PREFILL_F16", "ONYXINE_ATTN", "ONYXINE_ATTN_SCAP", "ONYXINE_NO_PSK", "ONYXINE_NO_MMQ"]);
+        unsafe { std::env::set_var("ONYXINE_NO_PREFILL_F16", "1") };
+        unsafe { std::env::set_var("ONYXINE_ATTN", "batch") };
         // Exact text equality requires aligned numerics: split-K decode
         // attention and mmq tensor-core GEMM are production fast paths whose
         // fp32 reduction-order noise can flip near-tie greedy tokens. The
         // memory-corruption regression this test guards is orthogonal to
         // the attention/gemm reduction order (see batch_prefill tests).
-        unsafe { std::env::set_var("TENSORHIVE_NO_PSK", "1") };
-        unsafe { std::env::set_var("TENSORHIVE_NO_MMQ", "1") };
+        unsafe { std::env::set_var("ONYXINE_NO_PSK", "1") };
+        unsafe { std::env::set_var("ONYXINE_NO_MMQ", "1") };
         // The overflow condition is batch width > scores cap; shrinking the
         // cap exercises the slicing without needing 65 overlapping decodes.
-        // TENSORHIVE_ATTN_SCAP is read in FwdBatch::new, before the engine.
-        unsafe { std::env::set_var("TENSORHIVE_ATTN_SCAP", "4") };
+        // ONYXINE_ATTN_SCAP is read in FwdBatch::new, before the engine.
+        unsafe { std::env::set_var("ONYXINE_ATTN_SCAP", "4") };
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
@@ -816,7 +816,7 @@ mod tests {
     }
 
     fn small_model_path() -> Option<String> {
-        if let Ok(p) = std::env::var("TENSORHIVE_TEST_MODEL") {
+        if let Ok(p) = crate::envcfg::var("TEST_MODEL") {
             if std::path::Path::new(&p).exists() {
                 return Some(p);
             }
@@ -905,9 +905,9 @@ mod tests {
         // Exact text equality requires reduction-order alignment: split-K
         // decode attention and mmq tensor-core GEMM noise flips near-tie
         // greedy tokens (see batch_prefill tests).
-        let _env = EnvGuard::set(&["TENSORHIVE_NO_PSK", "TENSORHIVE_NO_MMQ"]);
-        unsafe { std::env::set_var("TENSORHIVE_NO_PSK", "1") };
-        unsafe { std::env::set_var("TENSORHIVE_NO_MMQ", "1") };
+        let _env = EnvGuard::set(&["ONYXINE_NO_PSK", "ONYXINE_NO_MMQ"]);
+        unsafe { std::env::set_var("ONYXINE_NO_PSK", "1") };
+        unsafe { std::env::set_var("ONYXINE_NO_MMQ", "1") };
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };

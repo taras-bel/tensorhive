@@ -1,7 +1,7 @@
 // Ceiling probe: pure maddubs+madd chain throughput on pre-unpacked data,
 // single core. This is the irreducible per-token work in the q2_K kernel —
 // the number that tells whether weight-side hoisting can help at all.
-use tensorhive::quant;
+use onyxine::quant;
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]

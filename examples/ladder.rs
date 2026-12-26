@@ -11,8 +11,8 @@
 //   ladder <model.gguf> [n_positions] [prompt]
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::{kl_vocab, RefFwd};
+use onyxine::model::Model;
+use onyxine::reffwd::{kl_vocab, RefFwd};
 
 fn argmax(logits: &[f32]) -> u32 {
     logits

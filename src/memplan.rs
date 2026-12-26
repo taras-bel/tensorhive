@@ -51,13 +51,13 @@ pub struct MemoryOptions {
     pub ctx: usize,
     pub slots: usize,
     pub prefill_chunk: usize,
-    /// Attention score-plane row cap. `None` reads TENSORHIVE_ATTN_SCAP at
+    /// Attention score-plane row cap. `None` reads ONYXINE_ATTN_SCAP at
     /// call time (production behavior); tests pass an explicit value because
     /// the env var is process-global and races across parallel test threads.
     pub attn_scap: Option<u64>,
     pub kv_int8: bool,
     pub expert_cache_mb: usize,
-    /// Device budget available to TensorHive; None when running without CUDA.
+    /// Device budget available to Onyxine; None when running without CUDA.
     pub vram_budget_bytes: Option<u64>,
     /// Usable host RAM ceiling, when the caller knows it.
     pub host_budget_bytes: Option<u64>,
@@ -222,7 +222,7 @@ pub fn estimate_workspace(inv: &ModelInventory, opts: &MemoryOptions) -> Workspa
     let act_elems = 5 * es + 2 * nhd + 2 * nkd + 3 * nff;
     let activation_bytes = rows * act_elems * 4;
     let scap_cfg: u64 = opts.attn_scap.or_else(|| {
-        std::env::var("TENSORHIVE_ATTN_SCAP").ok().and_then(|v| v.parse().ok())
+        crate::envcfg::var("ATTN_SCAP").ok().and_then(|v| v.parse().ok())
     }).unwrap_or(64);
     let scap = rows.min(scap_cfg.max(1));
     let scores_bytes = scap * inv.n_head as u64 * opts.ctx as u64 * 4;

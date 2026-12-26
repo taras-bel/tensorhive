@@ -5,14 +5,14 @@ use std::time::Instant;
 
 #[cfg(windows)]
 fn main() {
-    tensorhive::tier::enable_lock_memory_privilege();
+    onyxine::tier::enable_lock_memory_privilege();
     use windows_sys::Win32::System::Memory::{
         VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
     };
     let cols = 6144usize;
     let rowb = 2016usize;
     let h = vec![0.01f32; cols];
-    let q8h = tensorhive::quant::quantize_act_k256(&h);
+    let q8h = onyxine::quant::quantize_act_k256(&h);
 
     // 2GB large-page region, never fits cache
     let total = 2usize << 30;
@@ -34,7 +34,7 @@ fn main() {
     let mut acc = 0f32;
     let nrows = rows_total.min(500_000);
     for r in 0..nrows {
-        acc += tensorhive::quant::dot_q2k_q8k(&w[r * rowb..(r + 1) * rowb], &q8h);
+        acc += onyxine::quant::dot_q2k_q8k(&w[r * rowb..(r + 1) * rowb], &q8h);
     }
     std::hint::black_box(acc);
     let dt = t0.elapsed().as_secs_f64();
@@ -46,7 +46,7 @@ fn main() {
     let mut r = 0usize;
     let mut cnt = 0usize;
     while r + 3 < nrows {
-        let out = tensorhive::quant::dot_q2k_q8k_rows4([
+        let out = onyxine::quant::dot_q2k_q8k_rows4([
             &w[r * rowb..(r + 1) * rowb],
             &w[(r + 1) * rowb..(r + 2) * rowb],
             &w[(r + 2) * rowb..(r + 3) * rowb],
@@ -67,7 +67,7 @@ fn main() {
     let reps = 300usize;
     for rep in 0..reps {
         let r = rep % hot_rows;
-        acc += tensorhive::quant::dot_q2k_q8k(&w[r * rowb..(r + 1) * rowb], &q8h);
+        acc += onyxine::quant::dot_q2k_q8k(&w[r * rowb..(r + 1) * rowb], &q8h);
     }
     std::hint::black_box(acc);
     let dt = t0.elapsed().as_secs_f64();

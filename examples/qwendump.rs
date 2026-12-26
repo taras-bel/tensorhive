@@ -7,7 +7,7 @@ fn main() {
     let outdir = &args[2];
     std::fs::create_dir_all(outdir).unwrap();
     let filt = args.get(3).cloned();
-    let model = tensorhive::model::Model::open(&std::path::PathBuf::from(path)).unwrap();
+    let model = onyxine::model::Model::open(&std::path::PathBuf::from(path)).unwrap();
     let cfg = &model.cfg;
     eprintln!("arch {} layers {} embd {} heads {}/{} ffn {} theta {} eps {} vocab {}",
         cfg.arch, cfg.n_layer, cfg.n_embd, cfg.n_head, cfg.n_head_kv, cfg.n_ff,
@@ -33,7 +33,7 @@ fn main() {
         let bytes = model.gguf.tensor_bytes(t).unwrap();
         let n: usize = t.dims.iter().product::<u64>() as usize;
         let mut buf = vec![0f32; n];
-        if tensorhive::quant::dequant(t.dtype, bytes, &mut buf).is_err() {
+        if onyxine::quant::dequant(t.dtype, bytes, &mut buf).is_err() {
             eprintln!("skip {} (dequant unsupported type {})", t.name, t.dtype);
             continue;
         }

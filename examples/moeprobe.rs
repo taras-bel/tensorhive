@@ -10,8 +10,8 @@
 // Output: moeprobe/*.bin + moeprobe/manifest.json + config.json
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::RefFwd;
+use onyxine::model::Model;
+use onyxine::reffwd::RefFwd;
 
 fn dump(path: &str, v: &[f32]) {
     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();

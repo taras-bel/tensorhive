@@ -154,7 +154,7 @@ fn render_manifest(hashes: &[(String, String)], nvcc_desc: &str) -> String {
         "# tensorhive prebuilt PTX freshness manifest\n\
          # Every line is <sha256 of file bytes>  <path>; the prebuilt PTX files in\n\
          # this directory are valid only while every hash matches the source tree.\n\
-         # Regenerate on a CUDA machine with TENSORHIVE_PTX_REFRESH=1 in the\n\
+         # Regenerate on a CUDA machine with ONYXINE_PTX_REFRESH=1 in the\n\
          # environment of `cargo build` and commit the updated prebuilt/ contents.\n",
     );
     s.push_str(&format!("# generator: {nvcc_desc}\n"));
@@ -380,14 +380,28 @@ fn nvcc_version_desc(nvcc: &Path) -> String {
     }
 }
 
+/// Branded build-time env resolution (T7-09): ONYXINE_<suffix> wins, legacy
+/// TENSORHIVE_<suffix> is the fallback. Duplicate of the runtime envcfg
+/// contract — the crate cannot depend on itself during its own build.
+fn brand_var(suffix: &str) -> Option<String> {
+    env::var(format!("ONYXINE_{suffix}"))
+        .ok()
+        .or_else(|| env::var(format!("TENSORHIVE_{suffix}")).ok())
+}
+
+fn brand_var_os(suffix: &str) -> Option<std::ffi::OsString> {
+    env::var_os(format!("ONYXINE_{suffix}"))
+        .or_else(|| env::var_os(format!("TENSORHIVE_{suffix}")))
+}
+
 /// Resolve the nvcc to use, most explicit first:
 /// NVCC env (exact binary) -> CUDA_PATH -> CUDA_HOME -> newest toolkit scan ->
 /// plain "nvcc" if it is actually runnable from PATH.
-/// TENSORHIVE_NO_NVCC=1 forces the vendored path even on toolkit machines —
+/// ONYXINE_NO_NVCC=1 forces the vendored path even on toolkit machines —
 /// exists so the freshness contract itself is testable (and CI can exercise
 /// exactly what a toolkit-less user machine will hit).
 fn find_nvcc() -> Option<PathBuf> {
-    if env::var("TENSORHIVE_NO_NVCC").map(|v| v == "1").unwrap_or(false) {
+    if brand_var("NO_NVCC").map(|v| v == "1").unwrap_or(false) {
         return None;
     }
     // Candidates in priority order: explicit NVCC env, deliberate CUDA_HOME,
@@ -520,7 +534,7 @@ fn error_tail(output: &std::process::Output) -> String {
 const STALE_PANIC_ADVICE: &str =
     "The vendored prebuilt PTX is stale relative to src/cuda sources and no nvcc \
      is available to rebuild it. Either install a CUDA toolkit, or regenerate on \
-     a CUDA machine with TENSORHIVE_PTX_REFRESH=1 in the environment of \
+     a CUDA machine with ONYXINE_PTX_REFRESH=1 in the environment of \
      `cargo build` and commit the updated src/cuda/prebuilt/ files. Shipping \
      stale kernels is not an option: v0.2.0 silently shipped 129 of 204 \
      required kernels this way.";
@@ -533,15 +547,19 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
-    println!("cargo:rerun-if-env-changed=TENSORHIVE_PTX_REFRESH");
-    println!("cargo:rerun-if-env-changed=TENSORHIVE_NO_NVCC");
+    // branded switches: cargo must re-run the build script when EITHER the
+    // canonical or the legacy spelling changes (T7-09 transition contract)
+    for suffix in ["PTX_REFRESH", "NO_NVCC"] {
+        println!("cargo:rerun-if-env-changed=ONYXINE_{suffix}");
+        println!("cargo:rerun-if-env-changed=TENSORHIVE_{suffix}");
+    }
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let hashes = source_hashes();
     let nvcc = find_nvcc();
     if let Some(n) = &nvcc {
         println!("cargo:warning=nvcc selected: {}", nvcc_version_desc(n));
     }
-    let refresh = env::var_os("TENSORHIVE_PTX_REFRESH").is_some();
+    let refresh = brand_var_os("PTX_REFRESH").is_some();
 
     // -- main kernels ---------------------------------------------------------
     let dst = out.join("kernels.ptx");
@@ -597,7 +615,7 @@ fn main() {
             panic!(
                 "src/cuda/prebuilt/kernels.ptx is missing while its manifest is fresh. \
                  Restore the committed prebuilt files (git checkout -- src/cuda/prebuilt) \
-                 or regenerate with TENSORHIVE_PTX_REFRESH=1 on a CUDA machine."
+                 or regenerate with ONYXINE_PTX_REFRESH=1 on a CUDA machine."
             );
         }
         let manifest = std::fs::read_to_string("src/cuda/prebuilt/kernels-manifest.txt")
@@ -693,7 +711,7 @@ fn main() {
             panic!(
                 "src/cuda/prebuilt/kernels-base.ptx is missing while its manifest is fresh. \
                  Restore the committed prebuilt files (git checkout -- src/cuda/prebuilt) \
-                 or regenerate with TENSORHIVE_PTX_REFRESH=1 on a CUDA machine."
+                 or regenerate with ONYXINE_PTX_REFRESH=1 on a CUDA machine."
             );
         }
     }
@@ -738,14 +756,14 @@ fn main() {
             panic!(
                 "src/cuda/prebuilt/mmq.ptx is missing while its manifest is fresh. \
                  Restore the committed prebuilt files (git checkout -- src/cuda/prebuilt) \
-                 or regenerate with TENSORHIVE_PTX_REFRESH=1 on a CUDA machine."
+                 or regenerate with ONYXINE_PTX_REFRESH=1 on a CUDA machine."
             );
         }
     }
 
     // -- optional write-back into the source tree ------------------------------
     // With nvcc present the freshly compiled artifacts are by definition newer
-    // than any committed prebuilt. TENSORHIVE_PTX_REFRESH=1 copies them (plus a
+    // than any committed prebuilt. ONYXINE_PTX_REFRESH=1 copies them (plus a
     // regenerated manifest) into src/cuda/prebuilt/ so the freshness contract
     // travels with the commit. Opt-in because writing into the source tree from
     // a build script must never be a surprise side effect.
@@ -760,7 +778,7 @@ fn main() {
         let manifest = std::fs::read_to_string(out.join("kernels-manifest.txt"))
             .expect("reading freshly written manifest");
         std::fs::write(pre_dir.join("kernels-manifest.txt"), manifest).expect("refreshing manifest");
-        println!("cargo:warning=TENSORHIVE_PTX_REFRESH: prebuilt PTX files + manifest updated in src/cuda/prebuilt/");
+        println!("cargo:warning=ONYXINE_PTX_REFRESH: prebuilt PTX files + manifest updated in src/cuda/prebuilt/");
     }
 
     // -- provenance for --version ------------------------------------------------
@@ -772,7 +790,10 @@ fn main() {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string());
-    println!("cargo:rustc-env=TENSORHIVE_GIT_SHA={git_sha}");
+    // compile-time branding (T7-09): internal rustc-env channels carry the
+    // canonical prefix only — these never cross a process boundary as user
+    // input, so no legacy fallback is needed on either side
+    println!("cargo:rustc-env=ONYXINE_GIT_SHA={git_sha}");
     let manifest_text = std::fs::read_to_string(out.join("kernels-manifest.txt")).unwrap_or_default();
-    println!("cargo:rustc-env=TENSORHIVE_PTX_MANIFEST_SHA256={}", sha256_hex(manifest_text.as_bytes()));
+    println!("cargo:rustc-env=ONYXINE_PTX_MANIFEST_SHA256={}", sha256_hex(manifest_text.as_bytes()));
 }

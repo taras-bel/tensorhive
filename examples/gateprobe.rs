@@ -2,8 +2,8 @@
 // renorm is a no-op; if ~0.3 raw-vs-normed weights differ hugely and any
 // bit-identical rawprobe output implies a build/staleness bug.
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::RefFwd;
+use onyxine::model::Model;
+use onyxine::reffwd::RefFwd;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();

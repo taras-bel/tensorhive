@@ -1,6 +1,6 @@
 //! Offline crash-frame resolver: reads D:\tmp\thcrash-*.txt (raw frames +
 //! module table written by crashtrace.rs) and symbolizes frames that fall
-//! inside the tensorhive module using dbghelp against the exe+pdb.
+//! inside the onyxine module using dbghelp against the exe+pdb.
 //!
 //! usage: thsym <crash-file> [exe-path]
 
@@ -19,7 +19,7 @@ fn main() {
     }
     let crash = std::fs::read_to_string(&args[1]).expect("read crash file");
     let exe = args.get(2).cloned().unwrap_or_else(|| {
-        r"D:\kali_blackarch_tools\implemented\rust\tensorhive\target\release\tensorhive.exe".into()
+        r"D:\kali_blackarch_tools\implemented\rust\tensorhive\target\release\onyxine.exe".into()
     });
 
     let mut modules: Vec<(u64, u64)> = Vec::new();
@@ -66,7 +66,7 @@ fn main() {
     unsafe {
         let proc = windows_sys::Win32::System::Threading::GetCurrentProcess();
         SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME);
-        // Point dbghelp at the exe so it picks up tensorhive.pdb beside it.
+        // Point dbghelp at the exe so it picks up onyxine.pdb beside it.
         let dir = std::path::Path::new(&exe).parent().unwrap().to_string_lossy().to_string();
         let dir_c = std::ffi::CString::new(dir.as_str()).unwrap();
         let exe_c = std::ffi::CString::new(exe.as_str()).unwrap();

@@ -852,7 +852,7 @@ pub fn quantize_act(x: &[f32]) -> Q8Act {
 pub fn has_int_path(t: u32) -> bool {
     // Cached for the same reason as dot_q8: env lookups lock globally.
     static FLOAT_MATVEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *FLOAT_MATVEC.get_or_init(|| std::env::var_os("TENSORHIVE_FLOAT_MATVEC").is_some()) {
+    if *FLOAT_MATVEC.get_or_init(|| crate::envcfg::var_os("FLOAT_MATVEC").is_some()) {
         return false;
     }
     matches!(
@@ -978,7 +978,7 @@ pub fn dot_q8(t: u32, bytes: &[u8], act: &Q8Act) -> Result<f32> {
         // convoy (parallel throughput below single-threaded).
         static USE_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let use_avx2 = *USE_AVX2.get_or_init(|| {
-            std::env::var_os("TENSORHIVE_SCALAR_Q8").is_none() && std::is_x86_feature_detected!("avx2")
+            crate::envcfg::var_os("SCALAR_Q8").is_none() && std::is_x86_feature_detected!("avx2")
         });
         if use_avx2 {
             // SAFETY: the AVX2 feature was detected at initialization.
@@ -1452,7 +1452,7 @@ unsafe fn dot_q6k_q8k_avx2_impl(bytes: &[u8], act: &Q8ActK) -> f32 {
 pub fn dot_q6k_q8k(bytes: &[u8], act: &Q8ActK) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::env::var_os("TENSORHIVE_SCALAR_Q8").is_none() && std::is_x86_feature_detected!("avx2") {
+        if crate::envcfg::var_os("SCALAR_Q8").is_none() && std::is_x86_feature_detected!("avx2") {
             return unsafe { dot_q6k_q8k_avx2_impl(bytes, act) };
         }
     }
@@ -1553,7 +1553,7 @@ unsafe fn dot_q5k_q8k_avx2_impl(bytes: &[u8], act: &Q8ActK) -> f32 {
 pub fn dot_q5k_q8k(bytes: &[u8], act: &Q8ActK) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::env::var_os("TENSORHIVE_SCALAR_Q8").is_none() && std::is_x86_feature_detected!("avx2") {
+        if crate::envcfg::var_os("SCALAR_Q8").is_none() && std::is_x86_feature_detected!("avx2") {
             return unsafe { dot_q5k_q8k_avx2_impl(bytes, act) };
         }
     }
@@ -2332,7 +2332,7 @@ pub unsafe fn dot_q2k_q8k_pf_avx2(bytes: &[u8], act: &Q8ActK) -> f32 {
 
 
 /// Prefetch distance in superblocks, runtime-tunable for the production
-/// sweep: TENSORHIVE_PF_DIST (default 6).
+/// sweep: ONYXINE_PF_DIST (default 6).
 #[inline(always)]
 fn pf_dist() -> usize {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2341,7 +2341,7 @@ fn pf_dist() -> usize {
     if v != 0 {
         return v;
     }
-    let d = std::env::var("TENSORHIVE_PF_DIST")
+    let d = crate::envcfg::var("PF_DIST")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(6)
@@ -2351,14 +2351,14 @@ fn pf_dist() -> usize {
 }
 
 /// Runtime kill-switch for the software prefetch in decode row kernels
-/// (A/B measurement discipline): set TENSORHIVE_NO_PF=1 to disable.
+/// (A/B measurement discipline): set ONYXINE_NO_PF=1 to disable.
 #[inline(always)]
 fn pf_enabled() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
     static CACHE: AtomicU8 = AtomicU8::new(0);
     match CACHE.load(Ordering::Relaxed) {
         0 => {
-            let v = if std::env::var_os("TENSORHIVE_NO_PF").is_some() { 1 } else { 2 };
+            let v = if crate::envcfg::var_os("NO_PF").is_some() { 1 } else { 2 };
             CACHE.store(v, Ordering::Relaxed);
             v == 2
         }

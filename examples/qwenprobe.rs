@@ -1,7 +1,7 @@
 // Dump per-layer hidden xnorm + final logits for the sequential CPU forward.
 // Usage: qwenprobe <model.gguf>
-use tensorhive::engine::Engine;
-use tensorhive::model::Model;
+use onyxine::engine::Engine;
+use onyxine::model::Model;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

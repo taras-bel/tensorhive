@@ -5,7 +5,7 @@
 // with footprint it is a memory-system effect (TLB/page-walk/DRAM banking);
 // if not, the loss lives in the production process context instead.
 use std::time::Instant;
-use tensorhive::quant;
+use onyxine::quant;
 
 const COLS: usize = 6144;
 const FFN: usize = 16384;

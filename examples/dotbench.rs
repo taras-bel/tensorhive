@@ -1,4 +1,4 @@
-use tensorhive::quant;
+use onyxine::quant;
 
 fn bench(t: u32, name: &str) {
     let cols = 16384usize;

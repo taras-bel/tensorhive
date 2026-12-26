@@ -6,11 +6,11 @@ fn main() {
     let mut next = || { rng = rng.wrapping_mul(1103515245).wrapping_add(12345); (rng >> 16) as u8 };
     let w: Vec<u8> = (0..4 * rowb).map(|_| next()).collect();
     let h: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.37).sin()).collect();
-    let q8h = tensorhive::quant::quantize_act_k256(&h);
+    let q8h = onyxine::quant::quantize_act_k256(&h);
     let singles: Vec<f32> = (0..4).map(|t| {
-        tensorhive::quant::dot_q2k_q8k(&w[t * rowb..(t + 1) * rowb], &q8h)
+        onyxine::quant::dot_q2k_q8k(&w[t * rowb..(t + 1) * rowb], &q8h)
     }).collect();
-    let out = tensorhive::quant::dot_q2k_q8k_rows4([
+    let out = onyxine::quant::dot_q2k_q8k_rows4([
         &w[0..rowb], &w[rowb..2 * rowb], &w[2 * rowb..3 * rowb], &w[3 * rowb..4 * rowb],
     ], &q8h);
     let mut maxdiff = 0f32;

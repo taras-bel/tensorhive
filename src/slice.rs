@@ -5,12 +5,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
-/// Layers to skip entirely: TENSORHIVE_SLICE_LAYERS="drop:48-55" or "48,49,50".
+/// Layers to skip entirely: ONYXINE_SLICE_LAYERS="drop:48-55" or "48,49,50".
 pub fn skip_layers() -> &'static HashSet<usize> {
     static SET: OnceLock<HashSet<usize>> = OnceLock::new();
     SET.get_or_init(|| {
         let mut s = HashSet::new();
-        if let Ok(v) = std::env::var("TENSORHIVE_SLICE_LAYERS") {
+        if let Ok(v) = crate::envcfg::var("SLICE_LAYERS") {
             for part in v.split(&[',', ':'][..]).skip_while(|p| *p == "drop") {
                 if let Some((a, b)) = part.split_once('-') {
                     if let (Ok(a), Ok(b)) = (
@@ -28,15 +28,15 @@ pub fn skip_layers() -> &'static HashSet<usize> {
     })
 }
 
-/// Experts removed from the pool: TENSORHIVE_SLICE_DROP=<path>, one line per
+/// Experts removed from the pool: ONYXINE_SLICE_DROP=<path>, one line per
 /// layer `l:e1,e2,...`; `all:e1,...` applies to every layer. Keys keep the
 /// file numbering, nothing is re-indexed.
 pub fn drop_experts() -> &'static HashSet<(usize, usize)> {
     static SET: OnceLock<HashSet<(usize, usize)>> = OnceLock::new();
     SET.get_or_init(|| {
         let mut s = HashSet::new();
-        if let Ok(path) = std::env::var("TENSORHIVE_SLICE_DROP") {
-            let layers = std::env::var("TENSORHIVE_SLICE_LAYERS_N")
+        if let Ok(path) = crate::envcfg::var("SLICE_DROP") {
+            let layers = crate::envcfg::var("SLICE_LAYERS_N")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok());
             if let Ok(text) = std::fs::read_to_string(&path) {
@@ -61,12 +61,12 @@ pub fn drop_experts() -> &'static HashSet<(usize, usize)> {
 }
 
 /// Per-layer residual scale applied where the layer would have run:
-/// TENSORHIVE_SLICE_SCALE=<path>, lines `l:scale`.
+/// ONYXINE_SLICE_SCALE=<path>, lines `l:scale`.
 pub fn layer_scales() -> &'static HashMap<usize, f32> {
     static MAP: OnceLock<HashMap<usize, f32>> = OnceLock::new();
     MAP.get_or_init(|| {
         let mut m = HashMap::new();
-        if let Ok(path) = std::env::var("TENSORHIVE_SLICE_SCALE") {
+        if let Ok(path) = crate::envcfg::var("SLICE_SCALE") {
             if let Ok(text) = std::fs::read_to_string(&path) {
                 for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
                     if let Some((l, s)) = line.split_once(':') {
@@ -83,7 +83,7 @@ pub fn layer_scales() -> &'static HashMap<usize, f32> {
 
 /// Per-layer residual-stream statistics on stderr: cos(x_l, x_{l+1}), norms.
 pub fn dump_on() -> bool {
-    std::env::var("TENSORHIVE_SLICE_DUMP").is_ok()
+    crate::envcfg::var("SLICE_DUMP").is_ok()
 }
 
 fn silu(v: f32) -> f32 {

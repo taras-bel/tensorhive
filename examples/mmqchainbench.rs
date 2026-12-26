@@ -3,7 +3,7 @@
 // Answers: where does the chain time go vs the 21 TMAC/s isolated bench.
 use std::time::Instant;
 fn main() {
-    let cu = match tensorhive::cuda::Cuda::load() {
+    let cu = match onyxine::cuda::Cuda::load() {
         Some(c) if c.device_ready() => c,
         _ => { println!("no cuda"); return; }
     };
@@ -12,8 +12,8 @@ fn main() {
     let effn = 16384usize;
     let w = 512usize; // width per expert at chunk 2048
     // weights: random-ish bytes at exact q2k/q3k sizes
-    let q2k_rb = tensorhive::quant::nbytes(tensorhive::quant::GGML_TYPE_Q2_K, embd).unwrap();
-    let q2k_down_rb = tensorhive::quant::nbytes(tensorhive::quant::GGML_TYPE_Q3_K, effn).unwrap();
+    let q2k_rb = onyxine::quant::nbytes(onyxine::quant::GGML_TYPE_Q2_K, embd).unwrap();
+    let q2k_down_rb = onyxine::quant::nbytes(onyxine::quant::GGML_TYPE_Q3_K, effn).unwrap();
     let gate_host = vec![0x5au8; q2k_rb * effn];
     let up_host = vec![0x5au8; q2k_rb * effn];
     let down_host = vec![0x5au8; q2k_down_rb * embd];

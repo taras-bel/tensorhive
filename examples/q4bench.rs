@@ -4,8 +4,8 @@
 //!   cargo run --release --example q4bench -- <model.gguf>
 
 use std::time::Instant;
-use tensorhive::gguf::Gguf;
-use tensorhive::quant;
+use onyxine::gguf::Gguf;
+use onyxine::quant;
 
 fn main() {
     let path = std::env::args().nth(1).expect("usage: q4bench <model.gguf>");

@@ -69,7 +69,7 @@ fn dequant_q2k(block: &[u8], out: &mut [f32]) {
 }
 
 fn main() {
-    let cu = match tensorhive::cuda::Cuda::load() {
+    let cu = match onyxine::cuda::Cuda::load() {
         Some(c) => c,
         None => {
             println!("no cuda");
@@ -244,7 +244,7 @@ fn main() {
         for r in 0..rows {
             let rowb = &w[r * blocks_per_row * 110..(r + 1) * blocks_per_row * 110];
             let mut tmp = vec![0f32; cols];
-            tensorhive::quant::dequant(11, rowb, &mut tmp).expect("q3k dequant");
+            onyxine::quant::dequant(11, rowb, &mut tmp).expect("q3k dequant");
             wref[r * cols..(r + 1) * cols].copy_from_slice(&tmp);
         }
 
@@ -502,7 +502,7 @@ fn main() {
         for r in 0..rows {
             let rowb = &w[r * blocks_per_row * 176..(r + 1) * blocks_per_row * 176];
             let mut tmp = vec![0f32; cols];
-            tensorhive::quant::dequant(13, rowb, &mut tmp).expect("q5k dequant");
+            onyxine::quant::dequant(13, rowb, &mut tmp).expect("q5k dequant");
             wref[r * cols..(r + 1) * cols].copy_from_slice(&tmp);
         }
 
@@ -669,7 +669,7 @@ fn main() {
         for r in 0..rows {
             let rowb = &w[r * blocks_per_row * 34..(r + 1) * blocks_per_row * 34];
             let mut tmp = vec![0f32; cols];
-            tensorhive::quant::dequant(8, rowb, &mut tmp).expect("q8_0 dequant");
+            onyxine::quant::dequant(8, rowb, &mut tmp).expect("q8_0 dequant");
             wref[r * cols..(r + 1) * cols].copy_from_slice(&tmp);
         }
 

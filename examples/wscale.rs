@@ -1,7 +1,7 @@
 // Width-scaling economics of the multi-token q2k/q3k row kernels — the
 // speculation-verify linchpin measurement. Measures per-token cost at widths
 // 1..8 over a full expert-sized matrix (DRAM streaming, production condition).
-use tensorhive::quant;
+use onyxine::quant;
 
 fn main() {
     // production expert gate shape: rows=16384 cols=6144 q2k (~33MB)

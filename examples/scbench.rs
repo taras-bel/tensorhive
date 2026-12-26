@@ -1,4 +1,4 @@
-use tensorhive::quant;
+use onyxine::quant;
 
 fn run(t: u32, cols: usize, rows: usize, threads: usize, label: &str) {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();

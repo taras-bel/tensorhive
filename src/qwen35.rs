@@ -177,7 +177,7 @@ impl Q35Weights {
                     P_TR_NS.fetch_add(t_tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     &xt[..]
                 } else {
-                    if std::env::var_os("TENSORHIVE_GPU_DEBUG").is_some() {
+                    if crate::envcfg::var_os("GPU_DEBUG").is_some() {
                         eprintln!("[mv-mixed] {} folded of {} in batch starting {}", folded, names.len(), names[0]);
                     }
                     return None;
@@ -245,10 +245,10 @@ fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
 
 
 fn trace_vec(tag: &str, v: &[f32]) {
-    if std::env::var_os("TENSORHIVE_Q35_TRACE").is_none() {
+    if crate::envcfg::var_os("Q35_TRACE").is_none() {
         return;
     }
-    if let Ok(dir) = std::env::var("TENSORHIVE_Q35_FULLDUMP") {
+    if let Ok(dir) = crate::envcfg::var("Q35_FULLDUMP") {
         if tag.contains("gated_normed") || tag.contains("attn_out") || tag.contains("conv_out") || tag.contains("l_out") {
             let path = format!("{}/th_{}.txt", dir, tag.replace('.', "_"));
             let body: Vec<String> = v.iter().map(|x| format!("{:.6}", x)).collect();
@@ -515,7 +515,7 @@ impl Q35Exp {
         if cfg.n_embd == 0 || cfg.n_ff == 0 || cfg.ssm_dt_rank == 0 || cfg.ssm_d_inner == 0 {
             bail!("qwen35: incomplete dimensions in metadata");
         }
-        let cuda = if std::env::var_os("TENSORHIVE_Q35_NOGPU").is_some() {
+        let cuda = if crate::envcfg::var_os("Q35_NOGPU").is_some() {
             None
         } else {
             crate::cuda::Cuda::load_gated("qwen35")
@@ -649,7 +649,7 @@ impl Q35Exp {
         let (qkv, z, ba) = self.gdn_projections(l, x, conv_ch, val_dim, nvh)?;
         P_PROJ_NS.fetch_add(t_proj.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let t_conv = std::time::Instant::now();
-        let gtr = std::env::var("TENSORHIVE_Q35_TRACE").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(-1) == l as i64 && st.pos == 0;
+        let gtr = crate::envcfg::var("Q35_TRACE").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(-1) == l as i64 && st.pos == 0;
         if gtr {
             trace_vec(&format!("l{l}.qkv"), &qkv);
             trace_vec(&format!("l{l}.z"), &z);
@@ -801,7 +801,7 @@ impl Q35Exp {
             q_heads[h * hd..(h + 1) * hd].copy_from_slice(&normed);
             gates[h * hd..(h + 1) * hd].copy_from_slice(&q_full[h * 2 * hd + hd..(h + 1) * 2 * hd]);
         }
-        if std::env::var_os("TENSORHIVE_Q35_TRACE").is_some() && pos == 0 {
+        if crate::envcfg::var_os("Q35_TRACE").is_some() && pos == 0 {
             trace_vec(&format!("l{l}.k_raw"), &k_cur);
         }
         for h in 0..nkv {
@@ -809,7 +809,7 @@ impl Q35Exp {
             rms_norm_into(&k_cur[h * hd..(h + 1) * hd], &self.attn_k_norm[l], cfg.eps, &mut normed);
             k_cur[h * hd..(h + 1) * hd].copy_from_slice(&normed);
         }
-        if std::env::var_os("TENSORHIVE_Q35_TRACE").is_some() && pos == 0 {
+        if crate::envcfg::var_os("Q35_TRACE").is_some() && pos == 0 {
             trace_vec(&format!("l{l}.k_normed"), &k_cur);
         }
         for h in 0..nh {
@@ -818,7 +818,7 @@ impl Q35Exp {
         for h in 0..nkv {
             rope_neox_partial(&mut k_cur[h * hd..(h + 1) * hd], pos, cfg.rope_dim, cfg.rope_base);
         }
-        if std::env::var_os("TENSORHIVE_Q35_TRACE").is_some() && pos == 0 {
+        if crate::envcfg::var_os("Q35_TRACE").is_some() && pos == 0 {
             trace_vec(&format!("l{l}.q_roped"), &q_heads);
             trace_vec(&format!("l{l}.k_roped"), &k_cur);
         }
@@ -844,13 +844,13 @@ impl Q35Exp {
                 crate::simd::waxpy(oh, att[pi], vb);
             }
         }
-        if std::env::var_os("TENSORHIVE_Q35_TRACE").is_some() && pos == 0 {
+        if crate::envcfg::var_os("Q35_TRACE").is_some() && pos == 0 {
             trace_vec(&format!("l{l}.attn_raw"), &out);
         }
         for d in 0..nh * hd {
             out[d] *= sigmoid(gates[d]);
         }
-        if std::env::var_os("TENSORHIVE_Q35_TRACE").is_some() && pos == 0 {
+        if crate::envcfg::var_os("Q35_TRACE").is_some() && pos == 0 {
             trace_vec(&format!("l{l}.attn_gated"), &out);
         }
         self.w.matvec_auto(&format!("blk.{l}.attn_output.weight"), &out)
@@ -858,7 +858,7 @@ impl Q35Exp {
 
     pub fn forward(&self, st: &mut Q35State, tok: u32) -> Result<Vec<f32>> {
         let pos = st.pos;
-        let trace_l: i64 = std::env::var("TENSORHIVE_Q35_TRACE")
+        let trace_l: i64 = crate::envcfg::var("Q35_TRACE")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(-1);
@@ -935,7 +935,7 @@ impl Q35Exp {
             self.w.matvec_auto("token_embd.weight", &xn)?
         };
         P_HEAD_NS.fetch_add(t_head.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        if std::env::var_os("TENSORHIVE_Q35_LOGITS").is_some() {
+        if crate::envcfg::var_os("Q35_LOGITS").is_some() {
             // softmax logprob top-8 dump for reference comparison
             let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0f32;

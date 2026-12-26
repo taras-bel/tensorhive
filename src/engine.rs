@@ -317,7 +317,7 @@ struct FwdBatch {
     mixed_warm: std::collections::HashMap<(usize, u64), u32>,
     /// Capture failure latch: a failed capture is not retried.
     mixed_graph_failed: bool,
-    /// Profiling events (TENSORHIVE_PHASE): lazily allocated ring.
+    /// Profiling events (ONYXINE_PHASE): lazily allocated ring.
     phase_evts: Vec<usize>,
     /// (event index, tag of the section ending at that boundary), per step.
     phase_log: Vec<(usize, &'static str)>,
@@ -337,7 +337,7 @@ pub struct BatchDevPlanes {
     batch: usize,
 }
 
-/// TENSORHIVE_PHASE readout: pair consecutive events, aggregate per section.
+/// ONYXINE_PHASE readout: pair consecutive events, aggregate per section.
 fn phase_readout(cu: &Cuda, b: &mut FwdBatch, n_layer: usize) {
     if b.phase_log.len() < 2 {
         return;
@@ -397,7 +397,7 @@ impl FwdBatch {
         // ever run narrow. This takes the two largest batch planes out of the
         // width x ctx memory blowup: at cap 2048/ctx 4200 scores+probs alone
         // were 1.65 GB, now fixed at ~100 MB.
-        let scap_cfg: usize = std::env::var("TENSORHIVE_ATTN_SCAP")
+        let scap_cfg: usize = crate::envcfg::var("ATTN_SCAP")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let scap = cap.min(scap_cfg);
         let sizes = [
@@ -671,18 +671,18 @@ impl KernelTuning {
             std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
         };
         Self {
-            min_batch_f16: num("TENSORHIVE_F16_MIN_BATCH", 64),
-            q8_min_batch: num("TENSORHIVE_Q8_MIN_BATCH", 16),
-            no_q8: std::env::var("TENSORHIVE_NO_Q8_GEMM").is_ok(),
-            no_prefill_f16: std::env::var("TENSORHIVE_NO_PREFILL_F16").is_ok(),
-            no_dp4a: std::env::var("TENSORHIVE_NO_DP4A").is_ok(),
-            no_batch_prefill: std::env::var("TENSORHIVE_NO_BATCH_PREFILL").is_ok(),
-            no_cuda_graph: std::env::var("TENSORHIVE_NO_CUDA_GRAPH").is_ok(),
-            attn_force: std::env::var("TENSORHIVE_ATTN").unwrap_or_default(),
-            flash_min_batch: num("TENSORHIVE_FLASH_MIN_BATCH", 64),
-            phase: std::env::var("TENSORHIVE_PHASE").is_ok(),
-            time_fwd: std::env::var("TENSORHIVE_TIME_FWD").is_ok(),
-            keep_batch_workspace: std::env::var("TENSORHIVE_KEEP_BATCH_WORKSPACE").is_ok(),
+            min_batch_f16: num("ONYXINE_F16_MIN_BATCH", 64),
+            q8_min_batch: num("ONYXINE_Q8_MIN_BATCH", 16),
+            no_q8: crate::envcfg::var("NO_Q8_GEMM").is_ok(),
+            no_prefill_f16: crate::envcfg::var("NO_PREFILL_F16").is_ok(),
+            no_dp4a: crate::envcfg::var("NO_DP4A").is_ok(),
+            no_batch_prefill: crate::envcfg::var("NO_BATCH_PREFILL").is_ok(),
+            no_cuda_graph: crate::envcfg::var("NO_CUDA_GRAPH").is_ok(),
+            attn_force: crate::envcfg::var("ATTN").unwrap_or_default(),
+            flash_min_batch: num("ONYXINE_FLASH_MIN_BATCH", 64),
+            phase: crate::envcfg::var("PHASE").is_ok(),
+            time_fwd: crate::envcfg::var("TIME_FWD").is_ok(),
+            keep_batch_workspace: crate::envcfg::var("KEEP_BATCH_WORKSPACE").is_ok(),
         }
     }
 }
@@ -721,7 +721,7 @@ fn batch_supported_model(model: &Model) -> bool {
                     | crate::quant::GGML_TYPE_Q5_0
                     | crate::quant::GGML_TYPE_Q5_1
                     | crate::quant::GGML_TYPE_F16
-            ) || std::env::var("TENSORHIVE_BATCH_FORCE").is_ok())
+            ) || crate::envcfg::var("BATCH_FORCE").is_ok())
     };
     let moe_ffn = cfg.is_moe() && model.has("blk.0.ffn_gate_exps.weight");
     for l in 0..cfg.n_layer {
@@ -793,7 +793,7 @@ fn replica_fit_gate(model: &Model, ctx: usize, slots: usize, int8_kv: bool, cach
     let fits = |replica_bytes: u64| replica_bytes <= avail;
     // The int8 replica is one byte per element plus scales, bounded by half
     // the f16 footprint; using the strict half keeps the gate conservative.
-    if std::env::var("TENSORHIVE_GPU_DEBUG").is_ok() {
+    if crate::envcfg::var("GPU_DEBUG").is_ok() {
         eprintln!("[replica-gate] budget {:.1} used {:.1} avail {:.1} GB q8need {:.1} f16need {:.1} -> q8 {} f16 {}",
             budget as f64 / 1e9, used_now as f64 / 1e9, avail as f64 / 1e9, f16_weight_bytes as f64 / 2e9, f16_weight_bytes as f64 / 1e9,
             fits(f16_weight_bytes / 2), fits(f16_weight_bytes));
@@ -801,7 +801,7 @@ fn replica_fit_gate(model: &Model, ctx: usize, slots: usize, int8_kv: bool, cach
     (fits(f16_weight_bytes / 2), fits(f16_weight_bytes))
 }
 
-/// MoE phase profiling counters (ns), env-gated by TENSORHIVE_MOE_PROF.
+/// MoE phase profiling counters (ns), env-gated by ONYXINE_MOE_PROF.
 pub static MOE_T_ROUTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Per-layer regression data for the fixed-cost model: buckets by cpu-expert
 /// count (0..=2), each [total_ns, layers, cpu_experts].
@@ -1277,7 +1277,7 @@ impl GpuExpertCache {
             .filter_map(|n| model.expert_byte_range(n, e0).ok().map(|(_, len)| len as u64))
             .sum()
         };
-        let cap_bytes: u64 = std::env::var("TENSORHIVE_FILL_CAP_MB")
+        let cap_bytes: u64 = crate::envcfg::var("FILL_CAP_MB")
             .ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(768)
             .saturating_mul(1024 * 1024);
         let n_inflight = (cap_bytes / per_exp_bytes.max(1)).max(2) as usize;
@@ -1612,7 +1612,7 @@ impl GpuExpertCache {
                     let _ = cu.sync_stream(copy_stream);
                 }
                 let sync_ns = t_s.elapsed().as_nanos() as u64;
-                if std::env::var("TENSORHIVE_ADMIT_TRACE").is_ok() {
+                if crate::envcfg::var("ADMIT_TRACE").is_ok() {
                     eprintln!(
                         "[admit] l{layer}e{expert} {:.0}ms ok {} alloc {:.1} copy {:.1} enq {:.1} sync {:.1} ram {}",
                         t_admit.elapsed().as_secs_f64() * 1000.0,
@@ -1843,7 +1843,7 @@ impl RamExpertCache {
             let m2 = model.clone();
             let dtx = done_tx.clone();
             std::thread::Builder::new()
-                .name("tensorhive-ram-admit".into())
+                .name("onyxine-ram-admit".into())
                 .spawn(move || {
                     while let Ok((layer, expert)) = rx.recv() {
                         // Memory-pressure throttle: the copy duplicates bytes
@@ -1943,7 +1943,7 @@ impl RamExpertCache {
 /// warm from the start instead of depending on cache luck. Reads are
 /// buffered on purpose: FILE_FLAG_NO_BUFFERING would bypass the cache this
 /// pass exists to populate. Ranges are sorted and merged so the disk sees
-/// long sequential spans. TENSORHIVE_WARM=0 disables; the pass is skipped
+/// long sequential spans. ONYXINE_WARM=0 disables; the pass is skipped
 /// with a notice when the bytes do not fit in free RAM with a 6 GB reserve
 /// (warming what the cache cannot keep would only cost startup time).
 fn warm_miss_pages(
@@ -2129,9 +2129,9 @@ pub struct Engine {
     tier: ExpertTier,
     int8_kv: bool,
     /// Zero-copy MoE mode: expert matvecs read the mmap directly and the OS
-    /// page cache is the only expert cache (TENSORHIVE_MOE_ZC).
+    /// page cache is the only expert cache (ONYXINE_MOE_ZC).
     moe_zc: bool,
-    /// VRAM hot-expert cache (TENSORHIVE_EXPERT_GPU_MB, default 8 GiB).
+    /// VRAM hot-expert cache (ONYXINE_EXPERT_GPU_MB, default 8 GiB).
     gpu_experts: Option<GpuExpertCache>,
     /// Device slab for batch-offloaded miss experts: bump-allocated per
     /// layer, reset at the next batch pass when the interleaving
@@ -2158,7 +2158,7 @@ pub struct Engine {
     batch_merge_keepalive: Vec<Vec<f32>>,
     gpuw_idx_keepalive: Vec<(Vec<i32>, Vec<f32>)>,
     /// RAM-pinned warm-expert cache with frequency admission
-    /// (TENSORHIVE_EXPERT_RAM_MB, default 28 GiB).
+    /// (ONYXINE_EXPERT_RAM_MB, default 28 GiB).
     ram_experts: Option<RamExpertCache>,
     /// Shared view of the RAM tier handed to the VRAM admission worker so
     /// uploads can source bytes from memory instead of the discarded mmap.
@@ -2189,7 +2189,7 @@ pub struct Engine {
     prefer_f16: bool,
     prefetch_layers: usize,
     weight_prefetch_bytes: u64,
-    /// Trace recorder v2 (TENSORHIVE_ROUTE_LOG2=<path>): per-layer routing
+    /// Trace recorder v2 (ONYXINE_ROUTE_LOG2=<path>): per-layer routing
     /// events tagged with the forward-mode class (wide prefill passes vs
     /// narrow decode/verify passes), so offline cache-policy replay can
     /// filter prefill pollution instead of inheriting it.
@@ -2245,7 +2245,7 @@ pub static PROF_ROUTER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 pub static PROF_TILED_TASKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Tiled-GEMM width threshold for batch expert compute, runtime-tunable for
-/// the crossover measurement: TENSORHIVE_TILED_MINW (default 8).
+/// the crossover measurement: ONYXINE_TILED_MINW (default 8).
 fn tiled_min_width() -> usize {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CACHE: AtomicUsize = AtomicUsize::new(0);
@@ -2253,7 +2253,7 @@ fn tiled_min_width() -> usize {
     if v != 0 {
         return v;
     }
-    let d = std::env::var("TENSORHIVE_TILED_MINW")
+    let d = crate::envcfg::var("TILED_MINW")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(8)
@@ -2281,7 +2281,7 @@ fn warm_pool() -> &'static WarmPool {
             q: std::sync::Mutex::new(std::collections::VecDeque::new()),
             cv: std::sync::Condvar::new(),
         }));
-        let nt: usize = std::env::var("TENSORHIVE_WARM_THREADS")
+        let nt: usize = crate::envcfg::var("WARM_THREADS")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(6);
         for _ in 0..nt.max(1) {
             std::thread::spawn(move || loop {
@@ -2318,7 +2318,7 @@ static WARM_BYTES_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 static WARM_BYTES_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn warm_range(base: *const u8, len: usize) {
-    if len == 0 || std::env::var("TENSORHIVE_NO_WARM").is_ok() { return }
+    if len == 0 || crate::envcfg::var("NO_WARM").is_ok() { return }
     let wp = warm_pool();
     if let Ok(mut g) = wp.q.lock() {
         g.push_back((base as usize, len));
@@ -2601,9 +2601,9 @@ impl Engine {
                     dense_bytes += model.gguf.tensor_nbytes(t).unwrap_or(0);
                 }
             }
-            let slab_mb: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_SLAB_MB")
+            let slab_mb: usize = crate::envcfg::var("GPU_OFFLOAD_SLAB_MB")
                 .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
-            let chunk: usize = std::env::var("TENSORHIVE_PREFILL_CHUNK")
+            let chunk: usize = crate::envcfg::var("PREFILL_CHUNK")
                 .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
             // A03: the workspace reserve comes from the same inventory the
             // planner uses — mixed-step worst-case rows, five embd planes,
@@ -2639,7 +2639,7 @@ impl Engine {
         // proportional OS reserve (hwprobe). On the 64 GB development machine
         // this reproduces the historical ~28 GiB behavior automatically;
         // small laptops get a few GiB, big servers scale up.
-        // TENSORHIVE_EXPERT_RAM_MB overrides.
+        // ONYXINE_EXPERT_RAM_MB overrides.
         let ram_tier_auto_mb: usize = (|| {
             let mut expert_bytes: u64 = 0;
             for t in &model.gguf.tensors {
@@ -2683,13 +2683,13 @@ impl Engine {
                 kv: Vec::new(),
                 tier,
                 int8_kv,
-                moe_zc: std::env::var("TENSORHIVE_MOE_ZC").is_ok() || std::env::var("TENSORHIVE_MOE_COPY").is_err(),
+                moe_zc: crate::envcfg::var("MOE_ZC").is_ok() || crate::envcfg::var("MOE_COPY").is_err(),
                 gpu_experts: {
                     // Default 16 GiB of expert cache: the 24 GB card holds
                     // ~3.5 GB of dense weights + KV/activations, leaving most
                     // of VRAM for hot experts — every resident expert saves a
                     // 100 MB RAM/disk read per use.
-                    let mb = std::env::var("TENSORHIVE_EXPERT_GPU_MB")
+                    let mb = crate::envcfg::var("EXPERT_GPU_MB")
                         .ok().and_then(|v| v.parse().ok()).unwrap_or(vram_cache_auto_mb);
                     if mb > 0 { Some(GpuExpertCache::new(mb)) } else { None }
                 },
@@ -2717,11 +2717,11 @@ impl Engine {
                     // copies immune to page-cache eviction; combined with the
                     // VRAM tier the whole MoE fits memory-resident, so no
                     // expert read ever touches the SSD twice.
-                    let mb = std::env::var("TENSORHIVE_EXPERT_RAM_MB")
+                    let mb = crate::envcfg::var("EXPERT_RAM_MB")
                         .ok().and_then(|v| v.parse().ok()).unwrap_or(ram_tier_auto_mb);
                     if mb > 256 { Some(RamExpertCache::new(mb)) } else { None }
                 },
-                warmpool: if std::env::var("TENSORHIVE_MOE_ZC").is_ok() || std::env::var("TENSORHIVE_MOE_COPY").is_err() {
+                warmpool: if crate::envcfg::var("MOE_ZC").is_ok() || crate::envcfg::var("MOE_COPY").is_err() {
                     Some(crate::tier::WarmPool::spawn(model_for_warm, 4))
                 } else {
                     None
@@ -2762,7 +2762,7 @@ impl Engine {
             // (~0.8 tok/s vs 5.3 with placement). The fill is rank-interleaved
             // and budget-capped internally, so over-requesting is safe; the
             // 0.9 headroom divisor matches static_fill's own budget gate.
-            let static_per_layer: usize = std::env::var("TENSORHIVE_STATIC_PER_LAYER")
+            let static_per_layer: usize = crate::envcfg::var("STATIC_PER_LAYER")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| {
@@ -2796,7 +2796,7 @@ impl Engine {
                     (eng.gpu_experts.as_mut(), eng.model.gpu.as_ref())
                 {
                     cache.static_fill(&eng.model, cu, static_per_layer);
-                    if std::env::var("TENSORHIVE_MEMDEBUG").is_ok() {
+                    if crate::envcfg::var("MEMDEBUG").is_ok() {
                         eprintln!("[mem] after static fill: commit {:.1} GB free-ram {:.1} GB",
                             self_commit_bytes().unwrap_or(0) as f64 / 1e9,
                             free_ram_bytes().unwrap_or(0) as f64 / 1e9);
@@ -2812,7 +2812,7 @@ impl Engine {
             // unfinished falls back to the lazy path at exactly today's cost.
             if eng.fwd.is_some()
                 && eng.model.gpu.is_some()
-                && std::env::var("TENSORHIVE_NO_ATTN_PRELOAD").is_err()
+                && crate::envcfg::var("NO_ATTN_PRELOAD").is_err()
             {
                 let model = eng.model.clone();
                 std::thread::spawn(move || {
@@ -2877,14 +2877,14 @@ impl Engine {
                         }));
                     }
                     let done: usize = handles.into_iter().filter_map(|h| h.join().ok()).sum();
-                    if std::env::var("TENSORHIVE_MEMDEBUG").is_ok() || std::env::var("TENSORHIVE_PHASE").is_ok() {
+                    if crate::envcfg::var("MEMDEBUG").is_ok() || crate::envcfg::var("PHASE").is_ok() {
                         eprintln!("[preload] attn weights {done}/{} in {:.1} ms",
                             shared_names.len(), t0.elapsed().as_secs_f64() * 1000.0);
                     }
                 });
             }
             // Resident miss bytes, in order of preference: anonymous managed
-            // copies (TENSORHIVE_RAMTIER, default on in static mode when the
+            // copies (ONYXINE_RAMTIER, default on in static mode when the
             // working set fits with reserve) or a page-cache warming pass.
             let static_mode = eng
                 .gpu_experts
@@ -2946,7 +2946,7 @@ impl Engine {
             // non-pageable so the residency lottery is gone by construction.
             // Without the privilege the probe fails and the zero-copy mmap
             // path remains the default, as before.
-            let ramtier_on = std::env::var("TENSORHIVE_RAMTIER")
+            let ramtier_on = crate::envcfg::var("RAMTIER")
                 .map(|v| v != "0")
                 .unwrap_or_else(|_| crate::tier::large_pages_available());
             let fits = match free_ram_bytes() {
@@ -2966,7 +2966,7 @@ impl Engine {
                         let model = eng.model.clone();
                         rc.bulk_fill(&model, &miss_keys, &shared);
                         tiered = rc.entries.len() == miss_keys.len();
-                        if std::env::var("TENSORHIVE_MEMDEBUG").is_ok() {
+                        if crate::envcfg::var("MEMDEBUG").is_ok() {
                             eprintln!("[mem] after bulk fill: commit {:.1} GB free-ram {:.1} GB",
                                 self_commit_bytes().unwrap_or(0) as f64 / 1e9,
                                 free_ram_bytes().unwrap_or(0) as f64 / 1e9);
@@ -2979,7 +2979,7 @@ impl Engine {
                     );
                 }
             }
-            let warm_on = std::env::var("TENSORHIVE_WARM")
+            let warm_on = crate::envcfg::var("WARM")
                 .map(|v| v != "0")
                 .unwrap_or(true);
             if warm_on && !tiered && eng.fwd.is_some() {
@@ -2989,7 +2989,7 @@ impl Engine {
             // no reuse in static mode: return every pooled byte to the OS so
             // the commit charge reflects only the live working set.
             crate::tier::drain_pool();
-            if std::env::var("TENSORHIVE_MEMDEBUG").is_ok() {
+            if crate::envcfg::var("MEMDEBUG").is_ok() {
                 eprintln!("[mem] after drain: commit {:.1} GB free-ram {:.1} GB",
                     self_commit_bytes().unwrap_or(0) as f64 / 1e9,
                     free_ram_bytes().unwrap_or(0) as f64 / 1e9);
@@ -3030,7 +3030,7 @@ impl Engine {
                             eprintln!("[gpuw] {nreg}/{} arena span(s) registered for async offload DMA", spans.len());
                         }
                     }
-                    let slab_mb: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_SLAB_MB")
+                    let slab_mb: usize = crate::envcfg::var("GPU_OFFLOAD_SLAB_MB")
                         .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
                     if let Some(p) = cu.alloc_raw(slab_mb << 20) {
                         eng.gpuw_slab = p as usize;
@@ -3121,7 +3121,7 @@ impl Engine {
             return false;
         };
         let budget = cu.budget_mb() as u64 * 1048576;
-        let prefill_chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
+        let prefill_chunk = crate::envcfg::var("PREFILL_CHUNK")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
         let opts = crate::memplan::MemoryOptions {
             ctx: self.ctx,
@@ -3214,7 +3214,7 @@ impl Engine {
         pop_record(layer, experts, self.model.cfg.n_layer, self.model.cfg.n_expert);
         if self.trace.is_none() {
             static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-            let Some(path) = PATH.get_or_init(|| std::env::var("TENSORHIVE_ROUTE_LOG2").ok()) else {
+            let Some(path) = PATH.get_or_init(|| crate::envcfg::var("ROUTE_LOG2").ok()) else {
                 return;
             };
             match std::fs::File::create(path) {
@@ -3248,11 +3248,11 @@ impl Engine {
         h: &[f32],
     ) -> Result<()> {
         let cfg = self.model.cfg.clone();
-        let prof = std::env::var("TENSORHIVE_MOE_PROF").is_ok();
+        let prof = crate::envcfg::var("MOE_PROF").is_ok();
         let t_mixed = std::time::Instant::now();
         let t_r = std::time::Instant::now();
         let router = self.model.matvec_small(&format!("blk.{l}.ffn_gate_inp.weight"), h)?;
-        if l == 0 && std::env::var("TENSORHIVE_DEBUG_ROUTER").is_ok() {
+        if l == 0 && crate::envcfg::var("DEBUG_ROUTER").is_ok() {
             static ONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = ONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n == 0 || n == 5 {
@@ -3283,7 +3283,7 @@ impl Engine {
         }
         order.truncate(k);
         // Decode-only top-k reduction knob: see moe_ffn.
-        if let Ok(v) = std::env::var("TENSORHIVE_TOPK_DECODE") {
+        if let Ok(v) = crate::envcfg::var("TOPK_DECODE") {
             if let Ok(kd) = v.parse::<usize>() {
                 if kd >= 1 && kd < order.len() {
                     order.truncate(kd);
@@ -3305,7 +3305,7 @@ impl Engine {
         if let Some(cache) = self.gpu_experts.as_mut() {
             cache.lcnu_observe(l, &order, cfg.n_expert);
         }
-        if std::env::var("TENSORHIVE_ROUTE_LOG").is_ok() {
+        if crate::envcfg::var("ROUTE_LOG").is_ok() {
             use std::sync::OnceLock;
             static LOG: OnceLock<std::sync::Mutex<std::fs::File>> = OnceLock::new();
             let m = LOG.get_or_init(|| {
@@ -3318,8 +3318,8 @@ impl Engine {
         }
         // Warming is counterproductive when the disk is saturated (measured: 0.09 tok/s
         // with warming vs 0.125 without): prefetching cannot create bandwidth, it only
-        // spends it on mispredicted experts. Opt-in via TENSORHIVE_MOE_WARM.
-        if self.moe_zc && std::env::var("TENSORHIVE_MOE_WARM").is_ok() {
+        // spends it on mispredicted experts. Opt-in via ONYXINE_MOE_WARM.
+        if self.moe_zc && crate::envcfg::var("MOE_WARM").is_ok() {
             // Warm the whole pipeline: current layer's picks (the race between
             // the warmer and the compute fault still saves seek time), the
             // predictor's guess for the next few layers, and — near the end of
@@ -3768,7 +3768,7 @@ impl Engine {
                 // large-page tier over PCIe (~50 GB/s additive with the CPU
                 // lane, measured) while the CPU computes gate+up concurrently.
                 // Requirement: the tier arena is registered for DMA and the
-                // expert bytes lie inside it. TENSORHIVE_NO_SPLIT=1 disables.
+                // expert bytes lie inside it. ONYXINE_NO_SPLIT=1 disables.
                 let mut split_slots: Vec<Option<usize>> = vec![None; nexp];
                 let mut t_dma_enq = std::time::Instant::now();
                 // OFF by default: measured net-negative on the calibration
@@ -3777,9 +3777,9 @@ impl Engine {
                 // full intensity (54 GB/s solo) — the DMA does not finish
                 // inside the gate/up compute window, and the residual sync
                 // eats the savings. Kept opt-in for future hardware/driver
-                // revisits: TENSORHIVE_SPLIT=1.
-                let split_enabled = std::env::var("TENSORHIVE_SPLIT").map(|v| v == "1").unwrap_or(false)
-                    && std::env::var("TENSORHIVE_NO_SPLIT").is_err();
+                // revisits: ONYXINE_SPLIT=1.
+                let split_enabled = crate::envcfg::var("SPLIT").map(|v| v == "1").unwrap_or(false)
+                    && crate::envcfg::var("NO_SPLIT").is_err();
                 if split_enabled {
                     if let Some((ring, ring_slot_bytes, copy_stream, evts)) = split_ensure(cu) {
                         {
@@ -4139,7 +4139,7 @@ impl Engine {
     }
 
     fn moe_ffn(&mut self, l: usize, x: &[f32]) -> Result<Vec<f32>> {
-        if l == 0 && std::env::var("TENSORHIVE_MOE_DUMP").is_ok() {
+        if l == 0 && crate::envcfg::var("MOE_DUMP").is_ok() {
             static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 use std::io::Write;
@@ -4148,11 +4148,11 @@ impl Engine {
                 eprintln!("[dump] moe input l0 written");
             }
         }
-        let prof = std::env::var("TENSORHIVE_MOE_PROF").is_ok();
+        let prof = crate::envcfg::var("MOE_PROF").is_ok();
         let t0 = std::time::Instant::now();
         let cfg = self.model.cfg.clone();
         let router = self.model.matvec_small(&format!("blk.{l}.ffn_gate_inp.weight"), x)?;
-        if l < 5 && std::env::var("TENSORHIVE_DEBUG_ROUTER").is_ok() {
+        if l < 5 && crate::envcfg::var("DEBUG_ROUTER").is_ok() {
             static CALL2: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let cn = CALL2.load(std::sync::atomic::Ordering::Relaxed) as usize;
             if cn == 5 {
@@ -4180,14 +4180,14 @@ impl Engine {
         // Decode-only top-k reduction (ktransformers vproxy: measured +10%
         // decode at top-6→4 on DeepSeek; for top-2 models like Mixtral going
         // to 1 halves all expert traffic). Opt-in: it changes model outputs.
-        if let Ok(v) = std::env::var("TENSORHIVE_TOPK_DECODE") {
+        if let Ok(v) = crate::envcfg::var("TOPK_DECODE") {
             if let Ok(kd) = v.parse::<usize>() {
                 if kd >= 1 && kd < order.len() {
                     order.truncate(kd);
                 }
             }
         }
-        if let Ok(path) = std::env::var("TENSORHIVE_SLICE_EDUMP") {
+        if let Ok(path) = crate::envcfg::var("SLICE_EDUMP") {
             crate::slice::expert_stats(&self.model, l, x, &probs, &order, &path)?;
         }
         // Start the SSD reads for every routed expert now, so they overlap
@@ -4300,7 +4300,7 @@ impl Engine {
                     out[i] += sig * down[i];
                 }
             }
-            if l == 0 && std::env::var("TENSORHIVE_MOE_DUMP").is_ok() {
+            if l == 0 && crate::envcfg::var("MOE_DUMP").is_ok() {
                 static DUMPED2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !DUMPED2.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     use std::io::Write;
@@ -4571,7 +4571,7 @@ impl Engine {
                 let cos = if n0 > 0.0 && n1 > 0.0 { dot / (n0 * n1) } else { 1.0 };
                 eprintln!("[slicedump] pos={pos} l={l} skip 0 cos={cos:.5} n0={n0:.3} n1={n1:.3} dn={dn:.3}");
             }
-            if std::env::var("TENSORHIVE_DEBUG_LAYERS").is_ok() {
+            if crate::envcfg::var("DEBUG_LAYERS").is_ok() {
                 static CALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let cn = CALL.load(std::sync::atomic::Ordering::Relaxed);
                 if cn == 5 {
@@ -4581,7 +4581,7 @@ impl Engine {
                     CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            if std::env::var("TENSORHIVE_DUMP_HIDDEN").is_ok() {
+            if crate::envcfg::var("DUMP_HIDDEN").is_ok() {
                 use std::io::Write;
                 let mut f = std::fs::File::create(format!("hidden_l{l}_p{pos}.bin")).unwrap();
                 for v in &x { f.write_all(&v.to_le_bytes()).unwrap(); }
@@ -4628,7 +4628,7 @@ impl Engine {
             f.decode_steps += 1;
             // FWDPROF in-stream event attribution: markers become graph nodes
             // under capture, so the measurement is valid in both modes.
-            let fwdprof = std::env::var("TENSORHIVE_FWDPROF").is_ok();
+            let fwdprof = crate::envcfg::var("FWDPROF").is_ok();
             let pev: Vec<*mut std::ffi::c_void> = if fwdprof {
                 static PEV: std::sync::OnceLock<std::sync::Mutex<Vec<usize>>> = std::sync::OnceLock::new();
                 let pool = PEV.get_or_init(|| std::sync::Mutex::new(Vec::new()));
@@ -4739,7 +4739,7 @@ impl Engine {
                     bail!("rmsnorm kernel failed at layer {l}");
                 }
                 pf(0, l);
-                let abl = std::env::var("TENSORHIVE_ABLATE").unwrap_or_default();
+                let abl = crate::envcfg::var("ABLATE").unwrap_or_default();
                 if crate::cuda::debug_enabled() { eprintln!("[fwd] l{l} q gemv"); }
                 let mut fused_attn = false;
                 if !abl.contains("nogemv") {
@@ -4781,7 +4781,7 @@ impl Engine {
                 {
                     bail!("rope kernel failed at layer {l}");
                 }
-                if l == 0 && std::env::var("TENSORHIVE_BS_TRACE").is_ok() {
+                if l == 0 && crate::envcfg::var("BS_TRACE").is_ok() {
                     let _ = cu.sync_dev();
                     for (nm, buf, len) in [("q", &f.q, cfg.n_head * hd), ("k", &f.k, cfg.n_head_kv * hd), ("v", &f.v, cfg.n_head_kv * hd)] {
                         let mut v = vec![0f32; len];
@@ -4833,7 +4833,7 @@ impl Engine {
                     }
                     }
                 }
-                if l == 0 && std::env::var("TENSORHIVE_BS_TRACE").is_ok() {
+                if l == 0 && crate::envcfg::var("BS_TRACE").is_ok() {
                     let _ = cu.sync_dev();
                     let len = cfg.n_head * hd;
                     let mut v = vec![0f32; len];
@@ -4880,11 +4880,11 @@ impl Engine {
                     // Hot experts run their whole FFN on the GPU from the VRAM
                     // cache; the rest falls back to the CPU tier. GPU chains
                     // enqueue first so CPU compute overlaps them.
-                    let prof = std::env::var("TENSORHIVE_MOE_PROF").is_ok();
+                    let prof = crate::envcfg::var("MOE_PROF").is_ok();
                     acc_chain += t_chain.elapsed().as_nanos();
                     if let Some((_, e1)) = evs { cu.evt_mark(e1); }
                     let t_dl = std::time::Instant::now();
-                    let pin = if std::env::var("TENSORHIVE_NO_PIN").is_err() {
+                    let pin = if crate::envcfg::var("NO_PIN").is_err() {
                         static PIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
                         let mut p = PIN.load(std::sync::atomic::Ordering::Relaxed);
                         if p == 0 {
@@ -4941,7 +4941,7 @@ impl Engine {
                         FWD_T_RESIDUAL_NS.fetch_add(t_res.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                         FWD_LAYERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    if self.pos == 5 && std::env::var("TENSORHIVE_DEBUG_LAYERS").is_ok() {
+                    if self.pos == 5 && crate::envcfg::var("DEBUG_LAYERS").is_ok() {
                         let mut xv = vec![0f32; cfg.n_embd];
                         if cu.download(&f.x, &mut xv) {
                             let n: f32 = xv.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -4979,7 +4979,7 @@ impl Engine {
                 }
                 pm(4 + 4 * l);
             }
-            if std::env::var("TENSORHIVE_DEBUG_HEAD").is_ok() && self.pos == 5 {
+            if crate::envcfg::var("DEBUG_HEAD").is_ok() && self.pos == 5 {
                 let mut xv = vec![0f32; cfg.n_embd];
                 if cu.download(&f.x, &mut xv) {
                     let bytes: Vec<u8> = xv.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -4997,7 +4997,7 @@ impl Engine {
             if !cu.rmsnorm_dev(&f.x, &f.out_norm, &f.norm, cfg.n_embd, cfg.eps) {
                 bail!("final rmsnorm failed");
             }
-            if std::env::var("TENSORHIVE_DEBUG_HEAD").is_ok() && self.pos == 5 {
+            if crate::envcfg::var("DEBUG_HEAD").is_ok() && self.pos == 5 {
                 let mut xv = vec![0f32; cfg.n_embd];
                 if cu.download(&f.norm, &mut xv) {
                     let bytes: Vec<u8> = xv.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -5115,7 +5115,7 @@ impl Engine {
     /// row-for-row and shares one deterministic quantization of the input,
     /// so outputs are bit-identical to the unfused sequence.
     fn ensure_fuse_tables(&self, cu: &Cuda, f: &mut FwdState) -> Option<(usize, usize, usize, usize)> {
-        if std::env::var("TENSORHIVE_NOQKVFUSE").is_ok() {
+        if crate::envcfg::var("NOQKVFUSE").is_ok() {
             return None;
         }
         let cfg = &self.model.cfg;
@@ -5215,7 +5215,7 @@ impl Engine {
             return None;
         }
         f.fuse_gen = gen;
-        if std::env::var("TENSORHIVE_FUSE_DEBUG").is_ok() {
+        if crate::envcfg::var("FUSE_DEBUG").is_ok() {
             eprintln!("[fuse] tables built: attn_units {attn_units} ffn_units {ffn_units} gen {gen}");
         }
         Some((attn_units, ffn_units, attn_rows, ffn_rows))
@@ -5305,7 +5305,7 @@ impl Engine {
         // MEASUREMENT-ONLY knob: topk reduction in prefill destroys output
         // quality but halves expert MACs — used to discriminate kernel-bound
         // vs serialization-bound wall structure.
-        let k = std::env::var("TENSORHIVE_TOPK_PREFILL")
+        let k = crate::envcfg::var("TOPK_PREFILL")
             .ok().and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(cfg.n_expert_used)
             .min(cfg.n_expert);
@@ -5347,7 +5347,7 @@ impl Engine {
         };
         for router in all_logits {
             let x = &xs[routes.len()];
-            if l == 0 && std::env::var("TENSORHIVE_DEBUG_ROUTER").is_ok() {
+            if l == 0 && crate::envcfg::var("DEBUG_ROUTER").is_ok() {
                 eprintln!("[dbg] l0 router logits: {:?}", router);
                 eprintln!("[dbg] l0 x norm: {:.4} first8: {:?}", x.iter().map(|v| v*v).sum::<f32>().sqrt(), &x[..8]);
             }
@@ -5372,7 +5372,7 @@ impl Engine {
                 }
             }
             routes.push(picked);
-            if let Ok(path) = std::env::var("TENSORHIVE_SLICE_RDUMP") {
+            if let Ok(path) = crate::envcfg::var("SLICE_RDUMP") {
                 let _ = crate::slice::route_stats(l, &probs, &order, &path);
             }
         }
@@ -5519,7 +5519,7 @@ impl Engine {
                     // Token-grouped batch chains: the expert's weight rows stream
                     // exactly once for the whole width instead of once per token,
                     // and the launch count is width-independent (~5 vs 4w+).
-                    // Falls back to per-token chains with TENSORHIVE_NO_BATCHV3.
+                    // Falls back to per-token chains with ONYXINE_NO_BATCHV3.
                     // The path is chosen up front, before any scratch or KV
                     // write: a layer whose expert dtypes lack idx-capable
                     // batchv3 kernels takes the per-token branch instead of
@@ -5530,7 +5530,7 @@ impl Engine {
                             None => false,
                         }
                     });
-                    if std::env::var("TENSORHIVE_NO_BATCHV3").is_err() && chain_ok {
+                    if crate::envcfg::var("NO_BATCHV3").is_err() && chain_ok {
                         let nff = cache.entries.get(&(l, hit_ids[0])).map(|e| e.gate.3).unwrap_or(0);
                         let total_uses: usize = hit_ids.iter().map(|e| by_expert.get(e).map(|v| v.len()).unwrap_or(0)).sum();
                         // materialize scratch lazily
@@ -5547,8 +5547,8 @@ impl Engine {
                         }
                         // MMQ activation scratch: (cols_padded/128) blocks x rows
                         // padded to the widest tile, 144 bytes per block-row.
-                        let mmq_on = std::env::var("TENSORHIVE_NO_MMQ").is_err() && cu.mmq_available();
-                        let mmq3_on = std::env::var("TENSORHIVE_NO_MMQ").is_err() && cu.mmq3_available();
+                        let mmq_on = crate::envcfg::var("NO_MMQ").is_err() && cu.mmq_available();
+                        let mmq3_on = crate::envcfg::var("NO_MMQ").is_err() && cu.mmq3_available();
                         let (bi, bw, bd, q8n, q8nd) = match (
                             cache.batch_idx.as_ref(), cache.batch_wgt.as_ref(),
                             cache.batch_downout.as_ref(), cache.batch_q8n.as_ref(), cache.batch_q8nd.as_ref(),
@@ -5664,10 +5664,10 @@ impl Engine {
                         // post-drain entry). Removing the drain lets the copy
                         // engine and the compute stream pipeline across layers
                         // — the experiment that proved this safe in numerics
-                        // was TENSORHIVE_HITCHAIN_NOSYNC; the leak it needed is
-                        // what the keepalive replaces. TENSORHIVE_HITCHAIN_SYNC
+                        // was ONYXINE_HITCHAIN_NOSYNC; the leak it needed is
+                        // what the keepalive replaces. ONYXINE_HITCHAIN_SYNC
                         // restores the old drain for regression bisection.
-                        if std::env::var("TENSORHIVE_HITCHAIN_SYNC").is_ok() {
+                        if crate::envcfg::var("HITCHAIN_SYNC").is_ok() {
                             cu.sync_stream(cu.raw_stream());
                         }
                         let elms = cu.evt_ms(evt_chain_start, evt_chain_end);
@@ -5734,7 +5734,7 @@ impl Engine {
         // recorded on the compute stream at the end of the pass that last used
         // the slot — streaming of the next layer therefore overlaps the compute
         // of the current one, instead of the old full-drain-per-layer reset.
-        let nslots: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_NSLOTS")
+        let nslots: usize = crate::envcfg::var("GPU_OFFLOAD_NSLOTS")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(2usize);
         let ring_on = nslots >= 2 && self.gpuw_slab_bytes >= 2 * (1024usize << 20);
         let cur_pass: i64 = self.gpuw_pass_idx as i64;
@@ -5786,7 +5786,7 @@ impl Engine {
         // Opt-in pending the batched kernel: per-token chains re-read the
         // weights width times, which saturates the GPU at prefill widths —
         // measured chain-enqueue backpressure 13.8 s on a 322-token prompt.
-        let gpuw_minw: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_MINW")
+        let gpuw_minw: usize = crate::envcfg::var("GPU_OFFLOAD_MINW")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(8usize);
         let t_wide0 = std::time::Instant::now();
         if gpuw_minw > 0 && bdev.is_some() && !by_expert.is_empty() {
@@ -5818,7 +5818,7 @@ impl Engine {
                             eprintln!("[gpuw] {nreg}/{} arena span(s) registered for async offload DMA", spans.len());
                         }
                     }
-                    let slab_mb: usize = std::env::var("TENSORHIVE_GPU_OFFLOAD_SLAB_MB")
+                    let slab_mb: usize = crate::envcfg::var("GPU_OFFLOAD_SLAB_MB")
                         .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
                     if let Some(p) = cu.alloc_raw(slab_mb << 20) {
                         self.gpuw_slab = p as usize;
@@ -5952,7 +5952,7 @@ impl Engine {
                     // path (A15): unsupported projections take the per-token
                     // branch instead of failing mid-chain.
                     let chain_ok = batchv3_chain_supported(gdt, udt, ddt);
-                    if std::env::var("TENSORHIVE_NO_BATCHV3").is_err() && chain_ok {
+                    if crate::envcfg::var("NO_BATCHV3").is_err() && chain_ok {
                         let w = uses.len();
                         let Some(cache) = self.gpu_experts.as_mut() else { break 'outer };
                         if cache.batch_idx.is_none() {
@@ -6002,8 +6002,8 @@ impl Engine {
                         // path is where most prefill expert compute lands —
                         // restricting tensor cores to VRAM-resident hits would
                         // cap the win at the resident minority.
-                        let mmq_on = std::env::var("TENSORHIVE_NO_MMQ").is_err() && cu.mmq_available();
-                        let mmq3_on = std::env::var("TENSORHIVE_NO_MMQ").is_err() && cu.mmq3_available();
+                        let mmq_on = crate::envcfg::var("NO_MMQ").is_err() && cu.mmq_available();
+                        let mmq3_on = crate::envcfg::var("NO_MMQ").is_err() && cu.mmq3_available();
                         let idxp = bi.ptr();
                         let wgtp = bw2.ptr();
                         let gv = crate::cuda::DevBuf::view(pl.gate.ptr(), w * gr * 4);
@@ -6095,7 +6095,7 @@ impl Engine {
                 // compute stream never stalls on weight streaming. At decode
                 // widths nothing qualifies and the machinery stays inert.
                 let prefetch_on = ring_on
-                    && std::env::var("TENSORHIVE_NO_PREFETCH").is_err()
+                    && crate::envcfg::var("NO_PREFETCH").is_err()
                     && xs.len() >= 64;
                 if prefetch_on {
                     let next_pass = cur_pass + 1;
@@ -6321,7 +6321,7 @@ impl Engine {
                 };
                 bases.push((gp, up, dp));
             }
-            if std::env::var("TENSORHIVE_DDL_PROBE").is_ok() && l == 0 {
+            if crate::envcfg::var("DDL_PROBE").is_ok() && l == 0 {
                 if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
                     let ts = std::time::Instant::now();
                     let _ = cu.sync_dev();
@@ -6711,7 +6711,7 @@ impl Engine {
                     staged.extend_from_slice(o);
                 }
                 let cav = crate::cuda::DevBuf::view(pl.cpuacc.ptr(), n * 4);
-                let probe = std::env::var("TENSORHIVE_DDL_PROBE").is_ok() && l == 0;
+                let probe = crate::envcfg::var("DDL_PROBE").is_ok() && l == 0;
                 let t_up = std::time::Instant::now();
                 // Stream-ordered async upload always: the synchronous upload
                 // was a hidden second drain per layer — the host blocked right
@@ -6754,7 +6754,7 @@ impl Engine {
                 }
             }
         }
-        if std::env::var("TENSORHIVE_DDL_PROBE").is_ok() && l == 0 {
+        if crate::envcfg::var("DDL_PROBE").is_ok() && l == 0 {
             if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
                 // Isolate stream state: is the main stream already busy BEFORE
                 // the merge ops of this layer? query is non-blocking.
@@ -6857,7 +6857,7 @@ impl Engine {
         // 6144x6144 — deep MMQ territory at prefill chunk widths, while the
         // dp4a batchv3 kernels cap at the measured ~3.3 TMAC/s wall.
         if batch >= 8
-            && std::env::var("TENSORHIVE_NO_MMQ").is_err()
+            && crate::envcfg::var("NO_MMQ").is_err()
             && cu.gemv_mmq_batch(name, rows, cols, t.dtype, data, x, y, batch)
         {
             return Ok(());
@@ -6887,10 +6887,10 @@ impl Engine {
     /// The KV cache carries across chunks, so attention is still causal over
     /// the whole prompt; only the per-launch batch size is bounded.
     pub fn prefill_batched(&mut self, prompt: &[u32]) -> Result<Vec<f32>> {
-        let chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
+        let chunk = crate::envcfg::var("PREFILL_CHUNK")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize).max(1);
         let mut logits = Vec::new();
-        let dbg = std::env::var("TENSORHIVE_PHASE").is_ok();
+        let dbg = crate::envcfg::var("PHASE").is_ok();
         for part in prompt.chunks(chunk) {
             let t0 = std::time::Instant::now();
             logits = self.forward_batch(part)?;
@@ -7047,7 +7047,7 @@ impl Engine {
             bail!("empty prompt");
         }
         self.grow_seq(seq, seq.len + tokens.len())?;
-        let chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
+        let chunk = crate::envcfg::var("PREFILL_CHUNK")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize).max(1);
         let mut logits = Vec::new();
         for part in tokens.chunks(chunk) {
@@ -7197,7 +7197,7 @@ impl Engine {
                 && dec_only
                 && batch <= self.slots
                 && batch <= f.cap_l
-                && std::env::var("TENSORHIVE_NO_MIXED_GRAPH").is_err()
+                && crate::envcfg::var("NO_MIXED_GRAPH").is_err()
                 && cu.graphs_available();
             // Block tables: a single shared table (one sequence) needs one
             // row with stride 0; a mixed batch uploads one padded row per
@@ -7320,7 +7320,7 @@ impl Engine {
                 }
             }
             first = false;
-            let captrace = capturing && std::env::var("TENSORHIVE_CAPTRACE").is_ok();
+            let captrace = capturing && crate::envcfg::var("CAPTRACE").is_ok();
             let mut capbad = false;
             let t_layerloop = std::time::Instant::now();
             let mut layer_ms: Vec<(usize, f64, f64, f64)> = Vec::with_capacity(cfg.n_layer as usize);
@@ -7371,7 +7371,7 @@ impl Engine {
                     b.phase_log.push((idx, "l0pre"));
                 }
                 self.dev_gemv_batch(cu, &format!("blk.{l}.attn_q.weight"), &b.norm, &b.q, batch)?;
-                if std::env::var("TENSORHIVE_DDL_PROBE").is_ok() && l == 1 {
+                if crate::envcfg::var("DDL_PROBE").is_ok() && l == 1 {
                     let ts = std::time::Instant::now();
                     let _ = cu.sync_dev();
                     eprintln!("[syncprobe] l1 post-q drain {:.2} ms", ts.elapsed().as_secs_f64() * 1000.0);
@@ -7412,7 +7412,7 @@ impl Engine {
                                           hd, cfg.rope_theta_layer(l), batch, cfg.rope_neox, rope_scaling_args_layer(&cfg, l)) {
                     bail!("rope_batch_pos failed at layer {l}");
                 }
-                if l == 0 && std::env::var("TENSORHIVE_BS_TRACE").is_ok() {
+                if l == 0 && crate::envcfg::var("BS_TRACE").is_ok() {
                     let _ = cu.sync_dev();
                     let (qlen, klen) = (cfg.n_head * hd, cfg.n_head_kv * hd);
                     for row in 0..batch.min(2) {
@@ -7605,7 +7605,7 @@ impl Engine {
                         }
                     }
                 }
-                if l == 0 && std::env::var("TENSORHIVE_BS_TRACE").is_ok() {
+                if l == 0 && crate::envcfg::var("BS_TRACE").is_ok() {
                     let _ = cu.sync_dev();
                     let len = cfg.n_head * hd;
                     for row in 0..batch.min(2) {
@@ -7660,7 +7660,7 @@ impl Engine {
                 }
                 if moe_ffn {
                     PF_ATTN_NS.fetch_add(t_attn_seg.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                    if std::env::var("TENSORHIVE_DDL_PROBE").is_ok() && l < 3 {
+                    if crate::envcfg::var("DDL_PROBE").is_ok() && l < 3 {
                         // Bisect the first-layer drain: how much of the stream
                         // backlog is attention alone, before the MoE chains of
                         // the previous layer even enter the picture.
@@ -7679,11 +7679,11 @@ impl Engine {
                     if flat.len() != batch * es {
                         flat = vec![0f32; batch * es];
                     }
-                    let skip_ddl = std::env::var("TENSORHIVE_SKIP_NORMDL").is_ok();
+                    let skip_ddl = crate::envcfg::var("SKIP_NORMDL").is_ok();
                     let t_ndl = std::time::Instant::now();
                     if !skip_ddl && !cu.download(&b.norm, &mut flat) { bail!("activation download failed"); }
                     PF_NORMDL_NS.fetch_add(t_ndl.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                    if std::env::var("TENSORHIVE_DDL_PROBE").is_ok() {
+                    if crate::envcfg::var("DDL_PROBE").is_ok() {
                         // Second consecutive download: the stream is now empty,
                         // so this isolates fixed sync cost from work-waiting.
                         let t2 = std::time::Instant::now();
@@ -7854,7 +7854,7 @@ impl Engine {
                 let use_padmmq = n >= 8
                     && rows_h % 128 != 0
                     && tt.dtype == crate::quant::GGML_TYPE_Q4_K
-                    && std::env::var("TENSORHIVE_NO_MMQ").is_err()
+                    && crate::envcfg::var("NO_MMQ").is_err()
                     && cu.mmq4_available();
                 let vstride = if use_padmmq { (rows_h + 127) & !127 } else { vocab };
                 let xl = FwdBatch::at_rows(&f.logit_x, 0, n, es);
@@ -8051,7 +8051,7 @@ impl Engine {
             let el_smp = t_smp.elapsed().as_nanos() as u64;
             history.push(next);
             last_id = next;
-            if std::env::var("TENSORHIVE_DEBUG_TOKENS").is_ok() {
+            if crate::envcfg::var("DEBUG_TOKENS").is_ok() {
                 let mut order: Vec<usize> = (0..logits.len()).collect();
                 order.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(std::cmp::Ordering::Equal));
                 let top: Vec<String> = order.iter().take(5).map(|&i| format!("{i}:{:.2}", logits[i])).collect();
@@ -8066,15 +8066,15 @@ impl Engine {
             let el_tok = t_tok.elapsed().as_nanos() as u64;
             stats.generated += 1;
             // Benchmarks need fixed-length runs regardless of what greedy
-            // decode emits; TENSORHIVE_NO_EOS_STOP disables the early break.
-            let no_stop = std::env::var("TENSORHIVE_NO_EOS_STOP").is_ok();
+            // decode emits; ONYXINE_NO_EOS_STOP disables the early break.
+            let no_stop = crate::envcfg::var("NO_EOS_STOP").is_ok();
             if !no_stop && (Some(next) == eos || stopf.hit() || self.model.tok.is_stop(next)) {
                 break;
             }
             let t_fw = Instant::now();
             logits = self.forward(next)?;
             let el_fw = t_fw.elapsed().as_nanos() as u64;
-            if std::env::var("TENSORHIVE_LOOPPROF").is_ok() {
+            if crate::envcfg::var("LOOPPROF").is_ok() {
                 static S: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 static T: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 static F: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -8093,7 +8093,7 @@ impl Engine {
             }
             let busy = token_start.elapsed();
             stats.token_ms.push(busy.as_secs_f32() * 1000.0);
-            if std::env::var("TENSORHIVE_TOKEN_TRACE").is_ok() {
+            if crate::envcfg::var("TOKEN_TRACE").is_ok() {
                 if let Some(c) = self.gpu_experts.as_ref() {
                     let (ram_res, ram_infl) = self
                         .ram_experts
@@ -8149,7 +8149,7 @@ impl Engine {
         {
             if let Some(Gpu::Cuda(cu)) = self.model.gpu.as_ref() {
                 if let Ok(inv) = crate::memplan::inventory_from_model(&self.model) {
-                    let prefill_chunk = std::env::var("TENSORHIVE_PREFILL_CHUNK")
+                    let prefill_chunk = crate::envcfg::var("PREFILL_CHUNK")
                         .ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize);
                     let opts = crate::memplan::MemoryOptions {
                         ctx: self.ctx,
@@ -8165,7 +8165,7 @@ impl Engine {
                     let planned = p.device_resident_estimate;
                     let hw = cu.highwater_bytes() as u64;
                     let ratio = hw as f64 / planned.max(1) as f64;
-                    if std::env::var("TENSORHIVE_PEAKCHECK").is_ok() {
+                    if crate::envcfg::var("PEAKCHECK").is_ok() {
                         eprintln!(
                             "[peakcheck] planned-resident {:.2} GB (kv {:.2} ws {:.2} replica {:.2}) vs highwater {:.2} GB ratio {:.2}",
                             planned as f64 / 1e9, p.kv_pool_bytes as f64 / 1e9,
@@ -8285,7 +8285,7 @@ impl Engine {
         let block = df.cfg.block;
         let ndraft = block - 1;
         // Tap capture covers the prompt prefill chunks and the verify windows.
-        let pfchunk = std::env::var("TENSORHIVE_DFLASH_PFCHUNK")
+        let pfchunk = crate::envcfg::var("DFLASH_PFCHUNK")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(128usize).max(16);
         let caprows = pfchunk.max(block) + 16;
         let layers: [usize; 5] = df.cfg.target_layers.as_slice().try_into()
@@ -8362,7 +8362,7 @@ impl Engine {
             if avail < 2 {
                 break;
             }
-            let wcap = std::env::var("TENSORHIVE_DFLASH_WIDTH")
+            let wcap = crate::envcfg::var("DFLASH_WIDTH")
                 .ok().and_then(|v| v.parse().ok()).unwrap_or(block).max(2);
             let wlen = (avail).min(block).min(wcap);
             drafts.truncate(wlen - 1);
@@ -8409,11 +8409,11 @@ impl Engine {
             stats.draft_proposed += (npos - 1) as u64;
             stats.draft_accepted += (committed_new.len() - 1) as u64;
             let keep = committed_new.len();
-            if std::env::var("TENSORHIVE_DFLASH_PHASE").is_ok() {
+            if crate::envcfg::var("DFLASH_PHASE").is_ok() {
                 eprintln!("[dfphase] round {} pos {} draft {:.1}ms verify {:.1}ms keep {}",
                     stats.iterations, pos0, draft_ms, verify_ms, keep);
             }
-            if std::env::var("TENSORHIVE_DFLASH_DEBUG").is_ok() {
+            if crate::envcfg::var("DFLASH_DEBUG").is_ok() {
                 let dtxt: Vec<String> = window[1..].iter().map(|&t| {
                     String::from_utf8_lossy(&self.model.tok.decode_bytes(&[t])).replace(char::from(10), "~")
                 }).collect();
@@ -8592,7 +8592,7 @@ impl Engine {
                 } else {
                     find_drafts(&history, draft_n.max(1), draft_k.max(1))
                 };
-                if std::env::var("TENSORHIVE_SPEC_DEBUG").is_ok() {
+                if crate::envcfg::var("SPEC_DEBUG").is_ok() {
                     eprintln!("[spec] history {} drafts {}", history.len(), drafts.len());
                 }
                 if drafts.is_empty() {
@@ -8620,7 +8620,7 @@ impl Engine {
                                     suppress_streak += 1;
                                     let cool = 64usize << suppress_streak.min(3);
                                     suppress_until = stats.generated + cool;
-                                    if std::env::var("TENSORHIVE_SPEC_DEBUG").is_ok() {
+                                    if crate::envcfg::var("SPEC_DEBUG").is_ok() {
                                         eprintln!("[spec] adaptive suppress {cool}tok: verify {vt:.1} ms/tok vs plain {pt:.1}");
                                     }
                                 } else {
@@ -8644,7 +8644,7 @@ impl Engine {
                 let blogits = match self.forward_batch_logits(&input) {
                     Ok(v) => v,
                     Err(e) => {
-                        if std::env::var("TENSORHIVE_SPEC_DEBUG").is_ok() {
+                        if crate::envcfg::var("SPEC_DEBUG").is_ok() {
                             eprintln!("[spec] batch verify failed: {e}");
                         }
                         Vec::new()
@@ -8725,7 +8725,7 @@ impl Engine {
                             suppress_streak += 1;
                             let cool = 64usize << suppress_streak.min(3);
                             suppress_until = stats.generated + cool;
-                            if std::env::var("TENSORHIVE_SPEC_DEBUG").is_ok() {
+                            if crate::envcfg::var("SPEC_DEBUG").is_ok() {
                                 eprintln!("[spec] adaptive suppress {cool}tok: verify {vt:.1} ms/tok vs plain {pt:.1}");
                             }
                         } else {
@@ -8923,7 +8923,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// Process-wide GPU test serialization: gpu tests mutate process-global
-    /// env (TENSORHIVE_NO_PSK / NO_MMQ / NO_PREFILL_F16 ...) and tests run on
+    /// env (ONYXINE_NO_PSK / NO_MMQ / NO_PREFILL_F16 ...) and tests run on
     /// parallel threads, so an unsynchronized pair can restore env right in
     /// the middle of the other test's forward pass. Every gpu-using test that
     /// sets env must hold this lock for its whole body.
@@ -8965,14 +8965,14 @@ pub(crate) mod tests {
         // standard — bitwise parity of the batch composition itself. The
         // production-config divergence is bounded noise, covered by
         // batch_prefill_noise_signature below.
-        let saved_pf = std::env::var("TENSORHIVE_NO_PREFILL_F16").ok();
-        let saved_at = std::env::var("TENSORHIVE_ATTN").ok();
-        let saved_psk = std::env::var("TENSORHIVE_NO_PSK").ok();
-        let saved_mmq = std::env::var("TENSORHIVE_NO_MMQ").ok();
-        std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1");
-        std::env::set_var("TENSORHIVE_ATTN", "batch");
-        std::env::set_var("TENSORHIVE_NO_PSK", "1");
-        std::env::set_var("TENSORHIVE_NO_MMQ", "1");
+        let saved_pf = crate::envcfg::var("NO_PREFILL_F16").ok();
+        let saved_at = crate::envcfg::var("ATTN").ok();
+        let saved_psk = crate::envcfg::var("NO_PSK").ok();
+        let saved_mmq = crate::envcfg::var("NO_MMQ").ok();
+        std::env::set_var("ONYXINE_NO_PREFILL_F16", "1");
+        std::env::set_var("ONYXINE_ATTN", "batch");
+        std::env::set_var("ONYXINE_NO_PSK", "1");
+        std::env::set_var("ONYXINE_NO_MMQ", "1");
         struct EnvRestore(&'static str, Option<String>);
         impl Drop for EnvRestore {
             fn drop(&mut self) {
@@ -8984,10 +8984,10 @@ pub(crate) mod tests {
                 }
             }
         }
-        let _r1 = EnvRestore("TENSORHIVE_NO_PREFILL_F16", saved_pf);
-        let _r2 = EnvRestore("TENSORHIVE_ATTN", saved_at);
-        let _r3 = EnvRestore("TENSORHIVE_NO_PSK", saved_psk);
-        let _r4 = EnvRestore("TENSORHIVE_NO_MMQ", saved_mmq);
+        let _r1 = EnvRestore("ONYXINE_NO_PREFILL_F16", saved_pf);
+        let _r2 = EnvRestore("ONYXINE_ATTN", saved_at);
+        let _r3 = EnvRestore("ONYXINE_NO_PSK", saved_psk);
+        let _r4 = EnvRestore("ONYXINE_NO_MMQ", saved_mmq);
         let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
         if !path.exists() {
             return;
@@ -9052,10 +9052,10 @@ pub(crate) mod tests {
     #[test]
     fn batch_prefill_noise_signature() {
         let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let saved_pf = std::env::var("TENSORHIVE_NO_PREFILL_F16").ok();
-        let saved_at = std::env::var("TENSORHIVE_ATTN").ok();
-        std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1");
-        std::env::set_var("TENSORHIVE_ATTN", "batch");
+        let saved_pf = crate::envcfg::var("NO_PREFILL_F16").ok();
+        let saved_at = crate::envcfg::var("ATTN").ok();
+        std::env::set_var("ONYXINE_NO_PREFILL_F16", "1");
+        std::env::set_var("ONYXINE_ATTN", "batch");
         struct EnvRestore(&'static str, Option<String>);
         impl Drop for EnvRestore {
             fn drop(&mut self) {
@@ -9067,8 +9067,8 @@ pub(crate) mod tests {
                 }
             }
         }
-        let _r1 = EnvRestore("TENSORHIVE_NO_PREFILL_F16", saved_pf);
-        let _r2 = EnvRestore("TENSORHIVE_ATTN", saved_at);
+        let _r1 = EnvRestore("ONYXINE_NO_PREFILL_F16", saved_pf);
+        let _r2 = EnvRestore("ONYXINE_ATTN", saved_at);
         let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
         if !path.exists() {
             return;
@@ -9209,7 +9209,7 @@ pub(crate) mod tests {
         let dev = crate::gpu::Device::parse("cuda").unwrap();
         let model = std::sync::Arc::new(crate::model::Model::open_device_shares(path, dev, 1.0, 0.82).unwrap());
         let mut eng = Engine::new_batched(model.clone(), 256, 4, false, 0).unwrap();
-        if std::env::var("TENSORHIVE_PROBE_F16").is_ok() { eng.set_prefer_f16(true); }
+        if crate::envcfg::var("PROBE_F16").is_ok() { eng.set_prefer_f16(true); }
         let ids = model.tok.encode("The capital of France is");
         for batch in [1usize, 2, 4] {
             let mut seqs: Vec<SeqKv> = Vec::new();
@@ -9279,8 +9279,8 @@ pub(crate) mod tests {
             let mut pair: Vec<Engine> = Vec::new();
             let mut pair_seqs: Vec<Vec<SeqKv>> = Vec::new();
             for fused in [true, false] {
-                if fused { unsafe { std::env::remove_var("TENSORHIVE_NO_FUSED_FFN") }; }
-                else { unsafe { std::env::set_var("TENSORHIVE_NO_FUSED_FFN", "1") }; }
+                if fused { unsafe { std::env::remove_var("ONYXINE_NO_FUSED_FFN") }; }
+                else { unsafe { std::env::set_var("ONYXINE_NO_FUSED_FFN", "1") }; }
                 let mut e = Engine::new_batched(model.clone(), 256, 4, false, 0).unwrap();
                 let mut seqs: Vec<SeqKv> = Vec::new();
                 for _ in 0..2usize {
@@ -9298,7 +9298,7 @@ pub(crate) mod tests {
                 pair.push(e);
                 pair_seqs.push(seqs);
             }
-            unsafe { std::env::remove_var("TENSORHIVE_NO_FUSED_FFN") };
+            unsafe { std::env::remove_var("ONYXINE_NO_FUSED_FFN") };
             let mut res: Vec<Vec<f64>> = vec![Vec::new(), Vec::new()];
             for _round in 0..16 {
                 for (pi, e) in pair.iter_mut().enumerate() {

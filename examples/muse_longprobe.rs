@@ -11,11 +11,11 @@ fn main() {
     let first: usize = args[3].parse().unwrap();
     let last: usize = args.get(4).map(|x| x.parse().unwrap()).unwrap_or(first);
     assert!(last < ids.len());
-    let model = tensorhive::model::Model::open_device_shares(
-        Path::new(&args[1]), tensorhive::gpu::Device::parse("cuda").unwrap(), 1.0, 0.82,
+    let model = onyxine::model::Model::open_device_shares(
+        Path::new(&args[1]), onyxine::gpu::Device::parse("cuda").unwrap(), 1.0, 0.82,
     ).expect("model");
     let vocab = model.cfg.vocab;
-    let mut eng = tensorhive::engine::Engine::new(model, ids.len() + 8, false, 0).expect("engine");
+    let mut eng = onyxine::engine::Engine::new(model, ids.len() + 8, false, 0).expect("engine");
     if first > 0 {
         eng.prefill_batched(&ids[..first]).expect("prefill");
     }

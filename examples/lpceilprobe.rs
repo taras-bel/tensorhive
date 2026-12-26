@@ -3,7 +3,7 @@
 // Decides whether CPU expert compute has headroom above the measured
 // ~45-58 GB/s or is already at the memory-system ceiling.
 use std::time::Instant;
-use tensorhive::quant;
+use onyxine::quant;
 
 const COLS: usize = 6144;
 const FFN: usize = 16384;
@@ -30,7 +30,7 @@ fn main() {
     use windows_sys::Win32::System::Memory::{
         VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
     };
-    tensorhive::tier::enable_lock_memory_privilege();
+    onyxine::tier::enable_lock_memory_privilege();
     let lpmin = unsafe { windows_sys::Win32::System::Memory::GetLargePageMinimum() } as usize;
     let total = if lpmin > 0 { (need + lpmin - 1) / lpmin * lpmin } else { need };
     let p = unsafe {

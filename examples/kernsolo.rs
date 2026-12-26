@@ -1,6 +1,6 @@
 // Pure microkernel throughput: L1-resident tiles, no unpack, single core.
 use std::time::Instant;
-use tensorhive::tiled::*;
+use onyxine::tiled::*;
 
 fn main() {
     let mut ws = WsTiled::new();
@@ -33,8 +33,8 @@ fn main() {
         }
         acts.push(v);
     }
-    let q8: Vec<tensorhive::quant::Q8ActK> = acts.iter().map(|t| tensorhive::quant::quantize_act_k256(t)).collect();
-    let refs: Vec<&tensorhive::quant::Q8ActK> = q8.iter().collect();
+    let q8: Vec<onyxine::quant::Q8ActK> = acts.iter().map(|t| onyxine::quant::quantize_act_k256(t)).collect();
+    let refs: Vec<&onyxine::quant::Q8ActK> = q8.iter().collect();
     let at = ActTiles::build(&refs, k);
 
     let npad = (ntok + MICRO - 1) & !(MICRO - 1);

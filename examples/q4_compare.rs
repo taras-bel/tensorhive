@@ -3,7 +3,7 @@
 //
 // Design points:
 // - runs engines strictly sequentially, never overlapping inference or builds
-// - strips every TENSORHIVE_* env var from the child (TIME must be ABSENT,
+// - strips every ONYXINE_* env var from the child (TIME must be ABSENT,
 //   not set to 0) and always passes --repeat-penalty 1.0 --temp 0
 // - records per-run artifacts: argv, stdout, stderr, meta (exit code, parsed
 //   metrics, exe fingerprint, telemetry samples before/during/after)
@@ -95,7 +95,7 @@ struct Args {
 fn parse_args() -> Args {
     let mut a = Args {
         mode: "aa".into(),
-        th_exe: "target/release/tensorhive.exe".into(),
+        th_exe: "target/release/onyxine.exe".into(),
         strata_exe: "D:/strata/q4lite/strata.exe".into(),
         strata_workdir: "D:/strata/work".into(),
         model: "D:/models/qwen4/Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf".into(),
@@ -171,7 +171,7 @@ fn parse_output(text: &str) -> Parsed {
     let mut p = Parsed::default();
     for line in text.lines() {
         if let Some(dpos) = line.find("decode") {
-            // search AFTER the word decode: tensorhive's summary line also
+            // search AFTER the word decode: onyxine's summary line also
             // carries the prefill tok/s earlier in the same line
             let rest = &line[dpos..];
             if rest.contains("tok/s") && p.decode_toks.is_none() {
@@ -195,14 +195,14 @@ fn parse_output(text: &str) -> Parsed {
         if line.contains("tokens per round") {
             p.tokens_per_round = num_before(line, "tokens per round");
         }
-        // tensorhive bench mode: "[bench] ids: 11751 13 ..."
+        // onyxine bench mode: "[bench] ids: 11751 13 ..."
         if let Some(pos) = line.find("[bench] ids: ") {
             p.ids = line[pos + 13..]
                 .split_whitespace()
                 .filter_map(|w| w.parse().ok())
                 .collect();
         }
-        // tensorhive bench steps: uniform key=value tokens
+        // onyxine bench steps: uniform key=value tokens
         if line.starts_with("[bench] steps ") {
             for tok in line.split_whitespace() {
                 if let Some((k, v)) = tok.split_once('=') {
@@ -231,7 +231,7 @@ fn parse_output(text: &str) -> Parsed {
             }
         }
         if line.contains("prefill") && line.contains("tok in ") {
-            // tensorhive: "prefill 5 tok in 2.2s (2.30 tok/s)"
+            // onyxine: "prefill 5 tok in 2.2s (2.30 tok/s)"
             if let Some(pos) = line.find("tok in ") {
                 let rest = &line[pos + 7..];
                 p.prefill_s = rest.trim_start().split('s').next().and_then(|w| w.parse().ok());
@@ -275,18 +275,18 @@ fn build_command(engine: &str, a: &Args) -> (Command, String) {
         ]);
         // env hygiene: TIME and every other perf toggle must be absent
         for (k, _) in std::env::vars() {
-            if k.starts_with("TENSORHIVE_") {
+            if k.starts_with("ONYXINE_") {
                 c.env_remove(&k);
             }
         }
         // Q01 measurement hygiene: bench reporting on, popularity profile
         // read-only — consecutive runs start from byte-identical pinning
         // conditions and the live self-improving profile is never mutated
-        c.env("TENSORHIVE_Q4_BENCH", "1");
-        c.env("TENSORHIVE_Q4_NOPOPSAVE", "1");
+        c.env("ONYXINE_Q4_BENCH", "1");
+        c.env("ONYXINE_Q4_NOPOPSAVE", "1");
         let live_pop = format!("{}.pop", a.model);
         if std::path::Path::new(&live_pop).exists() {
-            c.env("TENSORHIVE_Q4_POPFILE", &live_pop);
+            c.env("ONYXINE_Q4_POPFILE", &live_pop);
         }
         let argv = format!(
             "{} generate --model {} --ids {} -n {} --temp 0 --repeat-penalty 1.0",

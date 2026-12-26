@@ -1,6 +1,6 @@
 //! Offline native-DFlash validation harness.
 //!
-//! Consumes the STAP tapdump format produced by TENSORHIVE_Q4_TAPDUMP and
+//! Consumes the STAP tapdump format produced by ONYXINE_Q4_TAPDUMP and
 //! reproduces eval_dflash.py's draft/acceptance loop using the Rust+CUDA
 //! runtime. This isolates drafter correctness from speculative-decode
 //! integration and rollback.
@@ -9,12 +9,12 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tensorhive::cuda::Cuda;
-use tensorhive::dflash2::Dflash2;
-use tensorhive::gguf::Gguf;
-use tensorhive::quant;
+use onyxine::cuda::Cuda;
+use onyxine::dflash2::Dflash2;
+use onyxine::gguf::Gguf;
+use onyxine::quant;
 
-fn row_f32(g: &Gguf, t: &tensorhive::gguf::TensorInfo, row: usize, out: &mut [f32]) -> Result<()> {
+fn row_f32(g: &Gguf, t: &onyxine::gguf::TensorInfo, row: usize, out: &mut [f32]) -> Result<()> {
     let cols = t.dims[0] as usize;
     let rb = quant::nbytes(t.dtype, cols)?;
     let data = g.tensor_bytes(t)?;
@@ -111,7 +111,7 @@ fn main() -> Result<()> {
         .quant_weight_ptr("output.weight", h_rows, h_cols, head_t.dtype, g.tensor_bytes(head_t)?)
         .context("output head device preload failed")?;
 
-    let cfg = tensorhive::dflash2::DflashConfig::load(&cfg_path)?;
+    let cfg = onyxine::dflash2::DflashConfig::load(&cfg_path)?;
     let mut mask_embed = vec![0f32; h_cols];
     row_f32(&g, embd_t, cfg.mask_token as usize, &mut mask_embed)?;
     let t_load = std::time::Instant::now();
@@ -150,7 +150,7 @@ fn main() -> Result<()> {
     let mut sum_tokens = 0usize;
     let mut hist = vec![0usize; block + 1];
     let mut draft_ms = 0f32;
-    let mut prof_sum = tensorhive::dflash2::DraftProfile::default();
+    let mut prof_sum = onyxine::dflash2::DraftProfile::default();
     let mut first_printed = 0usize;
     let max_rounds: usize = std::env::var("DFLASH_PROBE_MAXROUNDS")
         .ok()

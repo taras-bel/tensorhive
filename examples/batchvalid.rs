@@ -1,17 +1,17 @@
 // Validate batched prefill numerics vs sequential: greedy logits must match closely.
 fn main() {
     let path = std::env::args().nth(1).expect("usage: batchvalid <gguf>");
-    let model = tensorhive::model::Model::open_device_shares(
+    let model = onyxine::model::Model::open_device_shares(
         std::path::Path::new(&path),
-        tensorhive::gpu::Device::parse("cuda").unwrap(),
+        onyxine::gpu::Device::parse("cuda").unwrap(),
         0.0, 0.0,
     ).expect("model");
     let prompt = "The capital of France is";
     let ids = model.tok.encode(prompt);
     println!("prompt tokens: {}", ids.len());
     // sequential reference
-    let mut eng = tensorhive::engine::Engine::new(
-        tensorhive::model::Model::open_device_shares(std::path::Path::new(&path), tensorhive::gpu::Device::parse("cuda").unwrap(), 0.0, 0.0).unwrap(),
+    let mut eng = onyxine::engine::Engine::new(
+        onyxine::model::Model::open_device_shares(std::path::Path::new(&path), onyxine::gpu::Device::parse("cuda").unwrap(), 0.0, 0.0).unwrap(),
         512, false, 0,
     ).expect("engine");
     let mut seq_logits = Vec::new();
@@ -19,9 +19,9 @@ fn main() {
         seq_logits = eng.forward(t).expect("fwd");
     }
     // batched
-    std::env::set_var("TENSORHIVE_BATCH_FORCE", "1");
-    let mut eng2 = tensorhive::engine::Engine::new(
-        tensorhive::model::Model::open_device_shares(std::path::Path::new(&path), tensorhive::gpu::Device::parse("cuda").unwrap(), 0.0, 0.0).unwrap(),
+    std::env::set_var("ONYXINE_BATCH_FORCE", "1");
+    let mut eng2 = onyxine::engine::Engine::new(
+        onyxine::model::Model::open_device_shares(std::path::Path::new(&path), onyxine::gpu::Device::parse("cuda").unwrap(), 0.0, 0.0).unwrap(),
         512, false, 0,
     ).expect("engine2");
     let bat_logits = eng2.prefill_batched(&ids).expect("batch");

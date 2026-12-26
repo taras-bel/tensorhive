@@ -1,5 +1,5 @@
-use tensorhive::model::Model;
-use tensorhive::quant;
+use onyxine::model::Model;
+use onyxine::quant;
 
 fn main() {
     let path = std::env::args().nth(1).expect("usage: expertbench <model.gguf>");

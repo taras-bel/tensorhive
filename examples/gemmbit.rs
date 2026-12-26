@@ -4,8 +4,8 @@
 //! row bits exactly. Any divergence here invalidates the "batchv3 bitwise"
 //! design claim and explains prefill noise entering upstream of attention.
 
-use tensorhive::cuda::Cuda;
-use tensorhive::gguf::Gguf;
+use onyxine::cuda::Cuda;
+use onyxine::gguf::Gguf;
 
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
@@ -13,7 +13,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 
 fn main() {
     unsafe {
-        std::env::set_var("TENSORHIVE_NO_MMQ", "1");
+        std::env::set_var("ONYXINE_NO_MMQ", "1");
     }
     let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
     if !path.exists() {

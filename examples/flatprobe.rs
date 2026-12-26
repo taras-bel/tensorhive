@@ -14,7 +14,7 @@
 // Plus thread-count sweeps. Prints ms/expert and effective GB/s.
 
 use std::time::Instant;
-use tensorhive::quant;
+use onyxine::quant;
 
 const COLS: usize = 6144; // embd
 const FFN: usize = 16384; // rows of gate/up

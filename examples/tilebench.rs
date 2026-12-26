@@ -1,4 +1,4 @@
-use tensorhive::quant;
+use onyxine::quant;
 
 fn main() {
     let cols = 6144usize;

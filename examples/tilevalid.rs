@@ -2,8 +2,8 @@
 // 1. correctness: tiled microkernel vs per-row dot_q2k_q8k reference
 // 2. throughput: single-core GMAC/s of the tiled path vs vec_dot baseline
 
-use tensorhive::quant::{dot_q2k_q8k, quantize_act_k256, Q8ActK};
-use tensorhive::tiled::*;
+use onyxine::quant::{dot_q2k_q8k, quantize_act_k256, Q8ActK};
+use onyxine::tiled::*;
 
 fn make_q2k_row(nsb: usize, seed: u32) -> Vec<u8> {
     let mut v = vec![0u8; nsb * 84];

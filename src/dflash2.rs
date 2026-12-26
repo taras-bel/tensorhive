@@ -420,7 +420,7 @@ impl Dflash2 {
             Cuda::arg_i32(&mut a_xs),
             Cuda::arg_i32(&mut a_ys),
         ];
-        if std::env::var_os("TENSORHIVE_DFLASH_GEMV").is_none()
+        if crate::envcfg::var_os("DFLASH_GEMV").is_none()
             && xstride == cols
             && ystride == rows
             && self.cu.gemm_bf16_dev(w, x, y, rows, cols, npos)

@@ -2,13 +2,13 @@
 fn main() {
     let cols = 2048usize;
     let x: Vec<f32> = (0..cols).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
-    let actk = tensorhive::quant::quantize_act_k256(&x);
+    let actk = onyxine::quant::quantize_act_k256(&x);
     let mut seed = 0x12345678u32;
     let mut rnd = move || { seed = seed.wrapping_mul(1103515245).wrapping_add(12345); (seed >> 16) as u8 };
     for (name, bpb, test, oracle) in [
-        ("q4k", 144usize, tensorhive::quant::dot_q4k_q8k_pubtest as fn(&[u8], &tensorhive::quant::Q8ActK) -> f32, tensorhive::quant::dot_q4k_q8k_oracle as fn(&[u8], &tensorhive::quant::Q8ActK) -> f32),
-        ("q6k", 210, tensorhive::quant::dot_q6k_q8k_pubtest, tensorhive::quant::dot_q6k_q8k_oracle),
-        ("q5k", 176, tensorhive::quant::dot_q5k_q8k_pubtest, tensorhive::quant::dot_q5k_q8k_oracle),
+        ("q4k", 144usize, onyxine::quant::dot_q4k_q8k_pubtest as fn(&[u8], &onyxine::quant::Q8ActK) -> f32, onyxine::quant::dot_q4k_q8k_oracle as fn(&[u8], &onyxine::quant::Q8ActK) -> f32),
+        ("q6k", 210, onyxine::quant::dot_q6k_q8k_pubtest, onyxine::quant::dot_q6k_q8k_oracle),
+        ("q5k", 176, onyxine::quant::dot_q5k_q8k_pubtest, onyxine::quant::dot_q5k_q8k_oracle),
     ] {
         let nb = cols / 256;
         let mut row = vec![0u8; nb * bpb];

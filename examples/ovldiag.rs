@@ -3,15 +3,15 @@ use std::time::Instant;
 
 fn main() {
     let path = std::env::args().nth(1).expect("usage: ovldiag <model.gguf>");
-    let dev = tensorhive::gpu::Device::parse("cpu").expect("cpu device");
+    let dev = onyxine::gpu::Device::parse("cpu").expect("cpu device");
     let model = std::sync::Arc::new(
-        tensorhive::model::Model::open_device_shares(std::path::Path::new(&path), dev, 0.0, 0.0)
+        onyxine::model::Model::open_device_shares(std::path::Path::new(&path), dev, 0.0, 0.0)
             .expect("model open"),
     );
     let _t = Instant::now();
     // reproduce with a fixed expert that mismatched: L44E7
     for (layer, expert) in [(44usize, 7usize), (4, 2)] {
-        let w = tensorhive::tier::load_expert_copy_direct(&model, layer, expert).expect("direct load");
+        let w = onyxine::tier::load_expert_copy_direct(&model, layer, expert).expect("direct load");
         let name = format!("blk.{layer}.ffn_down_exps.weight");
         let (_, _, _, mm) = model.expert_matrix_raw(&name, expert).expect("mmap");
         let data = w.down.data.as_slice();

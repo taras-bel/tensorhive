@@ -1,8 +1,8 @@
 // Microprofile: unpack vs kernel time split in the tiled GEMM.
 use std::time::Instant;
-use tensorhive::gguf::Gguf;
-use tensorhive::quant;
-use tensorhive::tiled::*;
+use onyxine::gguf::Gguf;
+use onyxine::quant;
+use onyxine::tiled::*;
 use std::path::Path;
 
 fn main() {

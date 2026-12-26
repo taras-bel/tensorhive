@@ -5,7 +5,7 @@
 // supported Python runtime: `pip install openvino-genai`. We spawn it with a
 // bundled script and stream its stdout, which keeps this binary dependency-free
 // on machines without OpenVINO and still gives real NPU execution on ones that
-// have it. `TensorHive` itself never pretends to have NPU kernels.
+// have it. `Onyxine` itself never pretends to have NPU kernels.
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ const BRIDGE: &str = include_str!("npu_bridge.py");
 
 fn python_candidates() -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
-    if let Ok(p) = std::env::var("TENSORHIVE_PYTHON") {
+    if let Ok(p) = crate::envcfg::var("PYTHON") {
         out.push((p, vec![]));
     }
     #[cfg(windows)]
@@ -54,10 +54,10 @@ fn base_command() -> Result<(PathBuf, Vec<String>, PathBuf)> {
             return Ok((PathBuf::from(exe), prefix, script));
         }
     }
-    bail!("python with openvino-genai not found (pip install openvino-genai, or set TENSORHIVE_PYTHON)")
+    bail!("python with openvino-genai not found (pip install openvino-genai, or set ONYXINE_PYTHON)")
 }
 
-/// Human-readable backend probe used by `tensorhive devices`.
+/// Human-readable backend probe used by `onyxine devices`.
 pub fn probe() -> String {
     let script = match bridge_script() {
         Ok(s) => s,

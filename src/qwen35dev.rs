@@ -410,8 +410,8 @@ impl Q35Dev {
         // from device memory in-kernel), so after one imperative warm-up it
         // captures into a CUDA graph and replays — collapsing ~1000 stream
         // launches per step into one graph launch.
-        let nograph = std::env::var_os("TENSORHIVE_Q35DEV_NOGRAPH").is_some()
-            || std::env::var_os("TENSORHIVE_Q35DEV_TRACE").is_some();
+        let nograph = crate::envcfg::var_os("Q35DEV_NOGRAPH").is_some()
+            || crate::envcfg::var_os("Q35DEV_TRACE").is_some();
         match self.graph_state.get() {
             2 if !nograph => return self.cu.launch_graph(self.graph_exec.get()),
             3 => return self.step_kernels(),
@@ -526,7 +526,7 @@ impl Q35Dev {
         }
         let row_bytes = crate::quant::nbytes(self.head_dtype, self.n_embd).unwrap_or(0);
         let nblocks = if self.head_dtype == crate::quant::GGML_TYPE_Q3_K { row_bytes / 110 } else { 0 };
-        let q8ok = std::env::var_os("TENSORHIVE_Q35DEV_NOQ8HEAD").is_none() && self.head_dtype == crate::quant::GGML_TYPE_Q3_K && self.n_embd % 256 == 0 && row_bytes > 0 && {
+        let q8ok = crate::envcfg::var_os("Q35DEV_NOQ8HEAD").is_none() && self.head_dtype == crate::quant::GGML_TYPE_Q3_K && self.n_embd % 256 == 0 && row_bytes > 0 && {
             let mut a_x = self.xn.ptr();
             let mut a_q = self.q8q.ptr();
             let mut a_d = self.q8d.ptr();
@@ -859,10 +859,10 @@ impl Q35Dev {
 
 impl Q35Dev {
     /// debug: sync + download a device slice and print sum/ss in the host
-    /// trace_vec format. Active when TENSORHIVE_Q35DEV_TRACE is set to a
+    /// trace_vec format. Active when ONYXINE_Q35DEV_TRACE is set to a
     /// layer number; caller passes the layer for filtering.
     fn dbg_vec(&self, tag: &str, ptr: *mut c_void, len: usize) {
-        let want: i64 = std::env::var("TENSORHIVE_Q35DEV_TRACE").ok().and_then(|v| v.parse().ok()).unwrap_or(-1);
+        let want: i64 = crate::envcfg::var("Q35DEV_TRACE").ok().and_then(|v| v.parse().ok()).unwrap_or(-1);
         if want < 0 {
             return;
         }

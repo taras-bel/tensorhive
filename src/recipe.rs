@@ -276,7 +276,7 @@ pub fn compile(head: &dyn HeadMeta) -> Recipe {
 /// The engine's semantic registry — architectures whose activation, norm
 /// type, rope pairing and embedding scaling are actually implemented.
 /// Mirror of the table in the C07 scan; unknown archs are a semantic gap,
-/// not a structural blocker (TENSORHIVE_UNSAFE_RUN downgrades them).
+/// not a structural blocker (ONYXINE_UNSAFE_RUN downgrades them).
 pub const KNOWN_ARCHS: &[&str] = &[
     "llama", "mistral", "mixtral", "qwen2", "qwen2moe", "qwen2vl", "qwen3",
     "qwen3moe", "gemma", "gemma2", "gemma3", "gptneox", "gptj", "gpt2",
@@ -312,7 +312,7 @@ pub fn plan_dtype(t: u32) -> Option<DType> {
 /// Validation verdict — the C10 compat report. `structural` defects make
 /// the forward pass impossible (missing tensors, hybrid graph); `semantic`
 /// defects mean output would be wrong rather than absent (downgradeable to
-/// warnings by TENSORHIVE_UNSAFE_RUN for research, never silent).
+/// warnings by ONYXINE_UNSAFE_RUN for research, never silent).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct CompatReport {
     pub structural: Vec<String>,

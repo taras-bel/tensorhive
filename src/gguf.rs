@@ -512,7 +512,7 @@ impl Gguf {
         // table entries and the resulting TLB shootdowns stall every
         // compute core, which measured slower overall than the trimmer
         // pressure it relieved. Kept for experimentation.
-        if std::env::var("TENSORHIVE_UNLOCK_DISCARD").is_err() {
+        if crate::envcfg::var("UNLOCK_DISCARD").is_err() {
             return;
         }
         let Some(map) = self.maps.get(shard) else {
@@ -545,7 +545,7 @@ impl Gguf {
             // ERROR_NOT_LOCKED return below is expected and harmless: the
             // unlock side effect applies regardless.
             let r = VirtualUnlock(ptr as *mut std::ffi::c_void, len);
-            if std::env::var("TENSORHIVE_DISCARD_TRACE").is_ok() {
+            if crate::envcfg::var("DISCARD_TRACE").is_ok() {
                 use std::sync::atomic::AtomicU64 as A64;
                 static N: A64 = A64::new(0);
                 static BYTES: A64 = A64::new(0);

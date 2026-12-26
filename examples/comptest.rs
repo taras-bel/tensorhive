@@ -12,8 +12,8 @@
 // Output: comptest.jsonl rows {"cfg":"plain"|"comp","pos","kl","agree"}
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::{kl_vocab, RefFwd};
+use onyxine::model::Model;
+use onyxine::reffwd::{kl_vocab, RefFwd};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();

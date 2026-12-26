@@ -3,10 +3,10 @@
 // 16/32/64 tokens reused every KV block, left no row to produce logits and
 // spun forever with no progress.
 
-use tensorhive::cont::{ContEngine, ContEvent, ContRequest};
-use tensorhive::engine::Engine;
-use tensorhive::model::Model;
-use tensorhive::sample::GenParams;
+use onyxine::cont::{ContEngine, ContEvent, ContRequest};
+use onyxine::engine::Engine;
+use onyxine::model::Model;
+use onyxine::sample::GenParams;
 use std::sync::{Arc, Mutex};
 
 struct W {

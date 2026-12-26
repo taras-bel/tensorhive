@@ -4,10 +4,10 @@
 
 use std::collections::BTreeMap;
 
-use tensorhive::gguf::MetaValue;
-use tensorhive::passport::GgufHead;
-use tensorhive::recipe::{self, Family};
-use tensorhive::quant::{GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
+use onyxine::gguf::MetaValue;
+use onyxine::passport::GgufHead;
+use onyxine::recipe::{self, Family};
+use onyxine::quant::{GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
 
 // ---------------------------------------------------------------------------
 // In-memory head builder — compile() consumes the trait, so tests need no

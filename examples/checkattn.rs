@@ -1,5 +1,5 @@
 use std::path::Path;
-use tensorhive::gguf::Gguf;
+use onyxine::gguf::Gguf;
 fn main() {
     let path = std::env::args().nth(1).unwrap();
     let g = Gguf::open(Path::new(&path)).unwrap();

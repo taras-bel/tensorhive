@@ -10,7 +10,7 @@ fn main() {
     let model_path = std::env::args().nth(1).unwrap_or_else(|| {
         r"D:\models\dolphin-mixtral-8x22b-q2k-local\dolphin-2.9.2-mixtral-8x22b-Q2_K.gguf".into()
     });
-    let model = match tensorhive::model::Model::open_device_shares(std::path::Path::new(&model_path), tensorhive::gpu::Device::Cuda, 1.0, 0.85) {
+    let model = match onyxine::model::Model::open_device_shares(std::path::Path::new(&model_path), onyxine::gpu::Device::Cuda, 1.0, 0.85) {
         Ok(m) => m,
         Err(e) => {
             println!("model open failed: {e}");
@@ -18,7 +18,7 @@ fn main() {
         }
     };
     let cu = match model.gpu.as_ref() {
-        Some(tensorhive::gpu::Gpu::Cuda(c)) if c.device_ready() => c.clone(),
+        Some(onyxine::gpu::Gpu::Cuda(c)) if c.device_ready() => c.clone(),
         _ => {
             println!("no cuda");
             return;
@@ -44,7 +44,7 @@ fn main() {
     let xv = vec![0.01f32; cols];
     cu.upload(&x, &xv);
 
-    let dtype = tensorhive::quant::GGML_TYPE_Q2_K;
+    let dtype = onyxine::quant::GGML_TYPE_Q2_K;
     // warmup + correctness smoke (does it even run with a host pointer?)
     let ok = cu.gemv_dev_raw_float(host, rows, cols, dtype, &x, &y);
     cu.sync_dev();

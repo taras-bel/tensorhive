@@ -3,9 +3,9 @@
 //! geometry (qwen2.5-coder: 28 heads, 4 kv, hd 128) across positions 1..64.
 //! Bitwise equality exonerates attention; divergence here is the smoking gun.
 
-use tensorhive::cuda::Cuda;
+use onyxine::cuda::Cuda;
 
-fn pos_buf(cu: &Cuda, pos: usize) -> tensorhive::cuda::DevBuf {
+fn pos_buf(cu: &Cuda, pos: usize) -> onyxine::cuda::DevBuf {
     let b = cu.alloc_buf(4).unwrap();
     assert!(cu.upload_bytes(&b, &(pos as i32).to_le_bytes()));
     b

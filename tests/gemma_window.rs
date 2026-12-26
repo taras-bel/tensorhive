@@ -7,9 +7,9 @@
 // Skips when the local gemma3-1b GGUF is absent. The batch prefill path
 // only exists on CUDA, so the cuda sweep is the substantive one.
 
-use tensorhive::engine::Engine;
-use tensorhive::gpu::Device;
-use tensorhive::model::Model;
+use onyxine::engine::Engine;
+use onyxine::gpu::Device;
+use onyxine::model::Model;
 
 fn gemma_model() -> Option<std::path::PathBuf> {
     let p = std::path::Path::new(r"C:\Users\user\AppData\Local\Temp\llmtest\gemma3-1b-q4km.gguf");
@@ -49,7 +49,7 @@ fn sweep(device: &str) {
     // Regression contract: with the f16 prefill GEMM disabled the batch and
     // sequential paths must be bitwise identical (verified 2026: drift was
     // f16 precision, not a logic bug). Set before engine construction reads it.
-    unsafe { std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1"); }
+    unsafe { std::env::set_var("ONYXINE_NO_PREFILL_F16", "1"); }
 
     let path = std::env::var("TH_WINDOW_MODEL").map(std::path::PathBuf::from).ok().or_else(gemma_model); let Some(path) = path else { return };
     let Ok(dev) = Device::parse(device) else { return };

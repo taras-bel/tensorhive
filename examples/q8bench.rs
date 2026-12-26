@@ -2,7 +2,7 @@
 use std::time::Instant;
 
 fn main() {
-    let cu = match tensorhive::cuda::Cuda::load() {
+    let cu = match onyxine::cuda::Cuda::load() {
         Some(c) if c.device_ready() => c,
         _ => { println!("no cuda"); return; }
     };
@@ -32,13 +32,13 @@ fn main() {
                 let mut a_rb = rb as i32;
                 let mut a_nb = (rb / 34) as i32;
                 let mut args = [
-                    tensorhive::cuda::Cuda::arg_ptr(&mut a_w),
-                    tensorhive::cuda::Cuda::arg_ptr(&mut a_x),
-                    tensorhive::cuda::Cuda::arg_ptr(&mut a_y),
-                    tensorhive::cuda::Cuda::arg_i32(&mut a_rows),
-                    tensorhive::cuda::Cuda::arg_i32(&mut a_cols),
-                    tensorhive::cuda::Cuda::arg_i32(&mut a_rb),
-                    tensorhive::cuda::Cuda::arg_i32(&mut a_nb),
+                    onyxine::cuda::Cuda::arg_ptr(&mut a_w),
+                    onyxine::cuda::Cuda::arg_ptr(&mut a_x),
+                    onyxine::cuda::Cuda::arg_ptr(&mut a_y),
+                    onyxine::cuda::Cuda::arg_i32(&mut a_rows),
+                    onyxine::cuda::Cuda::arg_i32(&mut a_cols),
+                    onyxine::cuda::Cuda::arg_i32(&mut a_rb),
+                    onyxine::cuda::Cuda::arg_i32(&mut a_nb),
                 ];
                 cu.launch(variant, grid, block, 0, &mut args)
             };

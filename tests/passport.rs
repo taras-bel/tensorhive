@@ -4,7 +4,7 @@
 // tiny hand-written GGUF headers. No weights are downloaded or loaded; the
 // biggest byte object any test creates is a few hundred bytes of header.
 
-use tensorhive::passport as tp;
+use onyxine::passport as tp;
 use tp::{classify_role, parse_split_name, FileEntry, FileRole, VariantStatus};
 
 // ---------------------------------------------------------------------------

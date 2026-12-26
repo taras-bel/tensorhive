@@ -13,8 +13,8 @@
 // Output: doseresp.jsonl rows {"cfg":"n2","pos","kl","agree"}
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::{kl_vocab, RefFwd};
+use onyxine::model::Model;
+use onyxine::reffwd::{kl_vocab, RefFwd};
 
 
 // comma-separated config filter (DOSERESP_ONLY=deconly,n4); empty = all

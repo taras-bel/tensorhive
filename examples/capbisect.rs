@@ -4,7 +4,7 @@
 // negative control (empty capture) must pass — otherwise the harness itself
 // is broken.
 use std::path::Path;
-use tensorhive::cuda::Cuda;
+use onyxine::cuda::Cuda;
 
 fn main() {
     let cu = match Cuda::load() {
@@ -21,7 +21,7 @@ fn main() {
     let model_path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "C:/Users/user/AppData/Local/Temp/llmtest/qwen3-06-q8.gguf".into());
-    let g = tensorhive::gguf::Gguf::open(Path::new(&model_path)).expect("gguf");
+    let g = onyxine::gguf::Gguf::open(Path::new(&model_path)).expect("gguf");
 
     // qwen3-0.6B geometry: embd 1024, heads 16x128, kv 8x128, ff 3072.
     let es = 1024usize;

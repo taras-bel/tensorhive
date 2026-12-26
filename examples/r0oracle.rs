@@ -4,7 +4,7 @@
 // built purely on the public library API -- the engine is not touched, no
 // GPU is used, and the harness validates itself two independent ways:
 //   1. --validate writes ref_hidden_l{L}_p{P}.bin (x after each layer) for
-//      comparison against the engine's TENSORHIVE_DUMP_HIDDEN files.
+//      comparison against the engine's ONYXINE_DUMP_HIDDEN files.
 //   2. every position re-evaluates the ORIGINAL expert pair as a control
 //      branch whose KL against the teacher must stay ~0; a violation means
 //      the harness itself is broken, not that routing is free.
@@ -20,12 +20,12 @@
 // Output: r0out.jsonl, one object per position with every action's KL.
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::tier::ExpertWeightsZc;
+use onyxine::model::Model;
+use onyxine::tier::ExpertWeightsZc;
 
 fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let n = x.len();
-    let sum = tensorhive::simd::sum_sq(x);
+    let sum = onyxine::simd::sum_sq(x);
     let scale = 1.0 / ((sum / n as f32) + eps).sqrt();
     x.iter().enumerate().map(|(i, v)| v * scale * w[i]).collect()
 }
@@ -52,7 +52,7 @@ fn rope(v: &mut [f32], heads: usize, hd: usize, pos: usize, theta: f32, neox: bo
     for h in 0..heads {
         let base = h * hd;
         for j in 0..hd / 2 {
-            let freq = tensorhive::engine::rope_freq_scaled(theta, j, hd, stype, factor, low, high, orig_len);
+            let freq = onyxine::engine::rope_freq_scaled(theta, j, hd, stype, factor, low, high, orig_len);
             let angle = pos as f32 * freq;
             let (s, c) = angle.sin_cos();
             let (i0, i1) = if neox { (j, j + hd / 2) } else { (2 * j, 2 * j + 1) };
@@ -138,7 +138,7 @@ impl Ref {
                 } else {
                     &self.kc[l][p * self.kv_dim + kvh * hd..p * self.kv_dim + (kvh + 1) * hd]
                 };
-                *s = tensorhive::simd::dot(kk, qh) * scale;
+                *s = onyxine::simd::dot(kk, qh) * scale;
             }
             softmax(&mut scores);
             for (i, w) in scores.iter().enumerate() {
@@ -302,7 +302,7 @@ fn main() {
 
     let mut engine = if selftest {
         let m2 = Model::open(&std::path::PathBuf::from(&a[1])).unwrap();
-        Some(tensorhive::engine::Engine::new(m2, ctx, false, 0).unwrap())
+        Some(onyxine::engine::Engine::new(m2, ctx, false, 0).unwrap())
     } else {
         None
     };

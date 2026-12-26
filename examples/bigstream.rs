@@ -1,6 +1,6 @@
 // Honest kernel bandwidth: stream many distinct experts (no L3 reuse).
-use tensorhive::model::Model;
-use tensorhive::quant;
+use onyxine::model::Model;
+use onyxine::quant;
 use rayon::prelude::*;
 
 fn main() {

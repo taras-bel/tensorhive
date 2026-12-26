@@ -9,7 +9,7 @@ fn main() {
     use windows_sys::Win32::System::Memory::{
         VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
     };
-    let cu = match tensorhive::cuda::Cuda::load() {
+    let cu = match onyxine::cuda::Cuda::load() {
         Some(c) if c.device_ready() => c,
         _ => { println!("no cuda"); return; }
     };
@@ -17,7 +17,7 @@ fn main() {
     let dev = cu.alloc_raw(sz).expect("dev");
     let stream = cu.create_stream().unwrap();
     unsafe {
-        tensorhive::tier::large_pages_available();
+        onyxine::tier::large_pages_available();
         let lpmin = windows_sys::Win32::System::Memory::GetLargePageMinimum() as usize;
         let lsz = sz / lpmin * lpmin;
         let lp = VirtualAlloc(std::ptr::null(), lsz, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);

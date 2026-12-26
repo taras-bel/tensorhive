@@ -470,7 +470,7 @@ impl M5Dev {
         let a = match self.attn.get(il).and_then(|v| v.as_ref()) {
             Some(a) => a,
             None => {
-                if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@1 no-attndev", il); }
+                if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@1 no-attndev", il); }
                 return false;
             }
         };
@@ -481,7 +481,7 @@ impl M5Dev {
         }
         let pos_host = (pos as i32).to_ne_bytes();
         if !cu.upload_bytes_raw(self.pos_buf.ptr(), &pos_host) {
-            { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 2); }
+            { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 2); }
             return false;
             }
         }
@@ -491,29 +491,29 @@ impl M5Dev {
             None => return false,
             };
             if rows != expect_rows {
-                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 4); }
+                { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 4); }
                 return false;
                 }
             }
             cu.gemv_dev_raw_float_ptr(wp, rows, cols, dtype, xin, y)
         };
         if !gemv_in(&format!("blk.{il}.attn_q.weight"), x_dev, self.xq.ptr(), d.n_head * d.hd) {
-            { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 5); }
+            { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 5); }
             return false;
             }
         }
         if !gemv_in(&format!("blk.{il}.attn_k.weight"), x_dev, self.xk.ptr(), n_kv * d.hd) {
-            { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 6); }
+            { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 6); }
             return false;
             }
         }
         if !gemv_in(&format!("blk.{il}.attn_v.weight"), x_dev, self.xv.ptr(), n_kv * d.hd) {
-            { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 7); }
+            { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 7); }
             return false;
             }
         }
         if !cu.kv_store_dev(&self.xk, &self.xv, &a.kc, &a.vc, &self.pos_buf, n_kv, d.hd) {
-            { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 8); }
+            { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 8); }
             return false;
             }
         }
@@ -525,34 +525,34 @@ impl M5Dev {
             let e_dim = d.n_head * d.hd; // not used; layernorm width is the model dim — recovered from qn_w upload length
             let _ = e_dim;
             if !cu.launch_m5_layernorm(self.lnbuf.ptr(), x_dev, a.qn_w.ptr(), a.qn_b.ptr(), self.e_dim, 1e-6) {
-                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 9); }
+                { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 9); }
                 return false;
                 }
             }
             if !gemv_in(&format!("blk.{il}.idx_wq_b.weight"), self.lnbuf.ptr(), self.qi_buf.ptr(), d.dsa_heads * d.dsa_dim) {
-                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 10); }
+                { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 10); }
                 return false;
                 }
             }
             if !gemv_in(&format!("blk.{il}.idx_wk.weight"), x_dev, self.lnbuf2.ptr(), d.dsa_dim) {
-                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 11); }
+                { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 11); }
                 return false;
                 }
             }
             // LN of ki in place is unsafe — lnbuf2 holds raw ki, normalize into a second scratch
             if !cu.launch_m5_layernorm(self.attn_out.ptr(), self.lnbuf2.ptr(), a.kn_w.ptr(), a.kn_b.ptr(), d.dsa_dim, 1e-6) {
-                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 12); }
+                { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 12); }
                 return false;
                 }
             }
             if !gemv_in(&format!("blk.{il}.idx_weights.weight"), x_dev, self.wi_buf.ptr(), d.dsa_heads) {
-                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 13); }
+                { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 13); }
                 return false;
                 }
             }
             // append normalized ki (currently in attn_out scratch) to idx cache
             if !cu.launch_m5_idx_append(self.attn_out.ptr(), a.idx_cache.ptr(), self.pos_buf.ptr(), d.dsa_dim) {
-                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 14); }
+                { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 14); }
                 return false;
                 }
             }
@@ -568,14 +568,14 @@ impl M5Dev {
                 pos,
                 1.0 / ((d.dsa_dim * d.dsa_heads) as f32).sqrt(),
             ) {
-                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 15); }
+                { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 15); }
                 return false;
                 }
             }
             cu.sync_dev();
             let mut sc = vec![0f32; n_keys];
             if !cu.download(&self.idx_scores, &mut sc) {
-                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 16); }
+                { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 16); }
                 return false;
                 }
             }
@@ -586,7 +586,7 @@ impl M5Dev {
             sel.sort_unstable();
             let sel_bytes: Vec<u8> = sel.iter().flat_map(|v| v.to_ne_bytes()).collect();
             if !cu.upload_bytes_raw(a.sel.ptr(), &sel_bytes) {
-                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 17); }
+                { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 17); }
                 return false;
                 }
             }
@@ -603,7 +603,7 @@ impl M5Dev {
                 d.hd,
                 scale,
             ) {
-                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 18); }
+                { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 18); }
                 return false;
                 }
             }
@@ -612,28 +612,28 @@ impl M5Dev {
             if use_dsa {
                 // still must maintain the idx_k cache for future steps
                 if !cu.launch_m5_layernorm(self.lnbuf.ptr(), x_dev, a.qn_w.ptr(), a.qn_b.ptr(), self.e_dim, 1e-6) {
-                    { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 19); }
+                    { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 19); }
                     return false;
                     }
                 }
                 if !gemv_in(&format!("blk.{il}.idx_wk.weight"), x_dev, self.lnbuf2.ptr(), d.dsa_dim) {
-                    { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 20); }
+                    { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 20); }
                     return false;
                     }
                 }
                 if !cu.launch_m5_layernorm(self.qi_buf.ptr(), self.lnbuf2.ptr(), a.kn_w.ptr(), a.kn_b.ptr(), d.dsa_dim, 1e-6) {
-                    { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 21); }
+                    { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 21); }
                     return false;
                     }
                 }
                 if !cu.launch_m5_idx_append(self.qi_buf.ptr(), a.idx_cache.ptr(), self.pos_buf.ptr(), d.dsa_dim) {
-                    { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 22); }
+                    { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 22); }
                     return false;
                     }
                 }
             }
             if !cu.attn_dev(&self.xq, &a.kc, &a.vc, &self.attn_out, &a.scores, &self.pos_buf, d.n_head, n_kv, d.hd, scale, a.cap) {
-                { if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 23); }
+                { if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[m5dev] attn il{} fail@{}", il, 23); }
                 return false;
                 }
             }
