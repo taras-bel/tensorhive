@@ -2167,27 +2167,6 @@ fn generate_gemma4(
 /// engine; prefill is token-by-token because the recurrent state is sequential.
 #[allow(clippy::too_many_arguments)]
 
-/// Fastest validated configuration for mistral5 — enabled by default.
-/// Every knob remains user-overridable: nothing is set when already present.
-/// TENSORHIVE_M5_NOGPU=1 opts out of the GPU paths entirely.
-fn m5_fast_defaults() {
-    if std::env::var_os("TENSORHIVE_M5_NOGPU").is_some() {
-        return;
-    }
-    for (k, v) in [
-        ("TENSORHIVE_M5_DEV", "1"),
-        ("TENSORHIVE_M5_DEVFULL", "1"),
-        // The env budget is only a cap — the free-VRAM floor probe dominates,
-        // so a generous cap is correct on any machine.
-        ("TENSORHIVE_M5_VRAM_EXP_MB", "24000"),
-        ("TENSORHIVE_M5_VRAM_RESERVE_MB", "2500"),
-    ] {
-        if std::env::var_os(k).is_none() {
-            std::env::set_var(k, v);
-        }
-    }
-}
-
 /// Popularity placement cache: the engine learns routing distributions
 /// across runs. Stats accumulate in <cache>/mistral5-popularity.csv and the
 /// placement greedily picks hot experts on the next launch — cross-prompt
@@ -2229,7 +2208,7 @@ fn m5_popularity_env(model_path: &std::path::Path) {
 /// server driver so both run the same fastest-validated configuration.
 fn m5_setup_devfull(w: &tensorhive::mistral5::M5Weights, cfg: &tensorhive::mistral5::M5Config) -> tensorhive::mistral5::M5Ctx {
     let mut ctx = tensorhive::mistral5::M5Ctx::new(cfg.clone());
-    if std::env::var_os("TENSORHIVE_M5_DEV").is_some() || std::env::var_os("TENSORHIVE_M5_DEVFULL").is_some() {
+    if tensorhive::mistral5::m5_dev_enabled() || tensorhive::mistral5::m5_devfull_enabled() {
         if let Some(cu) = &w.cuda {
             ctx.dev = tensorhive::m5dev::M5Dev::new(cu.clone(), &ctx.cfg.clone(), &w);
             if ctx.dev.is_some() {
@@ -2237,13 +2216,13 @@ fn m5_setup_devfull(w: &tensorhive::mistral5::M5Weights, cfg: &tensorhive::mistr
             }
         }
     }
-    if std::env::var_os("TENSORHIVE_M5_GPUEXP").is_some() || std::env::var_os("TENSORHIVE_M5_DEVFULL").is_some() {
+    if tensorhive::mistral5::m5_gpuexp_enabled() || tensorhive::mistral5::m5_devfull_enabled() {
         if let Some(cu) = &w.cuda {
             // expert slice geometry from the first MoE block
             if let Some(il) = (0..ctx.cfg.n_layer).find(|&i| ctx.cfg.blocks[i].ffn == tensorhive::mistral5::FfnKind::Moe) {
                 let fe = ctx.cfg.expert_ff;
                 let ld = ctx.cfg.expert_latent;
-                if std::env::var_os("TENSORHIVE_M5_DEVFULL").is_some() {
+                if tensorhive::mistral5::m5_devfull_enabled() {
                     if let Some(dv) = &ctx.dev {
                         let t_pw = std::time::Instant::now();
                         let nw = dv.prewarm_weights(&w, ctx.cfg.n_layer);
@@ -2258,11 +2237,10 @@ fn m5_setup_devfull(w: &tensorhive::mistral5::M5Weights, cfg: &tensorhive::mistr
                     let dn_rb = tensorhive::quant::nbytes(dn_t.dtype, dn_t.dims[0] as usize).unwrap_or(0);
                     let up_bytes = fe * up_rb;
                     let dn_bytes = ld * dn_rb;
-                    let eg = tensorhive::mistral5::M5ExpertGpu::new(cu.clone(), 16, fe, ld, up_bytes, dn_bytes);
+                    let eg = tensorhive::mistral5::M5ExpertGpu::new(cu.clone(), tensorhive::mistral5::m5_expert_slots(), fe, ld, up_bytes, dn_bytes);
                     if let Some(mut eg) = eg {
                         // static VRAM residency: budget from env, default 8GB
-                        let budget_mb: usize = std::env::var("TENSORHIVE_M5_VRAM_EXP_MB")
-                            .ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
+                        let budget_mb: usize = tensorhive::mistral5::m5_vram_exp_mb();
                         let moe_layers: Vec<usize> = (0..ctx.cfg.n_layer)
                             .filter(|&i| ctx.cfg.blocks[i].ffn == tensorhive::mistral5::FfnKind::Moe)
                             .collect();
@@ -2320,7 +2298,6 @@ fn generate_mistral5(
     let t0 = std::time::Instant::now();
     let gg = Gguf::open(path)?;
     let cfg = M5Config::from_gguf(&gg).context("parsing mistral5 config")?;
-    m5_fast_defaults();
     m5_popularity_env(path);
     let tok = Tokenizer::from_gguf(&gg)?;
     let cuda = if std::env::var_os("TENSORHIVE_M5_NOGPU").is_some() {
@@ -2379,7 +2356,7 @@ fn generate_mistral5(
             }
         }
     };
-    let devfull = std::env::var_os("TENSORHIVE_M5_DEVFULL").is_some();
+    let devfull = tensorhive::mistral5::m5_devfull_enabled();
     let devstrict = std::env::var_os("TENSORHIVE_M5_DEV_STRICT").is_some();
     for &t in &ids {
         let emb = w.embedding_row(t, n_embd)?;
@@ -3704,7 +3681,6 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
     use axum::routing::{get, post};
     use tensorhive::mistral5::{M5Ctx, M5Weights};
 
-    m5_fast_defaults();
     m5_popularity_env(path);
     let gg = Gguf::open(path)?;
     let tok = Tokenizer::from_gguf(&gg)?;
@@ -3823,7 +3799,7 @@ fn m5_drive(
     }
     let t0 = std::time::Instant::now();
     let n_embd = ctx.cfg.n_embd;
-    let devfull = std::env::var_os("TENSORHIVE_M5_DEVFULL").is_some();
+    let devfull = tensorhive::mistral5::m5_devfull_enabled();
     let mut logits = Vec::new();
     let mut pos = 0usize;
     for &t in ids {

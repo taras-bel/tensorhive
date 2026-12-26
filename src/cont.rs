@@ -551,10 +551,10 @@ mod tests {
     use crate::model::Model;
     use std::sync::{Arc, Mutex};
 
-    /// Serialize GPU tests inside this module: several 7B contexts in
-    /// parallel exceed the 24 GB card and turn into budget errors unrelated
-    /// to the code under test.
-    static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+    // GPU tests are serialized process-wide through the shared engine lock:
+    // several 7B contexts in parallel exceed the 24 GB card, and parallel
+    // env mutation (NO_PSK/NO_MMQ pins) would race mid-forward.
+    use crate::engine::tests::GPU_TEST_LOCK;
 
 
     /// Restore mutated process env at scope end: tests share one process, and
@@ -655,9 +655,15 @@ mod tests {
         // Prefill numerics must match the sibling test's integer path:
         // batched f16/cuBLAS prefill diverges from single-token decode at
         // fp tie-breaks, which is numerics noise, not batching error.
-        let _env = EnvGuard::set(&["TENSORHIVE_NO_PREFILL_F16", "TENSORHIVE_ATTN"]);
+        let _env = EnvGuard::set(&["TENSORHIVE_NO_PREFILL_F16", "TENSORHIVE_ATTN", "TENSORHIVE_NO_PSK", "TENSORHIVE_NO_MMQ"]);
         unsafe { std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1") };
         unsafe { std::env::set_var("TENSORHIVE_ATTN", "batch") };
+        // The fp tie-break noise noted above is exactly decomposed: split-K
+        // decode attention (attn_paged_sk) and mmq tensor-core GEMM. Pinning
+        // both off aligns reduction orders, making exact-text comparison a
+        // true batching-correctness signal (see batch_prefill tests).
+        unsafe { std::env::set_var("TENSORHIVE_NO_PSK", "1") };
+        unsafe { std::env::set_var("TENSORHIVE_NO_MMQ", "1") };
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };
@@ -710,9 +716,16 @@ mod tests {
     #[test]
     fn decode_batch_wider_than_scap() {
         let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _env = EnvGuard::set(&["TENSORHIVE_NO_PREFILL_F16", "TENSORHIVE_ATTN", "TENSORHIVE_ATTN_SCAP"]);
+        let _env = EnvGuard::set(&["TENSORHIVE_NO_PREFILL_F16", "TENSORHIVE_ATTN", "TENSORHIVE_ATTN_SCAP", "TENSORHIVE_NO_PSK", "TENSORHIVE_NO_MMQ"]);
         unsafe { std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1") };
         unsafe { std::env::set_var("TENSORHIVE_ATTN", "batch") };
+        // Exact text equality requires aligned numerics: split-K decode
+        // attention and mmq tensor-core GEMM are production fast paths whose
+        // fp32 reduction-order noise can flip near-tie greedy tokens. The
+        // memory-corruption regression this test guards is orthogonal to
+        // the attention/gemm reduction order (see batch_prefill tests).
+        unsafe { std::env::set_var("TENSORHIVE_NO_PSK", "1") };
+        unsafe { std::env::set_var("TENSORHIVE_NO_MMQ", "1") };
         // The overflow condition is batch width > scores cap; shrinking the
         // cap exercises the slicing without needing 65 overlapping decodes.
         // TENSORHIVE_ATTN_SCAP is read in FwdBatch::new, before the engine.
@@ -889,6 +902,12 @@ mod tests {
     #[test]
     fn chunked_prefill_matches_sequential() {
         let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Exact text equality requires reduction-order alignment: split-K
+        // decode attention and mmq tensor-core GEMM noise flips near-tie
+        // greedy tokens (see batch_prefill tests).
+        let _env = EnvGuard::set(&["TENSORHIVE_NO_PSK", "TENSORHIVE_NO_MMQ"]);
+        unsafe { std::env::set_var("TENSORHIVE_NO_PSK", "1") };
+        unsafe { std::env::set_var("TENSORHIVE_NO_MMQ", "1") };
         let Some(path) = model_path() else { return; };
         let Ok(dev) = Device::parse("cuda") else { return; };
         let Ok(model) = Model::open_device_shares(std::path::Path::new(path), dev, 1.0, 0.82) else { return; };

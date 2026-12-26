@@ -519,6 +519,42 @@ struct AttnState {
 /// GPU expert-compute scratch: per-layer upload of missing expert slices
 /// into rolling device memory, device-side sqrelu/accumulate chain.
 /// Activation roundtrips: latent up once, routed_acc down once per layer.
+/// Effective mistral5 GPU switches (T1-07): the fast configuration is the
+/// default, computed at read time — no process-env mutation at startup.
+/// `TENSORHIVE_M5_NOGPU=1` opts out of every device path; the individual
+/// flags follow the env_bool contract (`=0` disables explicitly, unlike the
+/// historical presence checks).
+pub fn m5_dev_enabled() -> bool {
+    !crate::envcfg::env_bool("TENSORHIVE_M5_NOGPU", false)
+        && crate::envcfg::env_bool("TENSORHIVE_M5_DEV", true)
+}
+
+pub fn m5_devfull_enabled() -> bool {
+    !crate::envcfg::env_bool("TENSORHIVE_M5_NOGPU", false)
+        && crate::envcfg::env_bool("TENSORHIVE_M5_DEVFULL", true)
+}
+
+pub fn m5_gpuexp_enabled() -> bool {
+    !crate::envcfg::env_bool("TENSORHIVE_M5_NOGPU", false)
+        && crate::envcfg::env_bool("TENSORHIVE_M5_GPUEXP", false)
+}
+
+/// VRAM budget cap for resident experts (MB). The free-VRAM floor probe
+/// dominates placement, so the generous default is correct on any machine —
+/// matches the value the deleted startup mutation used to write.
+pub fn m5_vram_exp_mb() -> usize {
+    std::env::var("TENSORHIVE_M5_VRAM_EXP_MB")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(24000)
+}
+
+/// GPU expert cache slots — sized in tensor rows, not bytes. Sixteen covers
+/// the densest routing bursts measured on the reference traces; override for
+/// experiments.
+pub fn m5_expert_slots() -> usize {
+    std::env::var("TENSORHIVE_M5_EXP_SLOTS")
+        .ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+}
+
 pub struct M5ExpertGpu {
     pub cuda: std::sync::Arc<crate::cuda::Cuda>,
     pub x_dev: crate::cuda::DevBuf,   // latent input 768 f32
@@ -581,10 +617,11 @@ impl M5ExpertGpu {
             return (0, 0);
         }
         // dynamic floor: never consume VRAM needed for the dense working set
-        // (weights upload lazily during the first forward pass) — reserve
+        
+// (weights upload lazily during the first forward pass) — reserve
         // floor bytes, env-tunable.
         let reserve_mb: usize = std::env::var("TENSORHIVE_M5_VRAM_RESERVE_MB")
-            .ok().and_then(|v| v.parse().ok()).unwrap_or(7000);
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
         let free = self.cuda.free_vram_bytes();
         let avail = free.saturating_sub(reserve_mb * 1024 * 1024);
         let eff_budget = budget.min(avail);
@@ -1593,7 +1630,7 @@ impl M5Ctx {
     }
 
     fn attn_step(&mut self, w: &M5Weights, il: usize, x: &[f32], pos: usize) -> Result<Vec<f32>> {
-        if self.dev.is_some() && std::env::var_os("TENSORHIVE_M5_DEV").is_some() {
+        if self.dev.is_some() && m5_dev_enabled() {
             if let Some(out) = self.attn_step_dev(w, il, x, pos) {
                 return Ok(out);
             }
@@ -1710,7 +1747,7 @@ impl M5Ctx {
     }
 
     fn gdp_step(&mut self, w: &M5Weights, il: usize, x: &[f32]) -> Result<Vec<f32>> {
-        if self.dev.is_some() && std::env::var_os("TENSORHIVE_M5_DEV").is_some() {
+        if self.dev.is_some() && m5_dev_enabled() {
             if let Some(out) = self.gdp_step_dev(w, il, x) {
                 return Ok(out);
             }
