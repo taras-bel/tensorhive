@@ -1,4 +1,5 @@
 // Large-pages enablement chain diagnostics.
+#[cfg(windows)]
 fn main() {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, LUID};
     use windows_sys::Win32::Security::{
@@ -44,4 +45,9 @@ fn main() {
         );
         println!("VirtualAlloc large {}GB: {} err={}", gb, if p.is_null() { "FAIL" } else { "OK" }, GetLastError());
     }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Windows-only probe");
 }

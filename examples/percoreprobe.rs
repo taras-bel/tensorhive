@@ -3,6 +3,7 @@
 // latency-exposed (memory) or throughput-bound (ALU).
 use std::time::Instant;
 
+#[cfg(windows)]
 fn main() {
     tensorhive::tier::enable_lock_memory_privilege();
     use windows_sys::Win32::System::Memory::{
@@ -87,4 +88,9 @@ fn main() {
     let dt = t0.elapsed().as_secs_f64();
     println!("1core dense-load-stream : {:.2} GB/s", total as f64 / 1e9 / dt);
     println!("percore-done");
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Windows-only probe");
 }

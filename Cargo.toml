@@ -4,10 +4,18 @@ version = "0.1.0"
 edition = "2021"
 description = "TensorHive: GGUF inference engine with RAM/SSD expert tiering. Authorized testing only."
 license = "GPL-3.0-or-later"
+autoexamples = false
 
 [[bin]]
 name = "tensorhive"
 path = "src/main.rs"
+
+[features]
+# Research probes and validation harnesses in examples/ are gated
+# behind this feature so `cargo test`/`cargo build` stay fast and a
+# bitrotted probe cannot break the engine CI. Run one with:
+#   cargo run --example <name> --features lab
+lab = []
 
 [dependencies]
 anyhow = "1"
@@ -35,3 +43,536 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 tempfile = "3"
+
+# Explicit example targets (autoexamples = false above): research probes
+# are lab-gated; see the [features] note.
+
+[[example]]
+name = "abstain"
+path = "examples/abstain.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "arenarepro"
+path = "examples/arenarepro.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "arenatest"
+path = "examples/arenatest.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "batchvalid"
+path = "examples/batchvalid.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "bigfootprobe"
+path = "examples/bigfootprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "bigstream"
+path = "examples/bigstream.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "cacheprobe"
+path = "examples/cacheprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "capbisect"
+path = "examples/capbisect.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "chainbench"
+path = "examples/chainbench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "checkattn"
+path = "examples/checkattn.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "checkdt"
+path = "examples/checkdt.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "coldread"
+path = "examples/coldread.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "comptest"
+path = "examples/comptest.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "concprobe"
+path = "examples/concprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "copybench"
+path = "examples/copybench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "cpuid"
+path = "examples/cpuid.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "cpuprobe"
+path = "examples/cpuprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "dflashprobe"
+path = "examples/dflashprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "diskprobe"
+path = "examples/diskprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "dmaszprobe"
+path = "examples/dmaszprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "doseresp"
+path = "examples/doseresp.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "dotbench"
+path = "examples/dotbench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "drift"
+path = "examples/drift.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "exbench"
+path = "examples/exbench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "expertbench"
+path = "examples/expertbench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "faultprobe"
+path = "examples/faultprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "flatbench"
+path = "examples/flatbench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "flatprobe"
+path = "examples/flatprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "gapprobe"
+path = "examples/gapprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "gateprobe"
+path = "examples/gateprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "ggufdims"
+path = "examples/ggufdims.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "gtruth"
+path = "examples/gtruth.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "hdump"
+path = "examples/hdump.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "hprobe"
+path = "examples/hprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "kbench"
+path = "examples/kbench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "kernsolo"
+path = "examples/kernsolo.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "knife68"
+path = "examples/knife68.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "ladder"
+path = "examples/ladder.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "llhnll"
+path = "examples/llhnll.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "longrun"
+path = "examples/longrun.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "lpcapprobe"
+path = "examples/lpcapprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "lpceilprobe"
+path = "examples/lpceilprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "lpprobe"
+path = "examples/lpprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "lpregprobe"
+path = "examples/lpregprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "maddceil"
+path = "examples/maddceil.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "margprobe"
+path = "examples/margprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "membw"
+path = "examples/membw.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "mlpprobe"
+path = "examples/mlpprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "mmqchainbench"
+path = "examples/mmqchainbench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "mmqvalid"
+path = "examples/mmqvalid.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "moeprobe"
+path = "examples/moeprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "muse_longprobe"
+path = "examples/muse_longprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "normprobe"
+path = "examples/normprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "onpolicy"
+path = "examples/onpolicy.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "oraprobe"
+path = "examples/oraprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "overlapped_probe"
+path = "examples/overlapped_probe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "ovlbench"
+path = "examples/ovlbench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "ovldiag"
+path = "examples/ovldiag.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "ovlvalid"
+path = "examples/ovlvalid.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "pcieprobe"
+path = "examples/pcieprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "percoreprobe"
+path = "examples/percoreprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "pfvalid"
+path = "examples/pfvalid.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "phaseprobe"
+path = "examples/phaseprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "pinflagprobe"
+path = "examples/pinflagprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "probebs"
+path = "examples/probebs.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "q2kbatchvalid"
+path = "examples/q2kbatchvalid.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "q2kv2valid"
+path = "examples/q2kv2valid.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "q3bench"
+path = "examples/q3bench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "q3kv2valid"
+path = "examples/q3kv2valid.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "q3kvalid"
+path = "examples/q3kvalid.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "q4_compare"
+path = "examples/q4_compare.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "q4bench"
+path = "examples/q4bench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "q4probe"
+path = "examples/q4probe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "q5kv2valid"
+path = "examples/q5kv2valid.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "q6ktest"
+path = "examples/q6ktest.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "q8bench"
+path = "examples/q8bench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "qwendump"
+path = "examples/qwendump.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "qwenprobe"
+path = "examples/qwenprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "r0oracle"
+path = "examples/r0oracle.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "r4bench"
+path = "examples/r4bench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "r4valid"
+path = "examples/r4valid.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "rawprobe"
+path = "examples/rawprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "regprobe"
+path = "examples/regprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "ridgecap"
+path = "examples/ridgecap.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "rqtest"
+path = "examples/rqtest.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "scbench"
+path = "examples/scbench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "sliceeval"
+path = "examples/sliceeval.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "stageprobe"
+path = "examples/stageprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "streamprobe"
+path = "examples/streamprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "sustprobe"
+path = "examples/sustprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "syncbench"
+path = "examples/syncbench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "threadprobe"
+path = "examples/threadprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "thsym"
+path = "examples/thsym.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "tieprobe"
+path = "examples/tieprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "tilebench"
+path = "examples/tilebench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "tileparbench"
+path = "examples/tileparbench.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "tilevalid"
+path = "examples/tilevalid.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "tokdump"
+path = "examples/tokdump.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "tokprobe"
+path = "examples/tokprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "unlocktest"
+path = "examples/unlocktest.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "uprof"
+path = "examples/uprof.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "uvaprobe"
+path = "examples/uvaprobe.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "verif"
+path = "examples/verif.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "wscale"
+path = "examples/wscale.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "wscalepar"
+path = "examples/wscalepar.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "x4bench"
+path = "examples/x4bench.rs"
+required-features = ["lab"]

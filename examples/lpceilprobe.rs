@@ -8,6 +8,7 @@ use tensorhive::quant;
 const COLS: usize = 6144;
 const FFN: usize = 16384;
 
+#[cfg(windows)]
 fn main() {
     let rb_gu = quant::nbytes(quant::GGML_TYPE_Q2_K, COLS).unwrap();
     let rb_dn = quant::nbytes(quant::GGML_TYPE_Q3_K, FFN).unwrap();
@@ -97,4 +98,9 @@ fn main() {
         println!("{label}: {ms:.2} ms/expert = {gbs:.1} GB/s (large pages, 30.6GB cycling)");
         std::hint::black_box(acc);
     }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Windows-only probe");
 }

@@ -4,6 +4,7 @@
 // region only once.
 use std::time::Instant;
 
+#[cfg(windows)]
 fn main() {
     let path = std::env::args().nth(1).expect("usage: coldread <gguf>");
     // mmap dense streaming over 4GB at offset 20GB (likely cold)
@@ -79,4 +80,9 @@ fn main() {
         let el = t0.elapsed().as_secs_f64();
         println!("mmap-stream 8th dense : {:.1} GB/s ({el:.2}s for {:.1} GB) chk {}", window2 as f64 / 1e9 / el, window2 as f64 / 1e9, total.load(std::sync::atomic::Ordering::Relaxed));
     }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Windows-only probe");
 }

@@ -7,6 +7,7 @@
 use rayon::prelude::*;
 use std::time::Instant;
 
+#[cfg(windows)]
 fn main() {
     tensorhive::tier::enable_lock_memory_privilege();
     use windows_sys::Win32::System::Memory::{
@@ -133,4 +134,9 @@ fn main() {
     pass("D. rows4 + static slabs     ", 3);
     pass("A2 production again        ", 0);
     println!("mlp-done");
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Windows-only probe");
 }

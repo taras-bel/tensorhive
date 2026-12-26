@@ -3,6 +3,7 @@
 // down-projection, no compute running.
 use std::time::Instant;
 
+#[cfg(windows)]
 fn main() {
     let cu = match tensorhive::cuda::Cuda::load() {
         Some(c) if c.device_ready() => c,
@@ -49,4 +50,9 @@ fn main() {
     let tot = t0.elapsed().as_secs_f64();
     println!("43MB with 1ms delayed sync: total {:.2}ms", tot * 1e3);
     println!("dmasz-done");
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Windows-only probe");
 }

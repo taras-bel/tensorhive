@@ -4,6 +4,7 @@
 use rayon::prelude::*;
 use std::time::Instant;
 
+#[cfg(windows)]
 fn main() {
     tensorhive::tier::enable_lock_memory_privilege();
     use windows_sys::Win32::System::Memory::{
@@ -54,4 +55,9 @@ fn main() {
         println!("{nt:2} threads: {:.1} GB/s ({:.2} ms/mat)", bytes / 1e9 / dt, dt * 1e3 / 6.0);
     }
     println!("threadprobe-done");
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Windows-only probe");
 }

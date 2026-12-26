@@ -1,4 +1,5 @@
 
+#[cfg(windows)]
 fn main() {
     use windows_sys::Win32::System::Memory::{
         VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
@@ -25,4 +26,9 @@ fn main() {
         }
         println!("grand total available now: {:.1} GB", total as f64 / 1e9);
     }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Windows-only probe");
 }

@@ -4,6 +4,7 @@
 // (2) DMA bandwidth large vs regular registered?
 // (3) CPU streaming bandwidth confirm (28 vs 58)?
 use std::time::Instant;
+#[cfg(windows)]
 fn main() {
     use windows_sys::Win32::System::Memory::{
         VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
@@ -83,4 +84,9 @@ fn main() {
             }
         }
     }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Windows-only probe");
 }

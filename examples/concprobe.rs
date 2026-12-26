@@ -5,6 +5,7 @@
 use rayon::prelude::*;
 use std::time::Instant;
 
+#[cfg(windows)]
 fn main() {
     let cu = match tensorhive::cuda::Cuda::load() {
         Some(c) if c.device_ready() => c,
@@ -99,4 +100,9 @@ fn main() {
     let dma_bw = moved as f64 / 1e9 / cpu_secs;
     println!("concurrent aggregate: cpu {conc:.1} (solo {solo1:.1}) + dma {dma_bw:.1} = {:.1} GB/s", conc + dma_bw);
     println!("concprobe-done");
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Windows-only probe");
 }

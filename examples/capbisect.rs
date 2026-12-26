@@ -157,10 +157,10 @@ fn main() {
     probe(
         "kv_gather_paged",
         Box::new(|| {
-            cu.kv_gather_paged(&kc, &vc, &kscr, &vscr, &tbl, ctx, 8, 128, 4);
+            cu.kv_gather_paged(&kc, &vc, &kscr, &vscr, &tbl, ctx, 8, 128, 4, 0);
         }),
         Box::new(|| {
-            cu.kv_gather_paged(&kc, &vc, &kscr, &vscr, &tbl, ctx, 8, 128, 4);
+            cu.kv_gather_paged(&kc, &vc, &kscr, &vscr, &tbl, ctx, 8, 128, 4, 0);
         }),
     );
 
@@ -204,7 +204,7 @@ fn main() {
             cu.rmsnorm_heads_dev(&q, &normw, 16, 128, 1e-6);
             cu.rope_batch_pos(&q, &k, &pos, 16, 8, 128, 500000.0, batch, true, (0, 1.0, 0.0, 0.0, 1.0));
             cu.kv_store_paged_batch(&k, &v, &kc, &vc, &pos, &tbl, 64, 8, 128, batch, 4);
-            cu.kv_gather_paged(&kc, &vc, &kscr, &vscr, &tbl, ctx, 8, 128, 4);
+            cu.kv_gather_paged(&kc, &vc, &kscr, &vscr, &tbl, ctx, 8, 128, 4, 0);
             cu.attn_paged_batch(&q, &kc, &vc, &att, &scores, &pos, &tbl, 64, 16, 8, 128, 0.088388, batch, ctx, 4, 0);
             cu.rmsnorm_add_dev(&x, &norm, &normw, &norm, es, 1e-6);
             cu.silu_mul_batch(&k, &v, &v, nkd, batch);
@@ -219,7 +219,7 @@ fn main() {
             cu.rmsnorm_heads_dev(&q, &normw, 16, 128, 1e-6);
             cu.rope_batch_pos(&q, &k, &pos, 16, 8, 128, 500000.0, batch, true, (0, 1.0, 0.0, 0.0, 1.0));
             cu.kv_store_paged_batch(&k, &v, &kc, &vc, &pos, &tbl, 64, 8, 128, batch, 4);
-            cu.kv_gather_paged(&kc, &vc, &kscr, &vscr, &tbl, ctx, 8, 128, 4);
+            cu.kv_gather_paged(&kc, &vc, &kscr, &vscr, &tbl, ctx, 8, 128, 4, 0);
             cu.attn_paged_batch(&q, &kc, &vc, &att, &scores, &pos, &tbl, 64, 16, 8, 128, 0.088388, batch, ctx, 4, 0);
             cu.silu_mul_batch(&k, &v, &v, nkd, batch);
         }),

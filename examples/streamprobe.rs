@@ -6,6 +6,7 @@
 use rayon::prelude::*;
 use std::time::Instant;
 
+#[cfg(windows)]
 fn main() {
     let cu = match tensorhive::cuda::Cuda::load() {
         Some(c) if c.device_ready() => c,
@@ -139,4 +140,9 @@ fn main() {
         cpu_conc + dma_conc);
     cu.host_unregister(p);
     println!("streamprobe-done");
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Windows-only probe");
 }

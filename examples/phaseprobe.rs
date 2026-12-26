@@ -4,6 +4,7 @@
 use rayon::prelude::*;
 use std::time::Instant;
 
+#[cfg(windows)]
 fn main() {
     tensorhive::tier::enable_lock_memory_privilege();
     use windows_sys::Win32::System::Memory::{
@@ -74,4 +75,9 @@ fn main() {
     pass_a("A2 interleaved          ");
     pass_b("B2 phase-split          ");
     println!("phaseprobe-done");
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Windows-only probe");
 }
