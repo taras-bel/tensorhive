@@ -1694,6 +1694,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "onyxine-installer"
+version = "0.2.1"
+dependencies = [
+ "cpui",
+ "serde_json",
+ "ureq",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2328,16 +2338,6 @@ dependencies = [
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "tensorhive-installer"
-version = "0.2.1"
-dependencies = [
- "cpui",
- "serde_json",
- "ureq",
- "windows-sys 0.59.0",
 ]
 
 [[package]]

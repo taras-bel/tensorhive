@@ -51,8 +51,8 @@ pub struct Installer {
 impl Installer {
     pub fn new() -> Self {
         let dir = std::env::var_os("LOCALAPPDATA")
-            .map(|p| PathBuf::from(p).join("Programs").join("TensorHive"))
-            .unwrap_or_else(|| PathBuf::from("C:\\TensorHive"));
+            .map(|p| PathBuf::from(p).join("Programs").join("Onyxine"))
+            .unwrap_or_else(|| PathBuf::from("C:\\Onyxine"));
         Self {
             page: Page::Welcome,
             dir: dir.display().to_string(),
@@ -138,7 +138,7 @@ impl App for Installer {
         ui.column().fill().bg(t.background).p(24).gap(16).children(|ui| {
             ui.row().gap(10).items_center().children(|ui| {
                 widgets::logo(ui, 26.0);
-                ui.text("TensorHive").text_size(19).font_bold().text_color(t.foreground);
+                ui.text("Onyxine").text_size(19).font_bold().text_color(t.foreground);
                 ui.text("установщик").text_size(13).text_color(tk.faint);
             });
             ui.row().w_fill().h(1).bg(t.border).children(|_| {});
@@ -189,7 +189,7 @@ impl Installer {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.textarea(&mut self.dir).placeholder("папка установки").multiline(1).w_fill();
                 if ui.button("Обзор…").clicked() {
-                    if let Some(p) = crate::browse::pick_folder("Куда установить TensorHive") {
+                    if let Some(p) = crate::browse::pick_folder("Куда установить Onyxine") {
                         self.dir = p;
                     }
                 }
@@ -274,8 +274,8 @@ impl Installer {
                 if ui.button("Открыть папку").clicked() {
                     let _ = std::process::Command::new("explorer").arg(&dir).spawn();
                 }
-                if ui.button("Запустить TensorHive").primary().clicked() {
-                    let _ = std::process::Command::new(PathBuf::from(&dir).join("tensorhive-gui.exe")).spawn();
+                if ui.button("Запустить Onyxine").primary().clicked() {
+                    let _ = std::process::Command::new(PathBuf::from(&dir).join("onyxine-gui.exe")).spawn();
                 }
             });
         });

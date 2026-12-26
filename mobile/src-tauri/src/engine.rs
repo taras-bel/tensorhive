@@ -1,4 +1,4 @@
-//! Engine lifecycle management: spawns `tensorhive serve` as a child process,
+//! Engine lifecycle management: spawns `onyxine serve` as a child process,
 //! watches its stdout/stderr, polls /health until the model is loaded, and
 //! reports status transitions to the frontend as `engine-status` events.
 //! The frontend then talks OpenAI-protocol HTTP directly to the child.

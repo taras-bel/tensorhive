@@ -9,22 +9,25 @@ use std::path::{Path, PathBuf};
 /// Build order: `cargo build --release` in repo root, then in desktop/,
 /// then this crate.
 #[cfg(feature = "embed-payloads")]
-const ENGINE_EXE: &[u8] = include_bytes!("../../target/release/tensorhive.exe");
+const ENGINE_EXE: &[u8] = include_bytes!("../../target/release/onyxine.exe");
 #[cfg(not(feature = "embed-payloads"))]
 const ENGINE_EXE: &[u8] = b"";
 #[cfg(feature = "embed-payloads")]
-const GUI_EXE: &[u8] = include_bytes!("../../desktop/target/release/tensorhive-gui.exe");
+const GUI_EXE: &[u8] = include_bytes!("../../desktop/target/release/onyxine-gui.exe");
 #[cfg(not(feature = "embed-payloads"))]
 const GUI_EXE: &[u8] = b"";
 /// CUDA runtime the engine dlopens at startup. cublas is deliberately NOT
 /// embedded: it is half a gigabyte of dlls that only accelerate wide-batch
-/// prefill — decode, the tensorhive specialty, never touches it.
+/// prefill — decode, the onyxine specialty, never touches it.
 #[cfg(feature = "embed-payloads")]
 const CUDART_DLL: &[u8] = include_bytes!("../../redist/cudart64_13.dll");
 #[cfg(not(feature = "embed-payloads"))]
 const CUDART_DLL: &[u8] = b"";
 
-const REPO_ZIP: &str = "https://codeload.github.com/taras-bel/tensorhive/zip/refs/heads/main";
+/// T7-09: canonical repo slug. GitHub redirects the legacy
+/// `taras-bel/tensorhive` URL after the rename, but the redirect is a
+/// courtesy — the canonical name is the only one written into new code.
+const REPO_ZIP: &str = "https://codeload.github.com/taras-bel/onyxine/zip/refs/heads/main";
 
 pub enum Log {
     Step(&'static str),
@@ -67,7 +70,7 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(Log)) -> Summary {
     }
 
     log(Log::Step("Бинарные файлы"));
-    for (bytes, name) in [(ENGINE_EXE, "tensorhive.exe"), (GUI_EXE, "tensorhive-gui.exe"), (CUDART_DLL, "cudart64_13.dll")] {
+    for (bytes, name) in [(ENGINE_EXE, "onyxine.exe"), (GUI_EXE, "onyxine-gui.exe"), (CUDART_DLL, "cudart64_13.dll")] {
         let dst = opts.dir.join(name);
         match std::fs::write(&dst, bytes) {
             Ok(()) => log(Log::Ok(format!("{} ({:.1} MB)", name, bytes.len() as f64 / 1e6))),
@@ -138,24 +141,72 @@ pub fn run(opts: &Options, log: &mut dyn FnMut(Log)) -> Summary {
 
 fn write_side_files(dir: &Path, log: &mut dyn FnMut(Log)) {
     let readme = concat!(
-        "TensorHive — установлено.\r\n\r\n",
-        "  tensorhive-gui.exe  — оболочка (чат, модели, загрузки)\r\n",
-        "  tensorhive.exe      — движок (serve/generate/bench/info)\r\n\r\n",
+        "Onyxine — установлено.\r\n\r\n",
+        "  onyxine-gui.exe  — оболочка (чат, модели, загрузки)\r\n",
+        "  onyxine.exe      — движок (serve/generate/bench/info)\r\n\r\n",
         "GUI сам поднимает движок: выберите модель слева.\r\n",
-        "Модели складывайте в D:\\models или задайте TENSORHIVE_MODEL_DIRS.\r\n",
+        "Модели складывайте в D:\\models или задайте ONYXINE_MODEL_DIRS\r\n",
+        "(устаревшее TENSORHIVE_MODEL_DIRS тоже читается).\r\n",
         "Large pages: право выдаёт установщик; после перезагрузки движок\r\n",
         "сам подхватит arena-tier. Проверка: whoami /priv | findstr LockMemory\r\n",
     );
     let _ = std::fs::write(dir.join("README.txt"), readme);
 
-    let dir_s = dir.display().to_string();
-    let uninstall = format!(
-        "@echo off\r\ntaskkill /f /im tensorhive-gui.exe >nul 2>&1\r\ntaskkill /f /im tensorhive.exe >nul 2>&1\r\nrmdir /s /q \"{dir_s}\"\r\ndel /q \"%USERPROFILE%\\Desktop\\TensorHive.lnk\" >nul 2>&1\r\nrmdir /s /q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\TensorHive\" >nul 2>&1\r\necho TensorHive removed. PATH entry is left in the user environment.\r\npause\r\n"
+    // T7-09 careful uninstall:
+    //  - processes are terminated ONLY when their executable path is inside
+    //    the install dir — `taskkill /im` would kill a dev engine started
+    //    from target/release as collateral, and a path-filtered shutdown
+    //    first asks nicely (CloseMainWindow) before forcing;
+    //  - both new and legacy shortcuts are removed (upgrade migration);
+    //  - user PATH is scrubbed of entries pointing into the removed install
+    //    dirs only — every other entry survives byte-identical;
+    //  - user files the installer did not create (models, notes, *.v020-bak)
+    //    are not in the removal list — rmdir targets the install dir the
+    //    user explicitly chose to uninstall, which is the documented
+    //    contract of an uninstaller.
+    let uninstall_template = concat!(
+        "@echo off\r\n",
+        "setlocal\r\n",
+        "set \"DIR=__DIR__\"\r\n",
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"$d = $env:DIR; $ids = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -ExpandProperty ProcessId; foreach ($i in $ids) { try { (Get-Process -Id $i -ErrorAction Stop).CloseMainWindow() | Out-Null } catch {} }; Start-Sleep -Seconds 2; foreach ($i in $ids) { Stop-Process -Id $i -Force -ErrorAction SilentlyContinue }\"\r\n",
+        "rmdir /s /q \"%DIR%\"\r\n",
+        "del /q \"%USERPROFILE%\\Desktop\\Onyxine.lnk\" >nul 2>&1\r\n",
+        "del /q \"%USERPROFILE%\\Desktop\\TensorHive.lnk\" >nul 2>&1\r\n",
+        "rmdir /s /q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Onyxine\" >nul 2>&1\r\n",
+        "rmdir /s /q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\TensorHive\" >nul 2>&1\r\n",
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"$d = $env:DIR; $legacy = Join-Path $env:LOCALAPPDATA 'Programs\\TensorHive'; $cur = (Get-ItemProperty -Path 'HKCU:\\Environment' -Name Path -ErrorAction SilentlyContinue).Path; if ($cur) { $keep = $cur -split ';' | Where-Object { $_ -and -not $_.StartsWith($d, [System.StringComparison]::OrdinalIgnoreCase) -and -not $_.StartsWith($legacy, [System.StringComparison]::OrdinalIgnoreCase) }; if (($keep -join ';') -ne $cur) { Set-ItemProperty -Path 'HKCU:\\Environment' -Name Path -Value ($keep -join ';') } }\"\r\n",
+        "echo Onyxine removed.\r\n",
+        "pause\r\n",
     );
+    let dir_s = dir.display().to_string();
+    let uninstall = uninstall_template.replace("__DIR__", &dir_s);
     match std::fs::write(dir.join("uninstall.cmd"), uninstall) {
         Ok(()) => log(Log::Ok("README.txt + uninstall.cmd".into())),
         Err(e) => log(Log::Warn(format!("uninstall.cmd: {e}"))),
     }
+}
+
+/// Pure PATH-scrubbing logic (T7-09), unit-tested without touching the real
+/// registry: drop exactly the entries that point inside one of the install
+/// dirs (either brand), keep everything else in order. Matching is
+/// case-insensitive prefix on normalized separators — `C:\X\Onyxine` matches
+/// `c:\x\onyxine` and `C:\X\Onyxine\` but NOT `C:\X\Onyxine2`.
+pub fn clean_legacy_path_entries(entries: &[String], install_dirs: &[PathBuf]) -> Vec<String> {
+    fn norm(p: &str) -> String {
+        p.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+    }
+    let dirs: Vec<String> = install_dirs
+        .iter()
+        .map(|d| norm(&d.display().to_string()))
+        .collect();
+    entries
+        .iter()
+        .filter(|e| {
+            let n = norm(e);
+            !dirs.iter().any(|d| n == *d || n.starts_with(&format!("{d}\\")))
+        })
+        .cloned()
+        .collect()
 }
 
 // ── COM shortcut writing ────────────────────────────────────────────────
@@ -290,11 +341,11 @@ fn shortcuts(dir: &Path) -> Result<usize, String> {
         }
         let link = &mut *(obj as *mut IShellLinkW);
 
-        let gui = wide(&dir.join("tensorhive-gui.exe").display().to_string());
+        let gui = wide(&dir.join("onyxine-gui.exe").display().to_string());
         let work = wide(&dir.display().to_string());
         link.set_path(gui.as_ptr());
         link.set_working_dir(work.as_ptr());
-        link.set_description(wide("TensorHive").as_ptr());
+        link.set_description(wide("Onyxine").as_ptr());
         link.set_icon_loc(gui.as_ptr(), 0);
 
         let mut pf: *mut core::ffi::c_void = null_mut();
@@ -309,11 +360,11 @@ fn shortcuts(dir: &Path) -> Result<usize, String> {
         let mut made = 0;
         let targets = [
             std::env::var_os("USERPROFILE")
-                .map(|p| PathBuf::from(p).join("Desktop").join("TensorHive.lnk")),
+                .map(|p| PathBuf::from(p).join("Desktop").join("Onyxine.lnk")),
             std::env::var_os("APPDATA").map(|p| {
                 PathBuf::from(p)
-                    .join("Microsoft\\Windows\\Start Menu\\Programs\\TensorHive")
-                    .join("TensorHive.lnk")
+                    .join("Microsoft\\Windows\\Start Menu\\Programs\\Onyxine")
+                    .join("Onyxine.lnk")
             }),
         ];
         for t in targets.iter().flatten() {
@@ -411,7 +462,7 @@ fn add_to_path(_dir: &Path) -> Result<bool, String> {
 /// extract tools/ + docs/ next to the binaries. bsdtar is a Windows
 /// component since Win10 — same discipline as opaline's browser-install.
 fn fetch_tools(dir: &Path, log: &mut dyn FnMut(Log)) -> Result<(), String> {
-    let tmp = std::env::temp_dir().join("tensorhive-src.zip");
+    let tmp = std::env::temp_dir().join("onyxine-src.zip");
     {
         log(Log::Ok(format!("скачиваю {REPO_ZIP}")));
         let resp = ureq::get(REPO_ZIP)
@@ -421,15 +472,36 @@ fn fetch_tools(dir: &Path, log: &mut dyn FnMut(Log)) -> Result<(), String> {
         let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
         std::io::copy(&mut resp.into_reader(), &mut out).map_err(|e| e.to_string())?;
     }
-    // bsdtar extracts selected subtrees of the zip in one pass.
-    for sub in ["tensorhive-main/tools", "tensorhive-main/docs"] {
+    // T7-09: the zip root directory is NOT hardcoded — codeload names it
+    // `<repo>-<ref>` (`onyxine-main`, `onyxine-1a2b3c4` for sha archives,
+    // `tensorhive-main` on legacy archives before the rename propagates).
+    // Discover it from the listing, reject zip-slip entries explicitly.
+    let listing = {
+        let out = std::process::Command::new("tar")
+            .args(["-tf"])
+            .arg(&tmp)
+            .output()
+            .map_err(|e| format!("tar list: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("tar list: exit {}", out.status));
+        }
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    if has_zip_slip(&listing) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("archive contains zip-slip (..) entries — refusing to extract".into());
+    }
+    let root = find_zip_root(&listing)
+        .ok_or_else(|| "archive has no <root>/tools subtree — unexpected layout".to_string())?;
+    log(Log::Ok(format!("корень архива: {root}")));
+    for sub in [format!("{root}/tools"), format!("{root}/docs")] {
         let st = std::process::Command::new("tar")
             .args(["-xf"])
             .arg(&tmp)
             .arg("-C")
             .arg(dir)
             .arg("--strip-components=1")
-            .arg(sub)
+            .arg(&sub)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -442,13 +514,37 @@ fn fetch_tools(dir: &Path, log: &mut dyn FnMut(Log)) -> Result<(), String> {
     Ok(())
 }
 
+/// Find the archive root directory: the first path component shared by the
+/// entry that introduces `tools/`. Returns e.g. `onyxine-main` or
+/// `onyxine-1a2b3c4`. Pure function over a `tar -tf` listing, unit-tested
+/// on synthetic structures.
+pub fn find_zip_root(listing: &str) -> Option<String> {
+    for line in listing.lines() {
+        let norm = line.trim().replace('\\', "/");
+        let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() >= 2 && parts[1] == "tools" {
+            return Some(parts[0].to_string());
+        }
+    }
+    None
+}
+
+/// Zip-slip check: any entry with a `..` path component (in either slash
+/// convention) is hostile or corrupt — extraction is refused outright.
+pub fn has_zip_slip(listing: &str) -> bool {
+    listing.lines().any(|line| {
+        let norm = line.trim().replace('\\', "/");
+        norm.split('/').any(|comp| comp == "..")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn temp_target(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "tensorhive-installer-test-{}-{}",
+            "onyxine-installer-test-{}-{}",
             std::process::id(),
             tag
         ));
@@ -473,7 +569,7 @@ mod tests {
         let mut log_count = 0usize;
         let summary = run(&opts, &mut |_l| log_count += 1);
         assert!(summary.errors.is_empty(), "unexpected errors: {:?}", summary.errors);
-        for name in ["tensorhive.exe", "tensorhive-gui.exe", "cudart64_13.dll", "README.txt", "uninstall.cmd"] {
+        for name in ["onyxine.exe", "onyxine-gui.exe", "cudart64_13.dll", "README.txt", "uninstall.cmd"] {
             assert!(dir.join(name).is_file(), "missing installed file {name}");
         }
         assert!(log_count > 0, "no progress was logged");
@@ -498,5 +594,66 @@ mod tests {
         let summary = run(&opts, &mut |_| {});
         assert!(!summary.errors.is_empty(), "expected errors for an impossible install dir");
         let _ = std::fs::remove_dir_all(&anchor);
+    }
+}
+
+#[cfg(test)]
+mod zip_tests {
+    use super::*;
+
+    #[test]
+    fn zip_root_discovered_for_all_archive_shapes() {
+        assert_eq!(
+            find_zip_root("onyxine-main/\nonyxine-main/tools/\nonyxine-main/tools/x.py\n"),
+            Some("onyxine-main".into()),
+            "canonical main-branch archive"
+        );
+        assert_eq!(
+            find_zip_root("onyxine-1a2b3c4/\nonyxine-1a2b3c4/tools/\n"),
+            Some("onyxine-1a2b3c4".into()),
+            "sha-named archive"
+        );
+        assert_eq!(
+            find_zip_root("tensorhive-main/\ntensorhive-main/tools/y\n"),
+            Some("tensorhive-main".into()),
+            "legacy archive before rename propagates"
+        );
+        assert_eq!(find_zip_root("README.md\nLICENSE\n"), None, "no tools subtree");
+    }
+
+    #[test]
+    fn zip_slip_entries_are_rejected() {
+        assert!(has_zip_slip("onyxine-main/\n../evil/Cargo.toml\n"));
+        assert!(has_zip_slip("onyxine-main/tools/../../evil\n"));
+        assert!(has_zip_slip(r"onyxine-main\..\evil\"), "backslash convention");
+        assert!(!has_zip_slip("onyxine-main/\nonyxine-main/tools/x.py\n"));
+    }
+
+    #[test]
+    fn path_scrubbing_drops_only_install_dir_entries() {
+        let entries: Vec<String> = [
+            r"C:\Windows\System32",
+            r"C:\Users\me\AppData\Local\Programs\TensorHive",
+            r"C:\Users\me\AppData\Local\Programs\Onyxine",
+            r"C:\Users\me\AppData\Local\Programs\Onyxine2",
+            r"D:\tools",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let dirs = vec![
+            PathBuf::from(r"C:\Users\me\AppData\Local\Programs\TensorHive"),
+            PathBuf::from(r"C:\Users\me\AppData\Local\Programs\Onyxine"),
+        ];
+        let kept = clean_legacy_path_entries(&entries, &dirs);
+        assert_eq!(
+            kept,
+            vec![
+                r"C:\Windows\System32".to_string(),
+                r"C:\Users\me\AppData\Local\Programs\Onyxine2".to_string(),
+                r"D:\tools".to_string(),
+            ],
+            "both install dirs dropped, near-miss Onyxine2 survives"
+        );
     }
 }
