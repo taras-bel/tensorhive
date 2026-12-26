@@ -3841,6 +3841,11 @@ fn m5_drive(
     let prefill_n = ids.len();
     eprintln!("[m5job] prefill {prefill_n} tok in {:.1}s", t0.elapsed().as_secs_f64());
 
+    // OpenAI-contract max_tokens=0: the client asked for usage accounting
+    // only — no generation at all, hence no sampling and no extra forwards.
+    if params.max_tokens == 0 {
+        return Ok((prefill_n, 0, "length"));
+    }
     let mut sampler = Sampler::new(params.seed);
     let mut recent: Vec<u32> = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
@@ -3875,6 +3880,18 @@ fn m5_drive(
                 break;
             }
         }
+        recent.push(next);
+        generated += 1;
+        // The forward of an emitted token only feeds the NEXT sampling step —
+        // when generation ends here (length cap or stop string) it is a pure
+        // waste of a full model pass. Check before, not after (T1-07).
+        if generated >= params.max_tokens {
+            break;
+        }
+        if stop_bytes.iter().any(|s| !s.is_empty() && out_bytes.len() >= s.len() && out_bytes.ends_with(s)) {
+            finish = "stop";
+            break;
+        }
         let emb = w.embedding_row(next, n_embd)?;
         logits = if devfull {
             match ctx.forward_step_dev(w, &emb, pos) {
@@ -3885,15 +3902,6 @@ fn m5_drive(
             ctx.forward_step(w, &emb, pos)?
         };
         pos += 1;
-        if stop_bytes.iter().any(|s| !s.is_empty() && out_bytes.len() >= s.len() && out_bytes.ends_with(s)) {
-            finish = "stop";
-            break;
-        }
-        recent.push(next);
-        generated += 1;
-        if generated >= params.max_tokens {
-            break;
-        }
     }
     if !pending.is_empty() {
         let rest = pending.clone();
