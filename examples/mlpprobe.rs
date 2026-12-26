@@ -9,7 +9,7 @@ use std::time::Instant;
 
 #[cfg(windows)]
 fn main() {
-    tensorhive::tier::enable_lock_memory_privilege();
+    onyxine::tier::enable_lock_memory_privilege();
     use windows_sys::Win32::System::Memory::{
         VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
     };
@@ -32,7 +32,7 @@ fn main() {
     let cols = 6144usize;
     // activation: quantize anything deterministic
     let h = vec![0.01f32; cols];
-    let q8h = tensorhive::quant::quantize_act_k256(&h);
+    let q8h = onyxine::quant::quantize_act_k256(&h);
 
     // work unit: one "expert" gate matrix = 16384 rows x 2016 bytes = 33MB
     let rows = 16384usize;
@@ -57,7 +57,7 @@ fn main() {
                         let mut acc = 0f32;
                         for r in r0..r1 {
                             let row = &w[r * rowb..(r + 1) * rowb];
-                            acc += tensorhive::quant::dot_q2k_q8k(row, &q8h);
+                            acc += onyxine::quant::dot_q2k_q8k(row, &q8h);
                         }
                         std::hint::black_box(acc);
                     });
@@ -71,7 +71,7 @@ fn main() {
                         let mut acc = 0f32;
                         for r in r0..r1 {
                             let row = &w[r * rowb..(r + 1) * rowb];
-                            acc += tensorhive::quant::dot_q2k_q8k(row, &q8h);
+                            acc += onyxine::quant::dot_q2k_q8k(row, &q8h);
                         }
                         std::hint::black_box(acc);
                     });
@@ -85,7 +85,7 @@ fn main() {
                         let mut acc = 0f32;
                         let mut r = r0;
                         while r + 3 < r1 {
-                            let out = tensorhive::quant::dot_q2k_q8k_rows4([
+                            let out = onyxine::quant::dot_q2k_q8k_rows4([
                                 &w[r * rowb..(r + 1) * rowb],
                                 &w[(r + 1) * rowb..(r + 2) * rowb],
                                 &w[(r + 2) * rowb..(r + 3) * rowb],
@@ -106,7 +106,7 @@ fn main() {
                         let mut acc = 0f32;
                         let mut r = r0;
                         while r + 3 < r1 {
-                            let out = tensorhive::quant::dot_q2k_q8k_rows4([
+                            let out = onyxine::quant::dot_q2k_q8k_rows4([
                                 &w[r * rowb..(r + 1) * rowb],
                                 &w[(r + 1) * rowb..(r + 2) * rowb],
                                 &w[(r + 2) * rowb..(r + 3) * rowb],

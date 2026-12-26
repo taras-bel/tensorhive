@@ -18,7 +18,7 @@
 // Usage: cpuprobe [--rows MB] [--contend-file <gguf>]
 
 use std::time::Instant;
-use tensorhive::quant;
+use onyxine::quant;
 
 // One Q2_K row of a gate/up projection: cols=6144 values.
 const COLS: usize = 6144;

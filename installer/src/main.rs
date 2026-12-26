@@ -1,4 +1,4 @@
-//! tensorhive-setup — the one-file installer. Two modes:
+//! onyxine-setup — the one-file installer. Two modes:
 //!   no args          → the cpui wizard
 //!   --grant-priv     → elevated child: grant SeLockMemoryPrivilege, exit
 //!
@@ -44,7 +44,7 @@ fn main() -> Result<(), cpui::Error> {
         std::process::exit(elevate::headless_grant());
     }
     // Headless install for scripted smoke tests:
-    //   tensorhive-setup --install-to <dir> [--grant] [--no-shortcuts] [--no-path] [--tools]
+    //   onyxine-setup --install-to <dir> [--grant] [--no-shortcuts] [--no-path] [--tools]
     if let Some(pos) = std::env::args().position(|a| a == "--install-to") {
         let dir = std::env::args().nth(pos + 1).expect("--install-to <dir>");
         let has = |f: &str| std::env::args().any(|a| a == f);
@@ -64,7 +64,7 @@ fn main() -> Result<(), cpui::Error> {
         std::process::exit(if summary.errors.is_empty() { 0 } else { 1 });
     }
     cpui::run(
-        cpui::Options::new("tensorhive-setup")
+        cpui::Options::new("onyxine-setup")
             .size(640, 560)
             .min_size(560, 480)
             .themes(theme::light(), theme::dark()),

@@ -1,4 +1,4 @@
-//! Engine lifecycle management: spawns `tensorhive serve` as a child
+//! Engine lifecycle management: spawns `onyxine serve` as a child
 //! process, watches its stdout/stderr, polls /health until the model is
 //! loaded, and reports status transitions through a callback. Same design
 //! as the Tauri shell's engine.rs minus the framework handle — the app
@@ -112,15 +112,40 @@ impl EngineState {
     }
 }
 
-/// Resolve the engine binary: env override, then beside this executable.
+/// Resolve the engine binary (T7-09 transition contract):
+///   1. `ONYXINE_BIN` env override, then legacy `TENSORHIVE_BIN`;
+///   2. sibling `onyxine.exe`/`onyxine` beside this executable (and in
+///      `resources/`);
+///   3. `onyxine` on PATH;
+///   4. legacy sibling `tensorhive.exe` — running from an old install dir
+///      must keep working until the user upgrades the engine explicitly.
 pub fn engine_bin() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("TENSORHIVE_BIN") {
+    if let Ok(p) = std::env::var("ONYXINE_BIN").or_else(|_| std::env::var("TENSORHIVE_BIN")) {
         return Some(PathBuf::from(p));
     }
-    let exe_name = if cfg!(windows) { "tensorhive.exe" } else { "tensorhive" };
+    let exe_name = if cfg!(windows) { "onyxine.exe" } else { "onyxine" };
+    let legacy_name = if cfg!(windows) { "tensorhive.exe" } else { "tensorhive" };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             for cand in [dir.join(exe_name), dir.join("resources").join(exe_name)] {
+                if cand.exists() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(exe_name);
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    // legacy fallback: old install layout beside this executable
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for cand in [dir.join(legacy_name), dir.join("resources").join(legacy_name)] {
                 if cand.exists() {
                     return Some(cand);
                 }

@@ -1,4 +1,4 @@
-//! The TensorHive desktop shell: sidebar (conversations, models, downloads,
+//! The Onyxine desktop shell: sidebar (conversations, models, downloads,
 //! catalog), engine status bar, document-style transcript, composer.
 //! All async work lives on threads and reports through one channel; the UI
 //! applies intents after declaration closures, cpui-style.
@@ -222,7 +222,7 @@ impl HiveApp {
         }
         let Some(bin) = self.engine_bin.clone() else {
             self.load_error =
-                Some("tensorhive.exe не найден — задайте TENSORHIVE_BIN".into());
+                Some("onyxine.exe не найден — задайте ONYXINE_BIN".into());
             return;
         };
         self.load_error = None;
@@ -407,9 +407,35 @@ fn data_dir() -> PathBuf {
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let d = base.join("tensorhive");
-    let _ = std::fs::create_dir_all(&d);
-    d
+    // T7-09: the store moves <base>/tensorhive -> <base>/onyxine. Everything
+    // the desktop keeps is small JSON (conversation history, window state),
+    // so migration is a one-shot copy that never overwrites existing
+    // new-brand files and never deletes the legacy originals.
+    let new_dir = base.join("onyxine");
+    let legacy_dir = base.join("tensorhive");
+    if !new_dir.exists() && legacy_dir.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&legacy_dir) {
+            let _ = std::fs::create_dir_all(&new_dir);
+            for ent in rd.flatten() {
+                let src = ent.path();
+                if !src.is_file() {
+                    continue;
+                }
+                let dst = new_dir.join(ent.file_name());
+                if dst.exists() {
+                    continue; // existing new-brand state always wins
+                }
+                let tmp = dst.with_extension("migration-tmp");
+                if std::fs::copy(&src, &tmp).is_ok() {
+                    let _ = std::fs::rename(&tmp, &dst);
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(&new_dir);
+    new_dir
 }
 
 fn convos_path() -> PathBuf {
@@ -429,7 +455,7 @@ fn save_convos(convos: &[Convo]) {
 }
 
 fn probe_ram_gb() -> Option<f64> {
-    if let Ok(v) = std::env::var("TENSORHIVE_RAM_GB") {
+    if let Ok(v) = std::env::var("ONYXINE_RAM_GB").or_else(|_| std::env::var("TENSORHIVE_RAM_GB")) {
         return v.parse().ok();
     }
     #[cfg(windows)]
@@ -566,7 +592,7 @@ fn render_sidebar(ui: &mut Ui<'_>, app: &HiveApp, rail: bool, it: &mut Intents) 
                 .children(|ui| {
                     widgets::logo(ui, 20.0);
                     if !rail {
-                        ui.text("TensorHive").font_semibold().text_sm();
+                        ui.text("Onyxine").font_semibold().text_sm();
                         ui.spacer();
                         if widgets::icon_button(ui, IconName::Plus, "Новый чат") {
                             it.new_chat = true;
@@ -850,7 +876,7 @@ fn render_main(ui: &mut Ui<'_>, app: &mut HiveApp, it: &mut Intents) {
                 .gap(10)
                 .children(|ui| {
                     widgets::logo(ui, 44.0);
-                    ui.text("TensorHive").text_size(22).font_bold();
+                    ui.text("Onyxine").text_size(22).font_bold();
                     ui.text(if app.engine.state == "ready" {
                         "модель загружена — спрашивайте"
                     } else {

@@ -1,12 +1,12 @@
 [package]
-name = "tensorhive-desktop"
+name = "onyxine-desktop"
 version = "0.2.1"
 edition = "2021"
-description = "TensorHive native desktop shell (cpui, Opaline design system)"
+description = "Onyxine native desktop shell (cpui, Opaline design system)"
 license = "GPL-3.0-or-later"
 
 [[bin]]
-name = "tensorhive-gui"
+name = "onyxine-gui"
 path = "src/main.rs"
 
 [dependencies]

@@ -16,8 +16,8 @@
 // Output: abstain.jsonl per-position rows + per-config summary rows.
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::{entropy, kl_vocab, RefFwd};
+use onyxine::model::Model;
+use onyxine::reffwd::{entropy, kl_vocab, RefFwd};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();

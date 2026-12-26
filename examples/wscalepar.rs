@@ -1,5 +1,5 @@
 // Parallel-team width scaling — production mode verify economics.
-use tensorhive::quant;
+use onyxine::quant;
 use rayon::prelude::*;
 
 fn main() {

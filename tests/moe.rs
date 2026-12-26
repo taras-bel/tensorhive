@@ -1,9 +1,9 @@
 // Integration test: build a tiny synthetic MoE GGUF and run the engine.
 // Verifies the MoE router, expert tier cache and int8 KV path end-to-end.
 
-use tensorhive::engine::Engine;
-use tensorhive::model::Model;
-use tensorhive::sample::GenParams;
+use onyxine::engine::Engine;
+use onyxine::model::Model;
+use onyxine::sample::GenParams;
 
 struct W {
     buf: Vec<u8>,
@@ -269,7 +269,7 @@ fn synthetic_moe_forward_and_tier() {
 
     // This test exercises the copy-tier cache (hit/miss accounting); the zero-copy
     // path bypasses it by design, so force the tiered path here.
-    unsafe { std::env::set_var("TENSORHIVE_MOE_COPY", "1") };
+    unsafe { std::env::set_var("ONYXINE_MOE_COPY", "1") };
     let model = Model::open(&path).unwrap();
     assert_eq!(model.cfg.n_expert, 4);
     assert_eq!(model.cfg.n_expert_used, 2);
@@ -304,7 +304,7 @@ fn synthetic_moe_q2k_end_to_end() {
     // Q2_K quantized experts through the whole engine on the zero-copy path
     // (the production configuration for RAM-resident MoE): GGUF load, mmap
     // expert compute in both single and batched prefill forwards.
-    unsafe { std::env::remove_var("TENSORHIVE_MOE_COPY") };
+    unsafe { std::env::remove_var("ONYXINE_MOE_COPY") };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("moe_q2k.gguf");
     std::fs::write(&path, build_model_typed(256, 256, 10)).unwrap();

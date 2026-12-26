@@ -7,11 +7,11 @@ use std::time::Instant;
 
 #[cfg(windows)]
 fn main() {
-    let cu = match tensorhive::cuda::Cuda::load() {
+    let cu = match onyxine::cuda::Cuda::load() {
         Some(c) if c.device_ready() => c,
         _ => { println!("no cuda"); return; }
     };
-    tensorhive::tier::enable_lock_memory_privilege();
+    onyxine::tier::enable_lock_memory_privilege();
     use windows_sys::Win32::System::Memory::{
         VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
     };
@@ -35,7 +35,7 @@ fn main() {
     let cols = 6144usize;
     let rowb = 2016usize;
     let h = vec![0.01f32; cols];
-    let q8h = tensorhive::quant::quantize_act_k256(&h);
+    let q8h = onyxine::quant::quantize_act_k256(&h);
     let rows = 16384usize;
     let mat_bytes = rows * rowb;
     let nmats = total / mat_bytes;
@@ -53,7 +53,7 @@ fn main() {
                 let r1 = (r0 + 128).min(rows);
                 let mut acc = 0f32;
                 for r in r0..r1 {
-                    acc += tensorhive::quant::dot_q2k_q8k(&w[r * rowb..(r + 1) * rowb], &q8h);
+                    acc += onyxine::quant::dot_q2k_q8k(&w[r * rowb..(r + 1) * rowb], &q8h);
                 }
                 std::hint::black_box(acc);
             });
@@ -70,13 +70,13 @@ fn main() {
     let stop2 = stop.clone();
     struct SendPtr(usize);
     unsafe impl Send for SendPtr {}
-    let cu_ptr = SendPtr(&cu as *const tensorhive::cuda::Cuda as usize);
+    let cu_ptr = SendPtr(&cu as *const onyxine::cuda::Cuda as usize);
     let dev_ptr = SendPtr(dev as usize);
     let stream_ptr = SendPtr(stream as usize);
     let base_ptr = SendPtr(p as usize);
     let chunk: usize = std::env::var("CONC_CHUNK_MB").ok().and_then(|s| s.parse().ok()).unwrap_or(256usize) << 20;
     let dma_thread = std::thread::spawn(move || {
-        let cu = unsafe { &*(cu_ptr.0 as *const tensorhive::cuda::Cuda) };
+        let cu = unsafe { &*(cu_ptr.0 as *const onyxine::cuda::Cuda) };
         let dev = dev_ptr.0 as *mut std::ffi::c_void;
         let stream = stream_ptr.0 as *mut std::ffi::c_void;
         let base = base_ptr.0 as *mut u8;

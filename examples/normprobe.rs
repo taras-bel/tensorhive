@@ -14,8 +14,8 @@
 // Output: normprobe.jsonl rows {"cfg","idx","kl"} / {"cfg","text"}
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::{kl_vocab, RefFwd};
+use onyxine::model::Model;
+use onyxine::reffwd::{kl_vocab, RefFwd};
 
 struct Pass {
     logits: Vec<Vec<f32>>,

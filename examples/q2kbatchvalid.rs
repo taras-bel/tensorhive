@@ -4,11 +4,11 @@ use std::time::Instant;
 
 fn main() {
     let path = std::env::args().nth(1).expect("model path");
-    let cu = match tensorhive::cuda::Cuda::load() {
+    let cu = match onyxine::cuda::Cuda::load() {
         Some(c) if c.device_ready() => c,
         _ => { println!("no cuda"); return; }
     };
-    let g = tensorhive::gguf::Gguf::open(std::path::Path::new(&path)).unwrap();
+    let g = onyxine::gguf::Gguf::open(std::path::Path::new(&path)).unwrap();
     for name in ["blk.5.ffn_gate_exps.weight", "blk.5.ffn_down_exps.weight"] {
         let t = g.tensors.iter().find(|t| t.name == name).expect("tensor");
         let cols = t.dims[0] as usize;
@@ -17,7 +17,7 @@ fn main() {
         let per_expert = full.len() / t.dims.get(2).copied().unwrap_or(1).max(1) as usize;
         let data = &full[..per_expert];
         let rb = data.len() / rows;
-        let nblocks = rb / tensorhive::quant::type_size(t.dtype).unwrap_or(1).max(1);
+        let nblocks = rb / onyxine::quant::type_size(t.dtype).unwrap_or(1).max(1);
         println!("{name} dtype {} rows {rows} cols {cols} rb {rb} nb {nblocks}", t.dtype);
 
         let wptr = cu.upload_raw_unmanaged(data).expect("weight upload");
@@ -41,11 +41,11 @@ fn main() {
         // reference: single-token dp4a per token
         let mut y_ref = vec![0f32; batch * rows];
         for tok in 0..batch {
-            let xv = tensorhive::cuda::DevBuf::view(
+            let xv = onyxine::cuda::DevBuf::view(
                 (xbuf.ptr() as usize + tok * cols * 4) as *mut std::ffi::c_void,
                 cols * 4,
             );
-            let yv = tensorhive::cuda::DevBuf::view(
+            let yv = onyxine::cuda::DevBuf::view(
                 (ybuf.ptr() as usize + tok * rows * 4) as *mut std::ffi::c_void,
                 rows * 4,
             );
@@ -77,11 +77,11 @@ fn main() {
                     cu.gemv_batch_dp4a_raw(wptr, rb, nblocks, rows, cols, t.dtype, &xbuf, &ybuf, batch, std::ptr::null_mut());
                 } else {
                     for tok in 0..batch {
-                        let xv = tensorhive::cuda::DevBuf::view(
+                        let xv = onyxine::cuda::DevBuf::view(
                             (xbuf.ptr() as usize + tok * cols * 4) as *mut std::ffi::c_void,
                             cols * 4,
                         );
-                        let yv = tensorhive::cuda::DevBuf::view(
+                        let yv = onyxine::cuda::DevBuf::view(
                             (ybuf.ptr() as usize + tok * rows * 4) as *mut std::ffi::c_void,
                             rows * 4,
                         );
@@ -97,11 +97,11 @@ fn main() {
                     cu.gemv_batch_dp4a_raw(wptr, rb, nblocks, rows, cols, t.dtype, &xbuf, &ybuf, batch, std::ptr::null_mut());
                 } else {
                     for tok in 0..batch {
-                        let xv = tensorhive::cuda::DevBuf::view(
+                        let xv = onyxine::cuda::DevBuf::view(
                             (xbuf.ptr() as usize + tok * cols * 4) as *mut std::ffi::c_void,
                             cols * 4,
                         );
-                        let yv = tensorhive::cuda::DevBuf::view(
+                        let yv = onyxine::cuda::DevBuf::view(
                             (ybuf.ptr() as usize + tok * rows * 4) as *mut std::ffi::c_void,
                             rows * 4,
                         );

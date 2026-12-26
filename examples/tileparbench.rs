@@ -3,9 +3,9 @@
 // row-chunk-64) exactly as moe_ffn_batch does. Measures achievable
 // machine-wide GMAC/s for the MoE batch compute in isolation.
 
-use tensorhive::model::Model;
-use tensorhive::quant;
-use tensorhive::tiled;
+use onyxine::model::Model;
+use onyxine::quant;
+use onyxine::tiled;
 
 fn main() {
     let path = std::env::args().nth(1).expect("usage: tileparbench <model.gguf> [nexpert] [ntok]");
@@ -19,7 +19,7 @@ fn main() {
     for i in 0..nexp {
         let l = i % 8;
         let e = i / 8 % 8;
-        let zw = tensorhive::tier::ExpertWeightsZc::load(&model.clone(), l, e).expect("load");
+        let zw = onyxine::tier::ExpertWeightsZc::load(&model.clone(), l, e).expect("load");
         experts.push(zw);
     }
     let total_bytes: usize = experts.iter().map(|z| z.gate.len + z.up.len + z.down.len).sum();

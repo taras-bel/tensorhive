@@ -513,7 +513,7 @@ thread_local! {
 ///
 /// wbase: pointer to the matrix data (rows contiguous, row_bytes per row).
 /// out: column-major in the sense that out[t * out_stride + (r - r0)] += result
-/// for token t, matrix row r — matching tensorhive's acts_flat/outs_flat layout.
+/// for token t, matrix row r — matching onyxine's acts_flat/outs_flat layout.
 /// Results are written (not accumulated) — caller zeroes or overwrites.
 ///
 /// Safety: wbase must point to at least r1 * row_bytes valid bytes of q2_K

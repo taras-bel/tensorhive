@@ -5,7 +5,7 @@
 // supported Python runtime: `pip install openvino-genai`. We spawn it with a
 // bundled script and stream its stdout, which keeps this binary dependency-free
 // on machines without OpenVINO and still gives real NPU execution on ones that
-// have it. `TensorHive` itself never pretends to have NPU kernels.
+// have it. `Onyxine` itself never pretends to have NPU kernels.
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ const BRIDGE: &str = include_str!("npu_bridge.py");
 
 fn python_candidates() -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
-    if let Ok(p) = std::env::var("TENSORHIVE_PYTHON") {
+    if let Ok(p) = crate::envcfg::var("PYTHON") {
         out.push((p, vec![]));
     }
     #[cfg(windows)]
@@ -32,7 +32,7 @@ fn python_candidates() -> Vec<(String, Vec<String>)> {
 }
 
 fn bridge_script() -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join("tensorhive-npu");
+    let dir = std::env::temp_dir().join("onyxine-npu");
     std::fs::create_dir_all(&dir).ok();
     let path = dir.join("npu_bridge.py");
     std::fs::write(&path, BRIDGE).context("writing NPU bridge script")?;
@@ -54,10 +54,10 @@ fn base_command() -> Result<(PathBuf, Vec<String>, PathBuf)> {
             return Ok((PathBuf::from(exe), prefix, script));
         }
     }
-    bail!("python with openvino-genai not found (pip install openvino-genai, or set TENSORHIVE_PYTHON)")
+    bail!("python with openvino-genai not found (pip install openvino-genai, or set ONYXINE_PYTHON)")
 }
 
-/// Human-readable backend probe used by `tensorhive devices`.
+/// Human-readable backend probe used by `onyxine devices`.
 pub fn probe() -> String {
     let script = match bridge_script() {
         Ok(s) => s,
@@ -100,7 +100,7 @@ pub fn generate(
     quiet: bool,
 ) -> Result<()> {
     let (py, prefix, script) = base_command()?;
-    let prompt_file = std::env::temp_dir().join("tensorhive-npu").join("prompt.txt");
+    let prompt_file = std::env::temp_dir().join("onyxine-npu").join("prompt.txt");
     std::fs::write(&prompt_file, prompt).context("writing prompt file")?;
     let mut cmd = Command::new(py);
     cmd.args(&prefix)

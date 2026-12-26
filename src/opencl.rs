@@ -152,7 +152,7 @@ unsafe impl Sync for OpenCl {}
 
 fn ocl_dirs() -> Vec<String> {
     let mut v = Vec::new();
-    if let Ok(p) = std::env::var("TENSORHIVE_OPENCL_DIR") {
+    if let Ok(p) = crate::envcfg::var("OPENCL_DIR") {
         v.push(p);
     }
     v
@@ -200,7 +200,7 @@ impl OpenCl {
 
     /// ram_share caps how much of the device memory the weight cache uses.
     pub fn load_with(vram_share: f32) -> Option<Self> {
-        if std::env::var("TENSORHIVE_OPENCL").map(|v| v == "0").unwrap_or(false) {
+        if crate::envcfg::var("OPENCL").map(|v| v == "0").unwrap_or(false) {
             return None;
         }
         let lib = load_ocl()?;

@@ -349,7 +349,7 @@ pub fn route_hist_preload(path: &std::path::Path) {
 
 pub fn route_hist_dump() {
     // csv export for placement files — independent of stderr stats
-    if let Some(path) = std::env::var_os("TENSORHIVE_M5_ROUTE_OUT") {
+    if let Some(path) = crate::envcfg::var_os("M5_ROUTE_OUT") {
         if let Some(m) = ROUTE_HIST.get() {
             if let Ok(h) = m.lock() {
                 let mut s = String::new();
@@ -361,7 +361,7 @@ pub fn route_hist_dump() {
             }
         }
     }
-    if std::env::var_os("TENSORHIVE_M5_ROUTE_STATS").is_none() {
+    if crate::envcfg::var_os("M5_ROUTE_STATS").is_none() {
         return;
     }
     if let Some(m) = ROUTE_HIST.get() {
@@ -521,29 +521,29 @@ struct AttnState {
 /// Activation roundtrips: latent up once, routed_acc down once per layer.
 /// Effective mistral5 GPU switches (T1-07): the fast configuration is the
 /// default, computed at read time — no process-env mutation at startup.
-/// `TENSORHIVE_M5_NOGPU=1` opts out of every device path; the individual
+/// `ONYXINE_M5_NOGPU=1` opts out of every device path; the individual
 /// flags follow the env_bool contract (`=0` disables explicitly, unlike the
 /// historical presence checks).
 pub fn m5_dev_enabled() -> bool {
-    !crate::envcfg::env_bool("TENSORHIVE_M5_NOGPU", false)
-        && crate::envcfg::env_bool("TENSORHIVE_M5_DEV", true)
+    !crate::envcfg::env_bool("ONYXINE_M5_NOGPU", false)
+        && crate::envcfg::env_bool("ONYXINE_M5_DEV", true)
 }
 
 pub fn m5_devfull_enabled() -> bool {
-    !crate::envcfg::env_bool("TENSORHIVE_M5_NOGPU", false)
-        && crate::envcfg::env_bool("TENSORHIVE_M5_DEVFULL", true)
+    !crate::envcfg::env_bool("ONYXINE_M5_NOGPU", false)
+        && crate::envcfg::env_bool("ONYXINE_M5_DEVFULL", true)
 }
 
 pub fn m5_gpuexp_enabled() -> bool {
-    !crate::envcfg::env_bool("TENSORHIVE_M5_NOGPU", false)
-        && crate::envcfg::env_bool("TENSORHIVE_M5_GPUEXP", false)
+    !crate::envcfg::env_bool("ONYXINE_M5_NOGPU", false)
+        && crate::envcfg::env_bool("ONYXINE_M5_GPUEXP", false)
 }
 
 /// VRAM budget cap for resident experts (MB). The free-VRAM floor probe
 /// dominates placement, so the generous default is correct on any machine —
 /// matches the value the deleted startup mutation used to write.
 pub fn m5_vram_exp_mb() -> usize {
-    std::env::var("TENSORHIVE_M5_VRAM_EXP_MB")
+    crate::envcfg::var("M5_VRAM_EXP_MB")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(24000)
 }
 
@@ -551,7 +551,7 @@ pub fn m5_vram_exp_mb() -> usize {
 /// the densest routing bursts measured on the reference traces; override for
 /// experiments.
 pub fn m5_expert_slots() -> usize {
-    std::env::var("TENSORHIVE_M5_EXP_SLOTS")
+    crate::envcfg::var("M5_EXP_SLOTS")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(16)
 }
 
@@ -620,7 +620,7 @@ impl M5ExpertGpu {
         
 // (weights upload lazily during the first forward pass) — reserve
         // floor bytes, env-tunable.
-        let reserve_mb: usize = std::env::var("TENSORHIVE_M5_VRAM_RESERVE_MB")
+        let reserve_mb: usize = crate::envcfg::var("M5_VRAM_RESERVE_MB")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(2500);
         let free = self.cuda.free_vram_bytes();
         let avail = free.saturating_sub(reserve_mb * 1024 * 1024);
@@ -635,7 +635,7 @@ impl M5ExpertGpu {
         // weights are resident, so a single multi-GB contiguous allocation
         // fails even with gigabytes free. Allocate ~512MB segments up front,
         // stop gracefully at the first failed segment.
-        let seg_mb: usize = std::env::var("TENSORHIVE_M5_SEG_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
+        let seg_mb: usize = crate::envcfg::var("M5_SEG_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
         let seg_pairs = (seg_mb * 1024 * 1024usize / pair_bytes).max(1);
         let n_segs = max_pairs.div_ceil(seg_pairs);
         let mut segs: Vec<crate::cuda::DevBuf> = Vec::new();
@@ -670,7 +670,7 @@ impl M5ExpertGpu {
         // optional popularity-driven order: lines "layer,expert,count" sorted
         // by count desc — greedy frequency placement. Falls back to round robin.
         let mut pop_order: Vec<(usize, usize)> = Vec::new();
-        if let Some(path) = std::env::var_os("TENSORHIVE_M5_PLACE_FILE") {
+        if let Some(path) = crate::envcfg::var_os("M5_PLACE_FILE") {
             if let Ok(txt) = std::fs::read_to_string(&path) {
                 let mut rows: Vec<(usize, usize, u64)> = txt
                     .lines()
@@ -1161,7 +1161,7 @@ impl M5Ctx {
                     return None;
                 }
             }
-            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} pre-mixer ok"); }
+            if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} pre-mixer ok"); }
             // mixer
             if blk.mixer != Mixer::None {
                 let mix_read = glue.mix_read.as_ref()?;
@@ -1183,11 +1183,11 @@ impl M5Ctx {
                     return None;
                 }
             }
-            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} mixer done"); }
+            if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} mixer done"); }
             // ffn
             match blk.ffn {
                 FfnKind::Dense => {
-                    if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} dense enter"); }
+                    if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} dense enter"); }
                     let fr = glue.ffn_read.as_ref()?;
                     let fnm = glue.ffn_norm.as_ref()?;
                     if !devr.wr_mix_norm(fr, fnm, &devr.x_buf) {
@@ -1218,10 +1218,10 @@ impl M5Ctx {
                     T_DEV_SYNCWAIT.fetch_add(t_sync.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     let mut logits = vec![0f32; ne];
                     if !cu.download(&devr.router_buf, &mut logits) {
-                        if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} router download FAIL"); }
+                        if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} router download FAIL"); }
                         return None;
                     }
-                    if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} router downloaded"); }
+                    if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} router downloaded"); }
                     let bname = format!("blk.{il}.ffn_exp_probs_b");
                     if !wcache.contains_key(&bname) {
                         let v = w.vec_f32(&bname).ok()?;
@@ -1230,7 +1230,7 @@ impl M5Ctx {
                     let biases = match wcache.get(&bname) {
                         Some(v) => v,
                         None => {
-                            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} biases MISSING"); }
+                            if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} biases MISSING"); }
                             return None;
                         }
                     };
@@ -1248,7 +1248,7 @@ impl M5Ctx {
                     let exps: Vec<f32> = lsigs.iter().map(|v| (v - m_ls).exp()).collect();
                     let denom: f32 = exps.iter().sum();
                     let weights: Vec<f32> = exps.iter().map(|v| cfg.routed_scale * v / denom).collect();
-                    if std::env::var_os("TENSORHIVE_M5_ROUTE_STATS").is_some() {
+                    if crate::envcfg::var_os("M5_ROUTE_STATS").is_some() {
                         let mm = ROUTE_HIST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
                         if let Ok(mut h) = mm.lock() {
                             for &e in ranked.iter() {
@@ -1256,7 +1256,7 @@ impl M5Ctx {
                             }
                         }
                     }
-                    if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} router done"); }
+                    if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} router done"); }
                     let up_name = format!("blk.{il}.ffn_up_exps.weight");
                     let dn_name = format!("blk.{il}.ffn_down_exps.weight");
                     let t_chain = std::time::Instant::now();
@@ -1277,7 +1277,7 @@ impl M5Ctx {
                     if !devr.gemv_w(w, &format!("blk.{il}.moe_up_proj.weight"), devr.rx_buf.ptr(), devr.fu_buf.ptr()) {
                         return None;
                     }
-                    if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} chain done"); }
+                    if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] il{il} chain done"); }
                     // shared expert in full space
                     let fr = glue.ffn_read.as_ref()?;
                     let fnm = glue.ffn_norm.as_ref()?;
@@ -1307,20 +1307,20 @@ impl M5Ctx {
                 FfnKind::None => {}
             }
         }
-        if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] layers done"); }
+        if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] layers done"); }
         // head
         if !devr.wr_mix_norm(&devr.head_read, &devr.head_norm, &devr.x_buf) {
-            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head wr_mix FAIL"); }
+            if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head wr_mix FAIL"); }
             return None;
         }
-        if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head mix ok"); }
+        if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head mix ok"); }
         let out_t = w.t("output.weight").ok()?;
         let vocab_out: usize = out_t.dims[1..].iter().product::<u64>() as usize;
         if !devr.gemv_w(w, "output.weight", devr.x_buf.ptr(), devr.logits_buf.ptr()) {
-            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head gemv FAIL"); }
+            if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head gemv FAIL"); }
             return None;
         }
-        if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head gemv ok"); }
+        if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() { eprintln!("[devfull] head gemv ok"); }
         let t_hsync = std::time::Instant::now();
         cu.sync_dev();
         T_DEV_HEAD.fetch_add(t_hsync.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1515,12 +1515,12 @@ impl M5Ctx {
         }
         // fused path requires q2_k experts (dtype 10); otherwise fall back
         if up_t.dtype != 10 || dn_t.dtype != 10 {
-            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() {
+            if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() {
                 eprintln!("[m5gpu] fallback: dtype {}/{}", up_t.dtype, dn_t.dtype);
             }
             return Ok(false);
         }
-        if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() {
+        if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() {
             eprintln!("[m5gpu] fused path: layer {}", up_name);
         }
         // build pointer table: resident hit or freshly uploaded scratch slot
@@ -1623,7 +1623,7 @@ impl M5Ctx {
         for (d, ch) in buf.chunks_exact(4).enumerate() {
             routed_acc[d] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
         }
-        if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() {
+        if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() {
             eprintln!("[m5gpu] expert chain COMPLETED on device");
         }
         Ok(true)
@@ -1634,10 +1634,10 @@ impl M5Ctx {
             if let Some(out) = self.attn_step_dev(w, il, x, pos) {
                 return Ok(out);
             }
-            if std::env::var_os("TENSORHIVE_M5_DEV_STRICT").is_some() {
+            if crate::envcfg::var_os("M5_DEV_STRICT").is_some() {
                 panic!("m5dev strict: attn layer {il} fell back to host");
             }
-            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() {
+            if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() {
                 eprintln!("[m5dev] attn layer {il} device path failed — host fallback");
             }
         }
@@ -1751,10 +1751,10 @@ impl M5Ctx {
             if let Some(out) = self.gdp_step_dev(w, il, x) {
                 return Ok(out);
             }
-            if std::env::var_os("TENSORHIVE_M5_DEV_STRICT").is_some() {
+            if crate::envcfg::var_os("M5_DEV_STRICT").is_some() {
                 panic!("m5dev strict: gdp layer {il} fell back to host");
             }
-            if std::env::var_os("TENSORHIVE_M5_DEBUG_GPU").is_some() {
+            if crate::envcfg::var_os("M5_DEBUG_GPU").is_some() {
                 eprintln!("[m5dev] gdp layer {il} device path failed — host fallback");
             }
         }
@@ -1934,7 +1934,7 @@ impl M5Ctx {
         let dn_t = w.t(&format!("blk.{il}.ffn_down_exps.weight"))?.clone();
         let _ = (up_t, dn_t);
 
-        if std::env::var_os("TENSORHIVE_M5_ROUTE_STATS").is_some() {
+        if crate::envcfg::var_os("M5_ROUTE_STATS").is_some() {
             let m = ROUTE_HIST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
             if let Ok(mut h) = m.lock() {
                 for &e in ranked.iter() {

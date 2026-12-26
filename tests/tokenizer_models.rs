@@ -3,7 +3,7 @@
 // control tokens parse atomically, end-of-turn ids stop generation, BOS
 // follows tokenizer.ggml.add_bos_token rather than a universal insert.
 
-use tensorhive::model::Model;
+use onyxine::model::Model;
 
 fn path(name: &str) -> Option<std::path::PathBuf> {
     let p = std::path::Path::new(r"C:\Users\user\AppData\Local\Temp\llmtest").join(name);

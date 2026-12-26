@@ -237,7 +237,7 @@ impl Config {
             logit_scale,
             final_logit_softcapping,
             arch,
-            rope_neox: if std::env::var("TENSORHIVE_ROPE_LLAMA").is_ok() { false } else if std::env::var("TENSORHIVE_ROPE_NEOX").is_ok() { true } else { rope_neox },
+            rope_neox: if crate::envcfg::var("ROPE_LLAMA").is_ok() { false } else if crate::envcfg::var("ROPE_NEOX").is_ok() { true } else { rope_neox },
             rope_scale_type,
             expert_weights_norm,
             expert_weights_scale,
@@ -373,7 +373,7 @@ impl Model {
     /// naming exactly what is missing instead of failing on a random tensor.
     /// Unified compatibility scan (A10+A13+C07): every rejection names the
     /// tensor or metadata key that forced it, and nothing unsupported may
-    /// reach the first token silently. TENSORHIVE_UNSAFE_RUN=1 downgrades
+    /// reach the first token silently. ONYXINE_UNSAFE_RUN=1 downgrades
     /// semantic rejections to warnings for research use; structural ones
     /// (hybrid architectures, missing per-layer tensors) stay fatal because
     /// the forward pass would panic rather than degrade.
@@ -382,8 +382,8 @@ impl Model {
         // view and validate with the same rule set the offline passport
         // uses (C10). Structural defects are always fatal — the forward
         // pass would panic, not degrade; semantic defects are downgraded
-        // to warnings by TENSORHIVE_UNSAFE_RUN for research comparison.
-        let unsafe_run = std::env::var("TENSORHIVE_UNSAFE_RUN").is_ok();
+        // to warnings by ONYXINE_UNSAFE_RUN for research comparison.
+        let unsafe_run = crate::envcfg::var("UNSAFE_RUN").is_ok();
         let recipe = crate::recipe::compile(&self.gguf);
         let rep = crate::recipe::validate(&recipe);
         if !rep.structural.is_empty() {
@@ -399,14 +399,14 @@ impl Model {
   ");
             if unsafe_run {
                 eprintln!(
-                    "[model] WARNING: running with unsupported semantics (TENSORHIVE_UNSAFE_RUN):
+                    "[model] WARNING: running with unsupported semantics (ONYXINE_UNSAFE_RUN):
   {msg}"
                 );
             } else {
                 bail!(
                     "model uses semantics this engine does not implement; output would be                      wrong rather than absent. First problems:
   {msg}
-                     Set TENSORHIVE_UNSAFE_RUN=1 to run anyway for research comparison."
+                     Set ONYXINE_UNSAFE_RUN=1 to run anyway for research comparison."
                 );
             }
         }

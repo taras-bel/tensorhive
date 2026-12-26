@@ -6,7 +6,7 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-/// Curated catalog of GGUF repos whose architectures tensorhive is validated
+/// Curated catalog of GGUF repos whose architectures onyxine is validated
 /// against (llama/mistral/mixtral/qwen2/qwen2moe/qwen3/gemma3). File lists are
 /// fetched live from the HF API; this only decides which repos are worth
 /// showing and how to describe them.
@@ -20,8 +20,8 @@ pub struct CatalogEntry {
 }
 
 pub const CATALOG: &[CatalogEntry] = &[
-    CatalogEntry { name: "NemoChonk Nano 95B-A7B (MoE)", repo: "antirez/mistral-5-nano-gguf", arch: "mistral5", params_b: 95.0, note: "mistral5 hybrid GDP/DSA MoE — 7B active of 95B, tensorhive overflow specialty: runs 19+ tok/s on 24GB VRAM via expert streaming", moe: true },
-    CatalogEntry { name: "Qwen4 35B-A3B (MoE)", repo: "unsloth/Qwen4-35B-A3B-GGUF", arch: "qwen4exp", params_b: 35.0, note: "the tensorhive production model — hybrid linear/full attention MoE, 3B active params", moe: true },
+    CatalogEntry { name: "NemoChonk Nano 95B-A7B (MoE)", repo: "antirez/mistral-5-nano-gguf", arch: "mistral5", params_b: 95.0, note: "mistral5 hybrid GDP/DSA MoE — 7B active of 95B, onyxine overflow specialty: runs 19+ tok/s on 24GB VRAM via expert streaming", moe: true },
+    CatalogEntry { name: "Qwen4 35B-A3B (MoE)", repo: "unsloth/Qwen4-35B-A3B-GGUF", arch: "qwen4exp", params_b: 35.0, note: "the onyxine production model — hybrid linear/full attention MoE, 3B active params", moe: true },
     CatalogEntry { name: "Qwen4 35B-A3B Uncensored (MoE)", repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", arch: "qwen4exp", params_b: 35.0, note: "uncensored finetune of the production model", moe: true },
     CatalogEntry { name: "Qwen3 0.6B", repo: "Qwen/Qwen3-0.6B-GGUF", arch: "qwen3", params_b: 0.6, note: "tiny, fast sanity check", moe: false },
     CatalogEntry { name: "Qwen3 1.7B", repo: "Qwen/Qwen3-1.7B-GGUF", arch: "qwen3", params_b: 1.7, note: "small dense", moe: false },
@@ -29,7 +29,7 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry { name: "Qwen3 8B", repo: "Qwen/Qwen3-8B-GGUF", arch: "qwen3", params_b: 8.0, note: "solid general purpose", moe: false },
     CatalogEntry { name: "Qwen3 14B", repo: "Qwen/Qwen3-14B-GGUF", arch: "qwen3", params_b: 14.0, note: "large dense", moe: false },
     CatalogEntry { name: "Qwen3 32B", repo: "Qwen/Qwen3-32B-GGUF", arch: "qwen3", params_b: 32.0, note: "flagship dense", moe: false },
-    CatalogEntry { name: "Qwen3 30B-A3B (MoE)", repo: "Qwen/Qwen3-30B-A3B-GGUF", arch: "qwen3moe", params_b: 30.0, note: "MoE flagship — tensorhive target use-case: 3B active params, fast decode even disk-tiered", moe: true },
+    CatalogEntry { name: "Qwen3 30B-A3B (MoE)", repo: "Qwen/Qwen3-30B-A3B-GGUF", arch: "qwen3moe", params_b: 30.0, note: "MoE flagship — onyxine target use-case: 3B active params, fast decode even disk-tiered", moe: true },
     CatalogEntry { name: "Qwen1.5-MoE A2.7B Chat", repo: "qwp4w3hyb/Qwen1.5-MoE-A2.7B-Chat-iMat-GGUF", arch: "qwen2moe", params_b: 14.3, note: "MoE — 2.7B active params; community imatrix conversion (no official GGUF exists)", moe: true },
     CatalogEntry { name: "Qwen2.5 1.5B Instruct", repo: "Qwen/Qwen2.5-1.5B-Instruct-GGUF", arch: "qwen2", params_b: 1.5, note: "small dense", moe: false },
     CatalogEntry { name: "Qwen2.5 7B Instruct", repo: "Qwen/Qwen2.5-7B-Instruct-GGUF", arch: "qwen2", params_b: 7.0, note: "solid dense", moe: false },
@@ -42,8 +42,8 @@ pub const CATALOG: &[CatalogEntry] = &[
     CatalogEntry { name: "Llama 3.2 3B Instruct", repo: "bartowski/Llama-3.2-3B-Instruct-GGUF", arch: "llama", params_b: 3.0, note: "small llama", moe: false },
     CatalogEntry { name: "Llama 3.1 8B Instruct", repo: "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF", arch: "llama", params_b: 8.0, note: "solid llama", moe: false },
     CatalogEntry { name: "Mistral 7B Instruct v0.3", repo: "bartowski/Mistral-7B-Instruct-v0.3-GGUF", arch: "mistral", params_b: 7.0, note: "classic dense", moe: false },
-    CatalogEntry { name: "Mixtral 8x7B Instruct", repo: "TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF", arch: "mixtral", params_b: 46.7, note: "MoE — tensorhive-tiered", moe: true },
-    CatalogEntry { name: "Dolphin Mixtral 8x22B", repo: "bartowski/dolphin-2.9.2-mixtral-8x22b-GGUF", arch: "mixtral", params_b: 141.0, note: "huge MoE — the tensorhive dev target, disk-tiered by design", moe: true },
+    CatalogEntry { name: "Mixtral 8x7B Instruct", repo: "TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF", arch: "mixtral", params_b: 46.7, note: "MoE — onyxine-tiered", moe: true },
+    CatalogEntry { name: "Dolphin Mixtral 8x22B", repo: "bartowski/dolphin-2.9.2-mixtral-8x22b-GGUF", arch: "mixtral", params_b: 141.0, note: "huge MoE — the onyxine dev target, disk-tiered by design", moe: true },
 ];
 
 #[derive(Clone, Serialize)]
@@ -135,10 +135,10 @@ pub struct DownloadProgress {
 }
 
 /// Directories scanned for local models. Same convention as the engine:
-/// TENSORHIVE_MODEL_DIRS (semicolon-separated), then common locations.
+/// ONYXINE_MODEL_DIRS (legacy TENSORHIVE_MODEL_DIRS accepted) (semicolon-separated), then common locations.
 pub fn model_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(v) = std::env::var("TENSORHIVE_MODEL_DIRS") {
+    if let Ok(v) = std::env::var("ONYXINE_MODEL_DIRS").or_else(|_| std::env::var("TENSORHIVE_MODEL_DIRS")) {
         for d in v.split(';').filter(|s| !s.is_empty()) {
             dirs.push(PathBuf::from(d));
         }
@@ -151,6 +151,7 @@ pub fn model_dirs() -> Vec<PathBuf> {
     }
     if dirs.is_empty() {
         if let Some(tmp) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            dirs.push(PathBuf::from(tmp.clone()).join("onyxine-models"));
             dirs.push(PathBuf::from(tmp).join("tensorhive-models"));
         }
     }
@@ -274,13 +275,13 @@ fn read_gguf_kv_buf(buf: &[u8], on_str: &mut dyn FnMut(&str, &str)) {
 /// model line — everything else on disk is an engine-development artifact
 /// that can only confuse (truncated heads, experimental arches, broken
 /// weight-transfer previews). Name-based because quants/finetunes/versions
-/// of the family all carry it in the filename. TENSORHIVE_SHOW_ALL_MODELS=1
+/// of the family all carry it in the filename. ONYXINE_SHOW_ALL_MODELS=1
 /// lifts the filter — the dev workflow needs the full zoo.
 pub fn production_model_name(name: &str) -> bool {
     let n = name.to_lowercase();
     // validated user-facing families — the dev zoo (truncated heads,
     // experimental archs, broken previews) stays hidden behind
-    // TENSORHIVE_SHOW_ALL_MODELS
+    // ONYXINE_SHOW_ALL_MODELS (legacy TENSORHIVE_* accepted)
     (n.contains("qwen4") && n.contains("35b"))
         || n.contains("nemochonk")
         || n.contains("mistral-5-nano")
@@ -294,7 +295,7 @@ pub fn production_model_name(name: &str) -> bool {
 }
 
 fn whitelist_active() -> bool {
-    std::env::var_os("TENSORHIVE_SHOW_ALL_MODELS").is_none()
+    std::env::var_os("ONYXINE_SHOW_ALL_MODELS").or_else(|| std::env::var_os("TENSORHIVE_SHOW_ALL_MODELS")).is_none()
 }
 
 pub fn scan_local() -> Vec<LocalModel> {
@@ -388,7 +389,7 @@ fn hf_files(agent: &ureq::Agent, repo: &str) -> Vec<String> {
 }
 
 /// Split `model-00002-of-00003.gguf` into (prefix, idx, total).
-/// Mirror of tensorhive::passport::parse_split_name — the canonical logic
+/// Mirror of onyxine::passport::parse_split_name — the canonical logic
 /// lives in the engine crate; keep these rules in sync. (The GUI cannot
 /// link the engine lib without pulling the CUDA build into mobile builds,
 /// so the small pure parser is mirrored here.)
@@ -438,7 +439,7 @@ fn group_variants(files: &[String], rank: &impl Fn(&str) -> i32) -> Vec<Vec<Stri
 
 pub fn catalog(ram_total_gb: f64) -> Vec<CatalogModel> {
     let agent = ureq::AgentBuilder::new()
-        .user_agent("tensorhive-shell/0.1")
+        .user_agent("onyxine-shell/0.1")
         .timeout(std::time::Duration::from_secs(20))
         .build();
     let rank = |n: &str| -> i32 {
@@ -471,7 +472,7 @@ pub fn catalog(ram_total_gb: f64) -> Vec<CatalogModel> {
             } else if est_q4_gb < ram_total_gb * 0.9 {
                 "tight"
             } else if e.moe {
-                "disk-tiered (tensorhive specialty)"
+                "disk-tiered (onyxine specialty)"
             } else {
                 "exceeds RAM — heavy disk tiering"
             };
@@ -517,7 +518,7 @@ pub fn download(
     let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
     let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
     let agent = ureq::AgentBuilder::new()
-        .user_agent("tensorhive-shell/0.1")
+        .user_agent("onyxine-shell/0.1")
         .timeout_read(std::time::Duration::from_secs(120))
         .build();
     let mut req = agent.get(&url);
@@ -599,7 +600,7 @@ pub fn download_set(
         // Resolve the sibling list from the repo listing: filenames are
         // authoritative there (zero-padded, possibly in subdirectories).
         let agent = ureq::AgentBuilder::new()
-            .user_agent("tensorhive-shell/0.1")
+            .user_agent("onyxine-shell/0.1")
             .timeout(std::time::Duration::from_secs(20))
             .build();
         let all = hf_files(&agent, repo);
@@ -660,7 +661,7 @@ pub fn download_set(
 /// engine only needs the flattened file beside the model).
 fn pick_dflash_companion(repo: &str, model_file: &str) -> Option<String> {
     let agent = ureq::AgentBuilder::new()
-        .user_agent("tensorhive-shell/0.1")
+        .user_agent("onyxine-shell/0.1")
         .timeout(std::time::Duration::from_secs(20))
         .build();
     let all = hf_files(&agent, repo);
@@ -694,7 +695,7 @@ fn pick_dflash_companion(repo: &str, model_file: &str) -> Option<String> {
         .iter()
         .filter(|f| {
             let b = f.rsplit('/').next().unwrap_or(f);
-            // MTP/ subdirectory drafters are llama.cpp-format — tensorhive's
+            // MTP/ subdirectory drafters are llama.cpp-format — onyxine's
             // gguf companion runtime cannot consume them; downloading would
             // be pure bandwidth waste
             !f.starts_with("MTP/")

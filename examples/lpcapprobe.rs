@@ -5,7 +5,7 @@ fn main() {
         VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
     };
     unsafe {
-        tensorhive::tier::large_pages_available();
+        onyxine::tier::large_pages_available();
         let lpmin = windows_sys::Win32::System::Memory::GetLargePageMinimum() as usize;
         let mut total = 0usize;
         let mut ptrs = Vec::new();

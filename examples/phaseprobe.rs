@@ -6,7 +6,7 @@ use std::time::Instant;
 
 #[cfg(windows)]
 fn main() {
-    tensorhive::tier::enable_lock_memory_privilege();
+    onyxine::tier::enable_lock_memory_privilege();
     use windows_sys::Win32::System::Memory::{
         VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
     };
@@ -24,7 +24,7 @@ fn main() {
     let cols = 6144usize;
     let rowb = 2016usize;
     let h = vec![0.01f32; cols];
-    let q8h = tensorhive::quant::quantize_act_k256(&h);
+    let q8h = onyxine::quant::quantize_act_k256(&h);
     let rows = 16384usize;
     let mat_bytes = rows * rowb;
     let base = p as usize;
@@ -41,8 +41,8 @@ fn main() {
                 let r1 = (r0 + 128).min(rows);
                 let mut acc = 0f32;
                 for r in r0..r1 {
-                    acc += tensorhive::quant::dot_q2k_q8k(&gate[r * rowb..(r + 1) * rowb], &q8h);
-                    acc += tensorhive::quant::dot_q2k_q8k(&up[r * rowb..(r + 1) * rowb], &q8h);
+                    acc += onyxine::quant::dot_q2k_q8k(&gate[r * rowb..(r + 1) * rowb], &q8h);
+                    acc += onyxine::quant::dot_q2k_q8k(&up[r * rowb..(r + 1) * rowb], &q8h);
                 }
                 std::hint::black_box(acc);
             });
@@ -61,7 +61,7 @@ fn main() {
                     let r1 = (r0 + 128).min(rows);
                     let mut acc = 0f32;
                     for r in r0..r1 {
-                        acc += tensorhive::quant::dot_q2k_q8k(&m[r * rowb..(r + 1) * rowb], &q8h);
+                        acc += onyxine::quant::dot_q2k_q8k(&m[r * rowb..(r + 1) * rowb], &q8h);
                     }
                     std::hint::black_box(acc);
                 });

@@ -20,8 +20,8 @@
 //   "ttext","stext"} + {"type":"summary",...}
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::RefFwd;
+use onyxine::model::Model;
+use onyxine::reffwd::RefFwd;
 
 fn argmax(logits: &[f32]) -> u32 {
     logits

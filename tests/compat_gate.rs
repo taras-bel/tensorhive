@@ -2,7 +2,7 @@
 // must be rejected before the first token, naming the responsible tensor or
 // metadata key; supported synthetic models must pass.
 
-use tensorhive::model::Model;
+use onyxine::model::Model;
 
 struct W {
     buf: Vec<u8>,

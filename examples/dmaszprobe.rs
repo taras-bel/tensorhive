@@ -5,11 +5,11 @@ use std::time::Instant;
 
 #[cfg(windows)]
 fn main() {
-    let cu = match tensorhive::cuda::Cuda::load() {
+    let cu = match onyxine::cuda::Cuda::load() {
         Some(c) if c.device_ready() => c,
         _ => { println!("no cuda"); return; }
     };
-    tensorhive::tier::enable_lock_memory_privilege();
+    onyxine::tier::enable_lock_memory_privilege();
     use windows_sys::Win32::System::Memory::{
         VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
     };

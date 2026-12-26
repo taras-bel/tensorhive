@@ -15,8 +15,8 @@
 //   "relerr_max","e12cos_mean","n_layers"}
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::RefFwd;
+use onyxine::model::Model;
+use onyxine::reffwd::RefFwd;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -125,7 +125,7 @@ fn main() {
                 .map(|(i, _)| i as u32).unwrap();
             if pos >= plen - 1 {
                 let mut probs = logits.clone();
-                tensorhive::reffwd::softmax(&mut probs);
+                onyxine::reffwd::softmax(&mut probs);
                 tprobs.push(probs);
                 tf_tokens.push(am);
             }
@@ -147,7 +147,7 @@ fn main() {
             let (logits, _h) = f.forward(tok, pos);
             if pos >= plen - 1 {
                 let mut probs = logits.clone();
-                tensorhive::reffwd::softmax(&mut probs);
+                onyxine::reffwd::softmax(&mut probs);
                 sprobs.push(probs);
             }
         }

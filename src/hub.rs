@@ -30,7 +30,7 @@ pub struct HubRepo {
 
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .user_agent("tensorhive-passport/0.1")
+        .user_agent("onyxine-passport/0.1")
         .timeout(std::time::Duration::from_secs(25))
         .build()
 }
@@ -47,14 +47,14 @@ fn read_capped(resp: ureq::Response) -> Result<Vec<u8>> {
 }
 
 pub fn offline() -> bool {
-    std::env::var("TENSORHIVE_OFFLINE").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
+    crate::envcfg::var("OFFLINE").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
 }
 
 /// Fetch repo listing with blob sizes. Network errors are propagated as
 /// inspection blockers by callers, never retried into a download.
 pub fn fetch_repo(repo: &str) -> Result<HubRepo> {
     if offline() {
-        bail!("network disabled (TENSORHIVE_OFFLINE) — local inspection only");
+        bail!("network disabled (ONYXINE_OFFLINE) — local inspection only");
     }
     if repo.contains("..") || repo.split('/').count() != 2 {
         bail!("invalid repo id {repo:?} — expected org/name");
@@ -134,7 +134,7 @@ pub fn probe_safetensors_head(
     name: &str,
 ) -> Result<crate::passport::StHead> {
     if offline() {
-        bail!("network disabled (TENSORHIVE_OFFLINE)");
+        bail!("network disabled (ONYXINE_OFFLINE)");
     }
     let url = format!("{HF_API}/{repo}/resolve/{revision}/{name}");
     let head = range_get(&url, 0, 7, 8)?;
@@ -222,7 +222,7 @@ pub fn validate_safetensors_kit(
 /// Returns None when missing; errors on oversized responses.
 pub fn fetch_small_file(repo: &str, revision: &str, name: &str, cap: u64) -> Result<Option<String>> {
     if offline() {
-        bail!("network disabled (TENSORHIVE_OFFLINE)");
+        bail!("network disabled (ONYXINE_OFFLINE)");
     }
     if cap > META_CAP {
         bail!("cap {cap} exceeds hard metadata cap");

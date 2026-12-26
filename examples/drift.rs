@@ -20,8 +20,8 @@
 // hidden cosine, relative residual diff, entropies. Incremental flush.
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::{entropy, kl_vocab, RefFwd};
+use onyxine::model::Model;
+use onyxine::reffwd::{entropy, kl_vocab, RefFwd};
 
 struct Config {
     name: &'static str,

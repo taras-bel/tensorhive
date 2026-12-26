@@ -3,7 +3,7 @@
 // management clamp memory throughput? Production decode is sustained; the
 // probes that measured 60+ GB/s were bursts. Prints per-second bandwidth.
 use std::time::Instant;
-use tensorhive::quant;
+use onyxine::quant;
 
 const COLS: usize = 6144;
 const FFN: usize = 16384;

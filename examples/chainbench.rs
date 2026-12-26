@@ -3,7 +3,7 @@
 // sum to ~50-60us. This bench times the exact dependent sequence end-to-end
 // in-stream — the pure kernel+serialization floor without host resolution
 // gaps. The difference indicts either kernels or pipeline.
-use tensorhive::cuda::Cuda;
+use onyxine::cuda::Cuda;
 
 fn main() {
     let cu = match Cuda::load() {

@@ -2,7 +2,7 @@
 // kernels at exact production shapes. Rotating weight copies keep them L2-cold
 // like real decode. Answers: what fraction of memory peak do phase A (q4k
 // gate/up) and phase B (q5k/q6k down) kernels actually achieve end-to-end?
-use tensorhive::cuda::Cuda;
+use onyxine::cuda::Cuda;
 
 fn bench_shape(
     cu: &Cuda,

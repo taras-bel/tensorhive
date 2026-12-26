@@ -285,7 +285,7 @@ impl G4Exp {
     pub fn load(path: &Path) -> Result<Self> {
         let g = Gguf::open(path)?;
         let cfg = G4Config::from_gguf(&g)?;
-        let cuda = if std::env::var_os("TENSORHIVE_G4_NOGPU").is_some() {
+        let cuda = if crate::envcfg::var_os("G4_NOGPU").is_some() {
             None
         } else {
             crate::cuda::Cuda::load_gated("gemma4")

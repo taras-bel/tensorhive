@@ -1,12 +1,12 @@
 [package]
-name = "tensorhive-installer"
+name = "onyxine-installer"
 version = "0.2.1"
 edition = "2021"
-description = "TensorHive one-click installer (cpui wizard, Opaline style)"
+description = "Onyxine one-click installer (cpui wizard, Opaline style)"
 license = "GPL-3.0-or-later"
 
 [[bin]]
-name = "tensorhive-setup"
+name = "onyxine-setup"
 path = "src/main.rs"
 
 [dependencies]

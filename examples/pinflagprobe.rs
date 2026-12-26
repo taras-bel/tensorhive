@@ -7,7 +7,7 @@
 use std::time::Instant;
 
 fn main() {
-    let cu = match tensorhive::cuda::Cuda::load() {
+    let cu = match onyxine::cuda::Cuda::load() {
         Some(c) => c,
         None => {
             eprintln!("no cuda");

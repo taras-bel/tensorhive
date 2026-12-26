@@ -1,6 +1,6 @@
 // Validation: tiled q3_K GEMM vs per-row dot_q3k_q8k reference.
-use tensorhive::quant::{dot_q3k_q8k, quantize_act_k256, Q8ActK};
-use tensorhive::tiled::*;
+use onyxine::quant::{dot_q3k_q8k, quantize_act_k256, Q8ActK};
+use onyxine::tiled::*;
 
 fn make_q3k_row(nsb: usize, seed: u32) -> Vec<u8> {
     let mut v = vec![0u8; nsb * 110];

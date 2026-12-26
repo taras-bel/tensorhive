@@ -44,23 +44,33 @@ pub struct JobState {
 }
 
 fn engine_path(app: &AppHandle) -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("TENSORHIVE_BIN") {
+    if let Ok(p) = std::env::var("ONYXINE_BIN").or_else(|_| std::env::var("TENSORHIVE_BIN")) {
         return Some(std::path::PathBuf::from(p));
     }
-    let exe_name = if cfg!(windows) { "tensorhive.exe" } else { "tensorhive" };
+    // T7-09: prefer the onyxine binary in every location, fall back to a
+    // legacy tensorhive sibling install so old layouts keep working.
+    let exe_names: &[&str] = if cfg!(windows) {
+        &["onyxine.exe", "tensorhive.exe"]
+    } else {
+        &["onyxine", "tensorhive"]
+    };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for cand in [dir.join(exe_name), dir.join("resources").join(exe_name)] {
-                if cand.exists() {
-                    return Some(cand);
+            for name in exe_names {
+                for cand in [dir.join(name), dir.join("resources").join(name)] {
+                    if cand.exists() {
+                        return Some(cand);
+                    }
                 }
             }
         }
     }
     if let Ok(res) = app.path().resource_dir() {
-        let cand = res.join(exe_name);
-        if cand.exists() {
-            return Some(cand);
+        for name in exe_names {
+            let cand = res.join(name);
+            if cand.exists() {
+                return Some(cand);
+            }
         }
     }
     None
@@ -232,7 +242,7 @@ fn hf_catalog() -> Result<Vec<models::CatalogModel>, String> {
 }
 
 fn probe_ram_gb() -> Option<f64> {
-    if let Ok(v) = std::env::var("TENSORHIVE_RAM_GB") {
+    if let Ok(v) = std::env::var("ONYXINE_RAM_GB").or_else(|_| std::env::var("TENSORHIVE_RAM_GB")) {
         return v.parse().ok();
     }
     #[cfg(unix)]
@@ -334,7 +344,7 @@ fn export_log(app: AppHandle, text: String) -> Result<String, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let path = dir.join(format!("tensorhive-log-{}.txt", ts));
+    let path = dir.join(format!("onyxine-log-{}.txt", ts));
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
 }
@@ -360,7 +370,7 @@ pub fn run() {
             }
         }),
         Err(e) => {
-            eprintln!("tensorhive-mobile: {e}");
+            eprintln!("onyxine-mobile: {e}");
             std::process::exit(1);
         }
     }

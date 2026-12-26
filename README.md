@@ -1,4 +1,4 @@
-# TensorHive
+# Onyxine
 
 A local GGUF inference engine in Rust, built around one idea: **you should not
 need to fit the whole model in VRAM to run it fast**. Sparse MoE experts are
@@ -8,6 +8,30 @@ OpenAI-compatible server.
 
 > **Authorized use only.** Model licenses and the content you generate are
 > your responsibility.
+
+
+## Rebrand transition (TensorHive → Onyxine)
+
+Onyxine is the new name of the engine formerly called TensorHive. During the
+transition window:
+
+- **Environment variables**: every `TENSORHIVE_*` variable has an `ONYXINE_*`
+  canonical spelling. The engine reads the canonical name first and falls
+  back to the legacy one (with a one-time deprecation warning per process);
+  if both are set, the canonical `ONYXINE_*` value wins. Nothing needs to
+  change in existing scripts, but please migrate when convenient.
+- **Data directories**: state under `%LOCALAPPDATA%	ensorhive` and
+  `%APPDATA%	ensorhive` is migrated to the `onyxine` siblings on first run —
+  small files are copied (atomic, idempotent, never overwriting), large model
+  files are *moved* rather than copied. The legacy directory is only removed
+  when fully empty.
+- **Release assets**: canonical archives are `onyxine-*`; byte-identical
+  `tensorhive-*` aliases ship during the transition for existing updater
+  integrations.
+- **HTTP headers**: the server emits both `x-onyxine-*` and legacy
+  `x-tensorhive-*` response headers with identical values for one minor
+  version.
+
 
 ## Production model
 
@@ -28,22 +52,22 @@ generic path with varying maturity — treat them as experimental.
 
 ## Download & run
 
-Grab `tensorhive-x86_64-windows.zip` from Releases, unpack anywhere:
+Grab `onyxine-x86_64-windows.zip` from Releases, unpack anywhere:
 
 ```
-tensorhive-gui.exe      — desktop chat application
-tensorhive.exe          — CLI engine
+onyxine-gui.exe      — desktop chat application
+onyxine.exe          — CLI engine
 ```
 
-The GUI looks for `tensorhive.exe` next to itself and spawns it as a local
+The GUI looks for `onyxine.exe` next to itself and spawns it as a local
 server; no manual setup. Point it at a GGUF file and chat.
 
 CLI usage:
 
 ```
-tensorhive generate --model model.gguf -p "The capital of France is" -n 100
-tensorhive serve --model model.gguf --port 8080     # OpenAI-compatible API
-tensorhive memory-plan --model model.gguf           # memory preflight report
+onyxine generate --model model.gguf -p "The capital of France is" -n 100
+onyxine serve --model model.gguf --port 8080     # OpenAI-compatible API
+onyxine memory-plan --model model.gguf           # memory preflight report
 ```
 
 The server exposes `/v1/chat/completions` and `/v1/completions` with SSE
@@ -65,9 +89,9 @@ shape); generic-architecture models get continuous batching.
   loads an empty module. Optional cuBLAS acceleration (batched prefill
   GEMM in the generic path) activates if the CUDA toolkit happens to be
   installed — decode never depends on it.
-- **Verify the GPU path after install:** `tensorhive preflight` loads the
+- **Verify the GPU path after install:** `onyxine preflight` loads the
   embedded kernel module exactly the way the engines do and exits non-zero
-  if any required kernel is missing (run `tensorhive devices` for the
+  if any required kernel is missing (run `onyxine devices` for the
   shorter version).
 - RAM: the engine sizes its expert slabs to what the machine can actually
   spare (measured free memory minus reserve), so it degrades gracefully on
@@ -80,9 +104,9 @@ model's own device, core count, memory headroom — and derives worker pool
 sizing from it. The probe takes milliseconds, creates no test files (it reads
 the model itself), and is cached per machine. Controls:
 
-- `TENSORHIVE_TUNER_OFF=1` — use legacy static defaults
-- `TENSORHIVE_REPROBE=1` — re-measure (e.g. after moving the model to another drive)
-- `TENSORHIVE_Q4_WORKERS` / `TENSORHIVE_Q4_READERS` / `TENSORHIVE_Q4_CPUWORKERS` — manual overrides, always win
+- `ONYXINE_TUNER_OFF=1` — use legacy static defaults
+- `ONYXINE_REPROBE=1` — re-measure (e.g. after moving the model to another drive)
+- `ONYXINE_Q4_WORKERS` / `ONYXINE_Q4_READERS` / `ONYXINE_Q4_CPUWORKERS` — manual overrides, always win
 
 ## Large pages (Windows, recommended)
 
@@ -90,7 +114,7 @@ the model itself), and is cached per machine. Controls:
 `SeLockMemoryPrivilege` right, which Windows grants only through elevation:
 
 ```
-tensorhive setup-large-pages
+onyxine setup-large-pages
 ```
 
 elevates via UAC, grants the right to the current user, and prints whether a
@@ -99,13 +123,13 @@ login). The engine runs fine without it, just slower on the RAM tier.
 
 ## Environment highlights
 
-- `TENSORHIVE_Q4_NOGPU=1` — force CPU-only (useful for validation)
-- `TENSORHIVE_GPU_STRICT=1` — treat an unusable CUDA device path (missing
+- `ONYXINE_Q4_NOGPU=1` — force CPU-only (useful for validation)
+- `ONYXINE_GPU_STRICT=1` — treat an unusable CUDA device path (missing
   kernels, module JIT failure) as a hard startup error instead of the
   default CPU fallback; use this when a silent 3 tok/s host path is worse
   than no answer at all
-- `TENSORHIVE_Q4_EXPCACHE_MB` — VRAM expert cache size (default: derived from free VRAM)
-- `TENSORHIVE_Q4_SLABRESERVE_MB` — RAM reserved from expert slabs (default 4096)
+- `ONYXINE_Q4_EXPCACHE_MB` — VRAM expert cache size (default: derived from free VRAM)
+- `ONYXINE_Q4_SLABRESERVE_MB` — RAM reserved from expert slabs (default 4096)
 
 Boolean environment variables follow one rule everywhere in the engine:
 mere presence means nothing, the VALUE decides — `=1`/`true`/`yes`/`on`
@@ -125,7 +149,7 @@ vendored precompiled PTX, but only after verifying its freshness manifest
 against the current CUDA sources (a stale vendored blob is a hard error,
 not a silent 129-of-204-kernels binary — that exact mismatch shipped as
 v0.2.0 and is the reason for the contract). Maintainers refresh the vendored
-payload after kernel work with `TENSORHIVE_PTX_REFRESH=1 cargo build --release`
+payload after kernel work with `ONYXINE_PTX_REFRESH=1 cargo build --release`
 on a toolkit machine and commit the regenerated `src/cuda/prebuilt/`.
 
 ## License notes

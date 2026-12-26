@@ -152,7 +152,7 @@ impl Weights {
 
     /// y = W x for a 2D weight stored [in, out] ggml-style (in fastest).
     /// Uses the integer-activation kernels for the types that have them
-    /// (same production paths as the classic engine); TENSORHIVE_Q4_FLOAT=1
+    /// (same production paths as the classic engine); ONYXINE_Q4_FLOAT=1
     /// forces the fp32 dequant reference path for cross-checking.
     pub fn matvec(&self, name: &str, x: &[f32]) -> Result<Vec<f32>> {
         let t = self.t(name)?;
@@ -167,8 +167,8 @@ impl Weights {
         // tensor name); per-call cost is activation upload + gemv + download.
         // Small matrices stay on the CPU — the launch/sync overhead dominates
         // below a megabyte or two of weight traffic.
-        let gpu_min: usize = std::env::var("TENSORHIVE_Q4_GPUMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20);
-        if std::env::var_os("TENSORHIVE_Q4_NOGPU").is_none() && rows * rb >= gpu_min {
+        let gpu_min: usize = crate::envcfg::var("Q4_GPUMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20);
+        if crate::envcfg::var_os("Q4_NOGPU").is_none() && rows * rb >= gpu_min {
             if let Some(cu) = &self.cuda {
                 if let Some(y) = cu.matvec(name, rows, cols, t.dtype, data, x) {
                     return Ok(y);
@@ -179,7 +179,7 @@ impl Weights {
         let dtype = t.dtype;
         let int_act = if quant::has_int_path(dtype)
             && x.len() % 32 == 0
-            && std::env::var_os("TENSORHIVE_Q4_FLOAT").is_none()
+            && crate::envcfg::var_os("Q4_FLOAT").is_none()
         {
             Some(quant::quantize_act(x))
         } else {
@@ -560,7 +560,7 @@ pub static POP_COUNT: [std::sync::atomic::AtomicU32; 64 * 512] = {
 };
 
 fn multi_dbg(reason: &str) {
-    if std::env::var_os("TENSORHIVE_Q4_MULTIDBG").is_some() {
+    if crate::envcfg::var_os("Q4_MULTIDBG").is_some() {
         eprintln!("[multi-none] {reason}");
     }
 }
@@ -660,7 +660,7 @@ impl ReadPool {
         let (tx, rx) = std::sync::mpsc::channel::<ReadTask>();
         let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
         let nreaders: usize = crate::autotune::pick(
-            "TENSORHIVE_Q4_READERS",
+            "ONYXINE_Q4_READERS",
             crate::autotune::tuned().read_workers,
             6,
         );
@@ -849,7 +849,7 @@ unsafe fn upload_expert_pipelined(
             // piece lives in dma-registered RAM, so the copy engine streams
             // straight out of memory -- no file read, no staging memcpy.
             // ~90us of DMA per expert replaces 500-700us of staged reads.
-            if conv_free && !copystream.is_null() && std::env::var_os("TENSORHIVE_Q4_NOZCOPY").is_none() {
+            if conv_free && !copystream.is_null() && crate::envcfg::var_os("Q4_NOZCOPY").is_none() {
                 let mut zc: [usize; 3] = [0; 3];
                 let mut zc_ok = conv_free;
                 for (i, p) in pieces.iter().enumerate() {
@@ -882,7 +882,7 @@ unsafe fn upload_expert_pipelined(
             // upload workers, so intra-worker read parallelism adds nothing.
             // Kept opt-in for low-contention regimes.
             static NOPAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let nopar = *NOPAR.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_PARREAD").is_none());
+            let nopar = *NOPAR.get_or_init(|| crate::envcfg::var_os("Q4_PARREAD").is_none());
             let mut posted = [false; 3];
             for (bit, (src, src_len, _spec, _dst, fpos)) in pieces.iter().enumerate() {
                 let region = slot.add(off);
@@ -942,7 +942,7 @@ unsafe fn upload_expert_pipelined(
                 );
                 WRK_HTOD_NS.fetch_add(th.elapsed().as_nanos() as u64, Relaxed);
                 if rc != 0 {
-                    if std::env::var_os("TENSORHIVE_Q4_DEVRES_DBG").is_some() {
+                    if crate::envcfg::var_os("Q4_DEVRES_DBG").is_some() {
                         eprintln!("[worker] memcpy_async rc={rc} len={src_len}");
                     }
                     ok = false;
@@ -955,7 +955,7 @@ unsafe fn upload_expert_pipelined(
                 let th = std::time::Instant::now();
                 let drained = cu.sync_stream(copystream);
                 WRK_HTOD_NS.fetch_add(th.elapsed().as_nanos() as u64, Relaxed);
-                if !drained && std::env::var_os("TENSORHIVE_Q4_DEVRES_DBG").is_some() {
+                if !drained && crate::envcfg::var_os("Q4_DEVRES_DBG").is_some() {
                     eprintln!("[worker] copystream drain failed");
                 }
                 return drained;
@@ -992,7 +992,7 @@ impl ExpVram {
                 (free as usize).saturating_sub(reserve) / (1 << 20)
             })
             .unwrap_or(8000);
-        let mut budget = std::env::var("TENSORHIVE_Q4_EXPCACHE_MB")
+        let mut budget = crate::envcfg::var("Q4_EXPCACHE_MB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(dynamic)
@@ -1003,16 +1003,16 @@ impl ExpVram {
         // eviction is equally unsafe because the device mirror cannot retract
         // pointers already consumed by an in-flight graph. Opt out only for
         // controlled A/B experiments.
-        let no_evict = std::env::var_os("TENSORHIVE_Q4_DEVRES").is_some();
+        let no_evict = crate::envcfg::var_os("Q4_DEVRES").is_some();
         let mut slab = None;
-        if no_evict && std::env::var_os("TENSORHIVE_Q4_NODEVRESSLAB").is_none() {
+        if no_evict && crate::envcfg::var_os("Q4_NODEVRESSLAB").is_none() {
             // The logical budget intentionally leaves large headroom for
             // runtime growth, but prewarm stops at 85% occupancy by design.
             // Precommitting the whole budget therefore wastes gigabytes of
             // VRAM and pushes WDDM into paging on this 24GB part. Size the
             // slab to the prewarm working set by default; tail misses that
             // do not fit are serviced through devres scratch instead.
-            let target = std::env::var("TENSORHIVE_Q4_DEVRESSLAB_MB")
+            let target = crate::envcfg::var("Q4_DEVRESSLAB_MB")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .map(|v| v << 20)
@@ -1036,7 +1036,7 @@ impl ExpVram {
         eprintln!(
             "[qwen4exp] VRAM expert cache budget {} MB (dynamic{})",
             budget >> 20,
-            if std::env::var_os("TENSORHIVE_Q4_EXPCACHE_MB").is_some() { ", env override" } else { "" }
+            if crate::envcfg::var_os("Q4_EXPCACHE_MB").is_some() { ", env override" } else { "" }
         );
         let (tx, rx) = std::sync::mpsc::channel::<UploadJob>();
         let (tx_spec, rx_spec) = std::sync::mpsc::channel::<UploadJob>();
@@ -1045,7 +1045,7 @@ impl ExpVram {
         let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
         let rx_spec = std::sync::Arc::new(std::sync::Mutex::new(rx_spec));
         let nworkers: usize = crate::autotune::pick(
-            "TENSORHIVE_Q4_WORKERS",
+            "ONYXINE_Q4_WORKERS",
             crate::autotune::tuned().upload_workers,
             10,
         );
@@ -1113,7 +1113,7 @@ impl ExpVram {
                         let _ = j.cu.stream_write_value32(copystream, j.flag_addr, j.seq);
                     }
                     WRK_SVC_NS.fetch_add(svc0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                    if std::env::var_os("TENSORHIVE_Q4_DEVRES_DBG").is_some() {
+                    if crate::envcfg::var_os("Q4_DEVRES_DBG").is_some() {
                         eprintln!("[worker] job svc={:.2}ms queue={:.2}ms ok={ok}",
                             svc0.elapsed().as_secs_f32() * 1000.0,
                             j.enq.elapsed().as_secs_f32() * 1000.0);
@@ -1350,7 +1350,7 @@ impl ExpVram {
         priority: bool,
     ) -> Option<(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, Option<std::sync::Arc<std::sync::atomic::AtomicU8>>)> {
         static ENS_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let trace = *ENS_TRACE.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_DEVRES_DBG").is_some());
+        let trace = *ENS_TRACE.get_or_init(|| crate::envcfg::var_os("Q4_DEVRES_DBG").is_some());
         if trace {
             eprintln!("[ensure] enter l{} e{}", key.0, key.1);
         }
@@ -1578,8 +1578,8 @@ impl ExpVram {
         if !speculative
             && !self.inline_stream.is_null()
             && self.pin_flags != 0
-            && std::env::var_os("TENSORHIVE_Q4_NOZCOPY").is_none()
-            && std::env::var_os("TENSORHIVE_Q4_NOINLINE").is_none()
+            && crate::envcfg::var_os("Q4_NOZCOPY").is_none()
+            && crate::envcfg::var_os("Q4_NOINLINE").is_none()
         {
             let conv_free = spec.iter().all(|sp| !quant::needs_q8_requant(sp.0));
             if conv_free {
@@ -1901,7 +1901,7 @@ pub struct ExpWorkspace {
     table: crate::cuda::DevBuf, // [2nexp ptrs][nexp ptrs][nexp f32] device table
 }
 
-// coarse decomposition of the GPU moe path under TENSORHIVE_Q4_TIME:
+// coarse decomposition of the GPU moe path under ONYXINE_Q4_TIME:
 // host-side chain issue vs the final sync+download vs cache-miss uploads
 pub static MOE_ISSUE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MOE_TAIL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1921,7 +1921,7 @@ pub static CH_DL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub static ATTN_REC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ATTN_OUT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ATTN_MISC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-// windowed-prefill per-section host-time attribution (TENSORHIVE_Q4_WTIME):
+// windowed-prefill per-section host-time attribution (ONYXINE_Q4_WTIME):
 // issue-loop decomposition — dense hc chains, projections, router launches,
 // sync+download, host routing, union prewarm, per-position moe loop
 pub static WIN_HC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1954,7 +1954,7 @@ impl Drop for Q4Exp {
         // runs must leave the input file byte-identical so consecutive runs
         // start from the same pinning/prewarm conditions
         static NOPOPSAVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *NOPOPSAVE.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOPOPSAVE").is_some()) {
+        if *NOPOPSAVE.get_or_init(|| crate::envcfg::var_os("Q4_NOPOPSAVE").is_some()) {
             return;
         }
         let nl = self.cfg.n_layer;
@@ -2234,7 +2234,7 @@ pub struct Q4Exp {
     /// recurrence state and conv-history images written by the windowed
     /// kernels. Position slot p holds the state right after window position
     /// p was processed; a rollback to a keep-prefix copies slot keep-1 back.
-    /// Allocated only under TENSORHIVE_Q4_SPEC — standing VRAM cost is
+    /// Allocated only under ONYXINE_Q4_SPEC — standing VRAM cost is
     /// layers * (nposcap-1) * ~2.1MB.
     specsnap_state: Vec<Option<crate::cuda::DevBuf>>,
     specsnap_hist: Vec<Option<crate::cuda::DevBuf>>,
@@ -2292,7 +2292,7 @@ pub struct Q4Exp {
 
 impl Q4Exp {
     fn spec_nposcap() -> usize {
-        std::env::var("TENSORHIVE_Q4_SPECCAP")
+        crate::envcfg::var("Q4_SPECCAP")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(4)
@@ -2309,7 +2309,7 @@ impl Q4Exp {
         let embd_t = g.tensor("token_embd.weight")
             .ok_or_else(|| anyhow::anyhow!("missing token_embd.weight"))?;
         cfg.vocab = embd_t.dims[1] as usize;
-        let cuda = if std::env::var_os("TENSORHIVE_Q4_NOGPU").is_some() {
+        let cuda = if crate::envcfg::var_os("Q4_NOGPU").is_some() {
             None
         } else {
             // Enter the device through the readiness gate: a present GPU with
@@ -2370,10 +2370,10 @@ impl Q4Exp {
             win_graphs: std::sync::Mutex::new(Vec::new()),
             prewarm: std::sync::Mutex::new(PrewarmState { order: Vec::new(), pos: 0, built: false }),
             pop_path: {
-                // benchmark isolation: TENSORHIVE_Q4_POPFILE redirects the
+                // benchmark isolation: ONYXINE_Q4_POPFILE redirects the
                 // popularity profile so measurement runs never read or mutate
                 // the live self-improving user profile next to the model
-                if let Some(ov) = std::env::var_os("TENSORHIVE_Q4_POPFILE") {
+                if let Some(ov) = crate::envcfg::var_os("Q4_POPFILE") {
                     std::path::PathBuf::from(ov)
                 } else {
                     let mut p = path.as_os_str().to_os_string();
@@ -2424,7 +2424,7 @@ impl Q4Exp {
         // misses in the decode critical path otherwise pay demand-paging disk
         // latency on first touch. Sequential readahead is an order of
         // magnitude faster than scattered 2MB demand faults.
-        if std::env::var_os("TENSORHIVE_Q4_NOWARM").is_none() {
+        if crate::envcfg::var_os("Q4_NOWARM").is_none() {
             let mut ranges: Vec<(usize, usize)> = Vec::new(); // (ptr, len)
             for l in 0..e.cfg.n_layer {
                 for k in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
@@ -2458,7 +2458,7 @@ impl Q4Exp {
 
         // GPU expert pipeline: weight cache + workspace, when CUDA is live
         // and the user did not opt out.
-        if std::env::var_os("TENSORHIVE_Q4_NOEXPGPU").is_none() {
+        if crate::envcfg::var_os("Q4_NOEXPGPU").is_none() {
             if let Some(cu) = e.w.cuda.clone() {
                 let embd = e.cfg.n_embd * 4;
                 let ff = e.cfg.ff_exp * 4;
@@ -2500,7 +2500,7 @@ impl Q4Exp {
                     // device-side routing resolution infrastructure: the mirror
                     // starts empty (all-miss is correct, just slow) and is rebuilt
                     // from the cache state at every token boundary.
-                    if std::env::var_os("TENSORHIVE_Q4_DEVRES").is_some() {
+                    if crate::envcfg::var_os("Q4_DEVRES").is_some() {
                         let nl = e.cfg.n_layer;
                         let mir = cu.alloc_buf(nl * 257 * 3 * 8);
                         let tabs = cu.alloc_buf(64 * 256);
@@ -2660,9 +2660,9 @@ impl Q4Exp {
                             })
                         })();
                         e.winws = ww;
-                        if std::env::var_os("TENSORHIVE_Q4_TAPDUMP").is_some()
-                            || std::env::var_os("TENSORHIVE_Q4_DFLASH").is_some()
-                            || std::env::var("TENSORHIVE_Q4_SPECDRAFT").ok().as_deref() == Some("dflash")
+                        if crate::envcfg::var_os("Q4_TAPDUMP").is_some()
+                            || crate::envcfg::var_os("Q4_DFLASH").is_some()
+                            || crate::envcfg::var("Q4_SPECDRAFT").ok().as_deref() == Some("dflash")
                         {
                             e.dflash_taps = cu.alloc_buf(8 * 5 * e.cfg.n_embd * 4);
                             if e.dflash_taps.is_some() {
@@ -2742,7 +2742,7 @@ impl Q4Exp {
                     // speculative rollback snapshot buffers — position slots
                     // 0..nposcap-2 per GDN layer (the final window position
                     // never needs one: full acceptance means no rollback)
-                    if std::env::var_os("TENSORHIVE_Q4_SPEC").is_some() {
+                    if crate::envcfg::var_os("Q4_SPEC").is_some() {
                         let nposcap = Self::spec_nposcap();
                         let mut sst: Vec<Option<crate::cuda::DevBuf>> = Vec::new();
                         let mut shst: Vec<Option<crate::cuda::DevBuf>> = Vec::new();
@@ -2786,7 +2786,7 @@ impl Q4Exp {
                     // kv rows on device up to this horizon so attention can run
                     // as an indexed kernel over host-selected positions instead
                     // of the host-side scan. Memory cost ~4KB/position/layer.
-                    let devcap = std::env::var("TENSORHIVE_Q4_QSADEVCAP")
+                    let devcap = crate::envcfg::var("Q4_QSADEVCAP")
                         .ok()
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or(8192)
@@ -2895,7 +2895,7 @@ impl Q4Exp {
                                 hist,
                             })
                         })();
-                        if pd.is_some() && std::env::var_os("TENSORHIVE_Q4_NOPLEDEV").is_none() {
+                        if pd.is_some() && crate::envcfg::var_os("Q4_NOPLEDEV").is_none() {
                             eprintln!("[qwen4exp] device PLE chain enabled");
                             e.pledev = pd;
                         } else {
@@ -2905,7 +2905,7 @@ impl Q4Exp {
                                 eprintln!("[qwen4exp] device PLE alloc failed — host PLE fallback");
                             }
                         }
-                        if std::env::var_os("TENSORHIVE_Q4_SPEC").is_some() {
+                        if crate::envcfg::var_os("Q4_SPEC").is_some() {
                             if let Some(pd) = e.pledev.as_ref() {
                                 let nposcap = Self::spec_nposcap();
                                 let bytes = (nposcap - 1) * hcd * pd.hist * 4;
@@ -2928,7 +2928,7 @@ impl Q4Exp {
         // here overlaps the copies across worker threads and moves the cost
         // into load time, which users tolerate far better than token latency.
         if let Some(cu) = &e.w.cuda {
-            if std::env::var_os("TENSORHIVE_Q4_NOWARMUP").is_none() {
+            if crate::envcfg::var_os("Q4_NOWARMUP").is_none() {
                 let tw = std::time::Instant::now();
                 // resolve byte slices up front: the mmap outlives the joined
                 // workers, so the raw pointers stay valid for the warmup
@@ -3007,8 +3007,8 @@ impl Q4Exp {
                     // resident set. top-K per layer sized to ~85% of the cache
                     // budget; the clock eviction skips pinned entries, so the
                     // head can never be thrashed out by tail misses.
-                    if std::env::var_os("TENSORHIVE_Q4_NOPIN").is_none() {
-                        let k_per_layer: usize = std::env::var("TENSORHIVE_Q4_PIN_K")
+                    if crate::envcfg::var_os("Q4_NOPIN").is_none() {
+                        let k_per_layer: usize = crate::envcfg::var("Q4_PIN_K")
                             .ok()
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(120);
@@ -3051,7 +3051,7 @@ impl Q4Exp {
         // route_resolve copies their device pointers unconditionally, so an
         // evicted shared expert means a null-pointer GEMV and a dead CUDA
         // context. Pin every layer's shared expert permanently — independent
-        // of TENSORHIVE_Q4_NOPIN, which only governs the popularity heuristic.
+        // of ONYXINE_Q4_NOPIN, which only governs the popularity heuristic.
         if let Some(ev) = &e.expv {
             if let Ok(mut cache) = ev.lock() {
                 for l in 0..e.cfg.n_layer {
@@ -3059,7 +3059,7 @@ impl Q4Exp {
                 }
             }
         }
-        if std::env::var_os("TENSORHIVE_Q4_CENSUS").is_some() {
+        if crate::envcfg::var_os("Q4_CENSUS").is_some() {
             let cfgc = &e.cfg;
             eprintln!("[census] layers{} embd{} heads{}/{} hd{} idxh{} idxd{} idxtop{} rec{} nexp{} used{} ffexp{} shexp{} vocab{} hc{} hclr{}",
                 cfgc.n_layer, cfgc.n_embd, cfgc.n_head, cfgc.n_head_kv, cfgc.head_dim,
@@ -3171,7 +3171,7 @@ impl Q4Exp {
         up_name: &str,
     ) -> Option<()> {
         static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *SKIP.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPHC").is_some()) {
+        if *SKIP.get_or_init(|| crate::envcfg::var_os("Q4_SKIPHC").is_some()) {
             return Some(());
         }
         let ws = self.hcws.as_ref()?;
@@ -3221,10 +3221,10 @@ impl Q4Exp {
         // unfused sequence, which honors them.
         static HCFUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let fused_ok = *HCFUSE.get_or_init(|| {
-            std::env::var_os("TENSORHIVE_Q4_NOHCFUSE").is_none()
-                && std::env::var_os("TENSORHIVE_GEMV_WARPS").is_none()
-                && std::env::var_os("TENSORHIVE_NO_Q8V2").is_none()
-                && std::env::var_os("TENSORHIVE_Q4_NORB2").is_none()
+            crate::envcfg::var_os("Q4_NOHCFUSE").is_none()
+                && crate::envcfg::var_os("GEMV_WARPS").is_none()
+                && crate::envcfg::var_os("NO_Q8V2").is_none()
+                && crate::envcfg::var_os("Q4_NORB2").is_none()
         }) && dt.dtype == crate::quant::GGML_TYPE_Q8_0
             && ut.dtype == crate::quant::GGML_TYPE_Q8_0
             && d_cols % 32 == 0
@@ -3589,17 +3589,17 @@ impl Q4Exp {
         }
         let qwptr = cu.quant_weight_ptr(&qn, q_rows, q_cols, qt.dtype, qb)?;
         let bwptr = cu.quant_weight_ptr(&bn, b_rows, b_cols, bt.dtype, bb)?;
-        if std::env::var_os("TENSORHIVE_Q4_DTDBG").is_some() && l < 3 {
+        if crate::envcfg::var_os("Q4_DTDBG").is_some() && l < 3 {
             eprintln!("[dtdbg] qkvz dtype {} rows {q_rows} cols {q_cols} bytes {} | ba dtype {} | ssm_out later", qt.dtype, qb.len(), bt.dtype);
         }
         let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.mixed.ptr(), q_cols, ws.q8v.ptr(), ws.q8s.ptr());
         static SKIPQ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skipq = *SKIPQ.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPQKVZ").is_some());
+        let skipq = *SKIPQ.get_or_init(|| crate::envcfg::var_os("Q4_SKIPQKVZ").is_some());
         static SKIPQKVZ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skipqkvz = *SKIPQKVZ.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPQKVZ").is_some());
+        let skipqkvz = *SKIPQKVZ.get_or_init(|| crate::envcfg::var_os("Q4_SKIPQKVZ").is_some());
         let mut qconv_done = false;
         let merged_qb = !skipq && !skipqkvz && q8ok
-            && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
+            && crate::envcfg::var_os("Q4_NODENSEFUSE").is_none()
             && qt.dtype == quant::GGML_TYPE_Q8_0
             && bt.dtype == quant::GGML_TYPE_Q8_0
             && q_cols == b_cols
@@ -3607,7 +3607,7 @@ impl Q4Exp {
             && q_cols <= 8192
             && match quant::nbytes(quant::GGML_TYPE_Q8_0, q_cols) {
                 Ok(rb) => {
-                    if std::env::var_os("TENSORHIVE_Q4_NOCONVFUSE").is_none()
+                    if crate::envcfg::var_os("Q4_NOCONVFUSE").is_none()
                         && cu.has_kernel("gemv2_q8_0_q8_conv")
                         && conv_ch <= q_rows
                     {
@@ -3675,18 +3675,18 @@ impl Q4Exp {
         let s_cols = st.dims[0] as usize;
         let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
         let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st.dtype, sb)?;
-        if std::env::var_os("TENSORHIVE_Q4_DTDBG").is_some() && l < 3 {
+        if crate::envcfg::var_os("Q4_DTDBG").is_some() && l < 3 {
             eprintln!("[dtdbg] ssm_out dtype {} rows {s_rows} cols {s_cols} bytes {}", st.dtype, sb.len());
         }
         let recq8 = Self::dp4a_enabled()
-            && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
-            && std::env::var_os("TENSORHIVE_Q4_NORECQ8FUSE").is_none()
+            && crate::envcfg::var_os("Q4_NODENSEFUSE").is_none()
+            && crate::envcfg::var_os("Q4_NORECQ8FUSE").is_none()
             && cu.has_kernel("gdn_rec3_q8")
             && s_cols == nvh * hd
             && s_cols % 32 == 0;
         // recurrence: one block per value head
         static SKIPREC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skiprec = *SKIPREC.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPREC").is_some());
+        let skiprec = *SKIPREC.get_or_init(|| crate::envcfg::var_os("Q4_SKIPREC").is_some());
         if !skiprec {
         {
             let zptr = unsafe { (ws.proj.ptr() as *mut u8).add(conv_ch * 4) as *mut std::ffi::c_void };
@@ -3869,7 +3869,7 @@ impl Q4Exp {
         let yout = unsafe { (lout as *mut u8).add(r_rows * 4) as *mut std::ffi::c_void };
         // dense fusion: router logits + shared gate are independent gemvs of
         // the same float input writing adjacent slots — one launch when both f32.
-        let merged_r = std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
+        let merged_r = crate::envcfg::var_os("Q4_NODENSEFUSE").is_none()
             && rt.dtype == quant::GGML_TYPE_F32
             && gt.dtype == quant::GGML_TYPE_F32
             && r_cols == g_cols
@@ -3928,7 +3928,7 @@ impl Q4Exp {
         // the same q8 input — one launch when both are q8_0 with equal cols.
         let mut qconv_done = false;
         let merged_qb = q8ok
-            && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
+            && crate::envcfg::var_os("Q4_NODENSEFUSE").is_none()
             && qt.dtype == quant::GGML_TYPE_Q8_0
             && bt.dtype == quant::GGML_TYPE_Q8_0
             && q_cols == b_cols
@@ -3936,7 +3936,7 @@ impl Q4Exp {
             && q_cols <= 8192
             && match quant::nbytes(quant::GGML_TYPE_Q8_0, q_cols) {
                 Ok(rb) => {
-                    if std::env::var_os("TENSORHIVE_Q4_NOCONVFUSE").is_none()
+                    if crate::envcfg::var_os("Q4_NOCONVFUSE").is_none()
                         && cu.has_kernel("gemv2_q8_0_q8_conv")
                         && conv_ch <= q_rows
                     {
@@ -4004,8 +4004,8 @@ impl Q4Exp {
         let s_rows: usize = st.dims[1..].iter().product::<u64>() as usize;
         let swptr = cu.quant_weight_ptr(&sn, s_rows, s_cols, st.dtype, sb)?;
         let recq8 = Self::dp4a_enabled()
-            && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
-            && std::env::var_os("TENSORHIVE_Q4_NORECQ8FUSE").is_none()
+            && crate::envcfg::var_os("Q4_NODENSEFUSE").is_none()
+            && crate::envcfg::var_os("Q4_NORECQ8FUSE").is_none()
             && cu.has_kernel("gdn_rec3_q8")
             && s_cols == nvh * hd
             && s_cols % 32 == 0;
@@ -4090,7 +4090,7 @@ impl Q4Exp {
     /// combine skip, so a capture-time launch fallback cannot lose the combine.
     fn ssm_epilogue_enabled() -> bool {
         static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ONCE.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none())
+        *ONCE.get_or_init(|| crate::envcfg::var_os("Q4_NODENSEFUSE").is_none())
     }
 
     /// Device pointer to an F32 shadow of a BF16 weight tensor, converted
@@ -4763,7 +4763,7 @@ impl Q4Exp {
             format!("blk.{l}.indexer.k_proj.weight"),
         ];
         let mut off = 0usize;
-        let devdbg = std::env::var_os("TENSORHIVE_Q4_DEVDBG").is_some();
+        let devdbg = crate::envcfg::var_os("Q4_DEVDBG").is_some();
         // quantize the shared input once for every dp4a-eligible projection
         let embd = self.cfg.n_embd;
         let q8ok = Self::dp4a_enabled() && cu.quantize_q8_ptr(ws.mixed.ptr(), embd, ws.q8v.ptr(), ws.q8s.ptr());
@@ -4791,13 +4791,13 @@ impl Q4Exp {
         // Merging them removes three serialization nodes while preserving the
         // exact per-row reduction order of the separate launches.
         static NOQSAFUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let nofuse = *NOQSAFUSE.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOQSAFUSE").is_some());
+        let nofuse = *NOQSAFUSE.get_or_init(|| crate::envcfg::var_os("Q4_NOQSAFUSE").is_some());
         let yout_at = |off_rows: usize| unsafe {
             (ws.proj.ptr() as *mut u8).add(off_rows * 4) as *mut std::ffi::c_void
         };
         let mut qkv_done = false;
         let mut idx_done = false;
-        if !nofuse && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none() && meta.len() == 5 {
+        if !nofuse && crate::envcfg::var_os("Q4_NODENSEFUSE").is_none() && meta.len() == 5 {
             let (rq, cq, dtq, wq) = meta[0];
             let (rk, ck, dtk, wk) = meta[1];
             let (rv, cv, dtv, wv) = meta[2];
@@ -4936,7 +4936,7 @@ impl Q4Exp {
                 let mut a_cap = cap;
                 static PHASES: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
                 let mut a_phases = *PHASES.get_or_init(|| {
-                    std::env::var("TENSORHIVE_Q4_ATTNPHASES")
+                    crate::envcfg::var("Q4_ATTNPHASES")
                         .ok()
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(3)
@@ -4957,7 +4957,7 @@ impl Q4Exp {
                 ];
                 let smem = (2048 + hd + 32 + 8 * hd) * 4;
                 static ATTNOLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let attn_old = *ATTNOLD.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_ATTNOLD").is_some());
+                let attn_old = *ATTNOLD.get_or_init(|| crate::envcfg::var_os("Q4_ATTNOLD").is_some());
                 if attn_old {
                     if !cu.launch("qsa_attn_dense", nh as u32, 256, smem as u32, &mut args) {
                         return None;
@@ -5085,7 +5085,7 @@ impl Q4Exp {
     /// env override exists for crossing-path validation with small values.
     fn qsa_cap(&self) -> usize {
         let base = self.cfg.idx_top_k.min(2048);
-        match std::env::var("TENSORHIVE_Q4_QSACAP") {
+        match crate::envcfg::var("Q4_QSACAP") {
             Ok(v) => v.parse().unwrap_or(base).min(base),
             Err(_) => base,
         }
@@ -5096,7 +5096,7 @@ impl Q4Exp {
     /// Must match the allocation sizing in load().
     fn qsa_devcap(&self) -> usize {
         let cap = self.cfg.idx_top_k.min(2048);
-        std::env::var("TENSORHIVE_Q4_QSADEVCAP")
+        crate::envcfg::var("Q4_QSADEVCAP")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(8192)
@@ -5304,7 +5304,7 @@ impl Q4Exp {
             &ws.norm
         };
         static NOQCHAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let noqchain = *NOQCHAIN.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOG_QUANT").is_some());
+        let noqchain = *NOQCHAIN.get_or_init(|| crate::envcfg::var_os("Q4_NOG_QUANT").is_some());
         if !noqchain && !cu.quantize_q8_batch_to(xsrc, 1, embd, q8x_vals, q8x_sc) {
             eprintln!("[chain] devres-chain fail #1");
             return None;
@@ -5328,15 +5328,15 @@ impl Q4Exp {
         // removes one dependent boundary (measured 7-11us each in the serial
         // chain). Fallback: mixed dtypes, non-q4k routed, or opt-out env.
         static NOPA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let nopa = *NOPA.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOPHASEA").is_some());
+        let nopa = *NOPA.get_or_init(|| crate::envcfg::var_os("Q4_NOPHASEA").is_some());
         static EXPNULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let expnull = *EXPNULL.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_EXPNULL").is_some());
+        let expnull = *EXPNULL.get_or_init(|| crate::envcfg::var_os("Q4_EXPNULL").is_some());
         static SKIPA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skipa = expnull || *SKIPA.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPA").is_some());
+        let skipa = expnull || *SKIPA.get_or_init(|| crate::envcfg::var_os("Q4_SKIPA").is_some());
         static SKIPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skips = expnull || *SKIPS.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPSILU").is_some());
+        let skips = expnull || *SKIPS.get_or_init(|| crate::envcfg::var_os("Q4_SKIPSILU").is_some());
         static SKIPD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skipd = expnull || *SKIPD.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_SKIPDOWN").is_some());
+        let skipd = expnull || *SKIPD.get_or_init(|| crate::envcfg::var_os("Q4_SKIPDOWN").is_some());
         let phasea_fused = skipa
             || (!nopa
             && gm.0 == um.0
@@ -5382,7 +5382,7 @@ impl Q4Exp {
         // ascending expert order, byte-identical to the split sequence.
         // Fallback: unsupported dtype or opt-out env.
         static NODC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let nodc = *NODC.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NODOWNCOMB").is_some());
+        let nodc = *NODC.get_or_init(|| crate::envcfg::var_os("Q4_NODOWNCOMB").is_some());
         let tb_down = unsafe { tp.add(144) };
         let tw = unsafe { tp.add(216) };
         let fused = skipd
@@ -5411,7 +5411,7 @@ impl Q4Exp {
                 return None;
             }
         }
-        if std::env::var_os("TENSORHIVE_Q4_FFDBG").is_some() {
+        if crate::envcfg::var_os("Q4_FFDBG").is_some() {
             cu.flush_stream();
             cu.sync_dev();
             let mut out = vec![0f32; 8];
@@ -5483,7 +5483,7 @@ impl Q4Exp {
             }
         }
         if changed {
-            if std::env::var_os("TENSORHIVE_DEBUG_INVARIANTS").is_some() {
+            if crate::envcfg::var_os("DEBUG_INVARIANTS").is_some() {
                 for l in 0..nl {
                     let base = (l * 257 + 256) * 3;
                     if !route_table_shared_invariant(&host[base..base + 3]) {
@@ -5512,7 +5512,7 @@ impl Q4Exp {
     /// Cost is seconds at load; the file pages are never touched again and
     /// the OS reclaims them under pressure naturally.
     fn expert_slab_init(&self) {
-        if std::env::var_os("TENSORHIVE_Q4_NOARENA").is_some() {
+        if crate::envcfg::var_os("Q4_NOARENA").is_some() {
             return;
         }
         if EXPERT_ARENAS.get().is_some() {
@@ -5526,7 +5526,7 @@ impl Q4Exp {
         // tensors transparently fall back to the disk path per arena_translate.
         // Decode touches every layer once per token, so partial coverage by
         // layer order spreads the RAM hit rate evenly over the traffic.
-        let reserve_mb: u64 = std::env::var("TENSORHIVE_Q4_SLABRESERVE_MB")
+        let reserve_mb: u64 = crate::envcfg::var("Q4_SLABRESERVE_MB")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(4096);
@@ -5672,7 +5672,7 @@ impl Q4Exp {
         let mut conv_mapped = false;
         if !conv_tensors.is_empty()
             && CONV_HOST.get().is_none()
-            && std::env::var_os("TENSORHIVE_Q4_DEVRES").is_some()
+            && crate::envcfg::var_os("Q4_DEVRES").is_some()
         {
             let ar = crate::tier::AlignedBytes::arena(conv_total as usize + (1 << 20));
             let base = crate::tier::arena_base(&ar);
@@ -5739,7 +5739,7 @@ impl Q4Exp {
         // steady-state path into hot streaming. Non-expert tensors stay on
         // the mmap — they are never on the cpu-miss path.
         let mut arenas: Vec<(u64, std::sync::Arc<crate::tier::ArenaInner>, usize)> = Vec::new();
-        if EXPERT_ARENAS.get().is_none() && std::env::var_os("TENSORHIVE_Q4_NOARENA").is_none() {
+        if EXPERT_ARENAS.get().is_none() && crate::envcfg::var_os("Q4_NOARENA").is_none() {
             let t0 = std::time::Instant::now();
             let mut fill: Vec<(usize, u64, usize, usize)> = Vec::new(); // (arena_idx, fpos, len, arena_off)
             for l in 0..self.cfg.n_layer {
@@ -5963,7 +5963,7 @@ impl Q4Exp {
             _arenas: Vec::new(),
         };
         std::mem::forget(arenas);
-        if std::env::var_os("TENSORHIVE_Q4_DEVRES_DBG").is_some() {
+        if crate::envcfg::var_os("Q4_DEVRES_DBG").is_some() {
             eprintln!("[watcher] spawning, ring={:#x}", dr.pinring as usize);
         }
         std::thread::Builder::new()
@@ -5976,7 +5976,7 @@ impl Q4Exp {
                 let vr64 = |p: usize| -> u64 {
                     unsafe { std::ptr::read_volatile(p as *const u64) }
                 };
-                let dbg = std::env::var_os("TENSORHIVE_Q4_DEVRES_DBG").is_some();
+                let dbg = crate::envcfg::var_os("Q4_DEVRES_DBG").is_some();
                 let t0 = std::time::Instant::now();
                 let mut scan_count = 0u64;
                 let mut conv_done: std::collections::HashSet<(u64, usize)> = std::collections::HashSet::new();
@@ -6073,7 +6073,7 @@ impl Q4Exp {
                             // bytes directly and cache rehydration is only a
                             // background speculative worker job.
                             let mut hz = [0usize; 3];
-                            let mut hz_ok = std::env::var_os("TENSORHIVE_Q4_NOHOSTZCOPY").is_none();
+                            let mut hz_ok = crate::envcfg::var_os("Q4_NOHOSTZCOPY").is_none();
                             for (i, (fp, len)) in [
                                 (fpos[0], gb.len()),
                                 (fpos[1], ub.len()),
@@ -6183,7 +6183,7 @@ impl Q4Exp {
                             if !inline_stream.is_null()
                                 && memcpy_async.is_some()
                                 && conv_free
-                                && std::env::var_os("TENSORHIVE_Q4_NOZCOPY").is_none()
+                                && crate::envcfg::var_os("Q4_NOZCOPY").is_none()
                             {
                                 let pieces = [
                                     (fpos[0], gb.len(), ptrs.0),
@@ -6416,7 +6416,7 @@ impl Q4Exp {
         let sg_t = self.w.t(&format!("blk.{l}.ffn_gate_shexp.weight")).ok()?;
         let su_t = self.w.t(&format!("blk.{l}.ffn_up_shexp.weight")).ok()?;
         let sd_t = self.w.t(&format!("blk.{l}.ffn_down_shexp.weight")).ok()?;
-        if std::env::var_os("TENSORHIVE_Q4_MATDBG").is_some() {
+        if crate::envcfg::var_os("Q4_MATDBG").is_some() {
             static ONCE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> = std::sync::OnceLock::new();
             let seen = ONCE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
             if seen.lock().unwrap().insert(l) {
@@ -6529,7 +6529,7 @@ impl Q4Exp {
             let mut a_ctrl = ctrl_l;
             static TRACE_EN: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
             let mut a_trace: i32 = *TRACE_EN.get_or_init(|| {
-                if std::env::var_os("TENSORHIVE_Q4_ROUTETRACE").is_some() { 1 } else { 0 }
+                if crate::envcfg::var_os("Q4_ROUTETRACE").is_some() { 1 } else { 0 }
             });
             let mut args = [
                 crate::cuda::Cuda::arg_ptr(&mut a_logits),
@@ -6556,7 +6556,7 @@ impl Q4Exp {
             let mut a_done = done_pin;
             static SETTLE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
             let mut a_settle: i32 = *SETTLE.get_or_init(|| {
-                std::env::var("TENSORHIVE_Q4_DEVRES_SETTLE")
+                crate::envcfg::var("Q4_DEVRES_SETTLE")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0)
@@ -6590,7 +6590,7 @@ impl Q4Exp {
 
     // resolution half of the devres chain: route_resolve + doorbell +
     // tab_patch. Split out so graph-capture bisection can record/replay the
-    // halves independently (TENSORHIVE_Q4_NOG_RES / TENSORHIVE_Q4_NOG_KERN).
+    // halves independently (ONYXINE_Q4_NOG_RES / ONYXINE_Q4_NOG_KERN).
     fn expert_chain_devres_res(
         &self,
         l: usize,
@@ -6638,7 +6638,7 @@ impl Q4Exp {
             let mut a_ctrl = ctrl_l;
             static TRACE_EN: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
             let mut a_trace: i32 = *TRACE_EN.get_or_init(|| {
-                if std::env::var_os("TENSORHIVE_Q4_ROUTETRACE").is_some() { 1 } else { 0 }
+                if crate::envcfg::var_os("Q4_ROUTETRACE").is_some() { 1 } else { 0 }
             });
             let mut args = [
                 crate::cuda::Cuda::arg_ptr(&mut a_logits),
@@ -6662,7 +6662,7 @@ impl Q4Exp {
         }
         // diagnostics: dump the device-built table for layer 0 — weights are
         // cache-independent and must match the host path bit for bit
-        if l == 0 && std::env::var_os("TENSORHIVE_Q4_DEVTAB").is_some() {
+        if l == 0 && crate::envcfg::var_os("Q4_DEVTAB").is_some() {
             cu.flush_stream();
             cu.sync_dev();
             let mut img = [0u8; 252];
@@ -6684,7 +6684,7 @@ impl Q4Exp {
             let mut a_done = done_pin;
             static SETTLE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
             let mut a_settle: i32 = *SETTLE.get_or_init(|| {
-                std::env::var("TENSORHIVE_Q4_DEVRES_SETTLE")
+                crate::envcfg::var("Q4_DEVRES_SETTLE")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0)
@@ -6746,7 +6746,7 @@ impl Q4Exp {
     #[inline]
     fn dp4a_enabled() -> bool {
         static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ONCE.get_or_init(|| std::env::var_os("TENSORHIVE_GEMV_DP4A").is_some())
+        *ONCE.get_or_init(|| crate::envcfg::var_os("GEMV_DP4A").is_some())
     }
 
     fn run_maybe_graphed(
@@ -6758,7 +6758,7 @@ impl Q4Exp {
     ) -> bool {
         const WARMED: usize = usize::MAX;
         const DISABLED: usize = usize::MAX - 1;
-        if std::env::var_os("TENSORHIVE_Q4_NOGRAPH").is_some() || !cu.graphs_available() {
+        if crate::envcfg::var_os("Q4_NOGRAPH").is_some() || !cu.graphs_available() {
             return kernels(self).is_some();
         }
         {
@@ -6766,7 +6766,7 @@ impl Q4Exp {
                 match v.get(l) {
                     Some(Some(g)) if *g != WARMED && *g != DISABLED => {
                         GRAPH_REPLAY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if std::env::var_os("TENSORHIVE_Q4_GRAPHDBG").is_some() {
+                        if crate::envcfg::var_os("Q4_GRAPHDBG").is_some() {
                             eprintln!("[graphdbg] key{l} REPLAY");
                         }
                         return cu.launch_graph(*g);
@@ -6787,7 +6787,7 @@ impl Q4Exp {
                 match v[l] {
                     None => {
                         v[l] = Some(WARMED);
-                        if std::env::var_os("TENSORHIVE_Q4_GRAPHDBG").is_some() {
+                        if crate::envcfg::var_os("Q4_GRAPHDBG").is_some() {
                             eprintln!("[graphdbg] key{l} first-use warmup imperative");
                         }
                         return kernels(self).is_some();
@@ -6804,7 +6804,7 @@ impl Q4Exp {
         }
         // second use: weights are resident — capture records only kernel
         // launches, then replay produces this pass's real output.
-        if std::env::var_os("TENSORHIVE_Q4_GRAPHDBG").is_some() {
+        if crate::envcfg::var_os("Q4_GRAPHDBG").is_some() {
             eprintln!("[graphdbg] key{l} CAPTURE");
         }
         let _guard = cu.capture_lock();
@@ -6879,7 +6879,7 @@ impl Q4Exp {
         // dense fusion: qkv_gate and beta_alpha are independent projections of
         // the same q8 input — one launch when both are q8_0 with equal cols.
         let merged_qb = q8ok
-            && std::env::var_os("TENSORHIVE_Q4_NODENSEFUSE").is_none()
+            && crate::envcfg::var_os("Q4_NODENSEFUSE").is_none()
             && qt.dtype == quant::GGML_TYPE_Q8_0
             && bt.dtype == quant::GGML_TYPE_Q8_0
             && q_cols == b_cols
@@ -7172,7 +7172,7 @@ impl Q4Exp {
     }
 
     fn head_chain_kernels(&self, ws: &HcWorkspace, cu: &crate::cuda::Cuda) -> Option<*mut std::ffi::c_void> {
-        if std::env::var_os("TENSORHIVE_Q4_NOGPUHEAD").is_some() {
+        if crate::envcfg::var_os("Q4_NOGPUHEAD").is_some() {
             return None;
         }
         let lp = Self::head_logit_devptr(cu, self.cfg.vocab)? as usize;
@@ -7403,7 +7403,7 @@ impl Q4Exp {
         let mut k_cur: Vec<f32> = Vec::new();
         let mut v_cur: Vec<f32> = Vec::new();
         let mut batched = false;
-        if std::env::var_os("TENSORHIVE_Q4_NOBATCH").is_none() {
+        if crate::envcfg::var_os("Q4_NOBATCH").is_none() {
             if let Some(cu) = &self.w.cuda {
                 let names = [
                     format!("blk.{l}.attn_q.weight"),
@@ -8123,7 +8123,7 @@ impl Q4Exp {
         router: &[f32],
         renorm: f32,
     ) -> Result<Option<Vec<f32>>> {
-        if std::env::var_os("TENSORHIVE_Q4_VERIFY").is_some() {
+        if crate::envcfg::var_os("Q4_VERIFY").is_some() {
             let rm = self.moe_gpu_multi(x, l, order, router, renorm)?;
             let rc = self.moe_cpu_fused(x, l, order, router, renorm).ok();
             if let (Some(a), Some(b)) = (&rm, &rc) {
@@ -8336,7 +8336,7 @@ impl Q4Exp {
     /// the same upload queue: demand misses are rare enough that FIFO order
     /// never meaningfully delays them.
     fn prewarm_tick(&self) {
-        if std::env::var_os("TENSORHIVE_Q4_NOPREWARM").is_some() {
+        if crate::envcfg::var_os("Q4_NOPREWARM").is_some() {
             return;
         }
         // history: trickle prewarm measured neutral because it could never
@@ -8352,7 +8352,7 @@ impl Q4Exp {
         // engine saturated the GPU. Trickling a few per token bounds the
         // demand-miss FIFO delay to ~10MB of copies while still warming the
         // full order over the first ~2000 decode tokens.
-        let per_token: usize = std::env::var("TENSORHIVE_Q4_PREWARM")
+        let per_token: usize = crate::envcfg::var("Q4_PREWARM")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(4);
@@ -8432,7 +8432,7 @@ impl Q4Exp {
                     let fit = (budget as f64 * 0.80) as usize / per_expert;
                     (fit / cfg.n_layer.max(1)).clamp(32, 256)
                 })();
-                let cap: usize = std::env::var("TENSORHIVE_Q4_PREWARM_TOP")
+                let cap: usize = crate::envcfg::var("Q4_PREWARM_TOP")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(dyn_cap);
@@ -8497,10 +8497,10 @@ impl Q4Exp {
         // (~1ms at 48MB/50GBs) while draining the popularity order at full
         // engine speed whenever demand leaves idle capacity — orders of
         // magnitude faster warmup than the per-token trickle, without the
-        // wedge. Explicit TENSORHIVE_Q4_PREWARM restores the legacy count
+        // wedge. Explicit ONYXINE_Q4_PREWARM restores the legacy count
         // pacing for A/B archaeology.
-        let legacy_count = std::env::var("TENSORHIVE_Q4_PREWARM").is_ok();
-        let cap_bytes: u64 = std::env::var("TENSORHIVE_Q4_SPEC_CAP_MB")
+        let legacy_count = crate::envcfg::var("Q4_PREWARM").is_ok();
+        let cap_bytes: u64 = crate::envcfg::var("Q4_SPEC_CAP_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(48)
@@ -8545,7 +8545,7 @@ impl Q4Exp {
             Some(e) => e.lock().unwrap(),
             None => return,
         };
-        let cap_bytes: u64 = std::env::var("TENSORHIVE_Q4_SPEC_CAP_MB")
+        let cap_bytes: u64 = crate::envcfg::var("Q4_SPEC_CAP_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(48)
@@ -8591,10 +8591,10 @@ impl Q4Exp {
     /// expert set; the long-term fix is a pre-gate eviction fence.
     fn expert_prelaunch_devin(&self, l: usize, pos_slot: usize) -> Option<u32> {
         static NOPREEXP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *NOPREEXP.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOPREEXP").is_some()) {
+        if *NOPREEXP.get_or_init(|| crate::envcfg::var_os("Q4_NOPREEXP").is_some()) {
             return None;
         }
-        if std::env::var_os("TENSORHIVE_Q4_FFDUMP").is_some() || self.devres_ready(l) {
+        if crate::envcfg::var_os("Q4_FFDUMP").is_some() || self.devres_ready(l) {
             return None;
         }
         let cfg = &self.cfg;
@@ -8754,7 +8754,7 @@ impl Q4Exp {
         dm.dtype = { let (d, r) = eff(dm.dtype, ff); if r != 0 { dm.rb = r; dm.nb = r / 34; } d };
         if !dtype_ok(gm.dtype, gm.rb, embd) || !dtype_ok(um.dtype, um.rb, embd) || !dtype_ok(dm.dtype, dm.rb, ff) {
             multi_dbg("dtype_ok exps");
-            if std::env::var_os("TENSORHIVE_Q4_MULTIDBG").is_some() {
+            if crate::envcfg::var_os("Q4_MULTIDBG").is_some() {
                 eprintln!("[multi-none-detail] l{l} gm dt{} rb{} um dt{} rb{} dm dt{} rb{} embd{embd} ff{ff}", gm.dtype, gm.rb, um.dtype, um.rb, dm.dtype, dm.rb);
             }
             return Ok(None);
@@ -8902,7 +8902,7 @@ impl Q4Exp {
         // host-spin path stays the default until fixed.
         let use_wv = flagbuf != 0
             && cu.memops_supported()
-            && std::env::var_os("TENSORHIVE_Q4_WV").is_some();
+            && crate::envcfg::var_os("Q4_WV").is_some();
         let mut spun_host = false;
         for (fi, f) in pending_flags.iter().enumerate() {
             let devwait = use_wv
@@ -8987,7 +8987,7 @@ impl Q4Exp {
                             // throttle: every speculative read steals disk
                             // bandwidth from demand misses — only the top
                             // few confidence-ranked candidates are worth it
-                            let morek: usize = std::env::var("TENSORHIVE_Q4_MOREK")
+                            let morek: usize = crate::envcfg::var("Q4_MOREK")
                                 .ok()
                                 .and_then(|v| v.parse().ok())
                                 .unwrap_or(3);
@@ -9000,7 +9000,7 @@ impl Q4Exp {
             }
         }
 
-        if std::env::var_os("TENSORHIVE_Q4_VRAMDBG").is_some() && gate_t.dtype == quant::GGML_TYPE_IQ4_XS && l == 5 {
+        if crate::envcfg::var_os("Q4_VRAMDBG").is_some() && gate_t.dtype == quant::GGML_TYPE_IQ4_XS && l == 5 {
             static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 let mut buf = [0u8; 96];
@@ -9527,7 +9527,7 @@ impl Q4Exp {
     /// sync (the router-logit download), a QSA layer two (the attention core
     /// still runs on the host). Expert execution chains behind the combine
     /// with no tail sync at all, so consecutive layers overlap on the GPU.
-    // ================= window-graph decode (TENSORHIVE_Q4_WG) =================
+    // ================= window-graph decode (ONYXINE_Q4_WG) =================
     // The whole per-token device sequence — embed, all layers, head — replays
     // as one or two CUDA graphs. The host only rewrites pinned staging
     // (position word + embedding row) and re-launches; echo kernels inside the
@@ -9656,7 +9656,7 @@ impl Q4Exp {
         Some(())
     }
 
-    /// Window-graph decode step. Opt-in via TENSORHIVE_Q4_WG; requires the
+    /// Window-graph decode step. Opt-in via ONYXINE_Q4_WG; requires the
     /// device-resolution machinery (devres) active and every layer in its
     /// fully-device fast regime. Falls back to forward_dev per token whenever
     /// a precondition does not hold.
@@ -9694,7 +9694,7 @@ impl Q4Exp {
             std::ptr::write_volatile(stage as *mut u32, pos as u32);
         }
 
-        let wg_timing = std::env::var_os("TENSORHIVE_Q4_TIME").is_some();
+        let wg_timing = crate::envcfg::var_os("Q4_TIME").is_some();
         let wg_t0 = std::time::Instant::now();
         self.prewarm_tick();
         self.devres_watcher_spawn();
@@ -9796,7 +9796,7 @@ impl Q4Exp {
         let cu_arc = self.w.cuda.as_ref().ok_or_else(|| anyhow::anyhow!("no cuda"))?.clone();
         let cu = &*cu_arc;
         let session_start = st.tokens.is_empty();
-        let timing = std::env::var_os("TENSORHIVE_Q4_TIME").is_some();
+        let timing = crate::envcfg::var_os("Q4_TIME").is_some();
 
         // embedding row broadcast into the persistent device residual streams
         let embd_t = self.w.t("token_embd.weight")?;
@@ -9811,7 +9811,7 @@ impl Q4Exp {
         }
 
         let t_prolog = t_total.elapsed().as_secs_f32() * 1000.0;
-        let devdbg = std::env::var_os("TENSORHIVE_Q4_DEVDBG").is_some();
+        let devdbg = crate::envcfg::var_os("Q4_DEVDBG").is_some();
         st.tokens.push(token);
         if devdbg { eprintln!("[devdbg] embed done"); }
         let t_fwd = std::time::Instant::now();
@@ -9825,11 +9825,11 @@ impl Q4Exp {
         let nexp_logits = cfg.n_expert + 1; // router logits + shared gate logit
         let mut logits_buf = vec![0f32; nexp_logits];
 
-        let spec_k: usize = std::env::var("TENSORHIVE_Q4_SPECK")
+        let spec_k: usize = crate::envcfg::var("Q4_SPECK")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(4);
-        let speculate = std::env::var_os("TENSORHIVE_Q4_SPEC").is_some();
+        let speculate = crate::envcfg::var_os("Q4_SPEC").is_some();
         // publish the decode position for the device attention kernels —
         // stream-ordered, no host sync
         {
@@ -9886,7 +9886,7 @@ impl Q4Exp {
             // (devres mode has no per-layer host sync to order against).
             let devres_ok = self.devres_ready(l) && self.expert_mats(l).is_some();
             let poll_logits = !ws.pin.is_null() && nexp_logits <= ws.pin_floats
-                && std::env::var_os("TENSORHIVE_Q4_NOPOLL").is_none();
+                && crate::envcfg::var_os("Q4_NOPOLL").is_none();
             if poll_logits && !devres_ok {
                 unsafe {
                     // the router gemv writes the per-parity slab in the pin
@@ -9908,7 +9908,7 @@ impl Q4Exp {
             // already — miss prevention ~0 while prefetch bandwidth theft is
             // real: 48→41 tok/s at MOREK=3, 31 at full depth). Valuable only
             // in unpinned or windowed regimes — kept for those.
-            let more_ok = std::env::var_os("TENSORHIVE_Q4_MORE").is_some()
+            let more_ok = crate::envcfg::var_os("Q4_MORE").is_some()
                 && l + 1 < cfg.n_layer
                 && !ws.pin.is_null();
             #[allow(unused_mut, unused_assignments)]
@@ -9956,7 +9956,7 @@ impl Q4Exp {
                         anyhow::bail!("ple conv seed failed");
                     }
                     self.ple_stage_emb(st)?;
-                    let plecmp = std::env::var_os("TENSORHIVE_Q4_PLECMP").is_some();
+                    let plecmp = crate::envcfg::var_os("Q4_PLECMP").is_some();
                     let mut pre = vec![0f32; n_embd * hc];
                     if plecmp {
                         if !cu.sync_dev() || !cu.download(&ws.res, &mut pre) {
@@ -10031,7 +10031,7 @@ impl Q4Exp {
                 if timing {
                     t_launch += tcl.elapsed().as_secs_f32() * 1000.0;
                 }
-                if std::env::var_os("TENSORHIVE_Q4_LNDBG").is_some() && pos < 3 {
+                if crate::envcfg::var_os("Q4_LNDBG").is_some() && pos < 3 {
                     eprintln!("[lndbg] pos{pos} l{l} gdn-chain {:.2}ms", tcl.elapsed().as_secs_f32() * 1000.0);
                 }
                 if !ran {
@@ -10097,7 +10097,7 @@ impl Q4Exp {
                 // for the fallback and the selection feeds the indexed kernel
                 let positions = self.qsa_maintain_select(st, l, k_cur, &v_cur, &q_idx, &k_idx, pos);
                 static NOIDX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let noidx = *NOIDX.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOIDXATTN").is_some());
+                let noidx = *NOIDX.get_or_init(|| crate::envcfg::var_os("Q4_NOIDXATTN").is_some());
                 let devidx = !noidx
                     && pos + 1 <= self.qsa_devcap()
                     && positions.len() <= 2176
@@ -10170,12 +10170,12 @@ impl Q4Exp {
                 // Baked pointers are all layer-static (tabs/pinring/mirror
                 // slots, parity logit slot); pos is diagnostics-only.
                 let ekey = (l % 64) * 4;
-                let noexg = std::env::var_os("TENSORHIVE_Q4_NOEXGRAPH").is_some();
+                let noexg = crate::envcfg::var_os("Q4_NOEXGRAPH").is_some();
                 // capture-bisect gates: NOG_RES records only the gemv kernels
                 // (resolution runs imperatively before), NOG_KERN records only
                 // the resolution trio (kernels run imperatively after)
-                let nog_res = std::env::var_os("TENSORHIVE_Q4_NOG_RES").is_some();
-                let nog_kern = std::env::var_os("TENSORHIVE_Q4_NOG_KERN").is_some();
+                let nog_res = crate::envcfg::var_os("Q4_NOG_RES").is_some();
+                let nog_kern = crate::envcfg::var_os("Q4_NOG_KERN").is_some();
                 let ran = match mats {
                     Some(m) if noexg => self.expert_chain_devres_direct(l, pos, m, nexp, ff_d, embd_d),
                     Some(m) if nog_res => {
@@ -10187,13 +10187,13 @@ impl Q4Exp {
                         // converges to the imperative-mode values under this,
                         // the corruption is a completion-ordering race, not
                         // byte-level content corruption
-                        if std::env::var_os("TENSORHIVE_Q4_PRESYNC").is_some() {
+                        if crate::envcfg::var_os("Q4_PRESYNC").is_some() {
                             cu.sync_dev();
                             std::thread::sleep(std::time::Duration::from_millis(3));
                         }
                         // NOG_QUANT bisect: quantize runs imperatively, the
                         // graph holds only the gemv sequence
-                        let qok = if std::env::var_os("TENSORHIVE_Q4_NOG_QUANT").is_some() {
+                        let qok = if crate::envcfg::var_os("Q4_NOG_QUANT").is_some() {
                             if let Some(ws) = self.expws.as_ref() {
                                 if let Some(hcws) = self.hcws.as_ref() {
                                     let embd_r = (embd_d + 15) & !15;
@@ -10225,7 +10225,7 @@ impl Q4Exp {
                 // expert chain collapses the in-flight window — if graphed
                 // devres corruption vanishes under this, the root cause is a
                 // cross-layer execution-overlap race, not capture semantics
-                if std::env::var_os("TENSORHIVE_Q4_SYNCEXPERT").is_some() {
+                if crate::envcfg::var_os("Q4_SYNCEXPERT").is_some() {
                     cu.sync_dev();
                 }
                 // numeric probe: layer-0 chain-state fingerprint — dumps every
@@ -10233,8 +10233,8 @@ impl Q4Exp {
                 // closure (a probe inside the closure would break capture with
                 // its sync). First divergent buffer between graphed and
                 // imperative modes localises the corrupting node.
-                let ffdump_on = std::env::var_os("TENSORHIVE_Q4_FFDUMP").is_some();
-                let ffdump_all = std::env::var("TENSORHIVE_Q4_FFDUMP").map(|v| v == "all").unwrap_or(false);
+                let ffdump_on = crate::envcfg::var_os("Q4_FFDUMP").is_some();
+                let ffdump_all = crate::envcfg::var("Q4_FFDUMP").map(|v| v == "all").unwrap_or(false);
                 if ffdump_on && (l == 0 || ffdump_all) {
                     if let (Some(ws), Some(hcws)) = (self.expws.as_ref(), self.hcws.as_ref()) {
                         cu.flush_stream();
@@ -10312,7 +10312,7 @@ impl Q4Exp {
                 let p = unsafe { (ws.pin as *const u8)
                     .add(Self::logit_slot_byte_off(ws.pin_floats, l)) as *const f32 };
                 let mut spins = 0u32;
-                let polldbg = std::env::var_os("TENSORHIVE_Q4_POLLDBG").is_some();
+                let polldbg = crate::envcfg::var_os("Q4_POLLDBG").is_some();
                 let ok = loop {
                     let mut ready = true;
                     let mut badidx = 0usize;
@@ -10353,7 +10353,7 @@ impl Q4Exp {
             if timing {
                 t_sync += ts2.elapsed().as_secs_f32() * 1000.0;
             }
-            let turndbg = std::env::var_os("TENSORHIVE_Q4_TURNDBG").is_some();
+            let turndbg = crate::envcfg::var_os("Q4_TURNDBG").is_some();
             let t_syncend = std::time::Instant::now();
             let tdl = std::time::Instant::now();
             if !ws.pin.is_null() && nexp_logits <= ws.pin_floats {
@@ -10385,8 +10385,8 @@ impl Q4Exp {
                 t_dload += tdl.elapsed().as_secs_f32() * 1000.0;
             }
             let gate_logit = logits_buf[cfg.n_expert];
-            let rldump_all = std::env::var("TENSORHIVE_Q4_FFDUMP").map(|v| v == "all").unwrap_or(false);
-            if std::env::var_os("TENSORHIVE_Q4_FFDUMP").is_some() && (l == 0 || rldump_all) {
+            let rldump_all = crate::envcfg::var("Q4_FFDUMP").map(|v| v == "all").unwrap_or(false);
+            if crate::envcfg::var_os("Q4_FFDUMP").is_some() && (l == 0 || rldump_all) {
                 let mut h = 0xcbf29ce484222325u64;
                 for x in &logits_buf {
                     for b in x.to_le_bytes() {
@@ -10452,7 +10452,7 @@ impl Q4Exp {
                     }
                 }
             }
-            if let Some(path) = std::env::var_os("TENSORHIVE_Q4_ROUTEDUMP") {
+            if let Some(path) = crate::envcfg::var_os("Q4_ROUTEDUMP") {
                 use std::io::Write as _;
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                     let ids: Vec<String> = order.iter().map(|e| e.to_string()).collect();
@@ -10483,7 +10483,7 @@ impl Q4Exp {
 
             let t_presele = std::time::Instant::now();
             let tr = std::time::Instant::now();
-            if l == 0 && std::env::var_os("TENSORHIVE_Q4_DEVTAB").is_some() {
+            if l == 0 && crate::envcfg::var_os("Q4_DEVTAB").is_some() {
                 let mut w: Vec<f32> = order.iter().map(|&e| router[e] / renorm).collect();
                 let sharedw = sigmoid(gate_logit);
                 w.push(sharedw);
@@ -10510,8 +10510,8 @@ impl Q4Exp {
                 anyhow::bail!("device moe incomplete l{l}");
             }
             if devdbg && l == 0 { eprintln!("[devdbg] l0 moe done"); }
-            let hpdump_all = std::env::var("TENSORHIVE_Q4_FFDUMP").map(|v| v == "all").unwrap_or(false);
-            if std::env::var_os("TENSORHIVE_Q4_FFDUMP").is_some() && (l == 0 || hpdump_all) {
+            let hpdump_all = crate::envcfg::var("Q4_FFDUMP").map(|v| v == "all").unwrap_or(false);
+            if crate::envcfg::var_os("Q4_FFDUMP").is_some() && (l == 0 || hpdump_all) {
                 if let Some(ews) = self.expws.as_ref() {
                     cu.flush_stream();
                     cu.sync_dev();
@@ -10546,8 +10546,8 @@ impl Q4Exp {
             if !Self::combine_launch(ws, cu, &ews.ff, n_embd, hc, hclr, inv) {
                 anyhow::bail!("ffn combine launch l{l}");
             }
-            let postdump_all = std::env::var("TENSORHIVE_Q4_FFDUMP").map(|v| v == "all").unwrap_or(false);
-            if std::env::var_os("TENSORHIVE_Q4_FFDUMP").is_some() && (l == 0 || postdump_all) {
+            let postdump_all = crate::envcfg::var("Q4_FFDUMP").map(|v| v == "all").unwrap_or(false);
+            if crate::envcfg::var_os("Q4_FFDUMP").is_some() && (l == 0 || postdump_all) {
                 cu.flush_stream();
                 cu.sync_dev();
                 let mut b = vec![0u8; n_embd * hc * 4];
@@ -10563,7 +10563,7 @@ impl Q4Exp {
             // ABBA win ~0.45ms/token with bitwise-identical output; keep an
             // opt-out for isolation tests.
             static FLUSHK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *FLUSHK.get_or_init(|| std::env::var_os("TENSORHIVE_Q4_NOFLUSHK").is_none()) {
+            if *FLUSHK.get_or_init(|| crate::envcfg::var_os("Q4_NOFLUSHK").is_none()) {
                 cu.flush_stream();
             }
             if timing && !layer_evts.is_empty() {
@@ -10610,7 +10610,7 @@ impl Q4Exp {
                 (te4 - te3).as_micros()
             );
         }
-        if std::env::var_os("TENSORHIVE_Q4_LOGITDBG").is_some() {
+        if crate::envcfg::var_os("Q4_LOGITDBG").is_some() {
             let mut idx: Vec<usize> = (0..logits.len()).collect();
             idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap_or(std::cmp::Ordering::Equal));
             let top: Vec<String> = idx.iter().take(5).map(|&i| format!("{}:{:.4}", i, logits[i])).collect();
@@ -10620,7 +10620,7 @@ impl Q4Exp {
         // Device-route trace dump: route_resolve publishes ids/weight bits
         // into unused pinned-ring bytes. The stream is drained at this token
         // boundary, so the host view is stable. Diagnostic only.
-        if let Some(path) = std::env::var_os("TENSORHIVE_Q4_DEVROUTEDUMP") {
+        if let Some(path) = crate::envcfg::var_os("Q4_DEVROUTEDUMP") {
             if let Some(dr) = self.devres.as_ref() {
                 use std::io::Write as _;
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
@@ -10664,7 +10664,7 @@ impl Q4Exp {
                 let prev = LAST.swap(tot, std::sync::atomic::Ordering::Relaxed);
                 if tot >= prev && pos % 16 == 0 {
                     eprintln!("[q4dev] expv hits {} misses {} used {}mb ev {}", h, m, usedmb, self.expv_evictions().unwrap_or(0));
-                    if let Some(path) = std::env::var_os("TENSORHIVE_Q4_POPDUMP") {
+                    if let Some(path) = crate::envcfg::var_os("Q4_POPDUMP") {
                         let mut v = Vec::with_capacity(POP_COUNT.len() * 4);
                         for c in POP_COUNT.iter() {
                             v.extend_from_slice(&c.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes());
@@ -10835,8 +10835,8 @@ impl Q4Exp {
             ];
             // position-parallel grid (rows x npos): bitwise-identical per position,
             // removes the windowed regression (40us -> single-row floor). Escape
-            // hatch TENSORHIVE_Q4_HCDLOLD keeps the old kernel for A/B.
-            let newk = std::env::var_os("TENSORHIVE_Q4_HCDLOLD").is_none();
+            // hatch ONYXINE_Q4_HCDLOLD keeps the old kernel for A/B.
+            let newk = crate::envcfg::var_os("Q4_HCDLOLD").is_none();
             let ok = if newk {
                 cu.launch_xy("hc_downlo_wpos", d_rows as u32, npos as u32, 128, 0, &mut args)
             } else {
@@ -10893,7 +10893,7 @@ impl Q4Exp {
     #[allow(clippy::too_many_arguments)]
     fn windbg_slab(cu: &crate::cuda::Cuda, ptr: *mut std::ffi::c_void, npos: usize,
                    stride: usize, cnt: usize, tag: &str, l: usize) {
-        if std::env::var_os("TENSORHIVE_Q4_WINDBG").is_none() { return; }
+        if crate::envcfg::var_os("Q4_WINDBG").is_none() { return; }
         if !cu.sync_dev() { return; }
         for p in 0..npos.min(2) {
             let mut buf = vec![0f32; cnt];
@@ -10907,7 +10907,7 @@ impl Q4Exp {
     }
 
     fn windbg1(cu: &crate::cuda::Cuda, ptr: *mut std::ffi::c_void, cnt: usize, tag: &str, pos: usize) {
-        if std::env::var_os("TENSORHIVE_Q4_WINDBG").is_none() { return; }
+        if crate::envcfg::var_os("Q4_WINDBG").is_none() { return; }
         if !cu.sync_dev() { return; }
         let mut buf = vec![0f32; cnt];
         if !cu.download_pin(ptr, buf.as_mut_ptr(), cnt) { return; }
@@ -10919,7 +10919,7 @@ impl Q4Exp {
 
     fn windbg_q8(cu: &crate::cuda::Cuda, q8v: *mut std::ffi::c_void, q8s: *mut std::ffi::c_void,
                  cnt: usize, tag: &str) {
-        if std::env::var_os("TENSORHIVE_Q4_WINDBG").is_none() { return; }
+        if crate::envcfg::var_os("Q4_WINDBG").is_none() { return; }
         if !cu.sync_dev() { return; }
         let mut vb = vec![0u8; cnt];
         if !cu.download_pin(q8v, vb.as_mut_ptr() as *mut f32, cnt / 4) { return; }
@@ -11840,7 +11840,7 @@ impl Q4Exp {
                 return false;
             }
         }
-        if std::env::var_os("TENSORHIVE_Q4_WINBATCHDBG").is_some() {
+        if crate::envcfg::var_os("Q4_WINBATCHDBG").is_some() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 eprintln!("[winbatch] ENGAGED l{l} npos{npos} union{nrouted}");
@@ -11869,7 +11869,7 @@ impl Q4Exp {
     }
 
     fn forward_dev_win(&self, st: &mut Q4State, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
-        let wtime = std::env::var_os("TENSORHIVE_Q4_WTIME").is_some();
+        let wtime = crate::envcfg::var_os("Q4_WTIME").is_some();
         let w_t0 = std::time::Instant::now();
         use std::sync::atomic::Ordering::Relaxed as WRel;
         let spin0 = MOE_SPIN_NS.load(WRel);
@@ -11904,10 +11904,10 @@ impl Q4Exp {
             }
         };
         let pos0 = st.pos;
-        let winddevres_session = std::env::var_os("TENSORHIVE_Q4_WINDEVRES").is_some()
+        let winddevres_session = crate::envcfg::var_os("Q4_WINDEVRES").is_some()
             && self.devres.is_some()
             && self.expws.is_some();
-        let winddevres_minpos: usize = std::env::var("TENSORHIVE_Q4_WINDEVRES_MINPOS")
+        let winddevres_minpos: usize = crate::envcfg::var("Q4_WINDEVRES_MINPOS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
@@ -12022,7 +12022,7 @@ impl Q4Exp {
                     }
                 }
             }
-            let nogdn = std::env::var_os("TENSORHIVE_Q4_WINNOGDN").is_some();
+            let nogdn = crate::envcfg::var_os("Q4_WINNOGDN").is_some();
             let qsa_win_fast = !cfg.recurrent[l]
                 && self.qsadev.get(l).and_then(|q| q.as_ref()).is_some()
                 && pos0 + npos <= self.qsa_cap();
@@ -12129,7 +12129,7 @@ impl Q4Exp {
                     let mut order: Vec<usize> = (0..router.len()).collect();
                     order.sort_by(|&a, &b| router[b].partial_cmp(&router[a]).unwrap_or(std::cmp::Ordering::Equal));
                     order.truncate(k);
-                    if std::env::var_os("TENSORHIVE_Q4_WROUTE").is_some() {
+                    if crate::envcfg::var_os("Q4_WROUTE").is_some() {
                         eprintln!("[wroute] l{} w{} p{} pos{} ord {:?}", l, pos0, p, pos, order);
                     }
                     let wsum: f32 = order.iter().map(|&e| router[e]).sum();
@@ -12457,8 +12457,8 @@ impl Q4Exp {
                 // Batched amortized attention-side: projections read once per
                 // window instead of per position. Default-on: bitwise-validated
                 // (0/48 random-draft rollback) and ABBA-proven win; kill-switch
-                // TENSORHIVE_Q4_NOQSAWINB=1 restores per-position chains.
-                let qsawinb = std::env::var_os("TENSORHIVE_Q4_NOQSAWINB").is_none()
+                // ONYXINE_Q4_NOQSAWINB=1 restores per-position chains.
+                let qsawinb = crate::envcfg::var_os("Q4_NOQSAWINB").is_none()
                     && self.qsa_win_batched_attn(ww, l, pos0, npos).is_some();
                 if !qsawinb {
                 for p in 0..npos {
@@ -12557,7 +12557,7 @@ impl Q4Exp {
                     && self.devres_ready(l)
                     && self.expert_mats(l).is_some();
                 if winddevres {
-                    if std::env::var_os("TENSORHIVE_Q4_WINDEVRES_DBG").is_some() {
+                    if crate::envcfg::var_os("Q4_WINDEVRES_DBG").is_some() {
                         static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                         if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
                             eprintln!("[winddevres] engaged l{l} npos{npos} pos{pos0}");
@@ -12569,7 +12569,7 @@ impl Q4Exp {
                     let m = self.expert_mats(l).ok_or_else(|| anyhow::anyhow!("no expert mats"))?;
                     let mix = m.0.0 != m.1.0;
                     let tab_ptr = unsafe { dr.tabs.ptr().add((l % 64) * 256) };
-                    let windcheck = std::env::var_os("TENSORHIVE_Q4_WINDEVRES_CHECK").is_some();
+                    let windcheck = crate::envcfg::var_os("Q4_WINDEVRES_CHECK").is_some();
                     let wkey = (l % 64) * 8 + (npos - 1).min(7);
                     let runseg = |eng: &Self| -> Option<()> {
                     for p in 0..npos {
@@ -12594,7 +12594,7 @@ impl Q4Exp {
                             eprintln!("win devres resolution failed l{l} p{p}");
                             return None;
                         }
-                        if std::env::var_os("TENSORHIVE_Q4_WINDEVRES_CHECK").is_some() {
+                        if crate::envcfg::var_os("Q4_WINDEVRES_CHECK").is_some() {
                             // Diagnostic only: drain the stream and compare the
                             // device-published stable top-k/weights against the
                             // exact host routing computation for this row.
@@ -12729,7 +12729,7 @@ impl Q4Exp {
                     let mut order: Vec<usize> = (0..router.len()).collect();
                     order.sort_by(|&a, &b| router[b].partial_cmp(&router[a]).unwrap_or(std::cmp::Ordering::Equal));
                     order.truncate(k);
-                    if std::env::var_os("TENSORHIVE_Q4_WROUTE").is_some() {
+                    if crate::envcfg::var_os("Q4_WROUTE").is_some() {
                         eprintln!("[wroute] l{} w{} p{} pos{} ord {:?}", l, pos0, p, pos0 + p, order);
                     }
                     let wsum: f32 = order.iter().map(|&e| router[e]).sum();
@@ -12746,7 +12746,7 @@ impl Q4Exp {
                 let __tpre = std::time::Instant::now();
                 // union resolution: one pass, one spin — replaces the
                 // serialized per-position resolution windows
-                if std::env::var_os("TENSORHIVE_Q4_NOUNION").is_none() {
+                if crate::envcfg::var_os("Q4_NOUNION").is_none() {
                     self.prewarm_union(l, &union);
                 }
                 WIN_PRE_NS.fetch_add(__tpre.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -12754,13 +12754,13 @@ impl Q4Exp {
                 wmark(192 + l);
                 wev_m3.set(wev_m3.get() | (1u64 << l));
                 // position-parallel MoE: per-position tables, five folded
-                // launches cover the whole window (TENSORHIVE_Q4_MOEWINB=1)
-                let batched = (std::env::var_os("TENSORHIVE_Q4_NOMOEWINB").is_none()
+                // launches cover the whole window (ONYXINE_Q4_MOEWINB=1)
+                let batched = (crate::envcfg::var_os("Q4_NOMOEWINB").is_none()
                     && self.moe_win_pospar(ww, cu, l, &routes, npos))
                     // positions-batched MoE: one union-table chain covers the whole
-                    // window — opt-in while validated (TENSORHIVE_Q4_WINBATCH=1)
-                    || (std::env::var_os("TENSORHIVE_Q4_WINBATCH").is_some()
-                    && std::env::var_os("TENSORHIVE_Q4_NOWINBATCH").is_none()
+                    // window — opt-in while validated (ONYXINE_Q4_WINBATCH=1)
+                    || (crate::envcfg::var_os("Q4_WINBATCH").is_some()
+                    && crate::envcfg::var_os("Q4_NOWINBATCH").is_none()
                     && self.moe_gpu_multi_win(ww, cu, l, &routes, &union, npos));
                 for p in 0..npos {
                     if batched { break; }
@@ -12806,7 +12806,7 @@ impl Q4Exp {
                             anyhow::bail!("win ffn combine failed l{l}");
                         }
                     }
-                    if std::env::var_os("TENSORHIVE_Q4_WINSYNC").is_some() && !cu.sync_dev() {
+                    if crate::envcfg::var_os("Q4_WINSYNC").is_some() && !cu.sync_dev() {
                         anyhow::bail!("win winsync failed l{l}");
                     }
                 }
@@ -12832,14 +12832,14 @@ impl Q4Exp {
                 anyhow::bail!("win final res copy failed");
             }
         }
-        // TENSORHIVE_Q4_WINHEADS: verification/drafting mode — every position's
+        // ONYXINE_Q4_WINHEADS: verification/drafting mode — every position's
         // hidden state gets its logits (speculative verification needs all rows).
         // v1: per-row replay through the single-row head chain (copy the row's
         // slab into ws.res), correct but unamortized — the windowed output-head
         // gemv (one 540MB read per window) is the production replacement.
-        let winheads = std::env::var_os("TENSORHIVE_Q4_WINHEADS").is_some()
-            || std::env::var_os("TENSORHIVE_Q4_SPEC").is_some()
-            || std::env::var_os("TENSORHIVE_Q4_ORACLE").is_some();
+        let winheads = crate::envcfg::var_os("Q4_WINHEADS").is_some()
+            || crate::envcfg::var_os("Q4_SPEC").is_some()
+            || crate::envcfg::var_os("Q4_ORACLE").is_some();
         if winheads {
             // amortized windowed head: per-row pre-chain (norm/down/silu/up/gatemix,
             // ~2MB of weights) into a contiguous mixed slab, then ONE
@@ -12849,8 +12849,8 @@ impl Q4Exp {
             // logits bit-match the sequential per-row path it replaces.
             let mut amortized = false;
             'amort: {
-                if std::env::var_os("TENSORHIVE_Q4_NOWINHEADMUL").is_some()
-                    || std::env::var_os("TENSORHIVE_Q4_NORB2").is_some()
+                if crate::envcfg::var_os("Q4_NOWINHEADMUL").is_some()
+                    || crate::envcfg::var_os("Q4_NORB2").is_some()
                 {
                     break 'amort;
                 }
@@ -13407,13 +13407,13 @@ impl Q4Exp {
         // windowed device path: same device-readiness preconditions as
         // forward_dev plus the win workspace. npos 1 falls through to the
         // sequential loop (no batching benefit anyway).
-        let dev_ok = std::env::var_os("TENSORHIVE_Q4_NODEVRES").is_none()
+        let dev_ok = crate::envcfg::var_os("Q4_NODEVRES").is_none()
             && self.hcws.is_some()
             && self.expws.is_some()
             && self.winws.is_some()
             && !self.gdndev.is_empty()
             && self.gdndev.iter().zip(self.cfg.recurrent.iter()).all(|(g, r)| !r || g.is_some());
-        if dev_ok && (tokens.len() > 1 || std::env::var_os("TENSORHIVE_Q4_WIN1").is_some()) && tokens.len() <= 8 {
+        if dev_ok && (tokens.len() > 1 || crate::envcfg::var_os("Q4_WIN1").is_some()) && tokens.len() <= 8 {
             return self.forward_dev_win(st, tokens);
         }
         let mut out = Vec::with_capacity(tokens.len());
@@ -13424,8 +13424,8 @@ impl Q4Exp {
     }
 
     pub fn forward(&self, st: &mut Q4State, token: u32) -> Result<Vec<f32>> {
-        if std::env::var_os("TENSORHIVE_Q4_WG").is_some()
-            && std::env::var_os("TENSORHIVE_Q4_NODEVRES").is_none()
+        if crate::envcfg::var_os("Q4_WG").is_some()
+            && crate::envcfg::var_os("Q4_NODEVRES").is_none()
             && self.hcws.is_some()
             && self.expws.is_some()
             && self.devres.is_some()
@@ -13434,7 +13434,7 @@ impl Q4Exp {
         {
             return self.forward_dev_wg(st, token);
         }
-        if std::env::var_os("TENSORHIVE_Q4_NODEVRES").is_none()
+        if crate::envcfg::var_os("Q4_NODEVRES").is_none()
             && self.hcws.is_some()
             && self.expws.is_some()
             && !self.gdndev.is_empty()
@@ -13446,7 +13446,7 @@ impl Q4Exp {
         let pos = st.pos;
         let n_embd = cfg.n_embd;
         let hc = cfg.hc;
-        let timing = std::env::var_os("TENSORHIVE_Q4_TIME").is_some();
+        let timing = crate::envcfg::var_os("Q4_TIME").is_some();
         let mut t_hc = 0f32;
         let mut t_attn = 0f32;
         let mut t_moe = 0f32;

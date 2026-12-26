@@ -5,8 +5,8 @@
 // behavior).
 //
 // Precedence rule everywhere: explicit env override > tuned value > legacy
-// hardcoded default. TENSORHIVE_TUNER_OFF=1 disables tuning entirely (legacy
-// constants), TENSORHIVE_REPROBE=1 forces re-measurement.
+// hardcoded default. ONYXINE_TUNER_OFF=1 disables tuning entirely (legacy
+// constants), ONYXINE_REPROBE=1 forces re-measurement.
 
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +76,9 @@ fn cache_path() -> Option<std::path::PathBuf> {
                 .ok()
                 .map(|h| std::path::PathBuf::from(h).join(".cache"))
         });
-    let dir = base?.join("tensorhive");
+    // T7-09: <base>/onyxine with one-shot migration of the legacy
+    // <base>/tensorhive tuner cache
+    let dir = crate::appdata::brand_state_dir(&base?);
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join("hwprobe-v1.json"))
 }
@@ -204,10 +206,10 @@ fn derive(prof: &MachineProfile) -> Tuned {
 /// pass the primary shard.
 pub fn init(model_path: &str) {
     TUNED_ONCE.call_once(|| {
-        let tuned = if std::env::var_os("TENSORHIVE_TUNER_OFF").is_some() {
+        let tuned = if crate::envcfg::var_os("TUNER_OFF").is_some() {
             LEGACY
         } else {
-            let cached = if std::env::var_os("TENSORHIVE_REPROBE").is_some() {
+            let cached = if crate::envcfg::var_os("REPROBE").is_some() {
                 None
             } else {
                 load_cache()
@@ -269,7 +271,7 @@ pub fn tuned() -> Tuned {
 /// Env-first resolution helper: explicit user setting wins, tuned value
 /// second, legacy constant last.
 pub fn pick(env: &str, tuned_val: usize, legacy: usize) -> usize {
-    if let Ok(v) = std::env::var(env) {
+    if let Ok(v) = crate::envcfg::var(env) {
         if let Ok(n) = v.parse::<usize>() {
             return n;
         }

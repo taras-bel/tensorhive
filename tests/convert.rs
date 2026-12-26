@@ -3,8 +3,8 @@
 //! artifact test available: a converted kit must pass Model::open and
 //! check_runnable exactly like a natively-converted GGUF.
 
-use tensorhive::convert::{self, HfConfig};
-use tensorhive::safetensors::StModel;
+use onyxine::convert::{self, HfConfig};
+use onyxine::safetensors::StModel;
 
 // ---------------------------------------------------------------------------
 // Fixture builders
@@ -108,7 +108,7 @@ fn corrupt_shape_dtype_mismatch_rejected() {
 
 #[test]
 fn name_mapping_rules() {
-    use tensorhive::convert::{map_name, Target};
+    use onyxine::convert::{map_name, Target};
     assert_eq!(
         map_name("model.layers.3.self_attn.q_proj.weight", "qwen3"),
         Target::Direct("blk.3.attn_q.weight".into())
@@ -177,7 +177,7 @@ fn converts_dense_kit_and_passes_engine_gate() {
     assert_eq!(rep.arch, "llama");
 
     // The artifact must be a valid GGUF for the ENGINE's own loader.
-    let g = tensorhive::gguf::Gguf::open(&out).unwrap();
+    let g = onyxine::gguf::Gguf::open(&out).unwrap();
     assert_eq!(g.get_str("general.architecture"), Some("llama"));
     assert_eq!(g.get_u64("llama.block_count"), Some(1));
     assert!(g.tensor("blk.0.attn_q.weight").is_some());
@@ -192,13 +192,13 @@ fn converts_dense_kit_and_passes_engine_gate() {
     assert_eq!(gate.dims, vec![8, 16], "ggml dims reverse the HF shape");
 
     // C10 verdict through the production rule path.
-    let recipe = tensorhive::recipe::compile(&g);
-    let rep2 = tensorhive::recipe::validate(&recipe);
+    let recipe = onyxine::recipe::compile(&g);
+    let rep2 = onyxine::recipe::validate(&recipe);
     assert!(rep2.structural.is_empty(), "structural: {:?}", rep2.structural);
     assert!(rep2.runnable(), "semantic: {:?}", rep2.semantic);
 
     // And the load-time gate itself — same rules, live path.
-    let m = tensorhive::model::Model::open(&out).unwrap();
+    let m = onyxine::model::Model::open(&out).unwrap();
     m.check_runnable().unwrap();
 }
 
@@ -232,7 +232,7 @@ fn moe_experts_fuse_in_order() {
 
     let out = dir.path().join("moe.gguf");
     convert::convert_dir(dir.path(), &out).unwrap();
-    let g = tensorhive::gguf::Gguf::open(&out).unwrap();
+    let g = onyxine::gguf::Gguf::open(&out).unwrap();
     let fused = g.tensor("blk.0.ffn_gate_exps.weight").expect("fused gate experts");
     // ggml dims [embd=8, ff=16, experts=2].
     assert_eq!(fused.dims, vec![8, 16, 2], "fused dims: {:?}", fused.dims);
@@ -248,10 +248,10 @@ fn moe_experts_fuse_in_order() {
 
     // Router present and f32 (norm/router policy).
     let router = g.tensor("blk.0.ffn_gate_inp.weight").unwrap();
-    assert_eq!(router.dtype, tensorhive::quant::GGML_TYPE_F32);
+    assert_eq!(router.dtype, onyxine::quant::GGML_TYPE_F32);
 
-    let recipe = tensorhive::recipe::compile(&g);
-    let rep = tensorhive::recipe::validate(&recipe);
+    let recipe = onyxine::recipe::compile(&g);
+    let rep = onyxine::recipe::validate(&recipe);
     assert!(rep.runnable(), "moe kit must pass: {:?}", rep.semantic);
 }
 
@@ -277,11 +277,11 @@ fn sharded_kit_converts_like_single_file() {
     let out = dir.path().join("sharded.gguf");
     let rep = convert::convert_dir(dir.path(), &out).unwrap();
     assert!(rep.skipped.is_empty(), "skipped: {:?}", rep.skipped);
-    let g = tensorhive::gguf::Gguf::open(&out).unwrap();
+    let g = onyxine::gguf::Gguf::open(&out).unwrap();
     assert!(g.tensor("blk.0.attn_q.weight").is_some());
     assert!(g.tensor("output.weight").is_some());
-    let recipe = tensorhive::recipe::compile(&g);
-    assert!(tensorhive::recipe::validate(&recipe).runnable());
+    let recipe = onyxine::recipe::compile(&g);
+    assert!(onyxine::recipe::validate(&recipe).runnable());
 }
 
 #[test]
@@ -347,7 +347,7 @@ fn tied_embeddings_omit_output_weight() {
     write_safetensors(&dir.path().join("model.safetensors"), &kit);
     let out = dir.path().join("tied.gguf");
     convert::convert_dir(dir.path(), &out).unwrap();
-    let g = tensorhive::gguf::Gguf::open(&out).unwrap();
+    let g = onyxine::gguf::Gguf::open(&out).unwrap();
     assert!(g.tensor("output.weight").is_none(), "tied model must not write output.weight");
     assert_eq!(g.get_str("general.architecture"), Some("qwen3"));
 }

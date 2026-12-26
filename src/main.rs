@@ -1,22 +1,22 @@
-// TensorHive — a GGUF inference engine with RAM/SSD expert tiering.
+// Onyxine — a GGUF inference engine with RAM/SSD expert tiering.
 // Authorized testing only applies to the models/prompts you run.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
-use tensorhive::engine::Engine;
-use tensorhive::gguf::Gguf;
-use tensorhive::model::Model;
-use tensorhive::sample::GenParams;
-use tensorhive::tokenizer::Tokenizer;
+use onyxine::engine::Engine;
+use onyxine::gguf::Gguf;
+use onyxine::model::Model;
+use onyxine::sample::GenParams;
+use onyxine::tokenizer::Tokenizer;
 
 #[derive(Parser, Debug)]
-#[command(name = "tensorhive",
+#[command(name = "onyxine",
           version = concat!(
               env!("CARGO_PKG_VERSION"),
-              " (git ", env!("TENSORHIVE_GIT_SHA"),
-              ", ptx-manifest ", env!("TENSORHIVE_PTX_MANIFEST_SHA256"), ")"
+              " (git ", env!("ONYXINE_GIT_SHA"),
+              ", ptx-manifest ", env!("ONYXINE_PTX_MANIFEST_SHA256"), ")"
           ),
           about = "GGUF inference with RAM/SSD expert tiering (Strata-class engine, Rust)")]
 struct Cli {
@@ -511,7 +511,7 @@ fn init_threads(threads: usize) {
     // raising CPU-expert thread priority on Windows — the WDDM/IO noise on a
     // shared desktop box otherwise preempts the bandwidth-critical matvec
     // threads. Env-gated: overnight batch jobs may prefer polite priority.
-    let prio = std::env::var("TENSORHIVE_PRIO").is_ok();
+    let prio = onyxine::envcfg::var("PRIO").is_ok();
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(n)
         .start_handler(move |_| {
@@ -532,11 +532,11 @@ fn main() -> Result<()> {
     // hosts; the fallback is no longer silent — model-running commands print
     // the one-time setup hint at most once per process.
     if matches!(cli.cmd, Cmd::Generate { .. } | Cmd::Bench { .. } | Cmd::Serve { .. }) {
-        tensorhive::tier::hint_if_unavailable();
+        onyxine::tier::hint_if_unavailable();
     }
     #[cfg(windows)]
     if matches!(cli.cmd, Cmd::Serve { .. } | Cmd::CrashTest) {
-        tensorhive::crashtrace::install();
+        onyxine::crashtrace::install();
     }
     match cli.cmd {
         Cmd::CrashTest => {
@@ -549,7 +549,7 @@ fn main() -> Result<()> {
         Cmd::Info { model, json } => info(&model, json),
         Cmd::Passport { model, scan, repo, json } => passport_cmd(model, scan, repo, json),
         Cmd::SetupLargePages { check, force } => {
-            use tensorhive::tier::{large_pages_status, setup_large_pages_elevated, LargePagesStatus};
+            use onyxine::tier::{large_pages_status, setup_large_pages_elevated, LargePagesStatus};
             let st = large_pages_status();
             match st {
                 LargePagesStatus::Active => {
@@ -567,7 +567,7 @@ fn main() -> Result<()> {
                     Ok(())
                 }
                 _ if check => {
-                    println!("large pages: NOT GRANTED — run `tensorhive setup-large-pages` (no --check) to elevate and grant, then reboot.");
+                    println!("large pages: NOT GRANTED — run `onyxine setup-large-pages` (no --check) to elevate and grant, then reboot.");
                     println!("benefit: up to 2x memory streaming bandwidth at multi-GB expert-tier footprints");
                     Ok(())
                 }
@@ -579,7 +579,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Convert { src, out } => {
-            let rep = tensorhive::convert::convert_dir(&src, &out)?;
+            let rep = onyxine::convert::convert_dir(&src, &out)?;
             println!(
                 "converted   : {} tensors, {:.2} GB payload, arch {}",
                 rep.tensors_written,
@@ -703,7 +703,7 @@ fn main() -> Result<()> {
             max_prompt_len,
         } => {
             println!("[+] openvino device {target}: {}", model.display());
-            tensorhive::npu::generate(
+            onyxine::npu::generate(
                 &model,
                 &prompt,
                 max_tokens,
@@ -764,16 +764,16 @@ fn memory_plan(
     vram_share: f32,
     json: bool,
 ) -> Result<()> {
-    use tensorhive::gpu::Gpu;
-    let dev = tensorhive::gpu::Device::parse(device)?;
+    use onyxine::gpu::Gpu;
+    let dev = onyxine::gpu::Device::parse(device)?;
     // Header/mmap only: no tensor payload is uploaded and no weight cache is built.
     let model = Model::open_device_shares(path, dev, 1.0, vram_share)?;
-    let inv = tensorhive::memplan::inventory_from_model(&model)?;
+    let inv = onyxine::memplan::inventory_from_model(&model)?;
     let vram_budget_bytes = match model.gpu.as_ref() {
         Some(Gpu::Cuda(cu)) => Some(cu.budget_mb() as u64 * 1048576),
         _ => None,
     };
-    let opts = tensorhive::memplan::MemoryOptions {
+    let opts = onyxine::memplan::MemoryOptions {
         ctx,
         slots: parallel.max(1),
         prefill_chunk,
@@ -787,7 +787,7 @@ fn memory_plan(
             None
         },
     };
-    let p = tensorhive::memplan::plan(inv, opts);
+    let p = onyxine::memplan::plan(inv, opts);
     if json {
         println!("{}", serde_json::json!({
             "model": path.display().to_string(),
@@ -831,7 +831,7 @@ fn memory_plan(
             "notes": p.notes,
         }));
     } else {
-        print!("{}", tensorhive::memplan::render_text(&p));
+        print!("{}", onyxine::memplan::render_text(&p));
     }
     // C08 calibration: measured high-water marks persisted beside the model
     // by past generations (`<model>.gguf.peak`, one line per configuration:
@@ -949,8 +949,8 @@ fn info(path: &PathBuf, as_json: bool) -> Result<()> {
 // passport — C09 artifact inspection without weight loading
 // ---------------------------------------------------------------------------
 
-fn passport_local_depth(root: &std::path::Path, depth: usize) -> Result<tensorhive::passport::Passport> {
-    use tensorhive::passport as tp;
+fn passport_local_depth(root: &std::path::Path, depth: usize) -> Result<onyxine::passport::Passport> {
+    use onyxine::passport as tp;
     let files = tp::scan_dir_files(root, depth)?;
     let mut p = tp::resolve_kit(&root.display().to_string(), &files, None, None, vec![]);
     // Cross-validate GGUF split headers for every variant that has gguf parts.
@@ -964,7 +964,7 @@ fn passport_local_depth(root: &std::path::Path, depth: usize) -> Result<tensorhi
             // Non-GGUF weight formats: the engine has no execution path for
             // them today (W0 plans minimal safetensors). Say so honestly
             // instead of leaving the verdict ambiguous.
-            let mut rep = tensorhive::recipe::CompatReport::default();
+            let mut rep = onyxine::recipe::CompatReport::default();
             rep.structural.push(format!(
                 "{} weights: execution not implemented — the engine runs GGUF only (inspection/validation still applies)",
                 if first.ends_with(".safetensors") { "safetensors" } else { "non-gguf" }
@@ -977,8 +977,8 @@ fn passport_local_depth(root: &std::path::Path, depth: usize) -> Result<tensorhi
     Ok(p)
 }
 
-fn print_passport(p: &tensorhive::passport::Passport) {
-    use tensorhive::passport::VariantStatus;
+fn print_passport(p: &onyxine::passport::Passport) {
+    use onyxine::passport::VariantStatus;
     println!("source      : {}", p.source);
     if let Some(r) = &p.revision {
         println!("revision    : {r}");
@@ -1065,17 +1065,17 @@ fn print_passport(p: &tensorhive::passport::Passport) {
 /// Hub inspection never hard-fails into a crash: inaccessible repos
 /// (renamed, gated-without-auth, deleted — 401/404) are exactly the audit
 /// result the caller needs, so they surface as a passport blocker.
-fn passport_hub(repo: &str) -> tensorhive::passport::Passport {
-    let h = match tensorhive::hub::fetch_repo(repo) {
+fn passport_hub(repo: &str) -> onyxine::passport::Passport {
+    let h = match onyxine::hub::fetch_repo(repo) {
         Ok(h) => h,
         Err(e) => {
-            let mut p = tensorhive::passport::resolve_kit(repo, &[], None, None, vec![]);
+            let mut p = onyxine::passport::resolve_kit(repo, &[], None, None, vec![]);
             p.blockers.clear();
             p.blockers.push(format!("hub fetch failed — {e}"));
             return p;
         }
     };
-    let mut p = tensorhive::passport::resolve_kit(
+    let mut p = onyxine::passport::resolve_kit(
         repo,
         &h.files,
         Some(h.revision.clone()),
@@ -1091,7 +1091,7 @@ fn passport_hub(repo: &str) -> tensorhive::passport::Passport {
     // Safetensors kits: validate index coverage and spot-probe one shard
     // header. Two small range reads at most — never weight bytes.
     if h.files.iter().any(|f| f.name.ends_with(".safetensors")) {
-        let checks = tensorhive::hub::validate_safetensors_kit(repo, &h.revision, &h.files);
+        let checks = onyxine::hub::validate_safetensors_kit(repo, &h.revision, &h.files);
         p.header_checks.extend(checks);
     }
     p
@@ -1116,11 +1116,11 @@ fn passport_cmd(
     if let Some(s) = &scan {
         // Loose files at the scan root form their own kit (depth 1 = no
         // recursion into the kit subdirectories).
-        let root_files = tensorhive::passport::scan_dir_files(s, 1)?;
+        let root_files = onyxine::passport::scan_dir_files(s, 1)?;
         if root_files.iter().any(|f| {
             matches!(
-                tensorhive::passport::classify_role(&f.name),
-                tensorhive::passport::FileRole::Weight | tensorhive::passport::FileRole::WeightRenamed
+                onyxine::passport::classify_role(&f.name),
+                onyxine::passport::FileRole::Weight | onyxine::passport::FileRole::WeightRenamed
             )
         }) {
             passports.push(passport_local_depth(s, 1)?);
@@ -1161,7 +1161,7 @@ fn gguf_arch(path: &PathBuf) -> Option<String> {
 /// reports prefill and decode separately, same as the classic engine.
 #[allow(clippy::too_many_arguments)]
 fn append_q4_tap_records(
-    eng: &tensorhive::qwen4exp::Q4Exp,
+    eng: &onyxine::qwen4exp::Q4Exp,
     tokens: &[u32],
     start_pos: usize,
     recs: &mut Vec<u8>,
@@ -1194,8 +1194,8 @@ fn generate_qwen4exp(
     chat_template: &str,
     ids_override: Option<Vec<u32>>,
 ) -> Result<()> {
-    use tensorhive::qwen4exp::{Q4Exp, Q4State};
-    use tensorhive::sample::Sampler;
+    use onyxine::qwen4exp::{Q4Exp, Q4State};
+    use onyxine::sample::Sampler;
 
     let t0 = std::time::Instant::now();
     let eng = std::sync::Arc::new(Q4Exp::load(path).context("loading qwen4exp model")?);
@@ -1233,7 +1233,7 @@ fn generate_qwen4exp(
     let mut pending: Vec<u8> = Vec::new();
     let mut recent: Vec<u32> = Vec::new();
 
-    let tapdump_path = std::env::var_os("TENSORHIVE_Q4_TAPDUMP");
+    let tapdump_path = onyxine::envcfg::var_os("Q4_TAPDUMP");
     let mut tap_recs: Vec<u8> = Vec::new();
     let mut tap_pos = 0usize;
     let mut tap_missing = 0usize;
@@ -1241,24 +1241,24 @@ fn generate_qwen4exp(
     // Native DFlash drafting is initialized before prefill because the prompt
     // itself must be committed into the draft model's K/V rings while the
     // windowed prefill captures target hidden taps.
-    let draft_mode = std::env::var("TENSORHIVE_Q4_SPECDRAFT").unwrap_or_else(|_| "ngram".into());
-    let native_dflash = std::env::var_os("TENSORHIVE_Q4_SPEC").is_some() && draft_mode == "dflash";
-    let dflash: Option<tensorhive::dflash2::Dflash2> = if native_dflash {
+    let draft_mode = onyxine::envcfg::var("Q4_SPECDRAFT").unwrap_or_else(|_| "ngram".into());
+    let native_dflash = onyxine::envcfg::var_os("Q4_SPEC").is_some() && draft_mode == "dflash";
+    let dflash: Option<onyxine::dflash2::Dflash2> = if native_dflash {
         let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-        let st_path = std::env::var("TENSORHIVE_Q4_DFLASH_ST")
+        let st_path = onyxine::envcfg::var("Q4_DFLASH_ST")
             .map(PathBuf::from)
             .unwrap_or_else(|_| base.join("dflash2.safetensors"));
-        let cfg_path = std::env::var("TENSORHIVE_Q4_DFLASH_CFG")
+        let cfg_path = onyxine::envcfg::var("Q4_DFLASH_CFG")
             .map(PathBuf::from)
             .unwrap_or_else(|_| base.join("dflash2-config.json"));
-        let dfcfg = tensorhive::dflash2::DflashConfig::load(&cfg_path)
+        let dfcfg = onyxine::dflash2::DflashConfig::load(&cfg_path)
             .with_context(|| format!("loading DFlash2 config {}", cfg_path.display()))?;
         let mask_embed = eng.token_embedding_row(dfcfg.mask_token)?;
         let (cu, head_ptr, head_rows, _head_cols) = eng
             .dflash_head_device()
             .context("DFlash2 requires the CUDA output-head device copy")?;
         let t_df = std::time::Instant::now();
-        let df = tensorhive::dflash2::Dflash2::load(
+        let df = onyxine::dflash2::Dflash2::load(
             cu,
             &st_path,
             &cfg_path,
@@ -1279,18 +1279,18 @@ fn generate_qwen4exp(
     };
 
     // prefill: decode-step recursion over the prompt; the last prompt token's
-    // logits produce the first generated token. TENSORHIVE_Q4_WIN=1 switches
-    // to chunked windowed prefill (window size TENSORHIVE_Q4_WINN, default 4)
+    // logits produce the first generated token. ONYXINE_Q4_WIN=1 switches
+    // to chunked windowed prefill (window size ONYXINE_Q4_WINN, default 4)
     // — Phase A of docs/WINDOWED-FORWARD-DESIGN.md; I1 is a sequential
     // fallback internally, batched increments land behind the same interface.
     let t_prefill = std::time::Instant::now();
     let mut logits = Vec::new();
-    let win_n: usize = std::env::var("TENSORHIVE_Q4_WINN")
+    let win_n: usize = onyxine::envcfg::var("Q4_WINN")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4)
         .clamp(1, 4); // hc_upmix_win register cap: npos <= 4
-    if (std::env::var_os("TENSORHIVE_Q4_WIN").is_some() || dflash.is_some()) && ids.len() > 1 {
+    if (onyxine::envcfg::var_os("Q4_WIN").is_some() || dflash.is_some()) && ids.len() > 1 {
         let mut it = ids.as_slice();
         // the final chunk is shrunk so the LAST prompt token is always the
         // last position of its window — its logits seed generation
@@ -1321,21 +1321,21 @@ fn generate_qwen4exp(
     }
     let prefill_ms = t_prefill.elapsed().as_millis();
 
-    // ---- oracle windowed-decode measurement (TENSORHIVE_Q4_ORACLE=idsfile) ----
+    // ---- oracle windowed-decode measurement (ONYXINE_Q4_ORACLE=idsfile) ----
     // Teacher-forces reference ids through forward_win in windows of k+1 rows:
     // measures per-window wall cost and per-depth oracle acceptance (windowed
     // numerics exactness) with NO rollback machinery — inputs are always the
     // reference tokens, so states always track reference positions. The
     // throughput estimate credits each window with what a real verify loop
     // would commit (first-mismatch depth + 1 correction token).
-    if let Some(opath) = std::env::var_os("TENSORHIVE_Q4_ORACLE") {
+    if let Some(opath) = onyxine::envcfg::var_os("Q4_ORACLE") {
         let text = std::fs::read_to_string(&opath)
             .map_err(|e| anyhow::anyhow!("oracle ids {}: {}", opath.to_string_lossy(), e))?;
         let refids: Vec<u32> = text
             .split_whitespace()
             .filter_map(|s| s.parse().ok())
             .collect();
-        let k: usize = std::env::var("TENSORHIVE_Q4_ORACLEK")
+        let k: usize = onyxine::envcfg::var("Q4_ORACLEK")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(3);
@@ -1467,7 +1467,7 @@ fn generate_qwen4exp(
         return Ok(());
     }
 
-    // ---- speculative windowed decode (TENSORHIVE_Q4_SPEC=1) ----
+    // ---- speculative windowed decode (ONYXINE_Q4_SPEC=1) ----
     // Loop invariant: x0 is committed but NOT yet forwarded. Each round
     // drafts k tokens, forwards the window [x0, d1..dk] in one shot, walks
     // acceptance with exact sequential greedy semantics (repeat-penalty
@@ -1475,7 +1475,7 @@ fn generate_qwen4exp(
     // state back to the accepted prefix. Correctness is invariant under
     // draft quality: verification is exact, so output must be bitwise
     // identical for ANY draft source — drafts only affect speed.
-    if std::env::var_os("TENSORHIVE_Q4_SPEC").is_some() {
+    if onyxine::envcfg::var_os("Q4_SPEC").is_some() {
         if params.temperature > 0.0 {
             anyhow::bail!("speculative decode: greedy only (temp 0) in this slice");
         }
@@ -1484,7 +1484,7 @@ fn generate_qwen4exp(
             anyhow::bail!("speculative decode unavailable: rollback snapshots not allocated");
         }
         let maxk = (cap - 1).min(7);
-        let k: usize = std::env::var("TENSORHIVE_Q4_SPECK")
+        let k: usize = onyxine::envcfg::var("Q4_SPECK")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(3)
@@ -1549,20 +1549,20 @@ fn generate_qwen4exp(
         let mut rows_tot = 0u64;
         let mut wins_tot = 0u64;
         let mut depth_hist = [0u64; 8];
-        let specprof = std::env::var_os("TENSORHIVE_Q4_SPECPROF").is_some();
+        let specprof = onyxine::envcfg::var_os("Q4_SPECPROF").is_some();
         let mut prof_fwd = 0f32;
         let mut prof_draft = 0f32;
         let mut prof_embed = 0f32;
         let mut prof_dfcall = 0f32;
         let mut prof_commit = 0f32;
-        let dflashprof = std::env::var_os("TENSORHIVE_Q4_DFLASHPROF").is_some();
-        let mut dfprof_sum = tensorhive::dflash2::DraftProfile::default();
+        let dflashprof = onyxine::envcfg::var_os("Q4_DFLASHPROF").is_some();
+        let mut dfprof_sum = onyxine::dflash2::DraftProfile::default();
         let mut draft_times: Vec<f32> = Vec::new();
         let mut fwd_times: Vec<f32> = Vec::new();
         let mut prof_sample = 0f32;
         let mut prof_rollback = 0f32;
         let mut prof_emit = 0f32;
-        let mut roundlog = std::env::var_os("TENSORHIVE_Q4_ROUNDCSV").and_then(|path| {
+        let mut roundlog = onyxine::envcfg::var_os("Q4_ROUNDCSV").and_then(|path| {
             use std::io::Write as _;
             std::fs::File::create(path).ok().and_then(|mut f| {
                 writeln!(f, "win,pos0,npos,keep,total_ms,fwd_ms,draft_ms,hits_delta,misses_delta")
@@ -1574,7 +1574,7 @@ fn generate_qwen4exp(
             .expv_stats()
             .map(|(h, m, _)| (h, m))
             .unwrap_or((0, 0));
-        let mut x0 = tensorhive::sample::greedy(&logits, &params, &recent);
+        let mut x0 = onyxine::sample::greedy(&logits, &params, &recent);
         if tok.is_stop(x0) {
             return Ok(());
         }
@@ -1583,7 +1583,7 @@ fn generate_qwen4exp(
         emit_utf8(&mut pending, &piece);
         recent.push(x0);
         generated += 1;
-        if let Some(path) = std::env::var_os("TENSORHIVE_Q4_TOKDUMP") {
+        if let Some(path) = onyxine::envcfg::var_os("Q4_TOKDUMP") {
             use std::io::Write as _;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                 let _ = writeln!(f, "{}", x0);
@@ -1687,7 +1687,7 @@ fn generate_qwen4exp(
             for i in 0..npos {
                 let mut ctx: Vec<u32> = recent.clone();
                 ctx.extend_from_slice(&committed_new);
-                let v = tensorhive::sample::greedy(&batch[i], &params, &ctx);
+                let v = onyxine::sample::greedy(&batch[i], &params, &ctx);
                 committed_new.push(v);
                 if i + 1 < npos && v != window[i + 1] {
                     break;
@@ -1697,7 +1697,7 @@ fn generate_qwen4exp(
             let keep = committed_new.len();
             depth_hist[(keep - 1).min(7)] += 1;
             if draft_mode == "dflash" {
-                if let Some(path) = std::env::var_os("TENSORHIVE_Q4_DFLASHTRACE") {
+                if let Some(path) = onyxine::envcfg::var_os("Q4_DFLASHTRACE") {
                     use std::io::Write as _;
                     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                         let ds = drafts.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
@@ -1710,7 +1710,7 @@ fn generate_qwen4exp(
                 let taps = eng
                     .dflash_taps(keep)
                     .context("DFlash2 tap capture unavailable for speculative window")?;
-                if let Some(path) = std::env::var_os("TENSORHIVE_Q4_DFTAPDUMP") {
+                if let Some(path) = onyxine::envcfg::var_os("Q4_DFTAPDUMP") {
                     use std::io::Write as _;
                     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                         let width = 5 * eng.cfg.n_embd;
@@ -1750,7 +1750,7 @@ fn generate_qwen4exp(
                 }
                 recent.push(t);
                 generated += 1;
-                if let Some(path) = std::env::var_os("TENSORHIVE_Q4_TOKDUMP") {
+                if let Some(path) = onyxine::envcfg::var_os("Q4_TOKDUMP") {
                     use std::io::Write as _;
                     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                         let _ = writeln!(f, "{}", t);
@@ -1875,7 +1875,7 @@ fn generate_qwen4exp(
         .map(|s| s.clone().into_bytes())
         .collect();
     let mut out_bytes: Vec<u8> = Vec::new();
-    let mut tokcsv = std::env::var_os("TENSORHIVE_Q4_TOKCSV").and_then(|path| {
+    let mut tokcsv = onyxine::envcfg::var_os("Q4_TOKCSV").and_then(|path| {
         use std::io::Write as _;
         std::fs::File::create(path).ok().and_then(|mut f| {
             writeln!(f, "tok,total_ms,fwd_ms,hits_delta,misses_delta")
@@ -1887,7 +1887,7 @@ fn generate_qwen4exp(
         .expv_stats()
         .map(|(h, m, _)| (h, m))
         .unwrap_or((0, 0));
-    let loopdbg = std::env::var_os("TENSORHIVE_Q4_LOOPDBG").is_some();
+    let loopdbg = onyxine::envcfg::var_os("Q4_LOOPDBG").is_some();
     let mut acc_sample = 0f32;
     let mut acc_print = 0f32;
     let mut acc_fwd = 0f32;
@@ -1896,7 +1896,7 @@ fn generate_qwen4exp(
         let t_step = std::time::Instant::now();
         let t0 = std::time::Instant::now();
         let next = if params.temperature <= 0.0 {
-            tensorhive::sample::greedy(&logits, &params, &recent)
+            onyxine::sample::greedy(&logits, &params, &recent)
         } else {
             sampler.sample(&logits, &params, &recent)
         };
@@ -1917,7 +1917,7 @@ fn generate_qwen4exp(
         }
         recent.push(next);
         generated += 1;
-        if let Some(path) = std::env::var_os("TENSORHIVE_Q4_TOKDUMP") {
+        if let Some(path) = onyxine::envcfg::var_os("Q4_TOKDUMP") {
             use std::io::Write as _;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                 let _ = writeln!(f, "{}", next);
@@ -1973,29 +1973,29 @@ fn generate_qwen4exp(
         let rate = h as f64 / (h + m).max(1) as f64 * 100.0;
         eprintln!("[qwen4exp] expert cache: {h} hits {m} misses ({rate:.1}% hit) resident {mb} MB");
         use std::sync::atomic::Ordering::Relaxed;
-        let ia = tensorhive::qwen4exp::INLINE_ADMITS.swap(0, Relaxed);
-        let ifb = tensorhive::qwen4exp::INLINE_FALLBACK.swap(0, Relaxed);
-        let wj = tensorhive::qwen4exp::WRK_JOBS.swap(0, Relaxed);
-        let wq = tensorhive::qwen4exp::WRK_QUEUE_NS.swap(0, Relaxed) as f64 / 1e6;
-        let wsv = tensorhive::qwen4exp::WRK_SVC_NS.swap(0, Relaxed) as f64 / 1e6;
-        let wst = tensorhive::qwen4exp::WRK_STAGE_NS.swap(0, Relaxed) as f64 / 1e6;
-        let wht = tensorhive::qwen4exp::WRK_HTOD_NS.swap(0, Relaxed) as f64 / 1e6;
-        let wcv = tensorhive::qwen4exp::WRK_CONV_NS.swap(0, Relaxed) as f64 / 1e6;
+        let ia = onyxine::qwen4exp::INLINE_ADMITS.swap(0, Relaxed);
+        let ifb = onyxine::qwen4exp::INLINE_FALLBACK.swap(0, Relaxed);
+        let wj = onyxine::qwen4exp::WRK_JOBS.swap(0, Relaxed);
+        let wq = onyxine::qwen4exp::WRK_QUEUE_NS.swap(0, Relaxed) as f64 / 1e6;
+        let wsv = onyxine::qwen4exp::WRK_SVC_NS.swap(0, Relaxed) as f64 / 1e6;
+        let wst = onyxine::qwen4exp::WRK_STAGE_NS.swap(0, Relaxed) as f64 / 1e6;
+        let wht = onyxine::qwen4exp::WRK_HTOD_NS.swap(0, Relaxed) as f64 / 1e6;
+        let wcv = onyxine::qwen4exp::WRK_CONV_NS.swap(0, Relaxed) as f64 / 1e6;
         let wjn = wj.max(1) as f64;
         eprintln!("[qwen4exp] miss path: inline {ia} fallback {ifb} worker-jobs {wj} | per-job us: queue {:.0} svc {:.0} (stage {:.0} htod {:.0} conv {:.0})",
             wq / wjn * 1000.0, wsv / wjn * 1000.0, wst / wjn * 1000.0, wht / wjn * 1000.0, wcv / wjn * 1000.0);
     }
     {
-        let d = tensorhive::cuda::DEVBUF_DROPS.load(std::sync::atomic::Ordering::Relaxed);
-        let db = tensorhive::cuda::DEVBUF_DROP_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        let d = onyxine::cuda::DEVBUF_DROPS.load(std::sync::atomic::Ordering::Relaxed);
+        let db = onyxine::cuda::DEVBUF_DROP_BYTES.load(std::sync::atomic::Ordering::Relaxed);
         eprintln!("[cuda] devbuf drops {d} total bytes {} MB", db / 1048576);
     }
-    // benchmark-mode reporting (TENSORHIVE_Q4_BENCH=1): the exact generated
+    // benchmark-mode reporting (ONYXINE_Q4_BENCH=1): the exact generated
     // id sequence and per-step wall times, printed once after the loop so
     // the decode loop itself is undisturbed. Drives the uniform comparison
     // boundaries of docs/Q4-DECODE-TASKS-RU.md Q01: first-step, first-16 and
     // remaining-step statistics instead of a single blended average.
-    if std::env::var_os("TENSORHIVE_Q4_BENCH").is_some() {
+    if onyxine::envcfg::var_os("Q4_BENCH").is_some() {
         let ids_str: Vec<String> = recent.iter().map(|t| t.to_string()).collect();
         eprintln!("[bench] ids: {}", ids_str.join(" "));
         let pct = |v: &[f32], p: f64| -> f32 {
@@ -2048,8 +2048,8 @@ fn generate_gemma4(
     chat_template: &str,
     ids_override: Option<Vec<u32>>,
 ) -> Result<()> {
-    use tensorhive::gemma4::{G4Exp, G4State};
-    use tensorhive::sample::Sampler;
+    use onyxine::gemma4::{G4Exp, G4State};
+    use onyxine::sample::Sampler;
 
     let t0 = std::time::Instant::now();
     let eng = std::sync::Arc::new(G4Exp::load(path).context("loading gemma4 model")?);
@@ -2100,7 +2100,7 @@ fn generate_gemma4(
     for _ in 0..params.max_tokens {
         let t_step = std::time::Instant::now();
         let next = if params.temperature <= 0.0 {
-            tensorhive::sample::greedy(&logits, &params, &recent)
+            onyxine::sample::greedy(&logits, &params, &recent)
         } else {
             sampler.sample(&logits, &params, &recent)
         };
@@ -2127,9 +2127,9 @@ fn generate_gemma4(
     std::io::stdout().flush().ok();
     println!();
     {
-        use tensorhive::qwen35::*;
+        use onyxine::qwen35::*;
         let steps = P_STEPS.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
-        if std::env::var_os("TENSORHIVE_Q35_PROF").is_some() {
+        if onyxine::envcfg::var_os("Q35_PROF").is_some() {
             eprintln!(
                 "[q35prof] per-step ms: gdn {:.2} attn {:.2} ffn {:.2} head {:.2} | proj {:.2} conv {:.2} rec {:.2} out {:.2} | mv upl {:.2} lch {:.2} sync {:.2} dnl {:.2} n {}",
                 P_GDN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
@@ -2140,11 +2140,11 @@ fn generate_gemma4(
                 P_CONV_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
                 P_REC_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
                 P_OUT_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
-                tensorhive::cuda::MV_UPL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
-                tensorhive::cuda::MV_LCH_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
-                tensorhive::cuda::MV_SYNC_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
-                tensorhive::cuda::MV_DNL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
-                tensorhive::cuda::MV_N.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps,
+                onyxine::cuda::MV_UPL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                onyxine::cuda::MV_LCH_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                onyxine::cuda::MV_SYNC_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                onyxine::cuda::MV_DNL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                onyxine::cuda::MV_N.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps,
             );
             eprintln!("[q35prof] transform {:.2} ms/step", P_TR_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6);
         }
@@ -2172,11 +2172,13 @@ fn generate_gemma4(
 /// placement greedily picks hot experts on the next launch — cross-prompt
 /// hit rate measured 49% -> 77% at the same VRAM budget.
 fn m5_popularity_env(model_path: &std::path::Path) {
-    let dir = std::env::var_os("TENSORHIVE_CACHE")
+    let dir = onyxine::envcfg::var_os("CACHE")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::env::var_os("USERPROFILE")
-                .map(|u| std::path::PathBuf::from(u).join(".tensorhive"))
+                // T7-09: ~/.onyxine with one-shot migration of ~/.tensorhive
+                // popularity profiles
+                .map(|u| onyxine::appdata::brand_dot_dir(&std::path::PathBuf::from(u)))
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
         });
     let _ = std::fs::create_dir_all(&dir);
@@ -2190,15 +2192,15 @@ fn m5_popularity_env(model_path: &std::path::Path) {
     let csv = dir.join(key);
     // pre-seed the histogram from the accumulated file so this run's stats
     // extend it instead of replacing them
-    tensorhive::mistral5::route_hist_preload(&csv);
-    if std::env::var_os("TENSORHIVE_M5_PLACE_FILE").is_none() && csv.is_file() {
-        std::env::set_var("TENSORHIVE_M5_PLACE_FILE", &csv);
+    onyxine::mistral5::route_hist_preload(&csv);
+    if onyxine::envcfg::var_os("M5_PLACE_FILE").is_none() && csv.is_file() {
+        std::env::set_var("ONYXINE_M5_PLACE_FILE", &csv);
     }
-    if std::env::var_os("TENSORHIVE_M5_ROUTE_OUT").is_none() {
-        std::env::set_var("TENSORHIVE_M5_ROUTE_OUT", &csv);
+    if onyxine::envcfg::var_os("M5_ROUTE_OUT").is_none() {
+        std::env::set_var("ONYXINE_M5_ROUTE_OUT", &csv);
     }
-    if std::env::var_os("TENSORHIVE_M5_ROUTE_STATS").is_none() {
-        std::env::set_var("TENSORHIVE_M5_ROUTE_STATS", "1");
+    if onyxine::envcfg::var_os("M5_ROUTE_STATS").is_none() {
+        std::env::set_var("ONYXINE_M5_ROUTE_STATS", "1");
     }
 }
 
@@ -2206,23 +2208,23 @@ fn m5_popularity_env(model_path: &std::path::Path) {
 /// projections, expert placement with popularity file, pinned staging. Returns
 /// a context ready for forward_step_dev. Shared by the CLI generator and the
 /// server driver so both run the same fastest-validated configuration.
-fn m5_setup_devfull(w: &tensorhive::mistral5::M5Weights, cfg: &tensorhive::mistral5::M5Config) -> tensorhive::mistral5::M5Ctx {
-    let mut ctx = tensorhive::mistral5::M5Ctx::new(cfg.clone());
-    if tensorhive::mistral5::m5_dev_enabled() || tensorhive::mistral5::m5_devfull_enabled() {
+fn m5_setup_devfull(w: &onyxine::mistral5::M5Weights, cfg: &onyxine::mistral5::M5Config) -> onyxine::mistral5::M5Ctx {
+    let mut ctx = onyxine::mistral5::M5Ctx::new(cfg.clone());
+    if onyxine::mistral5::m5_dev_enabled() || onyxine::mistral5::m5_devfull_enabled() {
         if let Some(cu) = &w.cuda {
-            ctx.dev = tensorhive::m5dev::M5Dev::new(cu.clone(), &ctx.cfg.clone(), &w);
+            ctx.dev = onyxine::m5dev::M5Dev::new(cu.clone(), &ctx.cfg.clone(), &w);
             if ctx.dev.is_some() {
                 eprintln!("[mistral5] device-resident GDP path enabled");
             }
         }
     }
-    if tensorhive::mistral5::m5_gpuexp_enabled() || tensorhive::mistral5::m5_devfull_enabled() {
+    if onyxine::mistral5::m5_gpuexp_enabled() || onyxine::mistral5::m5_devfull_enabled() {
         if let Some(cu) = &w.cuda {
             // expert slice geometry from the first MoE block
-            if let Some(il) = (0..ctx.cfg.n_layer).find(|&i| ctx.cfg.blocks[i].ffn == tensorhive::mistral5::FfnKind::Moe) {
+            if let Some(il) = (0..ctx.cfg.n_layer).find(|&i| ctx.cfg.blocks[i].ffn == onyxine::mistral5::FfnKind::Moe) {
                 let fe = ctx.cfg.expert_ff;
                 let ld = ctx.cfg.expert_latent;
-                if tensorhive::mistral5::m5_devfull_enabled() {
+                if onyxine::mistral5::m5_devfull_enabled() {
                     if let Some(dv) = &ctx.dev {
                         let t_pw = std::time::Instant::now();
                         let nw = dv.prewarm_weights(&w, ctx.cfg.n_layer);
@@ -2233,16 +2235,16 @@ fn m5_setup_devfull(w: &tensorhive::mistral5::M5Weights, cfg: &tensorhive::mistr
                     w.t(&format!("blk.{il}.ffn_up_exps.weight")),
                     w.t(&format!("blk.{il}.ffn_down_exps.weight")),
                 ) {
-                    let up_rb = tensorhive::quant::nbytes(up_t.dtype, up_t.dims[0] as usize).unwrap_or(0);
-                    let dn_rb = tensorhive::quant::nbytes(dn_t.dtype, dn_t.dims[0] as usize).unwrap_or(0);
+                    let up_rb = onyxine::quant::nbytes(up_t.dtype, up_t.dims[0] as usize).unwrap_or(0);
+                    let dn_rb = onyxine::quant::nbytes(dn_t.dtype, dn_t.dims[0] as usize).unwrap_or(0);
                     let up_bytes = fe * up_rb;
                     let dn_bytes = ld * dn_rb;
-                    let eg = tensorhive::mistral5::M5ExpertGpu::new(cu.clone(), tensorhive::mistral5::m5_expert_slots(), fe, ld, up_bytes, dn_bytes);
+                    let eg = onyxine::mistral5::M5ExpertGpu::new(cu.clone(), onyxine::mistral5::m5_expert_slots(), fe, ld, up_bytes, dn_bytes);
                     if let Some(mut eg) = eg {
                         // static VRAM residency: budget from env, default 8GB
-                        let budget_mb: usize = tensorhive::mistral5::m5_vram_exp_mb();
+                        let budget_mb: usize = onyxine::mistral5::m5_vram_exp_mb();
                         let moe_layers: Vec<usize> = (0..ctx.cfg.n_layer)
-                            .filter(|&i| ctx.cfg.blocks[i].ffn == tensorhive::mistral5::FfnKind::Moe)
+                            .filter(|&i| ctx.cfg.blocks[i].ffn == onyxine::mistral5::FfnKind::Moe)
                             .collect();
                         let t_pl = std::time::Instant::now();
                         let (bytes, placed) = eg.place_residents(
@@ -2292,18 +2294,18 @@ fn generate_mistral5(
     chat_template: &str,
     ids_override: Option<Vec<u32>>,
 ) -> Result<()> {
-    use tensorhive::mistral5::{M5Config, M5Ctx, M5Weights};
-    use tensorhive::sample::Sampler;
+    use onyxine::mistral5::{M5Config, M5Ctx, M5Weights};
+    use onyxine::sample::Sampler;
 
     let t0 = std::time::Instant::now();
     let gg = Gguf::open(path)?;
     let cfg = M5Config::from_gguf(&gg).context("parsing mistral5 config")?;
     m5_popularity_env(path);
     let tok = Tokenizer::from_gguf(&gg)?;
-    let cuda = if std::env::var_os("TENSORHIVE_M5_NOGPU").is_some() {
+    let cuda = if onyxine::envcfg::var_os("M5_NOGPU").is_some() {
         None
     } else {
-        tensorhive::cuda::Cuda::load_gated("mistral5")
+        onyxine::cuda::Cuda::load_gated("mistral5")
             .map_err(anyhow::Error::msg)?
             .map(std::sync::Arc::new)
     };
@@ -2345,7 +2347,7 @@ fn generate_mistral5(
     let mut pos = 0usize;
     let t_prefill = std::time::Instant::now();
     let mut logits = Vec::new();
-    let mut logit_dump = std::env::var("TENSORHIVE_M5_LOGITDUMP").ok().map(|p| {
+    let mut logit_dump = onyxine::envcfg::var("M5_LOGITDUMP").ok().map(|p| {
         std::io::BufWriter::new(std::fs::File::create(p).expect("logitdump create"))
     });
     let mut dump_logits = |lg: &Vec<f32>, logit_dump: &mut Option<std::io::BufWriter<std::fs::File>>| {
@@ -2356,8 +2358,8 @@ fn generate_mistral5(
             }
         }
     };
-    let devfull = tensorhive::mistral5::m5_devfull_enabled();
-    let devstrict = std::env::var_os("TENSORHIVE_M5_DEV_STRICT").is_some();
+    let devfull = onyxine::mistral5::m5_devfull_enabled();
+    let devstrict = onyxine::envcfg::var_os("M5_DEV_STRICT").is_some();
     for &t in &ids {
         let emb = w.embedding_row(t, n_embd)?;
         logits = if devfull {
@@ -2394,7 +2396,7 @@ fn generate_mistral5(
     for _ in 0..params.max_tokens {
         let t_step = std::time::Instant::now();
         let next = if params.temperature <= 0.0 {
-            tensorhive::sample::greedy(&logits, &params, &recent)
+            onyxine::sample::greedy(&logits, &params, &recent)
         } else {
             sampler.sample(&logits, &params, &recent)
         };
@@ -2433,8 +2435,8 @@ fn generate_mistral5(
         decode_ms += t_step.elapsed().as_secs_f32() * 1000.0;
         let _ = vocab;
     }
-    tensorhive::mistral5::prof_dump();
-    tensorhive::mistral5::route_hist_dump();
+    onyxine::mistral5::prof_dump();
+    onyxine::mistral5::route_hist_dump();
     eprintln!(
         "
 [+] {} tokens | prefill {} tok in {:.1}s ({:.2} tok/s) | decode {:.2} tok/s ({:.1} ms/tok)",
@@ -2457,8 +2459,8 @@ fn generate_qwen35(
     chat_template: &str,
     ids_override: Option<Vec<u32>>,
 ) -> Result<()> {
-    use tensorhive::qwen35::{Q35Exp, Q35State};
-    use tensorhive::sample::Sampler;
+    use onyxine::qwen35::{Q35Exp, Q35State};
+    use onyxine::sample::Sampler;
 
     let t0 = std::time::Instant::now();
     let eng = std::sync::Arc::new(Q35Exp::load(path).context("loading qwen35 model")?);
@@ -2498,10 +2500,10 @@ fn generate_qwen35(
     // device-resident decode path: whole token forward enqueued on the GPU
     // stream, one sync per token. Falls back to the host forward when
     // unavailable or disabled.
-    let dev = if std::env::var_os("TENSORHIVE_Q35_NODEV").is_some() {
+    let dev = if onyxine::envcfg::var_os("Q35_NODEV").is_some() {
         None
     } else {
-        let d = tensorhive::qwen35dev::Q35Dev::new(&eng, 8192);
+        let d = onyxine::qwen35dev::Q35Dev::new(&eng, 8192);
         if d.is_some() {
             eprintln!("[qwen35] device-resident decode active");
         }
@@ -2509,7 +2511,7 @@ fn generate_qwen35(
     };
     let vocab = eng.cfg.n_embd; // placeholder; real vocab resolved below
     let vocab = if let Some(d) = &dev { d.head_vocab() } else { vocab };
-    let mut fwd = |eng: &tensorhive::qwen35::Q35Exp, st: &mut Q35State, t: u32, logits_out: &mut Vec<f32>| -> Result<()> {
+    let mut fwd = |eng: &onyxine::qwen35::Q35Exp, st: &mut Q35State, t: u32, logits_out: &mut Vec<f32>| -> Result<()> {
         if let Some(d) = &dev {
             let emb = eng.w.embedding_row(t, eng.cfg.n_embd)?;
             if !d.forward_step(&emb, st.pos) {
@@ -2556,7 +2558,7 @@ fn generate_qwen35(
     for _ in 0..params.max_tokens {
         let t_step = std::time::Instant::now();
         let next = if params.temperature <= 0.0 {
-            tensorhive::sample::greedy(&logits, &params, &recent)
+            onyxine::sample::greedy(&logits, &params, &recent)
         } else {
             sampler.sample(&logits, &params, &recent)
         };
@@ -2583,9 +2585,9 @@ fn generate_qwen35(
     std::io::stdout().flush().ok();
     println!();
     {
-        use tensorhive::qwen35::*;
+        use onyxine::qwen35::*;
         let steps = P_STEPS.load(std::sync::atomic::Ordering::Relaxed).max(1) as f64;
-        if std::env::var_os("TENSORHIVE_Q35_PROF").is_some() {
+        if onyxine::envcfg::var_os("Q35_PROF").is_some() {
             eprintln!(
                 "[q35prof] per-step ms: gdn {:.2} attn {:.2} ffn {:.2} head {:.2} | proj {:.2} conv {:.2} rec {:.2} out {:.2} | mv upl {:.2} lch {:.2} sync {:.2} dnl {:.2} n {}",
                 P_GDN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
@@ -2596,11 +2598,11 @@ fn generate_qwen35(
                 P_CONV_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
                 P_REC_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
                 P_OUT_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
-                tensorhive::cuda::MV_UPL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
-                tensorhive::cuda::MV_LCH_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
-                tensorhive::cuda::MV_SYNC_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
-                tensorhive::cuda::MV_DNL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
-                tensorhive::cuda::MV_N.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps,
+                onyxine::cuda::MV_UPL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                onyxine::cuda::MV_LCH_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                onyxine::cuda::MV_SYNC_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                onyxine::cuda::MV_DNL_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6,
+                onyxine::cuda::MV_N.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps,
             );
             eprintln!("[q35prof] transform {:.2} ms/step", P_TR_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / steps / 1e6);
         }
@@ -2627,7 +2629,7 @@ fn logits_qwen4exp(
     topk: usize,
     full: Option<PathBuf>,
 ) -> Result<()> {
-    use tensorhive::qwen4exp::{Q4Exp, Q4State};
+    use onyxine::qwen4exp::{Q4Exp, Q4State};
 
     let eng = std::sync::Arc::new(Q4Exp::load(path).context("loading qwen4exp model")?);
     let gg = Gguf::open(path)?;
@@ -2651,11 +2653,11 @@ fn logits_qwen4exp(
     }
     let mut st = Q4State::new(&eng.cfg);
     let mut per_pos: Vec<Vec<f32>> = Vec::with_capacity(ids.len());
-    if std::env::var_os("TENSORHIVE_Q4_WIN").is_some() && ids.len() > 1 {
+    if onyxine::envcfg::var_os("Q4_WIN").is_some() && ids.len() > 1 {
         // windowed mode: only the last position of each window carries logits
         // — re-run single-position forwards is NOT what we measure; instead
         // collect per-window finals at their absolute positions
-        let win_n: usize = std::env::var("TENSORHIVE_Q4_WINN")
+        let win_n: usize = onyxine::envcfg::var("Q4_WINN")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(4)
@@ -2746,7 +2748,7 @@ fn generate(
         Some("gemma4") => return generate_gemma4(path, prompt, params, bos, quiet, chat_template, ids_override),
         _ => {}
     }
-    let dev = tensorhive::gpu::Device::parse(device)?;
+    let dev = onyxine::gpu::Device::parse(device)?;
     let model = Model::open_device_shares(path, dev, gpu_share, vram_share)
         .context("loading model")?;
     let mut ids = match ids_override {
@@ -2782,14 +2784,14 @@ fn generate(
     }
     let mut pending: Vec<u8> = Vec::new();
     let muse_filter = matches!(chat_template.to_lowercase().as_str(), "muse" | "muse-glimmer")
-        .then(|| tensorhive::tokenizer::MuseOutputFilter::new(&eng.model.tok));
+        .then(|| onyxine::tokenizer::MuseOutputFilter::new(&eng.model.tok));
     let mut muse_filter = muse_filter;
     // Native DFlash2 drafting: explicit env path or a sibling dflash-*.gguf
     // next to the target model. Greedy-only like prompt-lookup speculation.
     let dflash_path: Option<PathBuf> = if params.speculative && params.temperature <= 0.0
-        && std::env::var_os("TENSORHIVE_NO_DFLASH").is_none()
+        && onyxine::envcfg::var_os("NO_DFLASH").is_none()
     {
-        let explicit = std::env::var("TENSORHIVE_DFLASH_GGUF").ok().map(PathBuf::from);
+        let explicit = onyxine::envcfg::var("DFLASH_GGUF").ok().map(PathBuf::from);
         explicit.or_else(|| {
             let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
             let stem = path.file_name()?.to_string_lossy().to_string();
@@ -2818,24 +2820,24 @@ fn generate(
     } else {
         None
     };
-    let mut dflash: Option<tensorhive::musedflash::MuseDflash> = None;
+    let mut dflash: Option<onyxine::musedflash::MuseDflash> = None;
     if let Some(dpath) = dflash_path.as_ref() {
         if dpath.exists() {
             let t_df = std::time::Instant::now();
-            match (|| -> Result<tensorhive::musedflash::MuseDflash> {
+            match (|| -> Result<onyxine::musedflash::MuseDflash> {
                 let cu = match eng.model.gpu.as_ref() {
-                    Some(tensorhive::gpu::Gpu::Cuda(c)) => c,
+                    Some(onyxine::gpu::Gpu::Cuda(c)) => c,
                     _ => anyhow::bail!("dflash requires CUDA"),
                 };
                 let (head_ptr, head_rows, _cols) = eng
                     .dflash_head_device()
                     .ok_or_else(|| anyhow::anyhow!("output head device upload failed"))?;
                 let vocab = eng.model.cfg.vocab;
-                let arch_ok = tensorhive::gguf::Gguf::open(dpath)
-                    .and_then(|g| tensorhive::musedflash::MuseDfConfig::from_gguf(&g).map(|c| (g, c)));
+                let arch_ok = onyxine::gguf::Gguf::open(dpath)
+                    .and_then(|g| onyxine::musedflash::MuseDfConfig::from_gguf(&g).map(|c| (g, c)));
                 let (_g, dfcfg) = arch_ok.with_context(|| format!("reading dflash metadata {}", dpath.display()))?;
                 let mask_embed = eng.model.embedding(dfcfg.mask_token)?;
-                let df = tensorhive::musedflash::MuseDflash::load(cu, dpath, head_ptr, vocab, mask_embed)
+                let df = onyxine::musedflash::MuseDflash::load(cu, dpath, head_ptr, vocab, mask_embed)
                     .with_context(|| format!("loading dflash drafter {}", dpath.display()))?;
                 let _ = head_rows;
                 Ok(df)
@@ -2888,10 +2890,10 @@ fn generate(
     }
     std::io::stdout().flush().ok();
     println!();
-    tensorhive::engine::moe_prof_dump();
-    tensorhive::engine::moe_freq_dump();
-    tensorhive::engine::moe_cpu_dump();
-    tensorhive::engine::moe_ram_dump();;
+    onyxine::engine::moe_prof_dump();
+    onyxine::engine::moe_freq_dump();
+    onyxine::engine::moe_cpu_dump();
+    onyxine::engine::moe_ram_dump();;
     let secs = stats.elapsed_ms as f64 / 1000.0;
     let decode_sum_s = stats.token_ms.iter().sum::<f32>() as f64 / 1000.0;
     eprintln!(
@@ -2922,7 +2924,7 @@ fn generate(
     }
     {
         use std::sync::atomic::Ordering::Relaxed;
-        use tensorhive::engine::{PASS_NARROW_EXPERTS, PASS_NARROW_TOKENS, PASS_NARROW_GPURES, PASS_NARROW_LAYERS, PASS_WIDE_EXPERTS, PASS_WIDE_TOKENS, PASS_WIDE_GPURES};
+        use onyxine::engine::{PASS_NARROW_EXPERTS, PASS_NARROW_TOKENS, PASS_NARROW_GPURES, PASS_NARROW_LAYERS, PASS_WIDE_EXPERTS, PASS_WIDE_TOKENS, PASS_WIDE_GPURES};
         let ne = PASS_NARROW_EXPERTS.load(Relaxed);
         let nt = PASS_NARROW_TOKENS.load(Relaxed);
         let ng = PASS_NARROW_GPURES.load(Relaxed);
@@ -2961,7 +2963,7 @@ fn bench(
     warmup: bool,
     chat_template: &str,
 ) -> Result<()> {
-    let dev = tensorhive::gpu::Device::parse(device)?;
+    let dev = onyxine::gpu::Device::parse(device)?;
     let model = Model::open_device_shares(path, dev, gpu_share, vram_share)?;
     let segments = wrap_segments(prompt, chat_template);
     let mut ids = model.tok.encode_segments(&segments);
@@ -3024,13 +3026,13 @@ fn bench(
     // "gen tok/s" over wall time) understates decode on long prompts.
     {
         use std::sync::atomic::Ordering;
-        let gu = tensorhive::engine::PROF_GATEUP_US.load(Ordering::Relaxed) as f64 / 1e3;
-        let dn = tensorhive::engine::PROF_DOWN_US.load(Ordering::Relaxed) as f64 / 1e3;
-        let tt = tensorhive::engine::PROF_TILED_TASKS.load(Ordering::Relaxed);
-        let rt = tensorhive::engine::PROF_ROWDOT_TASKS.load(Ordering::Relaxed);
-        let t2 = tensorhive::engine::PROF_TILED2_TASKS.load(Ordering::Relaxed);
-        let r2 = tensorhive::engine::PROF_ROWDOT2_TASKS.load(Ordering::Relaxed);
-        let qa = tensorhive::engine::PROF_QACT_US.load(Ordering::Relaxed) as f64 / 1e3;
+        let gu = onyxine::engine::PROF_GATEUP_US.load(Ordering::Relaxed) as f64 / 1e3;
+        let dn = onyxine::engine::PROF_DOWN_US.load(Ordering::Relaxed) as f64 / 1e3;
+        let tt = onyxine::engine::PROF_TILED_TASKS.load(Ordering::Relaxed);
+        let rt = onyxine::engine::PROF_ROWDOT_TASKS.load(Ordering::Relaxed);
+        let t2 = onyxine::engine::PROF_TILED2_TASKS.load(Ordering::Relaxed);
+        let r2 = onyxine::engine::PROF_ROWDOT2_TASKS.load(Ordering::Relaxed);
+        let qa = onyxine::engine::PROF_QACT_US.load(Ordering::Relaxed) as f64 / 1e3;
         println!("[prof] moe gateup {gu:.0}ms down {dn:.0}ms qact {qa:.0}ms | tiled {tt}/{t2} rowdot {rt}/{r2}");
     }
     println!(
@@ -3060,9 +3062,9 @@ fn bench(
         stats.draft_accepted,
         stats.draft_proposed
     );
-    tensorhive::engine::moe_prof_dump();
-    tensorhive::engine::moe_cpu_dump();
-    tensorhive::engine::moe_ram_dump();
+    onyxine::engine::moe_prof_dump();
+    onyxine::engine::moe_cpu_dump();
+    onyxine::engine::moe_ram_dump();
     if json {
         println!(
             "{}",
@@ -3125,7 +3127,7 @@ fn tune(
     chat_template: &str,
     json: bool,
 ) -> Result<()> {
-    let dev = tensorhive::gpu::Device::parse(device)?;
+    let dev = onyxine::gpu::Device::parse(device)?;
     let sizes: Vec<usize> = if sizes.is_empty() {
         vec![0, 256, 512, 1024, 2048, 4096]
     } else {
@@ -3225,7 +3227,7 @@ fn logits_dump(
     if gguf_arch(path).as_deref() == Some("qwen4exp") {
         return logits_qwen4exp(path, text, ids, topk, full);
     }
-    let dev = tensorhive::gpu::Device::parse(device)?;
+    let dev = onyxine::gpu::Device::parse(device)?;
     let model = Model::open_device_shares(path, dev, 1.0, 0.82).context("loading model")?;
     let ids: Vec<u32> = if let Some(csv) = ids {
         csv.split(',')
@@ -3302,19 +3304,19 @@ fn logits_dump(
 
 /// Probe every backend and report what this machine can actually use.
 fn devices() -> Result<()> {
-    let hw = tensorhive::hwprobe::probe();
+    let hw = onyxine::hwprobe::probe();
     println!("cpu    : {} ({} lanes) simd={}", hw.arch, hw.logical_cores, hw.simd);
     match (hw.ram_total, hw.ram_free) {
         (Some(t), Some(f)) => println!(
             "ram    : {:.1} GB total, {:.1} GB free — os-reserve {:.1} GB, auto expert tier {:.1} GB",
             t as f64 / (1u64 << 30) as f64,
             f as f64 / (1u64 << 30) as f64,
-            tensorhive::hwprobe::os_reserve_bytes() as f64 / (1u64 << 30) as f64,
-            tensorhive::hwprobe::auto_ram_tier_bytes() as f64 / (1u64 << 30) as f64,
+            onyxine::hwprobe::os_reserve_bytes() as f64 / (1u64 << 30) as f64,
+            onyxine::hwprobe::auto_ram_tier_bytes() as f64 / (1u64 << 30) as f64,
         ),
         _ => println!("ram    : unknown (OS probe failed)"),
     }
-    match tensorhive::cuda::Cuda::load() {
+    match onyxine::cuda::Cuda::load() {
         Some(c) => {
             println!(
                 "cuda   : present, {} device(s), {} MB VRAM, budget {} MB",
@@ -3327,18 +3329,18 @@ fn devices() -> Result<()> {
                 Err(reason) => println!("cuda   : kernels NOT usable — {reason}"),
             }
         }
-        None => println!("cuda   : unavailable (no driver/toolkit or TENSORHIVE_CUDA=0)"),
+        None => println!("cuda   : unavailable (no driver/toolkit or ONYXINE_CUDA=0)"),
     }
-    match tensorhive::opencl::OpenCl::load() {
+    match onyxine::opencl::OpenCl::load() {
         Some(o) => println!(
             "opencl : ready, {} ({} MB VRAM, budget {} MB)",
             o.device_name,
             o.total_mb,
             o.vram_mb().1
         ),
-        None => println!("opencl : unavailable (no OpenCL runtime or TENSORHIVE_OPENCL=0)"),
+        None => println!("opencl : unavailable (no OpenCL runtime or ONYXINE_OPENCL=0)"),
     }
-    println!("npu    : {}", tensorhive::npu::probe());
+    println!("npu    : {}", onyxine::npu::probe());
     Ok(())
 }
 
@@ -3349,10 +3351,10 @@ fn devices() -> Result<()> {
 /// packaged artifact on a GPU runner; users run it after install.
 fn preflight(json: bool) -> Result<()> {
     let version = env!("CARGO_PKG_VERSION");
-    let git = tensorhive::cuda::build_git_sha();
-    let manifest = tensorhive::cuda::build_ptx_manifest_sha256();
-    let base_arch = tensorhive::cuda::build_base_arch();
-    match tensorhive::cuda::Cuda::load() {
+    let git = onyxine::cuda::build_git_sha();
+    let manifest = onyxine::cuda::build_ptx_manifest_sha256();
+    let base_arch = onyxine::cuda::build_base_arch();
+    match onyxine::cuda::Cuda::load() {
         None => {
             if json {
                 println!(
@@ -3366,9 +3368,9 @@ fn preflight(json: bool) -> Result<()> {
                     })
                 );
             } else {
-                println!("tensorhive {version} (git {git})");
+                println!("onyxine {version} (git {git})");
                 println!("ptx manifest sha256: {manifest}");
-                println!("cuda   : unavailable (no driver/toolkit or TENSORHIVE_CUDA=0)");
+                println!("cuda   : unavailable (no driver/toolkit or ONYXINE_CUDA=0)");
                 println!("status : NOT READY — no CUDA device present");
             }
             std::process::exit(1);
@@ -3396,7 +3398,7 @@ fn preflight(json: bool) -> Result<()> {
                     })
                 );
             } else {
-                println!("tensorhive {version} (git {git})");
+                println!("onyxine {version} (git {git})");
                 println!("ptx manifest sha256: {manifest}");
                 println!(
                     "cuda   : present, {} device(s), cc {}.{}, {} MB VRAM, base-arch floor sm_{}",
@@ -3484,13 +3486,15 @@ fn emit_utf8(pending: &mut Vec<u8>, bytes: &[u8]) {
 
 // ------------------------- OpenAI-compatible server -------------------------
 
-use tensorhive::cont::{ContEngine, ContEvent, ContRequest};
+use onyxine::cont::{ContEngine, ContEvent, ContRequest};
 
 struct Server {
     model: std::sync::Arc<Model>,
     /// Requests go to the continuous-batching scheduler thread.
     tx: std::sync::mpsc::Sender<ContRequest>,
     template: String,
+    /// Wire-visible model id (file stem of the loaded weights).
+    model_id: String,
     /// Duty-cycle cap for device load (1.0 = full speed).
     util_cap: f32,
     /// Context length the engine was built with — prompts longer than this
@@ -3540,7 +3544,7 @@ async fn serve(
     if gguf_arch(path).as_deref() == Some("mistral5") {
         return serve_mistral5(path, host, port, template).await;
     }
-    let dev = tensorhive::gpu::Device::parse(device)?;
+    let dev = onyxine::gpu::Device::parse(device)?;
     // One model and one engine with a paged KV pool of `parallel` slots:
     // requests share the weights and are decoded as one batched forward per
     // step instead of time-slicing separate engines.
@@ -3557,7 +3561,7 @@ async fn serve(
     println!("[+] device: {}", model.device_description());
     let (tx, rx) = std::sync::mpsc::channel::<ContRequest>();
     let sched = std::thread::Builder::new()
-        .name("tensorhive-scheduler".to_string())
+        .name("onyxine-scheduler".to_string())
         .spawn(move || {
             let mut cont = ContEngine::new(engine);
             loop {
@@ -3592,6 +3596,7 @@ async fn serve(
         model,
         tx,
         template: template.to_string(),
+        model_id: model_id_from_path(path),
         util_cap,
         ctx,
         inflight_reqs: std::sync::atomic::AtomicUsize::new(0),
@@ -3599,7 +3604,7 @@ async fn serve(
     });
     let app = axum::Router::new()
         .route("/health", get(|| async { "ok" }))
-        .route("/v1/models", get(models))
+        .route("/v1/models", get(models_cont))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         // Permissive CORS: the server only ever binds localhost, and the
@@ -3611,15 +3616,45 @@ async fn serve(
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    println!("[+] tensorhive serving on http://{addr} (template {template}, continuous batching, {slots} slots)");
+    println!("[+] onyxine serving on http://{addr} (template {template}, continuous batching, {slots} slots)");
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-async fn models() -> axum::Json<serde_json::Value> {
+/// Model identity for wire responses: the file stem of the loaded weights —
+/// a real per-deployment id rather than a brand hardcode (T5-01 direction;
+/// the OpenAI contract echoes this id back in completions when the client
+/// did not name a model).
+fn model_id_from_path(path: &std::path::Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model")
+        .to_string()
+}
+
+async fn models_cont(
+    axum::extract::State(state): axum::extract::State<ServerState>,
+) -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({
         "object": "list",
-        "data": [{"id": "tensorhive", "object": "model", "owned_by": "local"}]
+        "data": [{"id": state.model_id.as_str(), "object": "model", "owned_by": "local"}],
+        // T7-09 wire transition: namespaced extension key identifying the
+        // engine build. `x_`-prefixed keys are the OpenAI-spec-compliant way
+        // to carry vendor extensions; clients that do not know it ignore it.
+        "x_onyxine": {"engine": "onyxine", "version": env!("CARGO_PKG_VERSION")}
+    }))
+}
+
+async fn models_q4(
+    axum::extract::State(state): axum::extract::State<Q4ServerState>,
+) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({
+        "object": "list",
+        "data": [{"id": state.model_id.as_str(), "object": "model", "owned_by": "local"}],
+        // T7-09 wire transition: namespaced extension key identifying the
+        // engine build. `x_`-prefixed keys are the OpenAI-spec-compliant way
+        // to carry vendor extensions; clients that do not know it ignore it.
+        "x_onyxine": {"engine": "onyxine", "version": env!("CARGO_PKG_VERSION")}
     }))
 }
 
@@ -3637,7 +3672,7 @@ async fn models() -> axum::Json<serde_json::Value> {
 // always equals exactly the tokens inside the state, nothing else.
 
 struct Q4Session {
-    st: tensorhive::qwen4exp::Q4State,
+    st: onyxine::qwen4exp::Q4State,
     processed: Vec<u32>,
     /// Byte-exact text representation of `processed` for prefix alignment:
     /// the last prompt text plus every generated token's decoded bytes.
@@ -3651,21 +3686,23 @@ struct Q4Session {
     /// markup normalization), so full-text alignment almost never engages
     /// for them — but their static prefix is stable, and rewinding to the
     /// prompt end re-prefills only the generation echo + new content.
-    ckpt: Option<tensorhive::qwen4exp::PromptCkpt>,
+    ckpt: Option<onyxine::qwen4exp::PromptCkpt>,
 }
 
 struct Q4Job {
     ids: Vec<u32>,
     segments: Vec<(String, bool)>,
-    params: tensorhive::sample::GenParams,
+    params: onyxine::sample::GenParams,
     tx: tokio::sync::mpsc::Sender<StreamMsg>,
 }
 
 struct Q4Server {
-    tok: tensorhive::tokenizer::Tokenizer,
+    tok: onyxine::tokenizer::Tokenizer,
     bos: Option<u32>,
     template: String,
     job_tx: std::sync::mpsc::Sender<Q4Job>,
+    /// Wire-visible model id (file stem of the loaded weights).
+    model_id: String,
 }
 
 type Q4ServerState = std::sync::Arc<Q4Server>;
@@ -3679,7 +3716,7 @@ type Q4ServerState = std::sync::Arc<Q4Server>;
 /// its full token list — correct first, fast later.
 async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -> Result<()> {
     use axum::routing::{get, post};
-    use tensorhive::mistral5::{M5Ctx, M5Weights};
+    use onyxine::mistral5::{M5Ctx, M5Weights};
 
     m5_popularity_env(path);
     let gg = Gguf::open(path)?;
@@ -3699,17 +3736,17 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
                     return;
                 }
             };
-            let cfg = match tensorhive::mistral5::M5Config::from_gguf(&gg) {
+            let cfg = match onyxine::mistral5::M5Config::from_gguf(&gg) {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("[mistral5-server] config parse failed: {e}");
                     return;
                 }
             };
-            let cuda = if std::env::var_os("TENSORHIVE_M5_NOGPU").is_some() {
+            let cuda = if onyxine::envcfg::var_os("M5_NOGPU").is_some() {
                 None
             } else {
-                match tensorhive::cuda::Cuda::load_gated("mistral5-server") {
+                match onyxine::cuda::Cuda::load_gated("mistral5-server") {
                     Ok(c) => c.map(std::sync::Arc::new),
                     Err(e) => {
                         eprintln!("[mistral5-server] {e}");
@@ -3765,10 +3802,11 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
         bos,
         template: template.to_string(),
         job_tx,
+        model_id: model_id_from_path(path),
     });
     let app = axum::Router::new()
         .route("/health", get(|| async { "ok" }))
-        .route("/v1/models", get(models))
+        .route("/v1/models", get(models_q4))
         .route("/v1/chat/completions", post(q4_chat_completions))
         .route("/v1/completions", post(q4_completions))
         .layer(tower_http::cors::CorsLayer::permissive())
@@ -3777,7 +3815,7 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    println!("[+] tensorhive serving mistral5 on http://{addr} (serialized single session, devfull)");
+    println!("[+] onyxine serving mistral5 on http://{addr} (serialized single session, devfull)");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -3786,20 +3824,20 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
 /// ids, then decode with the same sampling/stop/utf8 rules as the CLI. The
 /// sink receives valid-utf8 chunks; false means the client hung up.
 fn m5_drive(
-    w: &tensorhive::mistral5::M5Weights,
-    tok: &tensorhive::tokenizer::Tokenizer,
-    ctx: &mut tensorhive::mistral5::M5Ctx,
+    w: &onyxine::mistral5::M5Weights,
+    tok: &onyxine::tokenizer::Tokenizer,
+    ctx: &mut onyxine::mistral5::M5Ctx,
     ids: &[u32],
-    params: &tensorhive::sample::GenParams,
+    params: &onyxine::sample::GenParams,
     mut sink: impl FnMut(&[u8]) -> bool,
 ) -> Result<(usize, usize, &'static str)> {
-    use tensorhive::sample::Sampler;
+    use onyxine::sample::Sampler;
     if ids.is_empty() {
         anyhow::bail!("empty prompt");
     }
     let t0 = std::time::Instant::now();
     let n_embd = ctx.cfg.n_embd;
-    let devfull = tensorhive::mistral5::m5_devfull_enabled();
+    let devfull = onyxine::mistral5::m5_devfull_enabled();
     let mut logits = Vec::new();
     let mut pos = 0usize;
     for &t in ids {
@@ -3831,7 +3869,7 @@ fn m5_drive(
     let mut finish = "length";
     loop {
         let next = if params.temperature <= 0.0 {
-            tensorhive::sample::greedy(&logits, params, &recent)
+            onyxine::sample::greedy(&logits, params, &recent)
         } else {
             sampler.sample(&logits, params, &recent)
         };
@@ -3889,7 +3927,7 @@ fn m5_drive(
 
 async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -> Result<()> {
     use axum::routing::{get, post};
-    use tensorhive::qwen4exp::{Q4Exp, Q4State};
+    use onyxine::qwen4exp::{Q4Exp, Q4State};
 
     // Q4Exp holds raw CUDA pointers and is deliberately !Send/!Sync. Rather
     // than papering over that with unsafe impls, the engine never crosses
@@ -3904,11 +3942,11 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
     // churn evicts even the pre-admitted shared experts (they then re-miss
     // into DMA-starved uploads mid-token), and runtime cudaMalloc blocks
     // behind spinning doorbells on WDDM. CLI/bench harnesses keep the
-    // opt-in semantics for A/B; explicit TENSORHIVE_Q4_NODEVRES opts out.
-    if std::env::var_os("TENSORHIVE_Q4_DEVRES").is_none()
-        && std::env::var_os("TENSORHIVE_Q4_NODEVRES").is_none()
+    // opt-in semantics for A/B; explicit ONYXINE_Q4_NODEVRES opts out.
+    if onyxine::envcfg::var_os("Q4_DEVRES").is_none()
+        && onyxine::envcfg::var_os("Q4_NODEVRES").is_none()
     {
-        std::env::set_var("TENSORHIVE_Q4_DEVRES", "1");
+        std::env::set_var("ONYXINE_Q4_DEVRES", "1");
     }
     // Windowed prefill is incompatible with popularity auto-prewarm in the
     // hardened slab cache: speculative admissions fill slab space that the
@@ -3916,14 +3954,14 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
     // as hard 'win moe incomplete' failures mid-prefill (measured: default
     // config fails the very first large prompt; noprewarm sustains 100 tok/s
     // prefill with zero failures). Serve therefore defaults prewarm off when
-    // windowed prefill is active; explicit TENSORHIVE_Q4_PREWARM re-enables
+    // windowed prefill is active; explicit ONYXINE_Q4_PREWARM re-enables
     // it for operators pairing with the experimental WINDEVRES resolution
     // path, whose scratch fallback tolerated prewarm in sustained probing.
-    if std::env::var_os("TENSORHIVE_Q4_NOWINPF").is_none()
-        && std::env::var_os("TENSORHIVE_Q4_NOPREWARM").is_none()
-        && std::env::var_os("TENSORHIVE_Q4_PREWARM").is_none()
+    if onyxine::envcfg::var_os("Q4_NOWINPF").is_none()
+        && onyxine::envcfg::var_os("Q4_NOPREWARM").is_none()
+        && onyxine::envcfg::var_os("Q4_PREWARM").is_none()
     {
-        std::env::set_var("TENSORHIVE_Q4_NOPREWARM", "1");
+        std::env::set_var("ONYXINE_Q4_NOPREWARM", "1");
     }
     // Slab saturation over server lifetime is the second hard-failure mode:
     // demand admissions accumulate monotonically in the no-evict hardened
@@ -3933,14 +3971,14 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
     // after sustained load, while a fresh server completes the same prompt).
     // The WINDEVRES resolution path carries the scratch fallback: experts
     // that cannot slab-admit still resolve through scratch memory — degraded
-    // but never fatal. Serve opts into it by default; TENSORHIVE_Q4_NOWINDEVRES
+    // but never fatal. Serve opts into it by default; ONYXINE_Q4_NOWINDEVRES
     // opts out for A/B. Sustained probing: 11/11 jobs with prewarm even
     // active, zero incompletes.
-    if std::env::var_os("TENSORHIVE_Q4_NOWINPF").is_none()
-        && std::env::var_os("TENSORHIVE_Q4_WINDEVRES").is_none()
-        && std::env::var_os("TENSORHIVE_Q4_NOWINDEVRES").is_none()
+    if onyxine::envcfg::var_os("Q4_NOWINPF").is_none()
+        && onyxine::envcfg::var_os("Q4_WINDEVRES").is_none()
+        && onyxine::envcfg::var_os("Q4_NOWINDEVRES").is_none()
     {
-        std::env::set_var("TENSORHIVE_Q4_WINDEVRES", "1");
+        std::env::set_var("ONYXINE_Q4_WINDEVRES", "1");
     }
     let gg = Gguf::open(path)?;
     let tok = Tokenizer::from_gguf(&gg)?;
@@ -3994,10 +4032,11 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
         bos,
         template: template.to_string(),
         job_tx,
+        model_id: model_id_from_path(path),
     });
     let app = axum::Router::new()
         .route("/health", get(|| async { "ok" }))
-        .route("/v1/models", get(models))
+        .route("/v1/models", get(models_q4))
         .route("/v1/chat/completions", post(q4_chat_completions))
         .route("/v1/completions", post(q4_completions))
         .layer(tower_http::cors::CorsLayer::permissive())
@@ -4006,7 +4045,7 @@ async fn serve_qwen4exp(path: &PathBuf, host: &str, port: u16, template: &str) -
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
-    println!("[+] tensorhive serving qwen4exp on http://{addr} (serialized single session, prefix reuse)");
+    println!("[+] onyxine serving qwen4exp on http://{addr} (serialized single session, prefix reuse)");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -4052,15 +4091,15 @@ fn inside_control_token(bytes: &[u8], off: usize) -> bool {
 /// reason plus usage counters. The session's `processed` invariant is
 /// maintained token-for-token with what the state actually consumed.
 fn q4_drive(
-    eng: &tensorhive::qwen4exp::Q4Exp,
-    tok: &tensorhive::tokenizer::Tokenizer,
+    eng: &onyxine::qwen4exp::Q4Exp,
+    tok: &onyxine::tokenizer::Tokenizer,
     sess: &mut Q4Session,
     ids: &[u32],
     segments: &[(String, bool)],
-    params: &tensorhive::sample::GenParams,
+    params: &onyxine::sample::GenParams,
     mut sink: impl FnMut(&[u8]) -> bool,
 ) -> Result<(usize, usize, &'static str)> {
-    use tensorhive::sample::Sampler;
+    use onyxine::sample::Sampler;
 
     // Prefix reuse: the session state is valid for exactly `processed`.
     // First try TEXT-level alignment: the reconstruction the client sends
@@ -4070,7 +4109,7 @@ fn q4_drive(
     let prompt_text: Vec<u8> = segments.iter().flat_map(|(t, _)| t.as_bytes().iter().copied()).collect();
     let mut suffix_ids: Option<Vec<u32>> = None;
     let mut delta_start = 0usize;
-    if !sess.processed.is_empty() && std::env::var_os("TENSORHIVE_REUSEDBG").is_some() {
+    if !sess.processed.is_empty() && onyxine::envcfg::var_os("REUSEDBG").is_some() {
         let sw = prompt_text.starts_with(&sess.text_form);
         let diff = sess.text_form.iter().zip(prompt_text.iter()).position(|(a, b)| a != b);
         eprintln!("[reusedbg] tf_len={} prompt_len={} starts_with={} first_diff={:?}",
@@ -4151,12 +4190,12 @@ fn q4_drive(
         } else {
             Vec::new()
         };
-        if std::env::var_os("TENSORHIVE_REUSEDBG").is_some() {
+        if onyxine::envcfg::var_os("REUSEDBG").is_some() {
             eprintln!("[reusedbg] boundary={:?} split={:?} segs={}", boundary, split, suffix_segs.len());
         }
         if !suffix_segs.is_empty() {
             let suf = tok.encode_segments(&suffix_segs);
-            if std::env::var_os("TENSORHIVE_REUSEDBG").is_some() {
+            if onyxine::envcfg::var_os("REUSEDBG").is_some() {
                 eprintln!("[reusedbg] suffix_ids={}", suf.len());
             }
             if !suf.is_empty() {
@@ -4182,7 +4221,7 @@ fn q4_drive(
         };
     }
     if delta_start == 0 {
-        sess.st = tensorhive::qwen4exp::Q4State::new(&eng.cfg);
+        sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
         sess.processed.clear();
         sess.text_form.clear();
         sess.ckpt = None;
@@ -4195,7 +4234,7 @@ fn q4_drive(
                 }
                 Err(e) => {
                     eprintln!("[q4job] ckpt-rewind failed: {e} — full reset");
-                    sess.st = tensorhive::qwen4exp::Q4State::new(&eng.cfg);
+                    sess.st = onyxine::qwen4exp::Q4State::new(&eng.cfg);
                     sess.processed.clear();
                     sess.text_form.clear();
                     delta_start = 0;
@@ -4224,9 +4263,9 @@ fn q4_drive(
     // measured seq throughput halves from 635 to 2563 tokens of context while
     // the windowed path holds. forward_win falls back to sequential internally
     // when device workspaces are unavailable, so this is safe on every engine
-    // configuration. Opt out with TENSORHIVE_Q4_NOWINPF for A/B.
-    let winpf = std::env::var_os("TENSORHIVE_Q4_NOWINPF").is_none();
-    let win_n: usize = std::env::var("TENSORHIVE_Q4_WINN")
+    // configuration. Opt out with ONYXINE_Q4_NOWINPF for A/B.
+    let winpf = onyxine::envcfg::var_os("Q4_NOWINPF").is_none();
+    let win_n: usize = onyxine::envcfg::var("Q4_WINN")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4)
@@ -4281,7 +4320,7 @@ fn q4_drive(
 
     for _ in 0..params.max_tokens {
         let next = if params.temperature <= 0.0 {
-            tensorhive::sample::greedy(&logits, params, &recent)
+            onyxine::sample::greedy(&logits, params, &recent)
         } else {
             sampler.sample(&logits, params, &recent)
         };
@@ -4341,7 +4380,7 @@ fn q4_drive(
 async fn q4_run_request(
     state: Q4ServerState,
     segments: Vec<(String, bool)>,
-    params: tensorhive::sample::GenParams,
+    params: onyxine::sample::GenParams,
     model_id: String,
     chat: bool,
     stream: bool,
@@ -4466,7 +4505,7 @@ async fn q4_chat_completions(
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or("tensorhive")
+        .unwrap_or(state.model_id.as_str())
         .to_string();
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     q4_run_request(state, segments, params, model_id, true, stream).await
@@ -4481,7 +4520,7 @@ async fn q4_completions(
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or("tensorhive")
+        .unwrap_or(state.model_id.as_str())
         .to_string();
     let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     q4_run_request(state, segments, params, model_id, false, stream).await
@@ -4497,7 +4536,7 @@ async fn chat_completions(
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or("tensorhive")
+        .unwrap_or(state.model_id.as_str())
         .to_string();
     if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
         return stream_completion(state, segments, params, model_id, true);
@@ -4534,7 +4573,7 @@ async fn completions(
     let model_id = body
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or("tensorhive")
+        .unwrap_or(state.model_id.as_str())
         .to_string();
     if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
         return stream_completion(state, segments, params, model_id, false);
@@ -4591,9 +4630,9 @@ fn unique_id(prefix: &str) -> String {
 fn admit_request(state: &Server, prompt_tokens: usize) -> Option<axum::response::Response> {
     use std::sync::atomic::Ordering;
     use axum::response::IntoResponse;
-    let max_reqs: usize = std::env::var("TENSORHIVE_MAX_INFLIGHT_REQS")
+    let max_reqs: usize = onyxine::envcfg::var("MAX_INFLIGHT_REQS")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(64);
-    let max_tokens: usize = std::env::var("TENSORHIVE_MAX_INFLIGHT_TOKENS")
+    let max_tokens: usize = onyxine::envcfg::var("MAX_INFLIGHT_TOKENS")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(262144);
     let reqs = state.inflight_reqs.fetch_add(1, Ordering::Relaxed) + 1;
     let toks = state.inflight_tokens.fetch_add(prompt_tokens, Ordering::Relaxed) + prompt_tokens;
@@ -4825,7 +4864,7 @@ async fn complete(
     let mut out = Vec::new();
     let mut reasoning = Vec::new();
     let muse_filter = matches!(state.template.to_lowercase().as_str(), "muse" | "muse-glimmer")
-        .then(|| tensorhive::tokenizer::MuseOutputFilter::new(&state.model.tok));
+        .then(|| onyxine::tokenizer::MuseOutputFilter::new(&state.model.tok));
     let mut muse_filter = muse_filter;
     loop {
         match ev_rx.recv().await {
@@ -4949,7 +4988,7 @@ fn stream_completion(
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamMsg>(64);
     let muse_filter = matches!(state.template.to_lowercase().as_str(), "muse" | "muse-glimmer")
-        .then(|| tensorhive::tokenizer::MuseOutputFilter::new(&state.model.tok));
+        .then(|| onyxine::tokenizer::MuseOutputFilter::new(&state.model.tok));
     let mut muse_filter = muse_filter;
     tokio::spawn(async move {
         let mut pending: Vec<u8> = Vec::new();

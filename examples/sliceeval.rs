@@ -1,4 +1,4 @@
-// Compare two full logit matrices from `tensorhive logits --full`
+// Compare two full logit matrices from ``onyxine logits --full``
 // (teacher-forcing): the untouched model against a sliced configuration.
 // Prints KL(teacher || slice), top-1 agreement (all / at teacher margin),
 // mean |dlogit| and the centered relative L2 of the logit differences.

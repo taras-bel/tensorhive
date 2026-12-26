@@ -5,11 +5,11 @@ use std::time::Instant;
 
 fn main() {
     let path = std::env::args().nth(1).expect("model path");
-    let cu = match tensorhive::cuda::Cuda::load() {
+    let cu = match onyxine::cuda::Cuda::load() {
         Some(c) if c.device_ready() => c,
         _ => { println!("no cuda"); return; }
     };
-    let g = tensorhive::gguf::Gguf::open(std::path::Path::new(&path)).unwrap();
+    let g = onyxine::gguf::Gguf::open(std::path::Path::new(&path)).unwrap();
     // pick a mid-size q2k tensor: attn_q of layer 5
     let mut chosen = None;
     for t in &g.tensors {

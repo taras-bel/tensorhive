@@ -21,8 +21,8 @@
 //   "nll_s1","nll_s2","agree"} + final {"type":"summary",...}
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::{kl_vocab, RefFwd};
+use onyxine::model::Model;
+use onyxine::reffwd::{kl_vocab, RefFwd};
 
 fn softmax_log(logits: &[f32]) -> Vec<f64> {
     let mx = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);

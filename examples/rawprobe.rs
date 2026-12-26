@@ -13,8 +13,8 @@
 // Output: rawprobe.jsonl rows {"cfg","pos","kl"}
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::{kl_vocab, RefFwd};
+use onyxine::model::Model;
+use onyxine::reffwd::{kl_vocab, RefFwd};
 
 fn run_pass(model: &Arc<Model>, ids: &[u32], npos: usize, subst: bool, raw: bool,
             ref_tokens: Option<&[u32]>) -> (Vec<Vec<f32>>, Vec<u32>) {

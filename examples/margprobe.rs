@@ -14,8 +14,8 @@
 //   {"type":"probe","s","d","kl","dmargin","cos","margin_t","margin_s"}
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::{kl_vocab, RefFwd};
+use onyxine::model::Model;
+use onyxine::reffwd::{kl_vocab, RefFwd};
 
 fn top12(logits: &[f32]) -> (u32, u32, f32) {
     let mut i1 = 0usize;

@@ -13,7 +13,7 @@ name: release
 #      BINARY against __global__ count in kernels.cu — no GPU needed;
 #   4. cudart is copied strictly (no silent || true) and verified on disk;
 #   5. SHA256SUMS covers every asset.
-# What CI cannot do: GPU smoke. `tensorhive preflight` on real hardware is
+# What CI cannot do: GPU smoke. `onyxine preflight` on real hardware is
 # the manual pre-publish gate (see EXECUTION_PLAN T0-04).
 
 on:
@@ -50,17 +50,17 @@ jobs:
           # toolchain, and pinning beats -allow-unsupported-compiler for
           # binaries we ship to users.
           - os: windows-2022
-            asset: tensorhive-x86_64-windows.zip
+            asset: onyxine-x86_64-windows.zip
             exe_suffix: .exe
           # ubuntu-24.04 pinned deliberately: ubuntu-latest is migrating to
           # 26.04 (Oct-Nov 2026) where libxml2.so.2 no longer exists in any
           # package — the CUDA installer binary links it and cannot run
           # there at all. Shipping reproducibility beats runner freshness.
           - os: ubuntu-24.04
-            asset: tensorhive-x86_64-linux.tar.gz
+            asset: onyxine-x86_64-linux.tar.gz
             exe_suffix: ""
           - os: macos-latest
-            asset: tensorhive-aarch64-macos.tar.gz
+            asset: onyxine-aarch64-macos.tar.gz
             exe_suffix: ""
     runs-on: ${{ matrix.os }}
     # macOS runners queue-starve (15+ minutes before a single step); the
@@ -130,7 +130,7 @@ jobs:
         shell: bash
         run: |
           EXPECTED=$(grep -c 'extern "C" __global__' src/cuda/kernels.cu)
-          BIN="target/release/tensorhive${{ matrix.exe_suffix }}"
+          BIN="target/release/onyxine${{ matrix.exe_suffix }}"
           ENTRIES=$(grep -a -o '\.entry ' "$BIN" | wc -l)
           echo "kernels.cu exports: $EXPECTED — .entry strings in binary: $ENTRIES"
           NEED=$((EXPECTED * 2))
@@ -145,9 +145,9 @@ jobs:
         shell: bash
         run: |
           mkdir stage
-          cp "target/release/tensorhive${{ matrix.exe_suffix }}" stage/
-          cp "desktop/target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/
-          cp installer/target/release/tensorhive-setup.exe stage/
+          cp "target/release/onyxine${{ matrix.exe_suffix }}" stage/
+          cp "desktop/target/release/onyxine-gui${{ matrix.exe_suffix }}" stage/
+          cp installer/target/release/onyxine-setup.exe stage/
           # CUDA runtime redistributable: users without the toolkit still get
           # the full GPU path (driver's nvcuda.dll JITs the embedded PTX).
           # STRICT copy — v0.2.0 shipped a zip without the dll because of the
@@ -165,15 +165,15 @@ jobs:
         shell: bash
         run: |
           mkdir stage
-          cp "target/release/tensorhive${{ matrix.exe_suffix }}" stage/
-          cp "desktop/target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/
+          cp "target/release/onyxine${{ matrix.exe_suffix }}" stage/
+          cp "desktop/target/release/onyxine-gui${{ matrix.exe_suffix }}" stage/
           # libcudart bundled flat next to the binary — cuda.rs dlopens the
           # executable's directory FIRST, so users without any toolkit get the
           # exact runtime this release was verified against. -P preserves the
           # soname symlink instead of duplicating the payload.
           cp -P "$CUDA_PATH"/lib64/libcudart.so.13* stage/
           test -f stage/libcudart.so.13 || { echo "::error::libcudart.so.13 missing from stage"; exit 1; }
-          chmod +x stage/tensorhive stage/tensorhive-gui
+          chmod +x stage/onyxine stage/onyxine-gui
           tar -czf "${{ matrix.asset }}" -C stage .
 
       - name: Package (macos)
@@ -181,8 +181,8 @@ jobs:
         shell: bash
         run: |
           mkdir stage
-          cp "target/release/tensorhive${{ matrix.exe_suffix }}" stage/
-          cp "desktop/target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/ 2>/dev/null || true
+          cp "target/release/onyxine${{ matrix.exe_suffix }}" stage/
+          cp "desktop/target/release/onyxine-gui${{ matrix.exe_suffix }}" stage/ 2>/dev/null || true
           chmod +x stage/* 2>/dev/null || true
           tar -czf "${{ matrix.asset }}" -C stage .
 
@@ -214,6 +214,15 @@ jobs:
           # build artifact; merge-multiple sweeps it into dist. It is a CI
           # diagnostic, not a shipping artifact — strip before packaging.
           rm -f cuda-installer.log cuda-install-linux*.txt
+          # T7-09 transition window: onyxine-* is canonical, but byte-identical
+          # tensorhive-* aliases ship alongside so the released Opaline updater
+          # keeps finding the asset names it knows until its own dual-name
+          # release lands. Removal of the aliases is a deliberate act after
+          # the Opaline transition, not an accident of a later cleanup.
+          for f in onyxine-*.zip onyxine-*.tar.gz; do
+            [ -e "$f" ] || continue
+            cp "$f" "tensorhive-${f#onyxine-}"
+          done
           sha256sum *.zip *.tar.gz > SHA256SUMS 2>/dev/null || sha256sum * > SHA256SUMS
           cat SHA256SUMS
 

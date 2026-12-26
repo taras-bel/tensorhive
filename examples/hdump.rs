@@ -1,14 +1,14 @@
 // Harness-side logits matrix dump for the engine-vs-reference reconciliation
 // in the post-renorm-fix regime. Teacher-forced over the exact prompt ids,
 // writes positions x vocab f32 LE matrix -- same layout as the engine's
-// `tensorhive logits --full` dump, so the two can be compared numerically.
+// ``onyxine logits --full`` dump, so the two can be compared numerically.
 //
 //   hdump <model.gguf> <out.bin> [n_extra_greedy]
 // Output: hdump.json with meta; <out.bin> the matrix
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::RefFwd;
+use onyxine::model::Model;
+use onyxine::reffwd::RefFwd;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();

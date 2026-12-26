@@ -143,7 +143,7 @@ fn ab_pool() -> &'static Mutex<HashMap<usize, Vec<usize>>> {
 static AB_POOL_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn ab_pool_cap() -> u64 {
-    let mb: u64 = std::env::var("TENSORHIVE_VEC_POOL_MB")
+    let mb: u64 = crate::envcfg::var("VEC_POOL_MB")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4096);
@@ -199,7 +199,7 @@ pub fn large_pages_available() -> bool {
     };
     static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHE.get_or_init(|| {
-        if std::env::var("TENSORHIVE_LARGE_PAGES").map(|v| v == "0").unwrap_or(false) {
+        if crate::envcfg::var("LARGE_PAGES").map(|v| v == "0").unwrap_or(false) {
             return false;
         }
         enable_lock_memory_privilege();
@@ -240,14 +240,15 @@ pub fn large_pages_available() -> bool {
 #[cfg(windows)]
 const GRANT_SCRIPT: &str = include_str!("../tools/grant-large-pages.ps1");
 
-/// Where tensorhive keeps per-machine state files (the grant marker and the
+/// Where onyxine keeps per-machine state files (the grant marker and the
 /// extracted script). Not user configuration — safe to delete.
 #[cfg(windows)]
 pub fn state_dir() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("tensorhive")
+    // T7-09: resolves to <base>/onyxine, migrating <base>/tensorhive once
+    crate::appdata::brand_state_dir(&base)
 }
 
 #[cfg(windows)]
@@ -296,13 +297,13 @@ pub fn hint_if_unavailable() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        if std::env::var("TENSORHIVE_LARGE_PAGES").map(|v| v == "0").unwrap_or(false) {
+        if crate::envcfg::var("LARGE_PAGES").map(|v| v == "0").unwrap_or(false) {
             return;
         }
         match large_pages_status() {
             LargePagesStatus::Active | LargePagesStatus::Unsupported => {}
             LargePagesStatus::NotGranted => eprintln!(
-                "[tier] large pages unavailable — run `tensorhive setup-large-pages` once                  (asks for administrator rights) then reboot: up to 2x memory bandwidth"
+                "[tier] large pages unavailable — run `onyxine setup-large-pages` once                  (asks for administrator rights) then reboot: up to 2x memory bandwidth"
             ),
             LargePagesStatus::GrantLaunchedRebootPending => eprintln!(
                 "[tier] large pages grant already applied — reboot (or sign out/in) to activate"
@@ -374,7 +375,7 @@ Read-Host | Out-Null
     );
     std::fs::write(grant_marker_path(), &stamp).ok();
     Ok(format!(
-        "UAC prompt accepted — the elevated window is applying the 'Lock pages in memory'          right to your account. When it finishes: REBOOT (or sign out and back in), the          right only enters the token at logon. Verify afterwards with          `tensorhive setup-large-pages --check`."
+        "UAC prompt accepted — the elevated window is applying the 'Lock pages in memory'          right to your account. When it finishes: REBOOT (or sign out and back in), the          right only enters the token at logon. Verify afterwards with          `onyxine setup-large-pages --check`."
     ))
 }
 
@@ -426,7 +427,7 @@ impl AlignedBytes {
             use windows_sys::Win32::System::Memory::{
                 VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
             };
-            if std::env::var("TENSORHIVE_LARGE_PAGES").map(|v| v != "0").unwrap_or(true) {
+            if crate::envcfg::var("LARGE_PAGES").map(|v| v != "0").unwrap_or(true) {
                 enable_lock_memory_privilege();
                 // MEM_LARGE_PAGES rejects sizes that are not exact multiples
                 // of the large-page minimum with ERROR_INVALID_PARAMETER —
@@ -472,7 +473,7 @@ impl AlignedBytes {
             use windows_sys::Win32::System::Memory::{
                 VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
             };
-            let large_ok = std::env::var("TENSORHIVE_LARGE_PAGES").map(|v| v != "0").unwrap_or(true)
+            let large_ok = crate::envcfg::var("LARGE_PAGES").map(|v| v != "0").unwrap_or(true)
                 && large_pages_available();
             if large_ok && stride > 0 {
                 enable_lock_memory_privilege();
@@ -617,7 +618,7 @@ impl Drop for AlignedBytes {
 
 /// OS-level large allocation with deterministic release. The Rust system
 /// allocator on Windows (HeapAlloc) retains freed segments inside the
-/// process — measured 2024-12-17: the tensorhive process held 49.5 GB of
+/// process — measured 2024-12-17: the onyxine process held 49.5 GB of
 /// private commit for a ~35 GB live working set, because the transient
 /// static-fill allocations never returned to the OS. VirtualAlloc/free
 /// pairs return memory immediately and exactly, which on a host where the
@@ -1071,13 +1072,13 @@ fn overlapped_read_segments(path: &std::path::Path, segs: &[(u64, u64, usize, us
     // 16 MiB requests at depth 3 measured the knee of the per-request cost
     // curve (examples/ovlbench.rs sweep): 10.8 GB/s vs 6.5 at 2 MiB depth 8;
     // kernel page-locking overhead dominates smaller requests.
-    let chunk: u64 = std::env::var("TENSORHIVE_IO_CHUNK_KB")
+    let chunk: u64 = crate::envcfg::var("IO_CHUNK_KB")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(16384)
         << 10;
     let chunk = chunk.max(SECTOR) & !(SECTOR - 1);
-    let depth: usize = std::env::var("TENSORHIVE_IO_DEPTH")
+    let depth: usize = crate::envcfg::var("IO_DEPTH")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(3)
@@ -1453,7 +1454,7 @@ fn load_raw_direct_with(
     // or two misses at a time, so per-range thread parallelism cannot keep
     // the NVMe queue deep — async depth inside a single stream is what scales
     // (sync-positioned reads: ~8 GB/s ceiling; overlapped depth 8: 13.4 GB/s
-    // on the aged model file). TENSORHIVE_IO_MODE=sync forces the old path
+    // on the aged model file). ONYXINE_IO_MODE=sync forces the old path
     // for A/B measurement.
     struct Spec {
         dt: u32,
@@ -1484,7 +1485,7 @@ fn load_raw_direct_with(
         mmapslices.push(db);
     }
 
-    let ovl_mode = std::env::var("TENSORHIVE_IO_MODE")
+    let ovl_mode = crate::envcfg::var("IO_MODE")
         .map(|v| v != "sync")
         .unwrap_or(true);
 
@@ -1585,7 +1586,7 @@ impl PrefetchWorker {
         let l2 = loaded.clone();
         let b2 = ready_bytes.clone();
         std::thread::Builder::new()
-            .name("tensorhive-expert-prefetch".into())
+            .name("onyxine-expert-prefetch".into())
             .spawn(move || {
                 while let Ok((layer, expert)) = rx.recv() {
                     let key = (layer, expert);
@@ -1691,7 +1692,7 @@ impl WarmPool {
             let m2 = model.clone();
             let w2 = warmed.clone();
             std::thread::Builder::new()
-                .name("tensorhive-expert-warm".into())
+                .name("onyxine-expert-warm".into())
                 .spawn(move || {
                     // A bulk-copy scratch: memcpy through the mapping in 1 MiB
                     // chunks so the memory manager sees a dense sequential

@@ -2,7 +2,7 @@
 // (docs/CORE-SLICING-CONCEPT-RU.txt, 04.3): can a cheap map of a layer's
 // INPUT reconstruct that layer's own contribution to the residual stream?
 //
-// Inputs are TENSORHIVE_DUMP_HIDDEN=1 files hidden_l{L}_p{P}.bin written by the
+// Inputs are ONYXINE_DUMP_HIDDEN=1 files hidden_l{L}_p{P}.bin written by the
 // CPU per-token path (x AFTER layer L at position P). For a target layer L:
 //   X = x after layer L-1   (input of layer L)
 //   D = x after layer L  -  X   (what skipping layer L throws away)
@@ -50,7 +50,7 @@ fn main() {
     let f: Vec<f32> = (0..m * d).map(|_| rnd() * 0.5773503).collect();
     let phi = |x: &[f32]| -> Vec<f32> {
         (0..m).map(|j| {
-            let s = tensorhive::simd::dot(&f[j * d..(j + 1) * d], x);
+            let s = onyxine::simd::dot(&f[j * d..(j + 1) * d], x);
             let t = (0.791_885 * (s + 0.044_715 * s * s * s)).tanh();
             let g = 0.5 * s * (1.0 + t);
             s + g // leaky-ish gelu mix keeps rank high

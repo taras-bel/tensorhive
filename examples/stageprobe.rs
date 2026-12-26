@@ -4,7 +4,7 @@
 use std::time::Instant;
 fn main() {
     let path = std::env::args().nth(1).expect("model path");
-    let cu = match tensorhive::cuda::Cuda::load() {
+    let cu = match onyxine::cuda::Cuda::load() {
         Some(c) if c.device_ready() => c,
         _ => { println!("no cuda"); return; }
     };

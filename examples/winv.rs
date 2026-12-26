@@ -3,8 +3,8 @@
 //! If width-invariant -> batch internally consistent, divergence lives in
 //! batch-vs-decode wiring. If not -> width-dependent behavior inside batch.
 
-use tensorhive::engine::Engine;
-use tensorhive::model::Model;
+use onyxine::engine::Engine;
+use onyxine::model::Model;
 
 fn worst(a: &[f32], b: &[f32]) -> (f32, usize) {
     let mut w = 0f32;
@@ -26,13 +26,13 @@ fn bitexact(a: &[f32], b: &[f32]) -> usize {
 
 fn main() {
     unsafe {
-        std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1");
-        std::env::set_var("TENSORHIVE_ATTN", "batch");
-        std::env::set_var("TENSORHIVE_NO_MMQ", "1");
+        std::env::set_var("ONYXINE_NO_PREFILL_F16", "1");
+        std::env::set_var("ONYXINE_ATTN", "batch");
+        std::env::set_var("ONYXINE_NO_MMQ", "1");
     }
     let path = std::path::Path::new(r"D:\rust_projects\llm\data\models\qwen2.5-coder-7b-q4_k_m.gguf");
     if !path.exists() { eprintln!("model missing"); return; }
-    let dev = match tensorhive::gpu::Device::parse("cuda") {
+    let dev = match onyxine::gpu::Device::parse("cuda") {
         Ok(d) => d,
         Err(e) => { eprintln!("no cuda: {e}"); return; }
     };

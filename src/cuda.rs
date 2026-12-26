@@ -11,7 +11,7 @@
 //
 // Every failure path (no driver, no VRAM, unsupported size) returns None and
 // the caller falls back to the CPU row kernel — never a panic, never a silent
-// wrong result. Set TENSORHIVE_CUDA=0 to force CPU, TENSORHIVE_GPU_DEBUG=1 to
+// wrong result. Set ONYXINE_CUDA=0 to force CPU, ONYXINE_GPU_DEBUG=1 to
 // see which tensors become resident.
 
 use crate::quant;
@@ -167,14 +167,14 @@ pub fn build_base_arch() -> i32 {
 /// Git short SHA of the build commit ("unknown" for tarball builds), exported
 /// by build.rs — release verification matches it against the tag.
 pub fn build_git_sha() -> &'static str {
-    env!("TENSORHIVE_GIT_SHA")
+    env!("ONYXINE_GIT_SHA")
 }
 
 /// SHA-256 of the kernels-manifest.txt embedded at build time — the freshness
 /// contract of the vendored/compiled PTX (see build.rs). Two binaries with
 /// different manifests embed kernels compiled from different CUDA sources.
 pub fn build_ptx_manifest_sha256() -> &'static str {
-    env!("TENSORHIVE_PTX_MANIFEST_SHA256")
+    env!("ONYXINE_PTX_MANIFEST_SHA256")
 }
 const MMQ_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mmq.ptx"));
 
@@ -222,16 +222,19 @@ fn dbg_flag(name: &str) -> bool {
     static DEBUG: OnceLock<bool> = OnceLock::new();
     static TIME: OnceLock<bool> = OnceLock::new();
     static CHECK: OnceLock<bool> = OnceLock::new();
+    // compat-aware resolution (T7-09): the OnceLock caching contract is
+    // unchanged — the env lock is taken once per process per flag — but the
+    // read goes through envcfg so legacy TENSORHIVE_GPU_* keeps working
     match name {
-        "TENSORHIVE_GPU_DEBUG" => *DEBUG.get_or_init(|| std::env::var(name).is_ok()),
-        "TENSORHIVE_GPU_TIME" => *TIME.get_or_init(|| std::env::var(name).is_ok()),
-        _ => *CHECK.get_or_init(|| std::env::var(name).is_ok()),
+        "ONYXINE_GPU_DEBUG" => *DEBUG.get_or_init(|| crate::envcfg::var(name).is_ok()),
+        "ONYXINE_GPU_TIME" => *TIME.get_or_init(|| crate::envcfg::var(name).is_ok()),
+        _ => *CHECK.get_or_init(|| crate::envcfg::var(name).is_ok()),
     }
 }
 
-/// Whether TENSORHIVE_GPU_DEBUG is set (cached).
+/// Whether ONYXINE_GPU_DEBUG is set (cached).
 pub fn debug_enabled() -> bool {
-    dbg_flag("TENSORHIVE_GPU_DEBUG")
+    dbg_flag("ONYXINE_GPU_DEBUG")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -391,7 +394,7 @@ unsafe impl Sync for Cuda {}
 
 fn cuda_dirs() -> Vec<String> {
     let mut dirs = Vec::new();
-    if let Ok(d) = std::env::var("TENSORHIVE_CUDA_DIR") {
+    if let Ok(d) = crate::envcfg::var("CUDA_DIR") {
         dirs.push(d);
     }
     for key in ["CUDA_PATH", "CUDA_HOME"] {
@@ -575,7 +578,7 @@ fn kernel_name(dtype: u32) -> Option<(&'static str, usize)> {
         GGML_TYPE_Q5_K => ("gemv_q5_k", 176),
         GGML_TYPE_Q6_K => ("gemv_q6_k", 210),
         GGML_TYPE_Q8_K => ("gemv_q8_k", 292),
-        GGML_TYPE_TQ1_0 => if std::env::var_os("TENSORHIVE_TQ_RB1").is_some() { ("gemv_tq1_0_splitk", 54) } else { ("gemv_tq1_0_splitk_rb2", 54) },
+        GGML_TYPE_TQ1_0 => if crate::envcfg::var_os("TQ_RB1").is_some() { ("gemv_tq1_0_splitk", 54) } else { ("gemv_tq1_0_splitk_rb2", 54) },
         _ => return None,
     })
 }
@@ -599,7 +602,7 @@ impl Cuda {
     /// Load CUDA with the kernel-readiness gate applied (see `require_ready`):
     /// - Ok(Some) — device fully usable, every required kernel resolved;
     /// - Ok(None) — no device or kernels unusable, diagnostics already printed;
-    /// - Err — `TENSORHIVE_GPU_STRICT` is set and the device failed the gate.
+    /// - Err — `ONYXINE_GPU_STRICT` is set and the device failed the gate.
     ///
     /// `tag` is the engine name used in log lines (e.g. "qwen4exp"). Every
     /// model loader must enter the device through this gate rather than bare
@@ -613,9 +616,9 @@ impl Cuda {
                     Ok(Some(cu))
                 }
                 Err(reason) => {
-                    if crate::envcfg::env_bool("TENSORHIVE_GPU_STRICT", false) {
+                    if crate::envcfg::env_bool("ONYXINE_GPU_STRICT", false) {
                         Err(format!(
-                            "CUDA device path rejected (TENSORHIVE_GPU_STRICT): {reason}"
+                            "CUDA device path rejected (ONYXINE_GPU_STRICT): {reason}"
                         ))
                     } else {
                         eprintln!(
@@ -635,7 +638,7 @@ impl Cuda {
     /// `vram_share` is the fraction of the free device memory the weight
     /// cache may reserve; the rest stays free for the display and other apps.
     pub fn load_with(vram_share: f32) -> Option<Self> {
-        if std::env::var("TENSORHIVE_CUDA").map(|v| v == "0").unwrap_or(false) {
+        if crate::envcfg::var("CUDA").map(|v| v == "0").unwrap_or(false) {
             return None;
         }
         let cudart_lib = load_cudart()?;
@@ -662,9 +665,9 @@ impl Cuda {
                 // cudaDeviceScheduleSpin|cudaDeviceMapHost = 1|8. MapHost is
                 // required for zero-copy expert-slab access even when spin is
                 // disabled for an experiment.
-                let flags = if std::env::var("TENSORHIVE_CUDA_NOSPIN").is_err() { 9 } else { 8 };
+                let flags = if crate::envcfg::var("CUDA_NOSPIN").is_err() { 9 } else { 8 };
                 let rc = set_flags(flags);
-                if std::env::var("TENSORHIVE_DEBUG_CUDA").is_ok() {
+                if crate::envcfg::var("DEBUG_CUDA").is_ok() {
                     eprintln!("[cuda] SetDeviceFlags({flags}) rc={rc}");
                 }
             }
@@ -816,9 +819,9 @@ impl Cuda {
                             // CUDA-13-built binary): no JIT possible.
                             ""
                         } else if (cc >= base_arch() && cc < 80
-                            || std::env::var("TENSORHIVE_FORCE_BASE_ARCH").is_ok())
+                            || crate::envcfg::var("FORCE_BASE_ARCH").is_ok())
                             && !BASE_PTX.trim().is_empty() {
-                            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+                            if dbg_flag("ONYXINE_GPU_DEBUG") {
                                 eprintln!("[gpu] cc {cc_major}.{cc_minor} pre-Ampere: base-arch kernels");
                             }
                             BASE_PTX
@@ -843,7 +846,7 @@ impl Cuda {
                                      older toolkit to cover Pascal/Volta.)",
                                     base_arch()
                                 );
-                            } else if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+                            } else if dbg_flag("ONYXINE_GPU_DEBUG") {
                                 eprintln!("[gpu] cuModuleLoadData failed: CUresult={rc}");
                             }
                             module = std::ptr::null_mut();
@@ -894,7 +897,7 @@ impl Cuda {
                                         // dynamic shared usage exceeds the 48KB static
                                         // default — raise the opt-in limit once.
                                         let rc = set_attr(f, 8, 64 * 1024);
-                                        if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+                                        if dbg_flag("ONYXINE_GPU_DEBUG") {
                                             eprintln!("[gpu] mmq set_attr rc={rc}");
                                         }
                                         return f;
@@ -920,7 +923,7 @@ impl Cuda {
                             mmq8_j8 = grab(MMQ8_NAME_J8);
                             mmq8_j16 = grab(MMQ8_NAME_J16);
                             mmq8_j32 = grab(MMQ8_NAME_J32);
-                            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+                            if dbg_flag("ONYXINE_GPU_DEBUG") {
                                 eprintln!(
                                     "[gpu] mmq module: j8={} j16={} j32={} quant={}",
                                     !mmq_j8.is_null(), !mmq_j16.is_null(), !mmq_j32.is_null(), !mmq_quant.is_null()
@@ -1201,7 +1204,7 @@ impl Cuda {
                 eprintln!(
                     "[gpu] this binary's embedded PTX does not match its kernel requirements; \
                      rebuild with a working nvcc or regenerate src/cuda/prebuilt \
-                     (TENSORHIVE_PTX_REFRESH=1, see build.rs)"
+                     (ONYXINE_PTX_REFRESH=1, see build.rs)"
                 );
                 ptx_ready = false;
             }
@@ -1570,7 +1573,7 @@ impl Cuda {
                 params.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") && rc != 0 {
+            if dbg_flag("ONYXINE_GPU_DEBUG") && rc != 0 {
                 eprintln!("[gpu] mmq_q2k launch failed: CUresult={rc} rows={rows} cols={cols} width={width} j={j}");
             }
             rc == 0
@@ -1631,7 +1634,7 @@ impl Cuda {
                 params.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") && rc != 0 {
+            if dbg_flag("ONYXINE_GPU_DEBUG") && rc != 0 {
                 eprintln!("[gpu] mmq_quantize_d4 launch failed: CUresult={rc} cols={cols} width={width}");
             }
             rc == 0
@@ -1766,7 +1769,7 @@ impl Cuda {
                 params.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") && rc != 0 {
+            if dbg_flag("ONYXINE_GPU_DEBUG") && rc != 0 {
                 eprintln!("[gpu] mmq_q3k launch failed: CUresult={rc} rows={rows} cols={cols} width={width} j={j}");
             }
             rc == 0
@@ -1832,7 +1835,7 @@ impl Cuda {
                 params.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") && rc != 0 {
+            if dbg_flag("ONYXINE_GPU_DEBUG") && rc != 0 {
                 eprintln!("[gpu] mmq_quantize_ds4 launch failed: CUresult={rc} cols={cols} width={width}");
             }
             rc == 0
@@ -1966,7 +1969,7 @@ impl Cuda {
                 params.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") && rc != 0 {
+            if dbg_flag("ONYXINE_GPU_DEBUG") && rc != 0 {
                 eprintln!("[gpu] mmq_q8a launch failed: CUresult={rc} rows={rows} cols={cols} width={width} j={j}");
             }
             rc == 0
@@ -2100,7 +2103,7 @@ impl Cuda {
                 params.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") && rc != 0 {
+            if dbg_flag("ONYXINE_GPU_DEBUG") && rc != 0 {
                 eprintln!("[gpu] mmq_q4k launch failed: CUresult={rc} rows={rows} cols={cols} width={width} j={j}");
             }
             rc == 0
@@ -2234,7 +2237,7 @@ impl Cuda {
                 params.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") && rc != 0 {
+            if dbg_flag("ONYXINE_GPU_DEBUG") && rc != 0 {
                 eprintln!("[gpu] mmq_q5k launch failed: CUresult={rc} rows={rows} cols={cols} width={width} j={j}");
             }
             rc == 0
@@ -2415,7 +2418,7 @@ impl Cuda {
     /// pinned slots of `chunk` bytes. Returns None when any piece is missing;
     /// callers then fall back to the plain pageable upload.
     pub fn staged_new(&self, chunk: usize) -> Option<StagedUpload> {
-        if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+        if dbg_flag("ONYXINE_GPU_DEBUG") {
             eprintln!("[staged-new] memcpy_async={} evt_record={}",
                 self.memcpy_async.is_some(), self.evt_record.is_some());
         }
@@ -2424,14 +2427,14 @@ impl Cuda {
         let stream = match self.create_stream() {
             Some(s) => s,
             None => {
-                if dbg_flag("TENSORHIVE_GPU_DEBUG") { eprintln!("[staged-new] create_stream failed"); }
+                if dbg_flag("ONYXINE_GPU_DEBUG") { eprintln!("[staged-new] create_stream failed"); }
                 return None;
             }
         };
         let s0 = self.pinned_alloc(chunk);
         let s1 = self.pinned_alloc(chunk);
         if s0.is_null() || s1.is_null() {
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") { eprintln!("[staged-new] pinned_alloc failed s0={} s1={}", s0.is_null(), s1.is_null()); }
+            if dbg_flag("ONYXINE_GPU_DEBUG") { eprintln!("[staged-new] pinned_alloc failed s0={} s1={}", s0.is_null(), s1.is_null()); }
             self.pinned_free(s0);
             self.pinned_free(s1);
             return None;
@@ -2439,7 +2442,7 @@ impl Cuda {
         let e0 = self.evt_new();
         let e1 = self.evt_new();
         if e0.is_null() || e1.is_null() {
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") { eprintln!("[staged-new] evt_new failed"); }
+            if dbg_flag("ONYXINE_GPU_DEBUG") { eprintln!("[staged-new] evt_new failed"); }
             self.pinned_free(s0);
             self.pinned_free(s1);
             return None;
@@ -2514,11 +2517,11 @@ impl Cuda {
                 return None;
             }
         };
-        if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+        if dbg_flag("ONYXINE_GPU_DEBUG") {
             eprintln!("[staged] alloc {} MB took {:.1} ms", need >> 20, ta.elapsed().as_nanos() as f64 / 1e6);
         }
         let mut ok = true;
-        let prof = dbg_flag("TENSORHIVE_GPU_DEBUG");
+        let prof = dbg_flag("ONYXINE_GPU_DEBUG");
         let mut t_alloc = std::time::Instant::now();
         let _ = &mut t_alloc;
         let mut nchunks_copy = 0u128;
@@ -2531,7 +2534,7 @@ impl Cuda {
             let slot = i & 1;
             let tw = std::time::Instant::now();
             if i >= 2 {
-                if std::env::var("TENSORHIVE_STAGED_SYNC").is_ok() {
+                if crate::envcfg::var("STAGED_SYNC").is_ok() {
                     if !self.sync_stream(st.stream) {
                         ok = false;
                         break;
@@ -2821,13 +2824,13 @@ impl Cuda {
             let ptr = match self.upload_raw(bytes) {
                 Some(p) => p,
                 None => {
-                    if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+                    if dbg_flag("ONYXINE_GPU_DEBUG") {
                         eprintln!("[gpu] raw upload {name} failed");
                     }
                     return None;
                 }
             };
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+            if dbg_flag("ONYXINE_GPU_DEBUG") {
                 eprintln!(
                     "[gpu] resident quant {name} ({rows}x{cols} {}, {} MB)",
                     quant::type_name(dtype),
@@ -2864,7 +2867,7 @@ impl Cuda {
         // cost MORE than the pageable sync memcpys they replace (the driver
         // fast-paths small synchronous copies), so the pinned path is opt-in
         // only. A/B: u5+s11+d19 ms/tok sync vs u4.6+s28+d31 pinned-async.
-        let use_pinned = std::env::var_os("TENSORHIVE_PINNED_MV").is_some()
+        let use_pinned = crate::envcfg::var_os("PINNED_MV").is_some()
             && self.memcpy_async.is_some()
             && self.ensure_host_scratch(&mut s, cols, count);
         let rc = if use_pinned {
@@ -2909,7 +2912,7 @@ impl Cuda {
         args[4] = &mut a_cols as *mut i32 as *mut c_void;
         args[5] = &mut a_rb as *mut i32 as *mut c_void;
         args[6] = &mut a_nb as *mut i32 as *mut c_void;
-        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let warps: u32 = crate::envcfg::var("GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         // Split-K kernels take one block per row; the others pack 4 rows per
         // block (one warp each).
         // rb2 kernels pack two rows per 8-warp block: half the grid, 256 threads.
@@ -2938,7 +2941,7 @@ impl Cuda {
             )
         };
         if rc != 0 {
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+            if dbg_flag("ONYXINE_GPU_DEBUG") {
                 eprintln!("[gpu] cuLaunchKernel {kname} failed: CUresult={rc}");
             }
             return None;
@@ -2967,7 +2970,7 @@ impl Cuda {
             return None;
         }
         MV_SYNC_NS.fetch_add(t_sync.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        if dbg_flag("TENSORHIVE_GPU_TIME") {
+        if dbg_flag("ONYXINE_GPU_TIME") {
             let ms = t_sync.elapsed().as_secs_f64() * 1000.0;
             if ms > 0.15 {
                 eprintln!("[gpu-time] {name} {kname} {rows}x{cols} {ms:.2} ms");
@@ -2976,7 +2979,7 @@ impl Cuda {
         // Pinned sync download experiment: plain cudaMemcpy into pinned memory
         // skips the driver bounce-buffer staging that pageable copies pay, but
         // unlike the async variant it does not add a stream operation.
-        let use_psync = std::env::var_os("TENSORHIVE_NOPINNED_SYNC").is_none()
+        let use_psync = crate::envcfg::var_os("NOPINNED_SYNC").is_none()
             && self.ensure_host_scratch(&mut s, 0, count);
         let ok = if use_pinned {
             unsafe { std::ptr::copy_nonoverlapping(s.hy as *const f32, out.as_mut_ptr(), count) };
@@ -3069,7 +3072,7 @@ impl Cuda {
         let mut resolved: Vec<(DevTensor, *mut c_void, usize, usize, bool)> = Vec::with_capacity(reqs.len());
         let mut total_rows = 0usize;
         let mut max_cols = 0usize;
-        let dbg_mv = dbg_flag("TENSORHIVE_GPU_DEBUG");
+        let dbg_mv = dbg_flag("ONYXINE_GPU_DEBUG");
         for &(name, rows, cols, dtype, bytes) in reqs {
             if x.len() != cols {
                 if dbg_mv { eprintln!("[mv-fail] {name}: x.len {} != cols {cols}", x.len()); }
@@ -3116,7 +3119,7 @@ impl Cuda {
             return None;
         }
         let t_lch = std::time::Instant::now();
-        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let warps: u32 = crate::envcfg::var("GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         let mut y_off = 0usize;
         for (w, func, rows, cols, splitk) in resolved.iter().map(|(w, f, r, c, sk)| (w, *f, r, c, *sk)) {
             let mut a_w = w.ptr;
@@ -3191,7 +3194,7 @@ impl Cuda {
             outs.push(flat[off..off + rows].to_vec());
             off += rows;
         }
-        if std::env::var("TENSORHIVE_GPU_CHECK").is_ok() {
+        if crate::envcfg::var("GPU_CHECK").is_ok() {
             for (i, &(name, rows, cols, dtype, bytes)) in reqs.iter().enumerate() {
                 self.check(name, rows, cols, dtype, bytes, x, &outs[i]);
             }
@@ -3331,7 +3334,7 @@ impl Cuda {
         if out.is_none() {
             out = self.matvec_f16(name, rows, cols, dtype, bytes, x, start, count);
         }
-        if std::env::var("TENSORHIVE_GPU_CHECK").is_ok() {
+        if crate::envcfg::var("GPU_CHECK").is_ok() {
             if let Some(y) = &out {
                 self.check(name, rows, cols, dtype, bytes, x, y);
             }
@@ -3387,7 +3390,7 @@ impl Cuda {
         // Activation/KV buffers count against the same budget as weights,
         // otherwise --vram-share would only limit half of the VRAM use.
         if !self.reserve(bytes) {
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+            if dbg_flag("ONYXINE_GPU_DEBUG") {
                 eprintln!("[alloc] reserve failed for {bytes} bytes, used {} MB, budget {} MB",
                     self.used.load(Ordering::Relaxed) / 1048576, self.budget / 1048576);
             }
@@ -3396,7 +3399,7 @@ impl Cuda {
         let ptr = match self.alloc_raw(bytes) {
             Some(p) => p,
             None => {
-                if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+                if dbg_flag("ONYXINE_GPU_DEBUG") {
                     eprintln!("[alloc] cudaMalloc failed for {bytes} bytes");
                 }
                 self.used.fetch_sub(bytes, Ordering::Relaxed);
@@ -3479,7 +3482,7 @@ impl Cuda {
         // A/B measurable: stream sync is semantically sufficient (all decode
         // work is on one stream) and on some WDDM stacks measurably cheaper
         // than a full device sync.
-        if std::env::var_os("TENSORHIVE_STREAMSYNC").is_some() {
+        if crate::envcfg::var_os("STREAMSYNC").is_some() {
             if let Some(f) = self.stream_sync {
                 return unsafe { f(self.stream) == 0 };
             }
@@ -3488,8 +3491,8 @@ impl Cuda {
         // after the work actually completes, which dominates the speculative
         // round-trip latency. An event query poll detects completion within
         // microseconds at the cost of one busy core. Default on; disable with
-        // TENSORHIVE_NO_SPINSYNC.
-        if std::env::var_os("TENSORHIVE_NO_SPINSYNC").is_none()
+        // ONYXINE_NO_SPINSYNC.
+        if crate::envcfg::var_os("NO_SPINSYNC").is_none()
             && self.evt_record.is_some()
             && self.evt_query.is_some()
         {
@@ -3746,8 +3749,8 @@ impl Cuda {
             _ => None,
         };
         let v2func = v2name.and_then(|n| self.kernels.get(n)).copied();
-        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
-        let (launch_func, grid, block) = if std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() {
+        let warps: u32 = crate::envcfg::var("GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let (launch_func, grid, block) = if crate::envcfg::var("NO_GEMV_V2").is_err() {
             if let Some(f) = v2func {
                 (f, ((rows + 3) / 4).max(1) as u32, 128)
             } else {
@@ -3870,8 +3873,8 @@ impl Cuda {
             _ => None,
         };
         let v2func = v2name.and_then(|n| self.kernels.get(n)).copied();
-        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
-        let (launch_func, grid, block) = if std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() {
+        let warps: u32 = crate::envcfg::var("GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let (launch_func, grid, block) = if crate::envcfg::var("NO_GEMV_V2").is_err() {
             if let Some(f) = v2func {
                 (f, ((rows + 3) / 4).max(1) as u32, 128)
             } else {
@@ -4232,8 +4235,8 @@ impl Cuda {
             _ => None,
         };
         let v2func = v2name.and_then(|n| self.kernels.get(n)).copied();
-        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
-        let (launch_func, grid, block) = if std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() {
+        let warps: u32 = crate::envcfg::var("GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let (launch_func, grid, block) = if crate::envcfg::var("NO_GEMV_V2").is_err() {
             if let Some(f) = v2func {
                 (f, ((rows + 3) / 4).max(1) as u32, 128)
             } else {
@@ -4291,7 +4294,7 @@ impl Cuda {
         act_stride_d: usize,
         out_mat_stride: usize,
     ) -> bool {
-        let want_rb2 = rows_per % 2 == 0 && std::env::var_os("TENSORHIVE_Q4_NORB2").is_none();
+        let want_rb2 = rows_per % 2 == 0 && crate::envcfg::var_os("Q4_NORB2").is_none();
         let mut rb2 = false;
         let kname = match dtype {
             t if t == quant::GGML_TYPE_Q4_K && row_bytes % 16 == 0 && cols % 256 == 0 => {
@@ -4334,7 +4337,7 @@ impl Cuda {
             Self::arg_i32(&mut a_sd),
             Self::arg_i32(&mut a_oms),
         ];
-        let blk: usize = std::env::var("TENSORHIVE_Q4_GMBLK").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+        let blk: usize = crate::envcfg::var("Q4_GMBLK").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
         let wpb = blk / 32;
         let grid = if rb2 {
             ((rows_total / 2 + wpb - 1) / wpb).max(1) as u32
@@ -4562,7 +4565,7 @@ impl Cuda {
             Self::arg_i32(&mut a_oms),
         ];
         let rows_total = nmat * rows_per;
-        let blk: usize = std::env::var("TENSORHIVE_Q4_GMBLK").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+        let blk: usize = crate::envcfg::var("Q4_GMBLK").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
         let wpb = blk / 32;
         let grid = ((rows_total + wpb - 1) / wpb).max(1) as u32;
         self.launch(kname, grid, blk as u32, 0, &mut args)
@@ -4622,7 +4625,7 @@ impl Cuda {
             Self::arg_i32(&mut a_sd),
             Self::arg_i32(&mut a_ne),
         ];
-        let blk: usize = std::env::var("TENSORHIVE_Q4_GMBLK").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+        let blk: usize = crate::envcfg::var("Q4_GMBLK").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
         let wpb = blk / 32;
         let grid = ((embd + wpb - 1) / wpb).max(1) as u32;
         self.launch(kname, grid, blk as u32, 0, &mut args)
@@ -5142,13 +5145,13 @@ pub fn gemv_batch_dp4a_raw(
     /// The activation stays in f32; the kernel dequantizes weights inline.
     /// q8_0 warp-per-row v2 dispatch: v2bench measured 1036-1286 GB/s vs
     /// 480-680 splitk on the qwen4exp chain shapes, but loses below ~1024
-    /// rows because the rows/4 grid starves the SMs. TENSORHIVE_NO_Q8V2
+    /// rows because the rows/4 grid starves the SMs. ONYXINE_NO_Q8V2
     /// forces the splitk path for A/B.
     fn q8v2_eligible(&self, dtype: u32, rows: usize, cols: usize) -> bool {
         dtype == quant::GGML_TYPE_Q8_0
             && rows >= 1024
             && cols % 32 == 0
-            && std::env::var_os("TENSORHIVE_NO_Q8V2").is_none()
+            && crate::envcfg::var_os("NO_Q8V2").is_none()
             && self.kernels.contains_key("gemv_q8_0_v2")
     }
 
@@ -5167,7 +5170,7 @@ pub fn gemv_batch_dp4a_raw(
         };
         let mut rb2 = false;
         if self.q8v2_eligible(dtype, rows, cols) {
-            if rows % 2 == 0 && std::env::var_os("TENSORHIVE_Q4_NORB2").is_none() {
+            if rows % 2 == 0 && crate::envcfg::var_os("Q4_NORB2").is_none() {
                 kname = "gemv_q8_0_v2_rb2";
                 rb2 = true;
             } else {
@@ -5187,7 +5190,7 @@ pub fn gemv_batch_dp4a_raw(
             Err(_) => return false,
         };
         let nblocks = row_bytes / block_bytes.max(1);
-        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let warps: u32 = crate::envcfg::var("GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         let tq_rb2 = kname == "gemv_tq1_0_splitk_rb2";
         let grid = if tq_rb2 {
             ((rows as u32) + 1) / 2
@@ -5240,7 +5243,7 @@ pub fn gemv_batch_dp4a_raw(
         };
         let mut rb2 = false;
         if self.q8v2_eligible(dtype, rows, cols) {
-            if rows % 2 == 0 && std::env::var_os("TENSORHIVE_Q4_NORB2").is_none() {
+            if rows % 2 == 0 && crate::envcfg::var_os("Q4_NORB2").is_none() {
                 kname = "gemv_q8_0_v2_rb2";
                 rb2 = true;
             } else {
@@ -5260,7 +5263,7 @@ pub fn gemv_batch_dp4a_raw(
             Err(_) => return false,
         };
         let nblocks = row_bytes / block_bytes.max(1);
-        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let warps: u32 = crate::envcfg::var("GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         let tq_rb2 = kname == "gemv_tq1_0_splitk_rb2";
         let grid = if tq_rb2 {
             ((rows as u32) + 1) / 2
@@ -5366,7 +5369,7 @@ pub fn gemv_batch_dp4a_raw(
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             );
-            if dbg_flag("TENSORHIVE_GPU_SYNC_DEBUG") {
+            if dbg_flag("ONYXINE_GPU_SYNC_DEBUG") {
                 let src = match self.stream_sync {
                     Some(f) => f(self.stream),
                     None => -999,
@@ -5374,7 +5377,7 @@ pub fn gemv_batch_dp4a_raw(
                 eprintln!("[gpu-launch] {kname} grid={grid} block={block} rc={rc} sync={src}");
                 return rc == 0 && src == 0;
             }
-            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+            if dbg_flag("ONYXINE_GPU_DEBUG") {
                 eprintln!("[gpu-launch] {kname} grid={grid} block={block} rc={rc}");
             }
             rc == 0
@@ -5442,7 +5445,7 @@ pub fn gemv_batch_dp4a_raw(
 
     /// Start capturing launches on the stream into a graph.
     pub fn begin_capture(&self) -> bool {
-        let mode: i32 = std::env::var("TENSORHIVE_CAPTURE_MODE")
+        let mode: i32 = crate::envcfg::var("CAPTURE_MODE")
             .ok().and_then(|v| v.parse().ok()).unwrap_or(1);
         match self.begin_capture {
             Some(f) => {
@@ -6441,7 +6444,7 @@ pub fn gemv_batch_dp4a_raw(
         }
         // Debug/verification gate: force the single-pass paged kernel so the
         // decode attention reduction order matches prefill bit-for-bit.
-        if std::env::var("TENSORHIVE_NO_PSK").is_ok() {
+        if crate::envcfg::var("NO_PSK").is_ok() {
             return false;
         }
         if !self.kernels.contains_key("attn_paged_sk") || !self.kernels.contains_key("attn_paged_sk_comb") {
@@ -6653,8 +6656,8 @@ pub fn gemv_batch_dp4a_raw(
             _ => None,
         };
         let v2func = v2name.and_then(|n| self.kernels.get(n)).copied();
-        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
-        let (launch_func, grid, block) = if std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() {
+        let warps: u32 = crate::envcfg::var("GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let (launch_func, grid, block) = if crate::envcfg::var("NO_GEMV_V2").is_err() {
             if let Some(f) = v2func {
                 // one warp per row, four warps per block
                 (f, ((rows + 3) / 4).max(1) as u32, 128)
@@ -7249,7 +7252,7 @@ pub fn gemv_batch_dp4a_raw(
             }
         }
         let t_gemm = std::time::Instant::now();
-        let ph = dbg_flag("TENSORHIVE_PHASE");
+        let ph = dbg_flag("ONYXINE_PHASE");
         if ph { unsafe { (self.sync)() }; }
         let alpha = 1.0f32;
         let beta = 0.0f32;
@@ -7353,7 +7356,7 @@ fn weight_ref(
             };
             self.used.fetch_sub(old_bytes, Ordering::Relaxed);
         }
-        if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+        if dbg_flag("ONYXINE_GPU_DEBUG") {
             eprintln!("[gpu-upload] {name} rows={rows} cols={cols}");
         }
         let w = DevTensor { ptr, rows, cols, kind: want, row_bytes, nblocks };
@@ -7669,7 +7672,7 @@ fn weight_ref(
             Some(f) => *f,
             None => return false,
         };
-        let func = if std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() {
+        let func = if crate::envcfg::var("NO_GEMV_V2").is_err() {
             v2name.and_then(|n| self.kernels.get(n)).copied().unwrap_or(fallback)
         } else {
             fallback
@@ -7681,7 +7684,7 @@ fn weight_ref(
         // grid shape applies only when the v3 kernel was actually selected;
         // for q2k/q3k the v3 kernel is the only batch kernel in existence.
         let q235 = q23 || v2name == Some("gemv_q5_k_batchv3");
-        let v3 = v3n && std::env::var("TENSORHIVE_NO_GEMV_V2").is_err() && (func != fallback || q235);
+        let v3 = v3n && crate::envcfg::var("NO_GEMV_V2").is_err() && (func != fallback || q235);
         let qf = match self.kernels.get("quantize_q8_batch") {
             Some(f) => *f,
             None => return false,
@@ -7820,7 +7823,7 @@ fn weight_ref(
         };
         let mut rb2 = false;
         if self.q8v2_eligible(dtype, rows, cols) {
-            if rows % 2 == 0 && std::env::var_os("TENSORHIVE_Q4_NORB2").is_none() {
+            if rows % 2 == 0 && crate::envcfg::var_os("Q4_NORB2").is_none() {
                 kname = "gemv_q8_0_v2_rb2";
                 rb2 = true;
             } else {
@@ -7839,7 +7842,7 @@ fn weight_ref(
             Ok(n) => n / block_bytes,
             Err(_) => return false,
         };
-        if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+        if dbg_flag("ONYXINE_GPU_DEBUG") {
             eprintln!("[gpu-gemv] {name} begin");
         }
                 let w = match self.weight_ref(name, rows, cols, dtype, bytes, Kind::Quant) {
@@ -7847,7 +7850,7 @@ fn weight_ref(
             None => return false,
         };
 
-        let warps: u32 = std::env::var("TENSORHIVE_GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
+        let warps: u32 = crate::envcfg::var("GEMV_WARPS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16);
         let tq_rb2 = kname == "gemv_tq1_0_splitk_rb2";
         let grid = if tq_rb2 {
             ((rows as u32) + 1) / 2
@@ -7874,7 +7877,7 @@ fn weight_ref(
             Self::arg_i32(&mut a_rb),
             Self::arg_i32(&mut a_nb),
         ];
-        if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+        if dbg_flag("ONYXINE_GPU_DEBUG") {
             eprintln!("[gpu-gemv] {name} {rows}x{cols}");
         }
         let rc = unsafe {
@@ -7892,7 +7895,7 @@ fn weight_ref(
                 std::ptr::null_mut(),
             )
         };
-        if rc != 0 && dbg_flag("TENSORHIVE_GPU_DEBUG") {
+        if rc != 0 && dbg_flag("ONYXINE_GPU_DEBUG") {
             eprintln!("[gpu-gemv] {name} LAUNCH FAILED rc={rc} kname={kname} grid={grid} warps={warps} xptr={:?} yptr={:?}", x.ptr(), y.ptr());
         }
         rc == 0
@@ -8592,19 +8595,19 @@ mod tests {
     /// Split-K paged decode attention must match the reference single-block kernel.
     #[test]
     fn attn_paged_sk_matches_batch() {
-        // TENSORHIVE_NO_PSK gates the wrapper under test, so a leaked pin from
+        // ONYXINE_NO_PSK gates the wrapper under test, so a leaked pin from
         // a concurrently running engine test would fail the launch asserts
         // rather than the numerics. Serialize and sanitize.
         let _gpu = crate::engine::tests::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let saved_psk = std::env::var("TENSORHIVE_NO_PSK").ok();
-        unsafe { std::env::remove_var("TENSORHIVE_NO_PSK") };
+        let saved_psk = crate::envcfg::var("NO_PSK").ok();
+        unsafe { std::env::remove_var("ONYXINE_NO_PSK") };
         struct PskRestore(Option<String>);
         impl Drop for PskRestore {
             fn drop(&mut self) {
                 unsafe {
                     match &self.0 {
-                        Some(v) => std::env::set_var("TENSORHIVE_NO_PSK", v),
-                        None => std::env::remove_var("TENSORHIVE_NO_PSK"),
+                        Some(v) => std::env::set_var("ONYXINE_NO_PSK", v),
+                        None => std::env::remove_var("ONYXINE_NO_PSK"),
                     }
                 }
             }

@@ -1,5 +1,5 @@
 fn main() {
-    let g = tensorhive::gguf::Gguf::open(std::path::Path::new("D:/models/qwen4/Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf")).unwrap();
+    let g = onyxine::gguf::Gguf::open(std::path::Path::new("D:/models/qwen4/Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf")).unwrap();
     for n in [
         "blk.0.hc_attn_down_inject.weight", "blk.0.hc_attn_up.weight",
         "blk.0.hc_ffn_down_inject.weight", "blk.0.hc_ffn_up.weight",
@@ -12,7 +12,7 @@ fn main() {
     ] {
         match g.tensor(n) {
             Some(t) => println!("{n}: dtype {} dims {:?}",
-                tensorhive::quant::type_name(t.dtype), t.dims),
+                onyxine::quant::type_name(t.dtype), t.dims),
             None => println!("{n}: MISSING"),
         }
     }

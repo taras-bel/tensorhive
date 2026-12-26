@@ -8,11 +8,11 @@ use std::time::Instant;
 
 #[cfg(windows)]
 fn main() {
-    let cu = match tensorhive::cuda::Cuda::load() {
+    let cu = match onyxine::cuda::Cuda::load() {
         Some(c) if c.device_ready() => c,
         _ => { println!("no cuda"); return; }
     };
-    tensorhive::tier::enable_lock_memory_privilege();
+    onyxine::tier::enable_lock_memory_privilege();
     use windows_sys::Win32::System::Memory::{
         VirtualAlloc, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_READWRITE,
     };
@@ -110,12 +110,12 @@ fn main() {
     let stop2 = stop.clone();
     struct SendPtr(usize);
     unsafe impl Send for SendPtr {}
-    let cu_ptr = SendPtr(&cu as *const tensorhive::cuda::Cuda as usize);
+    let cu_ptr = SendPtr(&cu as *const onyxine::cuda::Cuda as usize);
     let dev_ptr = SendPtr(dev as usize);
     let stream_ptr = SendPtr(stream as usize);
     let base_ptr = SendPtr(p as usize);
     let dma_thread = std::thread::spawn(move || {
-        let cu = unsafe { &*(cu_ptr.0 as *const tensorhive::cuda::Cuda) };
+        let cu = unsafe { &*(cu_ptr.0 as *const onyxine::cuda::Cuda) };
         let dev = dev_ptr.0 as *mut std::ffi::c_void;
         let stream = stream_ptr.0 as *mut std::ffi::c_void;
         let base = base_ptr.0 as *mut u8;

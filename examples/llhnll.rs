@@ -9,8 +9,8 @@
 // Output: llhnll.jsonl rows {"cfg","mean_nll","n"}
 
 use std::sync::Arc;
-use tensorhive::model::Model;
-use tensorhive::reffwd::RefFwd;
+use onyxine::model::Model;
+use onyxine::reffwd::RefFwd;
 
 fn nll_of(model: &Arc<Model>, force_norm: bool, prompt_ids: &[u32], cont_ids: &[u32]) -> (f64, usize) {
     let total = prompt_ids.len() + cont_ids.len();
