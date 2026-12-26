@@ -52,7 +52,11 @@ jobs:
           - os: windows-2022
             asset: tensorhive-x86_64-windows.zip
             exe_suffix: .exe
-          - os: ubuntu-latest
+          # ubuntu-24.04 pinned deliberately: ubuntu-latest is migrating to
+          # 26.04 (Oct-Nov 2026) where libxml2.so.2 no longer exists in any
+          # package — the CUDA installer binary links it and cannot run
+          # there at all. Shipping reproducibility beats runner freshness.
+          - os: ubuntu-24.04
             asset: tensorhive-x86_64-linux.tar.gz
             exe_suffix: ""
           - os: macos-latest
