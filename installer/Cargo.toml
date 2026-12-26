@@ -28,3 +28,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[features]
+# Default-on keeps the manual packaging flow unchanged: the wizard embeds the
+# release binaries. CI tests build with --no-default-features so the crate
+# compiles before any engine binary exists (chicken-and-egg).
+default = ["embed-payloads"]
+embed-payloads = []

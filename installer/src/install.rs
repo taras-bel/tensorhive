@@ -8,12 +8,21 @@ use std::path::{Path, PathBuf};
 /// The engine and GUI binaries are embedded — one exe is the whole setup.
 /// Build order: `cargo build --release` in repo root, then in desktop/,
 /// then this crate.
+#[cfg(feature = "embed-payloads")]
 const ENGINE_EXE: &[u8] = include_bytes!("../../target/release/tensorhive.exe");
+#[cfg(not(feature = "embed-payloads"))]
+const ENGINE_EXE: &[u8] = b"";
+#[cfg(feature = "embed-payloads")]
 const GUI_EXE: &[u8] = include_bytes!("../../desktop/target/release/tensorhive-gui.exe");
+#[cfg(not(feature = "embed-payloads"))]
+const GUI_EXE: &[u8] = b"";
 /// CUDA runtime the engine dlopens at startup. cublas is deliberately NOT
 /// embedded: it is half a gigabyte of dlls that only accelerate wide-batch
 /// prefill — decode, the tensorhive specialty, never touches it.
+#[cfg(feature = "embed-payloads")]
 const CUDART_DLL: &[u8] = include_bytes!("../../redist/cudart64_13.dll");
+#[cfg(not(feature = "embed-payloads"))]
+const CUDART_DLL: &[u8] = b"";
 
 const REPO_ZIP: &str = "https://codeload.github.com/taras-bel/tensorhive/zip/refs/heads/main";
 
@@ -431,4 +440,63 @@ fn fetch_tools(dir: &Path, log: &mut dyn FnMut(Log)) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(&tmp);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_target(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tensorhive-installer-test-{}-{}",
+            std::process::id(),
+            tag
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn install_writes_payload_layout() {
+        // The no-frills install: no shortcuts, no PATH, no elevation, no
+        // network — just the payload files and side files. Must complete
+        // with an empty error list even when the embedded payloads are
+        // empty (crate built --no-default-features, the CI shape).
+        let dir = temp_target("layout");
+        let opts = Options {
+            dir: dir.clone(),
+            grant_large_pages: false,
+            shortcuts: false,
+            add_to_path: false,
+            fetch_tools: false,
+        };
+        let mut log_count = 0usize;
+        let summary = run(&opts, &mut |_l| log_count += 1);
+        assert!(summary.errors.is_empty(), "unexpected errors: {:?}", summary.errors);
+        for name in ["tensorhive.exe", "tensorhive-gui.exe", "cudart64_13.dll", "README.txt", "uninstall.cmd"] {
+            assert!(dir.join(name).is_file(), "missing installed file {name}");
+        }
+        assert!(log_count > 0, "no progress was logged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_reports_unwritable_dir_as_error_not_panic() {
+        // A path inside a file (not a directory) can never be created —
+        // the installer must surface that in Summary.errors, not panic.
+        let anchor = temp_target("anchor");
+        std::fs::create_dir_all(&anchor).unwrap();
+        let file = anchor.join("plain-file");
+        std::fs::write(&file, b"x").unwrap();
+        let opts = Options {
+            dir: file.join("impossible-child"),
+            grant_large_pages: false,
+            shortcuts: false,
+            add_to_path: false,
+            fetch_tools: false,
+        };
+        let summary = run(&opts, &mut |_| {});
+        assert!(!summary.errors.is_empty(), "expected errors for an impossible install dir");
+        let _ = std::fs::remove_dir_all(&anchor);
+    }
 }

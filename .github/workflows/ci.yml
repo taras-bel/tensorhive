@@ -3,14 +3,31 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+  schedule:
+    # Nightly lane for the platforms that cannot fit the blocking path
+    # (see macos below — the queue eats the entire 15 minute job timeout).
+    - cron: '17 3 * * *'
+
+# Pushes to main must run to completion even when PRs keep landing —
+# a cancelled main run is a hole in the "5 green in a row" release gate.
+# PR runs may be superseded by newer pushes to the same PR.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build-and-test:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        # macOS moved to the nightly/dispatch lane: every recent macos run
+        # died in the runner queue after exactly 15m00s without executing a
+        # single step, and this engine is CUDA/CPU — macOS is not a target
+        # worth blocking every PR on.
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -19,8 +36,41 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
+  check-examples:
+    # The examples/ lab fleet (106 probes behind required-features="lab")
+    # bitrots fast when nothing compiles it — one stale capbisect call was
+    # the compile error that turned CI red for weeks. cargo test no longer
+    # builds them by design, so this job is the only thing keeping them real.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check lab examples
+        run: cargo check --examples --features lab
+
+  check-desktop-installer:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Desktop unit tests
+        run: cargo test --manifest-path desktop/Cargo.toml
+      - name: Installer tests (payload-free build)
+        # embed-payloads makes the installer crate depend on release binaries
+        # that cannot exist yet — the feature gate breaks the chicken-and-egg.
+        run: cargo test --manifest-path installer/Cargo.toml --no-default-features
+
   check-ios-engine:
-    runs-on: macos-latest
+    # cargo check needs only the rust-std component for the target, not Xcode —
+    # runs fine on ubuntu and avoids the macos queue entirely.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -31,6 +81,7 @@ jobs:
 
   check-mobile:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,3 +96,17 @@ jobs:
         working-directory: mobile
       - name: Rust check (Tauri shell)
         run: cargo check --manifest-path mobile/src-tauri/Cargo.toml
+
+  macos-lane:
+    # Only scheduled or manually dispatched — never blocks a PR. If macOS
+    # runners ever leave the queue starvation, this is where the signal is.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Unit + synthetic MoE tests
+        run: cargo test --release
+      - name: Build release binary
+        run: cargo build --release

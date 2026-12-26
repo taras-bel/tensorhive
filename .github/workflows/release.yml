@@ -1,9 +1,21 @@
 name: release
 
-# Cut a release by pushing a tag:  git tag v0.1.0 && git push --tags
-# or run manually from the Actions tab (workflow_dispatch). Tests are
-# deliberately NOT in this pipeline — they are hardware-sensitive and
-# owned by ci.yml; this pipeline's only job is portable binaries.
+# Cut a release by pushing a tag:  git tag v0.2.1 && git push --tags
+# or run manually from the Actions tab (workflow_dispatch publishes a
+# clearly-named dev prerelease).
+#
+# Pipeline contract after v0.2.0 (which shipped with 129 of 204 kernels in
+# the embedded PTX and no verification anywhere):
+#   1. test-gate: the full test suite passes BEFORE anything is packaged;
+#   2. nvcc is installed on windows/linux — the embedded PTX is compiled
+#      from the kernels.cu OF THE TAGGED COMMIT, staleness is impossible;
+#   3. a static kernel-count proof compares .entry count inside the BUILT
+#      BINARY against __global__ count in kernels.cu — no GPU needed;
+#   4. cudart is copied strictly (no silent || true) and verified on disk;
+#   5. SHA256SUMS covers every asset.
+# What CI cannot do: GPU smoke. `tensorhive preflight` on real hardware is
+# the manual pre-publish gate (see EXECUTION_PLAN T0-04).
+
 on:
   push:
     tags: ["v*"]
@@ -13,7 +25,21 @@ permissions:
   contents: write
 
 jobs:
+  test-gate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Unit + synthetic MoE tests
+        run: cargo test --release
+
   build:
+    needs: test-gate
     strategy:
       fail-fast: false
       matrix:
@@ -28,12 +54,37 @@ jobs:
             asset: tensorhive-aarch64-macos.tar.gz
             exe_suffix: ""
     runs-on: ${{ matrix.os }}
+    # macOS runners queue-starve (15+ minutes before a single step); the
+    # timeout is generous so a slow start is not a false failure.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+
+      - name: Install CUDA toolkit
+        if: runner.os != 'macOS'
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cache-on-failure: true
+          cuda: '13.0.2'
+
+      - name: nvcc sanity
+        if: runner.os != 'macOS'
+        run: nvcc --version
+
+      - name: Tag matches crate version
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          case "$TAG" in
+            v*) ;;
+            *) echo "manual run on '$TAG' — version consistency check skipped"; exit 0 ;;
+          esac
+          PKG=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$PKG" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $PKG — bump the crate versions before tagging"
+            exit 1
+          fi
+          echo "version consistency: $TAG == v$PKG"
 
       # Same windowing/GL surface opaline's CI documented — cpui needs
       # these headers on linux or the GUI crate does not compile.
@@ -50,42 +101,111 @@ jobs:
       - name: Build GUI
         run: cargo build --release --manifest-path desktop/Cargo.toml
 
+      - name: Build installer (embeds engine+gui)
+        if: runner.os == 'Windows'
+        run: cargo build --release --manifest-path installer/Cargo.toml
+
+      # Static kernel-count proof, no GPU required: the embedded PTX must
+      # contain every kernel the CUDA sources export. v0.2.0 would have
+      # died here (129 visible entries against 204 declared globals).
+      # kernels.ptx AND kernels-base.ptx are both embedded, so the binary
+      # carries at least 2x the source count (plus the mmq module entries).
+      - name: Verify embedded kernel count
+        shell: bash
+        run: |
+          EXPECTED=$(grep -c 'extern "C" __global__' src/cuda/kernels.cu)
+          BIN="target/release/tensorhive${{ matrix.exe_suffix }}"
+          ENTRIES=$(grep -a -o '\.entry ' "$BIN" | wc -l)
+          echo "kernels.cu exports: $EXPECTED — .entry strings in binary: $ENTRIES"
+          NEED=$((EXPECTED * 2))
+          if [ "$ENTRIES" -lt "$NEED" ]; then
+            echo "::error::embedded PTX is incomplete: $ENTRIES .entry strings < $NEED expected (2 x $EXPECTED for main+base modules). Refusing to package another v0.2.0."
+            exit 1
+          fi
+          echo "kernel-count proof PASS ($ENTRIES >= $NEED)"
+
       - name: Package (windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           mkdir stage
           cp "target/release/tensorhive${{ matrix.exe_suffix }}" stage/
-          cp "desktop/target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/ 2>/dev/null || \
-          cp "target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/
+          cp "desktop/target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/
+          cp installer/target/release/tensorhive-setup.exe stage/
           # CUDA runtime redistributable: users without the toolkit still get
           # the full GPU path (driver's nvcuda.dll JITs the embedded PTX).
+          # STRICT copy — v0.2.0 shipped a zip without the dll because of the
+          # silent `|| true` here; if the redist is missing the release is
+          # broken BY DEFINITION and the pipeline must say so.
+          cp redist/cudart64_13.dll stage/
+          test -f stage/cudart64_13.dll || { echo "::error::cudart64_13.dll missing from stage"; exit 1; }
           # cublas is deliberately NOT shipped — 550MB of cublasLt buys prefill
           # GEMM acceleration only, while decode never touches it; the engine
           # degrades gracefully when the dlls are absent.
-          cp redist/cudart64_13.dll stage/ 2>/dev/null || true
           cd stage && 7z a "../${{ matrix.asset }}" ./*
 
-      - name: Package (unix)
-        if: runner.os != 'Windows'
+      - name: Package (linux)
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
           mkdir stage
           cp "target/release/tensorhive${{ matrix.exe_suffix }}" stage/
-          cp "desktop/target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/ 2>/dev/null || \
-          cp "target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/
-          chmod +x stage/*
+          cp "desktop/target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/
+          # libcudart bundled flat next to the binary — cuda.rs dlopens the
+          # executable's directory FIRST, so users without any toolkit get the
+          # exact runtime this release was verified against. -P preserves the
+          # soname symlink instead of duplicating the payload.
+          cp -P "$CUDA_PATH"/lib64/libcudart.so.13* stage/
+          test -f stage/libcudart.so.13 || { echo "::error::libcudart.so.13 missing from stage"; exit 1; }
+          chmod +x stage/tensorhive stage/tensorhive-gui
           tar -czf "${{ matrix.asset }}" -C stage .
 
+      - name: Package (macos)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir stage
+          cp "target/release/tensorhive${{ matrix.exe_suffix }}" stage/
+          cp "desktop/target/release/tensorhive-gui${{ matrix.exe_suffix }}" stage/ 2>/dev/null || true
+          chmod +x stage/* 2>/dev/null || true
+          tar -czf "${{ matrix.asset }}" -C stage .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.os }}
+          path: ${{ matrix.asset }}
+          retention-days: 5
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.zip *.tar.gz > SHA256SUMS 2>/dev/null || sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+
       # gh CLI is preinstalled on every GitHub runner — one less
-      # third-party action in the supply chain. The release is created
-      # as a PRERELEASE: the engine is still being polished, and the
-      # honest marking costs nothing.
+      # third-party action in the supply chain. Uniform prerelease policy:
+      # everything is a prerelease until the joint-live benchmark gates of
+      # EXECUTION_PLAN T7 pass on real hardware.
       - name: Publish release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME:-manual-dev}"
-          gh release create "$TAG" "${{ matrix.asset }}" \
+          TAG="${GITHUB_REF_NAME}"
+          case "$TAG" in
+            v*) ;;
+            *) TAG="dev-build-${GITHUB_RUN_NUMBER}" ;;
+          esac
+          gh release create "$TAG" dist/* \
             --title "$TAG" --prerelease --generate-notes 2>/dev/null || \
-          gh release upload "$TAG" "${{ matrix.asset }}" --clobber
+          gh release upload "$TAG" dist/* --clobber

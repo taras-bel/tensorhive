@@ -53,13 +53,22 @@ shape); generic-architecture models get continuous batching.
 ## Requirements
 
 - **Windows/Linux/macOS**, x86_64 or aarch64.
-- **NVIDIA GPU optional.** The Windows package bundles the CUDA 13 runtime
-  (driver r580+ required); without a GPU or without the runtime the engine
-  falls back to CPU automatically — slower but fully functional.
+- **NVIDIA GPU optional, Turing (sm_75) or newer for custom kernels.** The
+  Windows package bundles the CUDA 13 runtime (driver r580+ required);
+  without a GPU or without the runtime the engine falls back to CPU
+  automatically — slower but fully functional.
   PTX for the compute kernels is embedded in the binary; no CUDA toolkit
-  installation is needed. Optional cuBLAS acceleration (batched prefill
+  installation is needed. CUDA 13 no longer emits pre-Turing PTX targets,
+  so Pascal/Volta cards (GTX 10 series, TITAN V) cannot JIT the embedded
+  kernels: the engine detects this at startup, prints an explicit
+  unsupported-hardware line, and runs the CPU path — it never silently
+  loads an empty module. Optional cuBLAS acceleration (batched prefill
   GEMM in the generic path) activates if the CUDA toolkit happens to be
   installed — decode never depends on it.
+- **Verify the GPU path after install:** `tensorhive preflight` loads the
+  embedded kernel module exactly the way the engines do and exits non-zero
+  if any required kernel is missing (run `tensorhive devices` for the
+  shorter version).
 - RAM: the engine sizes its expert slabs to what the machine can actually
   spare (measured free memory minus reserve), so it degrades gracefully on
   smaller machines instead of thrashing.
@@ -91,8 +100,16 @@ login). The engine runs fine without it, just slower on the RAM tier.
 ## Environment highlights
 
 - `TENSORHIVE_Q4_NOGPU=1` — force CPU-only (useful for validation)
+- `TENSORHIVE_GPU_STRICT=1` — treat an unusable CUDA device path (missing
+  kernels, module JIT failure) as a hard startup error instead of the
+  default CPU fallback; use this when a silent 3 tok/s host path is worse
+  than no answer at all
 - `TENSORHIVE_Q4_EXPCACHE_MB` — VRAM expert cache size (default: derived from free VRAM)
 - `TENSORHIVE_Q4_SLABRESERVE_MB` — RAM reserved from expert slabs (default 4096)
+
+Boolean environment variables follow one rule everywhere in the engine:
+mere presence means nothing, the VALUE decides — `=1`/`true`/`yes`/`on`
+enable, `=0`/`false`/`no`/`off` disable, anything else is the default.
 
 ## Building from source
 
@@ -101,9 +118,15 @@ cargo build --release
 cargo build --release --manifest-path desktop/Cargo.toml
 ```
 
-CUDA kernels are compiled by nvcc when a toolkit is present; otherwise the
-build falls back to the vendored precompiled PTX — GPU support is complete
-either way.
+CUDA kernels are compiled by nvcc when a toolkit is present, and a nvcc
+error FAILS the build — the fallback exists only for toolkit-less machines,
+never as a way to ship stale kernels. Without nvcc the build uses the
+vendored precompiled PTX, but only after verifying its freshness manifest
+against the current CUDA sources (a stale vendored blob is a hard error,
+not a silent 129-of-204-kernels binary — that exact mismatch shipped as
+v0.2.0 and is the reason for the contract). Maintainers refresh the vendored
+payload after kernel work with `TENSORHIVE_PTX_REFRESH=1 cargo build --release`
+on a toolkit machine and commit the regenerated `src/cuda/prebuilt/`.
 
 ## License notes
 

@@ -442,12 +442,30 @@ fn open_lib(dir: &str, names: &[&str]) -> Option<Library> {
     None
 }
 
+/// Directory of the running executable — release bundles ship the CUDA
+/// runtime flat next to the binary. Windows finds those through the
+/// application-directory DLL search order automatically; linux dlopen with a
+/// bare soname never looks beside the binary (no RPATH in a dlopen), so the
+/// $ORIGIN-equivalent directory must be tried explicitly, and FIRST — the
+/// bundled bits are the exact ones the release was verified against.
+fn exe_dir() -> Option<String> {
+    std::env::current_exe()
+        .ok()?
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
 fn load_cudart() -> Option<Library> {
     let names: &[&str] = if cfg!(windows) {
         &["cudart64_13.dll", "cudart64_12.dll", "cudart64_11.dll"]
     } else {
         &["libcudart.so.13", "libcudart.so.12", "libcudart.so"]
     };
+    if let Some(dir) = exe_dir() {
+        if let Some(l) = open_lib(&dir, names) {
+            return Some(l);
+        }
+    }
     for dir in cuda_dirs() {
         if let Some(l) = open_lib(&dir, names) {
             return Some(l);
@@ -462,6 +480,11 @@ fn load_cublas() -> Option<Library> {
     } else {
         &["libcublas.so.13", "libcublas.so.12", "libcublas.so"]
     };
+    if let Some(dir) = exe_dir() {
+        if let Some(l) = open_lib(&dir, names) {
+            return Some(l);
+        }
+    }
     for dir in cuda_dirs() {
         if let Some(l) = open_lib(&dir, names) {
             return Some(l);
@@ -1305,14 +1328,6 @@ impl Cuda {
     /// failed to resolve.
     pub fn missing_kernels(&self) -> &[&'static str] {
         &self.missing_kernels
-    }
-
-    /// True when the named kernel resolved to a non-null function handle.
-    pub fn has_kernel(&self, name: &str) -> bool {
-        self.kernels
-            .get(name)
-            .map(|f| !f.is_null())
-            .unwrap_or(false)
     }
 
     /// The gate every model loader must pass before allocating device
