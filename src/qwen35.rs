@@ -323,20 +323,33 @@ pub struct Hadamard {
 }
 
 impl Hadamard {
-    pub fn from_gguf(g: &Gguf) -> Option<Self> {
-        let mode = g.get_str("prism.hadamard.sign_mode")?;
+    /// `Ok(None)` means the model genuinely has no prism transform; a model
+    /// whose metadata DECLARES the transform but in a shape we do not support
+    /// is a hard error. Before the T1-08 fix the unsupported shapes printed
+    /// "weights will be wrong" and inference continued on corrupted weights.
+    pub fn from_gguf(g: &Gguf) -> Result<Option<Self>> {
+        let Some(mode) = g.get_str("prism.hadamard.sign_mode") else {
+            return Ok(None);
+        };
         if mode != "explicit-post" {
-            eprintln!("[qwen35] hadamard sign_mode {mode} unsupported — weights will be wrong");
-            return None;
+            bail!(
+                "qwen35: hadamard sign_mode '{mode}' is declared but unsupported — \
+                 refusing to run on wrong weights (supported: explicit-post)"
+            );
         }
         let block = g.get_u64("prism.hadamard.block_size").unwrap_or(0) as usize;
         if block == 0 || (block & (block - 1)) != 0 {
-            eprintln!("[qwen35] hadamard bad block_size {block}");
-            return None;
+            bail!("qwen35: hadamard block_size {block} is not a non-zero power of two");
         }
-        let widths = g.get_array("prism.hadamard.sign_widths")?;
-        let values = g.get_array("prism.hadamard.sign_values")?;
-        let names_arr = g.get_array("prism.hadamard.weight_names")?;
+        let widths = g
+            .get_array("prism.hadamard.sign_widths")
+            .ok_or_else(|| anyhow::anyhow!("qwen35: sign_mode declared but sign_widths missing"))?;
+        let values = g
+            .get_array("prism.hadamard.sign_values")
+            .ok_or_else(|| anyhow::anyhow!("qwen35: sign_mode declared but sign_values missing"))?;
+        let names_arr = g
+            .get_array("prism.hadamard.weight_names")
+            .ok_or_else(|| anyhow::anyhow!("qwen35: sign_mode declared but weight_names missing"))?;
         let widths: Vec<usize> = widths
             .iter()
             .filter_map(|v| match v {
@@ -356,8 +369,9 @@ impl Hadamard {
         let mut off = 0usize;
         for &w in &widths {
             if w % block != 0 || off + w > values.len() {
-                eprintln!("[qwen35] hadamard sign width {w} invalid");
-                return None;
+                bail!(
+                    "qwen35: hadamard sign width {w} is not block-aligned or overruns sign_values"
+                );
             }
             signs.insert(w, values[off..off + w].to_vec());
             off += w;
@@ -370,7 +384,7 @@ impl Hadamard {
             })
             .collect();
         if names.is_empty() {
-            return None;
+            bail!("qwen35: hadamard weight_names is declared but empty");
         }
         let h = Self {
             block,
@@ -386,7 +400,7 @@ impl Hadamard {
             h.block,
             h.signs.keys().collect::<Vec<_>>()
         );
-        Some(h)
+        Ok(Some(h))
     }
 
     /// In-place fast Walsh-Hadamard butterfly on one chunk (length must be a
@@ -508,7 +522,7 @@ impl Q35Exp {
                 .map_err(|e| anyhow::anyhow!(e))?
                 .map(Arc::new)
         };
-        let had = Hadamard::from_gguf(&g);
+        let had = Hadamard::from_gguf(&g)?;
         let w = Q35Weights { g, cuda, had };
         let mut e = Self {
             cfg,
