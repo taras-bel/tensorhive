@@ -106,6 +106,10 @@ impl G4Config {
 pub struct G4Weights {
     pub g: Gguf,
     pub cuda: Option<Arc<crate::cuda::Cuda>>,
+    /// Dequantized-once small vectors (the *norm.weight family). Before this
+    /// cache every token of every layer re-dequantized the same norm bytes
+    /// with a fresh heap allocation — hundreds of allocs per token.
+    norm_cache: std::collections::HashMap<String, Arc<Vec<f32>>>,
 }
 
 impl G4Weights {
@@ -185,13 +189,16 @@ impl G4Weights {
         Ok(out)
     }
 
-    pub fn vec_f32(&self, name: &str) -> Result<Vec<f32>> {
+    pub fn vec_f32(&self, name: &str) -> Result<Arc<Vec<f32>>> {
+        if let Some(v) = self.norm_cache.get(name) {
+            return Ok(v.clone());
+        }
         let t = self.t(name)?;
         let n: usize = t.dims.iter().product::<u64>() as usize;
         let data = self.g.tensor_bytes(t)?;
         let mut out = vec![0f32; n];
         quant::dequant(t.dtype, data, &mut out)?;
-        Ok(out)
+        Ok(Arc::new(out))
     }
 }
 
@@ -285,8 +292,28 @@ impl G4Exp {
                 .map_err(|e| anyhow::anyhow!(e))?
                 .map(Arc::new)
         };
-        let w = G4Weights { g, cuda };
-        let rope_full = w.vec_f32("rope_freqs.weight").unwrap_or_default();
+        // Eagerly dequantize the small per-layer norm vectors once: the hot
+        // path used to re-dequant them with a fresh heap allocation on every
+        // token of every layer. Size-guarded so an unexpectedly large tensor
+        // named *_norm.weight never inflates memory.
+        let mut norm_cache = std::collections::HashMap::new();
+        for t in &g.tensors {
+            if !t.name.ends_with("_norm.weight") {
+                continue;
+            }
+            let n: usize = t.dims.iter().product::<u64>() as usize;
+            if n == 0 || n > 65536 {
+                continue;
+            }
+            if let Ok(data) = g.tensor_bytes(t) {
+                let mut out = vec![0f32; n];
+                if quant::dequant(t.dtype, data, &mut out).is_ok() {
+                    norm_cache.insert(t.name.clone(), Arc::new(out));
+                }
+            }
+        }
+        let w = G4Weights { g, cuda, norm_cache };
+        let rope_full = w.vec_f32("rope_freqs.weight").map(|v| (*v).clone()).unwrap_or_default();
         let mut layer_scale = Vec::with_capacity(cfg.n_layer);
         for l in 0..cfg.n_layer {
             let v = w.vec_f32(&format!("blk.{l}.layer_output_scale.weight"))?;
