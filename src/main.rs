@@ -2549,8 +2549,26 @@ fn generate_qwen35(
     };
     let t_prefill = std::time::Instant::now();
     let mut logits = Vec::new();
-    for &t in &ids {
-        fwd(&eng, &mut st, t, &mut logits)?;
+    // Only the FINAL prefill position's logits are ever consumed (they seed
+    // the first generated token). The device path used to download the full
+    // vocab-width logits vector for EVERY prompt token — hundreds of KB of
+    // PCIe traffic per token, plus a hard sync that serialized the whole
+    // prefill. Non-final positions now enqueue their forward and move on;
+    // errors still surface at the final position's sync+readback.
+    for (i, &t) in ids.iter().enumerate() {
+        if i + 1 == ids.len() {
+            fwd(&eng, &mut st, t, &mut logits)?;
+        } else if dev.is_some() {
+            let emb = eng.w.embedding_row(t, eng.cfg.n_embd)?;
+            let d = dev.as_ref().unwrap();
+            if !d.forward_step(&emb, st.pos) {
+                anyhow::bail!("qwen35 device forward failed at pos {}", st.pos);
+            }
+            st.pos += 1;
+        } else {
+            let mut discard = Vec::new();
+            fwd(&eng, &mut st, t, &mut discard)?;
+        }
     }
     let prefill_ms = t_prefill.elapsed().as_millis();
 
