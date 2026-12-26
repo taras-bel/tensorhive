@@ -243,9 +243,29 @@ fn unknown_arch_is_semantic_gap_not_structural() {
 
 #[test]
 fn gemma_family_extraction_and_softcapping() {
-    let head = HeadBuilder::dense("gemma2")
+    // Final-logit softcapping is implemented in the shared forward paths and
+    // must NOT be flagged; attention-score softcapping is a different operator
+    // and remains a semantic blocker. The test covers both halves of that
+    // design contract.
+    let final_only = HeadBuilder::dense("gemma2")
         .meta("gemma2.embedding_length", u64v(64))
         .meta("gemma2.attention.final_logit_softcapping", MetaValue::F32(30.0))
+        .build();
+    let (rf, vf) = verdict(&final_only);
+    assert!(
+        rf.softcap_keys.is_empty(),
+        "implemented final-logit softcap must not be a blocker: {:?}",
+        rf.softcap_keys
+    );
+    assert!(
+        !vf.semantic.iter().any(|s| s.contains("softcapping")),
+        "implemented final-logit softcap must not be flagged: {:?}",
+        vf.semantic
+    );
+
+    let head = HeadBuilder::dense("gemma2")
+        .meta("gemma2.embedding_length", u64v(64))
+        .meta("gemma2.attention.logit_softcapping", MetaValue::F32(50.0))
         .build();
     let (r, v) = verdict(&head);
     assert_eq!(r.activation, "gelu", "gemma family uses gelu");

@@ -66,19 +66,6 @@ jobs:
         # that cannot exist yet — the feature gate breaks the chicken-and-egg.
         run: cargo test --manifest-path installer/Cargo.toml --no-default-features
 
-  check-ios-engine:
-    # cargo check needs only the rust-std component for the target, not Xcode —
-    # runs fine on ubuntu and avoids the macos queue entirely.
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-      - name: Engine check (iOS)
-        run: cargo check --target aarch64-apple-ios
-
   check-mobile:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -110,3 +97,10 @@ jobs:
         run: cargo test --release
       - name: Build release binary
         run: cargo build --release
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Engine check (iOS)
+        # cc-rs compiles C deps even for cargo check, and the Apple-target C
+        # toolchain only exists behind xcrun — this check cannot leave macOS.
+        run: cargo check --target aarch64-apple-ios
