@@ -197,6 +197,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      # checkout is not optional: `gh release create` shells out to git for
+      # tag resolution and note generation — without the repository the step
+      # dies with "fatal: not a git repository" (dry-run #3 finding).
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -223,7 +228,8 @@ jobs:
             *) TAG="dev-build-${GITHUB_RUN_NUMBER}" ;;
           esac
           gh release create "$TAG" dist/* \
-            --title "$TAG" --prerelease --generate-notes 2>/dev/null || \
+            --title "$TAG" --prerelease \
+            --notes "Automated build of ${GITHUB_SHA}. Every artifact passed the kernel-count proof (PTX entries in the binary match __global__ in kernels.cu) and the cross-platform test gate. Prerelease by policy until the T7 joint-live gates pass on real hardware. Verify downloads against SHA256SUMS." 2>/dev/null || \
           gh release upload "$TAG" dist/* --clobber
           # Normalize the flag either way — a re-uploaded release must not
           # silently keep or lose its prerelease status.
