@@ -393,6 +393,39 @@ struct ExpEnt {
     hot: bool,
 }
 
+/// Upload completion classification for the expert-cache flags. The wire
+/// format stays a raw AtomicU8 (workers write it, the copy engine never
+/// writes anything but the pinned sequence), but every consumer must
+/// classify through this one function: before the T1-01 fix the harvest in
+/// `ensure` treated `!= 0` as ready and the mirror treated `!= 0` as
+/// publishable, so a FAILED upload (2) was served as valid VRAM forever.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UploadState {
+    /// Copy still in flight (or the pinned sequence has not folded yet).
+    Pending,
+    /// Copy landed; the VRAM triple is valid and publishable.
+    Ready,
+    /// Upload failed partway: the VRAM content is corrupt and must never be
+    /// served or mirrored. The entry is owed cleanup and the expert a retry
+    /// budget before permanent host-zcopy demotion.
+    Failed,
+}
+
+fn classify_upload(flag: u8) -> UploadState {
+    match flag {
+        0 => UploadState::Pending,
+        1 => UploadState::Ready,
+        _ => UploadState::Failed,
+    }
+}
+
+/// After this many failed upload attempts the expert is demoted to the
+/// host-zcopy path for the rest of the process: a persistently failing
+/// upload (corrupt shard region, chronic allocation failure) must not burn
+/// a DMA round trip per token forever, and the zcopy fallback keeps the
+/// output correct, merely slower.
+const MAX_UPLOAD_FAILURES: u8 = 3;
+
 /// A cache miss is serviced by a background worker: the main thread reserves
 /// device memory and keeps launching hit chains while the worker performs
 /// the blocking host-to-device copies. The flag flips to 1 when the copy is
@@ -485,6 +518,11 @@ pub struct ExpVram {
     shard_files: Vec<std::sync::Arc<std::fs::File>>,
     map: std::collections::HashMap<(usize, usize), ExpEnt>,
     pending: std::collections::HashMap<(usize, usize), std::sync::Arc<std::sync::atomic::AtomicU8>>,
+    /// Per-key count of failed upload attempts. Reaching MAX_UPLOAD_FAILURES
+    /// demotes the expert to permanent host-zcopy service for the process;
+    /// a successful upload resets the count. Entries are only written for
+    /// keys that failed at least once, so the common path costs nothing.
+    fails: std::collections::HashMap<(usize, usize), u8>,
     lru: std::collections::VecDeque<(usize, usize)>,
     used: usize,
     budget: usize,
@@ -1097,6 +1135,7 @@ impl ExpVram {
             pending_pin: std::collections::HashMap::new(),
             map: std::collections::HashMap::new(),
             pending: std::collections::HashMap::new(),
+            fails: std::collections::HashMap::new(),
             lru: std::collections::VecDeque::new(),
             used: 0,
             pin_set: std::collections::HashSet::new(),
@@ -1271,6 +1310,7 @@ impl ExpVram {
             }
             self.hits += 1;
             ent.hot = true;
+            let ptrs = (ent.gate, ent.up, ent.down);
             let flag = self.pending.get(&key).cloned();
             if let Some(f) = &flag {
                 // inline-admission harvest: the copy engine signals through
@@ -1284,19 +1324,76 @@ impl ExpVram {
                         }
                     }
                 }
-                if f.load(std::sync::atomic::Ordering::Acquire) != 0 {
-                    self.pending.remove(&key);
-                    self.pending_seq.remove(&key);
-                    self.pending_pin.remove(&key);
-                    return Some((ent.gate, ent.up, ent.down, None));
+                match classify_upload(f.load(std::sync::atomic::Ordering::Acquire)) {
+                    UploadState::Ready => {
+                        self.pending.remove(&key);
+                        self.pending_seq.remove(&key);
+                        self.pending_pin.remove(&key);
+                        self.fails.remove(&key);
+                        return Some((ptrs.0, ptrs.1, ptrs.2, None));
+                    }
+                    UploadState::Failed => {
+                        // T1-01: a failed upload is NOT ready memory — before
+                        // this fix the entry was served as valid VRAM forever.
+                        // Remove it, free the blocks through the same
+                        // event-gated deferral eviction uses, and answer with
+                        // admission failure so the caller takes the correct
+                        // host-zcopy path. The next ensure() for this key
+                        // re-admits it as a fresh miss (bounded by fails[]).
+                        // Ordering: the worker syncs its copy stream inside
+                        // upload_expert_pipelined before writing the flag, so
+                        // no DMA can still target these blocks at harvest
+                        // time (the inline-then-worker compound failure leaves
+                        // a theoretical inline-stream residue — accepted and
+                        // documented here; the alternative is never freeing).
+                        self.pending.remove(&key);
+                        self.pending_seq.remove(&key);
+                        self.pending_pin.remove(&key);
+                        let nf = self.fails.entry(key).or_insert(0);
+                        *nf = nf.saturating_add(1);
+                        let n = *nf;
+                        eprintln!(
+                            "[ensure] upload FAILED l{} e{} (attempt {n}/{MAX_UPLOAD_FAILURES}) — corrupt entry dropped, host-zcopy serves this token",
+                            key.0, key.1
+                        );
+                        if let Some(ent2) = self.map.remove(&key) {
+                            let evt = self.evts_idle.pop().unwrap_or_else(|| self.cu.evt_new());
+                            if !evt.is_null() && self.cu.evt_record_main(evt) {
+                                self.used -= ent2.bytes;
+                                self.deferred.push_back((
+                                    evt,
+                                    [ent2.gate, ent2.up, ent2.down],
+                                    [ent2.glen, ent2.ulen, ent2.dlen],
+                                ));
+                            } else {
+                                // No safe ordering point for the free: leak
+                                // the blocks deliberately. A few MB lost on a
+                                // rare failure path beats use-after-free, and
+                                // the corrupt entry must never be reinserted.
+                                if !evt.is_null() {
+                                    self.evts_idle.push(evt);
+                                }
+                                self.used = self.used.saturating_sub(ent2.bytes);
+                            }
+                        }
+                        return None;
+                    }
+                    UploadState::Pending => {}
                 }
             }
-            return Some((ent.gate, ent.up, ent.down, flag));
+            return Some((ptrs.0, ptrs.1, ptrs.2, flag));
         }
         if trace {
             eprintln!("[ensure] new-miss l{} e{}", key.0, key.1);
         }
         self.misses += 1;
+        // Demotion: an expert whose uploads keep failing (corrupt shard
+        // region, chronic allocation failure) is served by host-zcopy for
+        // the rest of the process instead of burning a DMA round trip per
+        // token. The output stays correct — merely slower.
+        if self.fails.get(&key).copied().unwrap_or(0) >= MAX_UPLOAD_FAILURES {
+            return None;
+        }
         let glen = conv_len(spec[0].0, gate.len(), spec[0].1);
         let ulen = conv_len(spec[1].0, up.len(), spec[1].1);
         let dlen = conv_len(spec[2].0, down.len(), spec[2].1);
@@ -5293,8 +5390,20 @@ impl Q4Exp {
                 let base = (l * 257 + e) * 3;
                 let (mut g, mut u, mut d) = (0u64, 0u64, 0u64);
                 if let Some(ent) = evg.map.get(&key) {
-                    let pend = evg.pending.get(&key).map(|f| f.load(std::sync::atomic::Ordering::Acquire) == 0).unwrap_or(false);
-                    if !pend {
+                    // T1-01: publish only PROVEN-ready entries. Before this
+                    // fix anything except literal 0 counted as non-pending,
+                    // so a failed upload (flag 2, corrupt VRAM content) was
+                    // mirrored as valid device memory. An entry with no
+                    // pending flag at all completed its harvest already —
+                    // that is the ready state; a present flag must classify.
+                    let ready = match evg.pending.get(&key) {
+                        None => true,
+                        Some(f) => {
+                            classify_upload(f.load(std::sync::atomic::Ordering::Acquire))
+                                == UploadState::Ready
+                        }
+                    };
+                    if ready {
                         g = ent.gate as u64;
                         u = ent.up as u64;
                         d = ent.down as u64;
@@ -6133,18 +6242,21 @@ impl Q4Exp {
 
                             let mut sstill = Vec::new();
                             for (pos, sseq, wflag, ptrs) in scratch_pending.drain(..) {
-                                let done = match &wflag {
-                                    None => vr(slot + 416 + pos * 4) == sseq,
-                                    Some(f) => f.load(std::sync::atomic::Ordering::Acquire) != 0,
+                                let state = match &wflag {
+                                    None => {
+                                        if vr(slot + 416 + pos * 4) == sseq {
+                                            UploadState::Ready
+                                        } else {
+                                            UploadState::Pending
+                                        }
+                                    }
+                                    Some(f) => classify_upload(f.load(std::sync::atomic::Ordering::Acquire)),
                                 };
-                                if !done {
+                                if state == UploadState::Pending {
                                     sstill.push((pos, sseq, wflag, ptrs));
                                     continue;
                                 }
-                                let ok = match &wflag {
-                                    None => true,
-                                    Some(f) => f.load(std::sync::atomic::Ordering::Acquire) == 1,
-                                };
+                                let ok = state == UploadState::Ready;
                                 let st = slot + 80 + pos * 24;
                                 if ok {
                                     unsafe {
@@ -8739,8 +8851,8 @@ impl Q4Exp {
             }
             spun_host = true;
             loop {
-                match f.load(std::sync::atomic::Ordering::Acquire) {
-                    0 => {
+                match classify_upload(f.load(std::sync::atomic::Ordering::Acquire)) {
+                    UploadState::Pending => {
                         // inline-admission completions land in pinned
                         // host memory — harvest them into the Arc flags
                         // rather than waiting on a worker roundtrip
@@ -8752,8 +8864,8 @@ impl Q4Exp {
                         }
                         std::hint::spin_loop()
                     }
-                    1 => break,
-                    _ => return Ok(None),
+                    UploadState::Ready => break,
+                    UploadState::Failed => return Ok(None),
                 }
             }
         }
@@ -9118,10 +9230,10 @@ impl Q4Exp {
             if let Some(f) = flag {
                 // spin on the upload completion; failures poison the layer
                 loop {
-                    match f.load(std::sync::atomic::Ordering::Acquire) {
-                        0 => std::hint::spin_loop(),
-                        1 => break,
-                        _ => return Ok(None),
+                    match classify_upload(f.load(std::sync::atomic::Ordering::Acquire)) {
+                        UploadState::Pending => std::hint::spin_loop(),
+                        UploadState::Ready => break,
+                        UploadState::Failed => return Ok(None),
                     }
                 }
             }
@@ -10959,8 +11071,8 @@ impl Q4Exp {
             for (fi, f) in pending_flags.iter().enumerate() {
                 let _ = fi;
                 loop {
-                    match f.load(std::sync::atomic::Ordering::Acquire) {
-                        0 => {
+                    match classify_upload(f.load(std::sync::atomic::Ordering::Acquire)) {
+                        UploadState::Pending => {
                             if let Some(Some((addr, seq))) = pinwaits.get(fi) {
                                 let v = unsafe { std::ptr::read_volatile(*addr as *const u32) };
                                 if v >= *seq {
@@ -10969,8 +11081,8 @@ impl Q4Exp {
                             }
                             std::hint::spin_loop()
                         }
-                        1 => break,
-                        _ => return false,
+                        UploadState::Ready => break,
+                        UploadState::Failed => return false,
                     }
                 }
             }
@@ -11366,8 +11478,8 @@ impl Q4Exp {
             drop(ev);
             for (fi, f) in flags.iter().enumerate() {
                 loop {
-                    match f.load(std::sync::atomic::Ordering::Acquire) {
-                        0 => {
+                    match classify_upload(f.load(std::sync::atomic::Ordering::Acquire)) {
+                        UploadState::Pending => {
                             // inline-admission completions land in pinned host
                             // memory — harvest them into the Arc flag rather
                             // than spinning forever on a value nobody writes
@@ -11379,8 +11491,8 @@ impl Q4Exp {
                             }
                             std::hint::spin_loop()
                         }
-                        1 => break,
-                        _ => return false,
+                        UploadState::Ready => break,
+                        UploadState::Failed => return false,
                     }
                 }
             }
@@ -13401,5 +13513,37 @@ impl Q4Session {
     pub fn new(engine: Arc<Q4Exp>) -> Self {
         let state = Q4State::new(&engine.cfg);
         Self { engine, state }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T1-01: the upload flag wire format is 0/1/2 magic numbers written by
+    /// workers; every consumer must classify through the one function so a
+    /// failed upload can never again be served as ready VRAM. Pin the full
+    /// truth table, including out-of-range values failing safe.
+    #[test]
+    fn upload_state_classification_truth_table() {
+        assert_eq!(classify_upload(0), UploadState::Pending);
+        assert_eq!(classify_upload(1), UploadState::Ready);
+        assert_eq!(classify_upload(2), UploadState::Failed);
+        // any undefined value must classify as failure, never as ready —
+        // serving corrupt VRAM is the bug this classification exists to kill
+        for v in [3u8, 7, 128, 255] {
+            assert_eq!(classify_upload(v), UploadState::Failed, "value {v} must fail safe");
+        }
+    }
+
+    /// The demotion contract: MAX_UPLOAD_FAILURES is the retry budget after
+    /// which host-zcopy serves the expert for the rest of the process.
+    /// Pin the constant so a casual edit cannot silently make retries
+    /// unbounded (DMA round trip burned per token forever) or zero
+    /// (a single transient failure permanently demoting experts).
+    #[test]
+    fn upload_failure_budget_is_bounded_and_nonzero() {
+        assert!(MAX_UPLOAD_FAILURES >= 2, "one transient failure must not demote");
+        assert!(MAX_UPLOAD_FAILURES <= 8, "retries must be bounded");
     }
 }
