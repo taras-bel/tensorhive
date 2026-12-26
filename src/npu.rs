@@ -32,7 +32,7 @@ fn python_candidates() -> Vec<(String, Vec<String>)> {
 }
 
 fn bridge_script() -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join("tensorhive-npu");
+    let dir = std::env::temp_dir().join("onyxine-npu");
     std::fs::create_dir_all(&dir).ok();
     let path = dir.join("npu_bridge.py");
     std::fs::write(&path, BRIDGE).context("writing NPU bridge script")?;
@@ -100,7 +100,7 @@ pub fn generate(
     quiet: bool,
 ) -> Result<()> {
     let (py, prefix, script) = base_command()?;
-    let prompt_file = std::env::temp_dir().join("tensorhive-npu").join("prompt.txt");
+    let prompt_file = std::env::temp_dir().join("onyxine-npu").join("prompt.txt");
     std::fs::write(&prompt_file, prompt).context("writing prompt file")?;
     let mut cmd = Command::new(py);
     cmd.args(&prefix)

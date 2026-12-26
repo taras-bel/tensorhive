@@ -76,7 +76,9 @@ fn cache_path() -> Option<std::path::PathBuf> {
                 .ok()
                 .map(|h| std::path::PathBuf::from(h).join(".cache"))
         });
-    let dir = base?.join("tensorhive");
+    // T7-09: <base>/onyxine with one-shot migration of the legacy
+    // <base>/tensorhive tuner cache
+    let dir = crate::appdata::brand_state_dir(&base?);
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join("hwprobe-v1.json"))
 }

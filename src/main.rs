@@ -2176,7 +2176,9 @@ fn m5_popularity_env(model_path: &std::path::Path) {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::env::var_os("USERPROFILE")
-                .map(|u| std::path::PathBuf::from(u).join(".tensorhive"))
+                // T7-09: ~/.onyxine with one-shot migration of ~/.tensorhive
+                // popularity profiles
+                .map(|u| onyxine::appdata::brand_dot_dir(&std::path::PathBuf::from(u)))
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
         });
     let _ = std::fs::create_dir_all(&dir);

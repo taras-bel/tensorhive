@@ -11,7 +11,7 @@ mod widgets;
 
 fn main() -> Result<(), cpui::Error> {
     cpui::run(
-        cpui::Options::new("tensorhive")
+        cpui::Options::new("onyxine")
             .size(1180, 800)
             .min_size(640, 480)
             .themes(theme::light(), theme::dark()),

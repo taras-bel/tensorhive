@@ -1,3 +1,4 @@
+pub mod appdata;
 pub mod autotune;
 pub mod capreg;
 pub mod cuda;

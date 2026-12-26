@@ -247,7 +247,8 @@ pub fn state_dir() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("tensorhive")
+    // T7-09: resolves to <base>/onyxine, migrating <base>/tensorhive once
+    crate::appdata::brand_state_dir(&base)
 }
 
 #[cfg(windows)]
