@@ -210,6 +210,10 @@ jobs:
       - name: SHA256SUMS
         run: |
           cd dist
+          # the Jimver/cuda-toolkit action uploads its install log as a
+          # build artifact; merge-multiple sweeps it into dist. It is a CI
+          # diagnostic, not a shipping artifact — strip before packaging.
+          rm -f cuda-installer.log cuda-install-linux*.txt
           sha256sum *.zip *.tar.gz > SHA256SUMS 2>/dev/null || sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
