@@ -3637,7 +3637,11 @@ async fn models_cont(
 ) -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({
         "object": "list",
-        "data": [{"id": state.model_id.as_str(), "object": "model", "owned_by": "local"}]
+        "data": [{"id": state.model_id.as_str(), "object": "model", "owned_by": "local"}],
+        // T7-09 wire transition: namespaced extension key identifying the
+        // engine build. `x_`-prefixed keys are the OpenAI-spec-compliant way
+        // to carry vendor extensions; clients that do not know it ignore it.
+        "x_onyxine": {"engine": "onyxine", "version": env!("CARGO_PKG_VERSION")}
     }))
 }
 
@@ -3646,7 +3650,11 @@ async fn models_q4(
 ) -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({
         "object": "list",
-        "data": [{"id": state.model_id.as_str(), "object": "model", "owned_by": "local"}]
+        "data": [{"id": state.model_id.as_str(), "object": "model", "owned_by": "local"}],
+        // T7-09 wire transition: namespaced extension key identifying the
+        // engine build. `x_`-prefixed keys are the OpenAI-spec-compliant way
+        // to carry vendor extensions; clients that do not know it ignore it.
+        "x_onyxine": {"engine": "onyxine", "version": env!("CARGO_PKG_VERSION")}
     }))
 }
 
