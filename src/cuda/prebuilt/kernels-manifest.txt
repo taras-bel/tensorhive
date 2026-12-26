@@ -1,0 +1,51 @@
+# tensorhive prebuilt PTX freshness manifest
+# Every line is <sha256 of file bytes>  <path>; the prebuilt PTX files in
+# this directory are valid only while every hash matches the source tree.
+# Regenerate on a CUDA machine with TENSORHIVE_PTX_REFRESH=1 in the
+# environment of `cargo build` and commit the updated prebuilt/ contents.
+# generator: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin\nvcc.exe (Cuda compilation tools, release 13.5, V13.5.37)
+818a71a6e26582b1b21e18e9d67dd49540cc4907adcf8613210ebcaa4f996e9a  src/cuda/kernels.cu
+c57791da31a3afc3429e5c2ea39e8973b9bf7e4a48095543caf8f07c22dc5422  src/cuda/mmq/common-arch.cuh
+748b955e013b834f90cc209c9d4e6e1471bea4867b1b2644ab8237f25593508a  src/cuda/mmq/common-context.cuh
+e14c659d576d2f038413696d92d047780daaf1cac6a0022d1735249896c270e1  src/cuda/mmq/common-fastdiv.cuh
+42944a0374431870979088858388032459716eae8a289a39fe5b821ef56e994e  src/cuda/mmq/common-float.cuh
+2bd3bf4e984cdc06a9bb2e8ad7a11008cca6bb9e3eaa67fa5d0388a55ecb9a95  src/cuda/mmq/common-math.cuh
+f8453cb42e1b3aa92d53e23f333b998eb49f8a699e3ce3492c9d97999198310e  src/cuda/mmq/common-reduce.cuh
+1aaa890f4976d57232451da069a1557075bad4bec5f409f07d391d54ca177853  src/cuda/mmq/common.cuh
+e9b7212804bda69218272be71d62aaf406819fe50fdcb185d92134370b6f578a  src/cuda/mmq/convert.cuh
+d759012aa9a7ec0bc9b23a690d17bb42d56d839b2131d7ac3e65d45f764eac84  src/cuda/mmq/ggml-alloc.h
+b0068c964884b3dbbb39f9101dfaca0a1397cca78c993794b959462c9d5ac73a  src/cuda/mmq/ggml-backend.h
+329cd3332f23a98d72eb7f161bd4683c2d76d131b4d363c01467ff25d1a7b713  src/cuda/mmq/ggml-common.h
+bc15ba002c68685df23faae42df0d2b3d58032011f88b649021ab92485862c72  src/cuda/mmq/ggml-cpp.h
+9cbfcea49f6da4d07f41dc22fa8dbf870825faaa2a68e34e65fe30ea6c41e042  src/cuda/mmq/ggml-cuda.h
+61cbc03968188c6e04ea15d1630710597b6a633455a3487919496a7c7655c126  src/cuda/mmq/ggml-impl.h
+3cedc5268f4e9be342a0ca67c20ef2b2fb813c91b8ac544d784605ad38be2849  src/cuda/mmq/ggml.h
+108cb431b4e2c04e1ff1f1f21a8588a019da7d1f24ceca610d0d1ff0e24769fa  src/cuda/mmq/gguf.h
+b479c631476f47bd7542d17be9f5487107e9cd393ab607e9abd4250fb10ff7e2  src/cuda/mmq/hip.h
+d2a02ddac1e513df5bf6fd42751dcbbba1480bf255ce97f3bc87dda4c2a7d476  src/cuda/mmq/mm.cuh
+2088483b1d99caa41544ff38572f6887c74085aa6efb308b65a7ca7be5664247  src/cuda/mmq/mma.cuh
+b3351a164ff1350510b96ee3accef44a1a8b3ddd51cd133fa52bf342c1a873b6  src/cuda/mmq/mmid.cuh
+6de9336a6c2f65c0ad83cbe9303dcd03e8cbb6185d15346133a31421000f6408  src/cuda/mmq/mmq-config-ampere.cuh
+8bec1e65a3a2a58fab1f406225f6ba2f1a4c38a19793dfa255baff69bc044d70  src/cuda/mmq/mmq-config-blackwell.cuh
+646da8bea13d31d333476cdd0a69429851ad1e59e746037706f600ec3a4521a2  src/cuda/mmq/mmq-config-cdna.cuh
+a6750fbb5ff78382262cd3b5309dc121664c11529711d0d3f28391708b15a1c0  src/cuda/mmq/mmq-config-gcn.cuh
+375327932e07aad5b02024aee93aa45e675f5f63abd3cbe83bf84351b9789f81  src/cuda/mmq/mmq-config-pascal-dp4a.cuh
+48bae44f1f0e667fa02fb898859eb18c03961bdbadf53c1e22d98801ed70affe  src/cuda/mmq/mmq-config-pascal-older.cuh
+758be2a33b89018841f432c15cd63009ad212d71eae888a04b4535cb64941aa7  src/cuda/mmq/mmq-config-rdna2.cuh
+0b6298eb94c563d3f81f345331fe8bfc2ec79c11ea2162d88dfcfaf403c9d53b  src/cuda/mmq/mmq-config-rdna3-5.cuh
+a1ac4f4fa799f2fb200ead23f3403bb0f729d41109b8967c6d76216768aae0cf  src/cuda/mmq/mmq-config-rdna3.cuh
+e40c9c5fe85607db07ae351dd6ca13c92caaa238e2a62d5134877d9fbcb5c645  src/cuda/mmq/mmq-config-rdna4.cuh
+4017d289852b33a610f7141edd569da5e4bfb5b7b0dca5e48c01a2e0470cd669  src/cuda/mmq/mmq-config.cuh
+39dddf35fa1f211b66711fcc6e243758287547205b97e358e264551d477facaa  src/cuda/mmq/mmq-instance-q2_k.cu
+0188098a1b5af695b4711708811bb22ce4dd0cf315031227b4468c3f48eda17c  src/cuda/mmq/mmq-load-tiles.cuh
+6474108f8cba071f0742fe7ee5fd4d13f5628508233aca222b3a69056161c76c  src/cuda/mmq/mmq-vec-dot.cuh
+72f187f5cf5e75cfbd27ad1f7f2bec28ee59d6ac14d9e7fbffd41e896591cccd  src/cuda/mmq/mmq.cuh
+59908fc4deb35185d5f8a397f3ad452e267e2b45ccaf41c62416891ec9deb9ec  src/cuda/mmq/musa.h
+f5294a37043ad9ee97fbd2b107817993cac9e4e18e39482dcccf800ef20f5664  src/cuda/mmq/quantize-types.cuh
+b32180f40fe32da22e170324efea97c7cafd2b2564dda95f28a5a45a744bb081  src/cuda/mmq/quantize.cuh
+3ee423f6243de963393c4dbb99cd96c347f1b6216f6c7a9cea68ecb4f0bc0e7b  src/cuda/mmq/unary.cuh
+6dd75e95efd231731d70c84ae8ff21f3eaff86d3b574651a957a15a4c48f53ca  src/cuda/mmq/vecdotq.cuh
+a61fedd72c3cf0d027a1a2836dc5b936e02e954dc8ced7d2cfad47c9e611ec52  src/cuda/mmq/vendors/cuda.h
+b479c631476f47bd7542d17be9f5487107e9cd393ab607e9abd4250fb10ff7e2  src/cuda/mmq/vendors/hip.h
+59908fc4deb35185d5f8a397f3ad452e267e2b45ccaf41c62416891ec9deb9ec  src/cuda/mmq/vendors/musa.h
+2f555d43ae7ce58206f5ac7cd40da97b042d11ba0d12ec47b90b835e5b3c284e  src/cuda/mmq-slim.cu
