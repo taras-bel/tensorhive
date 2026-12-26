@@ -551,10 +551,10 @@ mod tests {
     use crate::model::Model;
     use std::sync::{Arc, Mutex};
 
-    /// Serialize GPU tests inside this module: several 7B contexts in
-    /// parallel exceed the 24 GB card and turn into budget errors unrelated
-    /// to the code under test.
-    static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+    // GPU tests are serialized process-wide through the shared engine lock:
+    // several 7B contexts in parallel exceed the 24 GB card, and parallel
+    // env mutation (NO_PSK/NO_MMQ pins) would race mid-forward.
+    use crate::engine::tests::GPU_TEST_LOCK;
 
 
     /// Restore mutated process env at scope end: tests share one process, and

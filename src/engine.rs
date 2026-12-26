@@ -8919,8 +8919,15 @@ fn softmax(v: &mut [f32]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Process-wide GPU test serialization: gpu tests mutate process-global
+    /// env (TENSORHIVE_NO_PSK / NO_MMQ / NO_PREFILL_F16 ...) and tests run on
+    /// parallel threads, so an unsynchronized pair can restore env right in
+    /// the middle of the other test's forward pass. Every gpu-using test that
+    /// sets env must hold this lock for its whole body.
+    pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn batchv3_chain_dtype_selection() {
@@ -8942,6 +8949,7 @@ mod tests {
     /// logit space. Skipped when the local 7B model is not present.
     #[test]
     fn batch_prefill_matches_sequential_logits() {
+        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // f16 tensor-core prefill has ~1e-4 rounding per layer; compare the
         // exact integer batch path here (greedy text parity is checked by hand).
         // The batch machinery is bitwise-identical to the sequential path
@@ -9043,6 +9051,7 @@ mod tests {
     /// position, and never flips the greedy token.
     #[test]
     fn batch_prefill_noise_signature() {
+        let _gpu = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_pf = std::env::var("TENSORHIVE_NO_PREFILL_F16").ok();
         let saved_at = std::env::var("TENSORHIVE_ATTN").ok();
         std::env::set_var("TENSORHIVE_NO_PREFILL_F16", "1");
