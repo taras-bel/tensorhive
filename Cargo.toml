@@ -63,6 +63,11 @@ path = "examples/arenatest.rs"
 required-features = ["lab"]
 
 [[example]]
+name = "pfbisect"
+path = "examples/pfbisect.rs"
+required-features = ["lab"]
+
+[[example]]
 name = "batchvalid"
 path = "examples/batchvalid.rs"
 required-features = ["lab"]
