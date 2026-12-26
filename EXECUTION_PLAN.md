@@ -649,3 +649,9 @@ grep -n '<ID>' EXECUTION_PLAN.md
 `- YYYY-MM-DD HH:MM | <позывной> | задачи: <ID...> | сделано: <...> | проверено: <команды → результат> | следующий шаг: <...> | git: <branch, SHA/uncommitted>`
 - 2026-12-26 | qoder-audit | задачи: создал трекер `EXECUTION_PLAN.md` из плана T0–T7 (без выполнения пунктов) | сделано: правила интеграции с `COORD.md`/`WORKLOG.md`/`measure.lock` | проверено: активна ветка `fix/t0-release` HEAD `0c2cd17` (закрывает часть CI T0) + WIP `build.rs` (+454/−160 с `.gitattributes`); `.gitignore` игнорирует `*.md` | следующий шаг: первому агенту T0 — проверить `COORD.md` и живые claims перед касанием `build.rs` | git: fix/t0-release, трекер локальный (gitignored)
 
+### 2026-12-26 15:40 — devin-t0: T0 кодовая фаза review-ready
+Коммиты fix/t0-release: T0-01 (build.rs hard-fail/manifest), T0-02 (kernel contract, preflight,
+env_bool, 0.2.1), T0-03 (ci.yml), T0-04 (release.yml + installer feature-gate + README). Весь код
+написан вслепую — cargo check НЕ запускался (запрет на GPU-нагрузки; cargo check CPU-only но ждёт
+разрешения вместе с nvcc-регенерацией prebuilt). Блокер: без kernels-manifest.txt сборка hard-fail —
+это by design. Статусы [x] будут выставлены только после реальной компиляции+тестов.
