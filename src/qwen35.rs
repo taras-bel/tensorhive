@@ -504,11 +504,10 @@ impl Q35Exp {
         let cuda = if std::env::var_os("TENSORHIVE_Q35_NOGPU").is_some() {
             None
         } else {
-            crate::cuda::Cuda::load().map(Arc::new)
+            crate::cuda::Cuda::load_gated("qwen35")
+                .map_err(|e| anyhow::anyhow!(e))?
+                .map(Arc::new)
         };
-        if cuda.is_some() {
-            eprintln!("[qwen35] CUDA dense offload enabled");
-        }
         let had = Hadamard::from_gguf(&g);
         let w = Q35Weights { g, cuda, had };
         let mut e = Self {

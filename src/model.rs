@@ -327,7 +327,7 @@ impl Model {
         gpu_share: f32,
         vram_share: f32,
     ) -> Result<Self> {
-        let gpu = Gpu::create_with(device, vram_share);
+        let gpu = Gpu::create_with(device, vram_share)?;
         let gguf = Gguf::open(path)?;
         let cfg = Config::from_gguf(&gguf)?;
         let tok = Tokenizer::from_gguf(&gguf)?;

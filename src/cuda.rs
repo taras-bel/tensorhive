@@ -157,6 +157,25 @@ fn base_arch() -> i32 {
     include_str!(concat!(env!("OUT_DIR"), "/base_arch.txt"))
         .trim().parse().unwrap_or(999)
 }
+
+/// Lowest PTX arch (as a compute-capability integer, e.g. 75 for sm_75) the
+/// embedded base module was compiled for — the hardware floor of this binary.
+pub fn build_base_arch() -> i32 {
+    base_arch()
+}
+
+/// Git short SHA of the build commit ("unknown" for tarball builds), exported
+/// by build.rs — release verification matches it against the tag.
+pub fn build_git_sha() -> &'static str {
+    env!("TENSORHIVE_GIT_SHA")
+}
+
+/// SHA-256 of the kernels-manifest.txt embedded at build time — the freshness
+/// contract of the vendored/compiled PTX (see build.rs). Two binaries with
+/// different manifests embed kernels compiled from different CUDA sources.
+pub fn build_ptx_manifest_sha256() -> &'static str {
+    env!("TENSORHIVE_PTX_MANIFEST_SHA256")
+}
 const MMQ_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/mmq.ptx"));
 
 // Mangled names of the slim q2_K MMQ instantiations (see src/cuda/mmq-slim.cu;
@@ -353,7 +372,14 @@ pub struct Cuda {
     tensors_q8: Mutex<HashMap<String, Q8Tensor>>,
     scratch: Mutex<Scratch>,
     pub device_count: i32,
+    /// Compute capability of device 0 as reported by the driver (0 when the
+    /// attribute query failed) — preflight prints it for support verdicts.
+    pub cc_major: i32,
+    pub cc_minor: i32,
     pub ptx_ready: bool,
+    /// Required kernels the loaded PTX module does not export. Empty when the
+    /// module is fully populated; the reason `ptx_ready` is false otherwise.
+    missing_kernels: Vec<&'static str>,
     /// Recycled pinned-staging pipelines for bulk uploads; checked out per
     /// upload and returned, so neither preload threads nor the lazy device
     /// path pay cudaHostAlloc per tensor.
@@ -547,6 +573,42 @@ impl Cuda {
         Self::load_with(0.82)
     }
 
+    /// Load CUDA with the kernel-readiness gate applied (see `require_ready`):
+    /// - Ok(Some) — device fully usable, every required kernel resolved;
+    /// - Ok(None) — no device or kernels unusable, diagnostics already printed;
+    /// - Err — `TENSORHIVE_GPU_STRICT` is set and the device failed the gate.
+    ///
+    /// `tag` is the engine name used in log lines (e.g. "qwen4exp"). Every
+    /// model loader must enter the device through this gate rather than bare
+    /// `Cuda::load()`: a present GPU with a half-populated kernel table is
+    /// worse than no GPU, because it fails silently mid-forward.
+    pub fn load_gated(tag: &str) -> Result<Option<Self>, String> {
+        match Self::load() {
+            Some(cu) => match cu.require_ready() {
+                Ok(()) => {
+                    eprintln!("[{tag}] CUDA dense offload enabled");
+                    Ok(Some(cu))
+                }
+                Err(reason) => {
+                    if crate::envcfg::env_bool("TENSORHIVE_GPU_STRICT", false) {
+                        Err(format!(
+                            "CUDA device path rejected (TENSORHIVE_GPU_STRICT): {reason}"
+                        ))
+                    } else {
+                        eprintln!(
+                            "[{tag}] CUDA device kernels unusable — CPU-only execution: {reason}"
+                        );
+                        Ok(None)
+                    }
+                }
+            },
+            None => {
+                eprintln!("[{tag}] CUDA unavailable — CPU-only execution");
+                Ok(None)
+            }
+        }
+    }
+
     /// `vram_share` is the fraction of the free device memory the weight
     /// cache may reserve; the rest stays free for the display and other apps.
     pub fn load_with(vram_share: f32) -> Option<Self> {
@@ -636,7 +698,7 @@ impl Cuda {
             // historical optimistic behavior: try the full module.
             let mut cc_major = 0i32;
             let mut cc_minor = 0i32;
-            if let Ok(get_attr) = cudart_lib.get::<unsafe extern "C" fn(*mut i32, i32, i32) -> i32>(b"cudaDeviceGetAttribute ") {
+            if let Ok(get_attr) = cudart_lib.get::<unsafe extern "C" fn(*mut i32, i32, i32) -> i32>(b"cudaDeviceGetAttribute\0") {
                 unsafe {
                     let _ = get_attr(&mut cc_major, 75, 0); // cudaDevAttrComputeCapabilityMajor
                     let _ = get_attr(&mut cc_minor, 76, 0); // cudaDevAttrComputeCapabilityMinor
@@ -700,15 +762,15 @@ impl Cuda {
                         // stream memory operations: device-side semaphores that let
                         // the compute stream wait on upload completion without a
                         // host spin. _v2 takes full CUdeviceptr addressing.
-                        stream_write_value32 = drv.get::<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>(b"cuStreamWriteValue32_v2 ")
-                            .or_else(|_| drv.get::<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>(b"cuStreamWriteValue32 "))
+                        stream_write_value32 = drv.get::<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>(b"cuStreamWriteValue32_v2\0")
+                            .or_else(|_| drv.get::<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>(b"cuStreamWriteValue32\0"))
                             .ok().map(|f| *f);
-                        stream_wait_value32 = drv.get::<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>(b"cuStreamWaitValue32_v2 ")
-                            .or_else(|_| drv.get::<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>(b"cuStreamWaitValue32 "))
+                        stream_wait_value32 = drv.get::<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>(b"cuStreamWaitValue32_v2\0")
+                            .or_else(|_| drv.get::<unsafe extern "C" fn(*mut c_void, u64, u32, u32) -> i32>(b"cuStreamWaitValue32\0"))
                             .ok().map(|f| *f);
                         end_capture = drv.get::<CuStreamEndCapture>(b"cuStreamEndCapture\0").ok().map(|f| *f);
-                        get_capture_info = drv.get::<unsafe extern "C" fn(*mut c_void, *mut i32, *mut u64, *mut *mut c_void, *mut *mut c_void, *mut usize) -> i32>(b"cuStreamGetCaptureInfo_v2 ")
-                            .or_else(|_| drv.get::<unsafe extern "C" fn(*mut c_void, *mut i32, *mut u64, *mut *mut c_void, *mut *mut c_void, *mut usize) -> i32>(b"cuStreamGetCaptureInfo "))
+                        get_capture_info = drv.get::<unsafe extern "C" fn(*mut c_void, *mut i32, *mut u64, *mut *mut c_void, *mut *mut c_void, *mut usize) -> i32>(b"cuStreamGetCaptureInfo_v2\0")
+                            .or_else(|_| drv.get::<unsafe extern "C" fn(*mut c_void, *mut i32, *mut u64, *mut *mut c_void, *mut *mut c_void, *mut usize) -> i32>(b"cuStreamGetCaptureInfo\0"))
                             .ok().map(|f| *f);
                         graph_instantiate = drv.get::<CuGraphInstantiate>(b"cuGraphInstantiateWithFlags\0").ok().map(|f| *f);
                         graph_instantiate_v2 = drv.get::<CuGraphInstantiateV2>(b"cuGraphInstantiate_v2\0").ok().map(|f| *f);
@@ -744,7 +806,21 @@ impl Cuda {
                         ptx.push(0);
                         let rc = if chosen.is_empty() { -1i32 } else { load(&mut module, ptx.as_ptr() as *const c_void) };
                         if rc.failed() || module.is_null() {
-                            if dbg_flag("TENSORHIVE_GPU_DEBUG") {
+                            if chosen.is_empty() && cc > 0 {
+                                // Not a debug detail but a supported-hardware
+                                // verdict: this GPU predates the lowest PTX arch
+                                // the build toolchain could emit (base_arch.txt).
+                                // Silent empty-module loading here is how users
+                                // ended up on a 3 tok/s CPU path with no clue.
+                                eprintln!(
+                                    "[gpu] compute capability {cc_major}.{cc_minor} is below the \
+                                     minimum sm_{} this binary was built for — custom kernels \
+                                     unavailable, falling back to host execution. \
+                                     (CUDA 13 dropped pre-Turing PTX targets; rebuild with an \
+                                     older toolkit to cover Pascal/Volta.)",
+                                    base_arch()
+                                );
+                            } else if dbg_flag("TENSORHIVE_GPU_DEBUG") {
                                 eprintln!("[gpu] cuModuleLoadData failed: CUresult={rc}");
                             }
                             module = std::ptr::null_mut();
@@ -835,6 +911,11 @@ impl Cuda {
             }
 
             let mut kernels = HashMap::new();
+            // Kernels from the required set the module does not export. The
+            // loops below never stop at the first gap: a partial list hides
+            // the scale of the problem (v0.2.0 shipped 75 missing kernels and
+            // every one of them had to be visible in one diagnostic).
+            let mut missing: Vec<&'static str> = Vec::new();
             if ptx_ready {
                 if let Some(drv) = &cuda_lib {
                     let get_fn: CuModuleGetFunction =
@@ -861,8 +942,8 @@ impl Cuda {
                             if get_fn(&mut f, module, cname.as_ptr() as *const i8).failed()
                                 || f.is_null()
                             {
-                                ptx_ready = false;
-                                break;
+                                missing.push(name);
+                                continue;
                             }
                             kernels.insert(name, f);
                         }
@@ -1073,13 +1154,33 @@ impl Cuda {
                                 if name == "gemm_q8_batch" {
                                     continue;
                                 }
-                                ptx_ready = false;
-                                break;
+                                missing.push(name);
+                                continue;
                             }
                             kernels.insert(name, f);
                         }
                     }
                 }
+            }
+            if !missing.is_empty() {
+                // Any gap disables device execution as a whole: kernels call
+                // each other through shared tables, so running with a subset
+                // is silent-corruption territory, not graceful degradation.
+                // The full list is printed exactly once per process load —
+                // this is the alarm v0.2.0 never raised.
+                eprintln!(
+                    "[gpu] PTX module is missing {} required kernels — device execution disabled:",
+                    missing.len()
+                );
+                for chunk in missing.chunks(8) {
+                    eprintln!("[gpu]   {}", chunk.join(" "));
+                }
+                eprintln!(
+                    "[gpu] this binary's embedded PTX does not match its kernel requirements; \
+                     rebuild with a working nvcc or regenerate src/cuda/prebuilt \
+                     (TENSORHIVE_PTX_REFRESH=1, see build.rs)"
+                );
+                ptx_ready = false;
             }
 
             Some(Self {
@@ -1178,7 +1279,10 @@ impl Cuda {
                     cap_mmq_yq: 0,
                 }),
                 device_count: count,
+                cc_major,
+                cc_minor,
                 ptx_ready,
+                missing_kernels: missing,
                 staged_pool: Mutex::new(Vec::new()),
             })
         }
@@ -1193,6 +1297,67 @@ impl Cuda {
     /// True when the PTX module and all kernels loaded.
     pub fn device_ready(&self) -> bool {
         self.ptx_ready
+    }
+
+    /// Required kernels the loaded PTX module does not export (empty when
+    /// fully populated). Model loaders print this list when refusing the
+    /// device path — never leave the user guessing which of ~200 kernels
+    /// failed to resolve.
+    pub fn missing_kernels(&self) -> &[&'static str] {
+        &self.missing_kernels
+    }
+
+    /// True when the named kernel resolved to a non-null function handle.
+    pub fn has_kernel(&self, name: &str) -> bool {
+        self.kernels
+            .get(name)
+            .map(|f| !f.is_null())
+            .unwrap_or(false)
+    }
+
+    /// The gate every model loader must pass before allocating device
+    /// weights: Ok only when the module is fully populated, Err with the
+    /// complete gap list otherwise. Discovering a missing kernel mid-forward
+    /// is how silent corruption ships; discovering it here costs one line
+    /// in the loader log.
+    pub fn require_ready(&self) -> Result<(), String> {
+        if self.ptx_ready {
+            return Ok(());
+        }
+        if self.missing_kernels.is_empty() {
+            Err(
+                "CUDA PTX module did not load (driver JIT rejected it for this \
+                 device, or the embedded module is empty)"
+                    .to_string()
+            )
+        } else {
+            Err(format!(
+                "PTX module missing {} required kernels: {}",
+                self.missing_kernels.len(),
+                self.missing_kernels.join(" ")
+            ))
+        }
+    }
+
+    /// Like `require_ready`, but checks a caller-supplied list of additional
+    /// kernels a specific model configuration needs (feature kernels beyond
+    /// the always-required core set).
+    pub fn require_kernels(&self, extra: &[&'static str]) -> Result<(), String> {
+        self.require_ready()?;
+        let absent: Vec<&'static str> = extra
+            .iter()
+            .copied()
+            .filter(|n| !self.has_kernel(n))
+            .collect();
+        if absent.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "PTX module missing {} model-specific kernels: {}",
+                absent.len(),
+                absent.join(" ")
+            ))
+        }
     }
 
     /// True when the vendored q2_K tensor-core MMQ kernels are loaded.
@@ -2061,9 +2226,14 @@ impl Cuda {
         }
     }
 
-    /// Whether a device GEMV kernel exists for this tensor type.
+    /// Whether a device GEMV kernel exists for this tensor type — checks the
+    /// actual function handle, not just the name mapping: a module missing
+    /// one dtype's GEMV must not claim support for it.
     pub fn supports_dtype(&self, dtype: u32) -> bool {
-        self.ptx_ready && kernel_name(dtype).is_some()
+        self.ptx_ready
+            && kernel_name(dtype)
+                .map(|(n, _)| self.has_kernel(n))
+                .unwrap_or(false)
     }
 
     pub fn vram_mb(&self) -> (usize, usize) {

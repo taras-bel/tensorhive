@@ -2162,16 +2162,12 @@ impl Q4Exp {
         let cuda = if std::env::var_os("TENSORHIVE_Q4_NOGPU").is_some() {
             None
         } else {
-            match crate::cuda::Cuda::load() {
-                Some(cu) => {
-                    eprintln!("[qwen4exp] CUDA dense offload enabled");
-                    Some(Arc::new(cu))
-                }
-                None => {
-                    eprintln!("[qwen4exp] CUDA unavailable — CPU-only execution");
-                    None
-                }
-            }
+            // Enter the device through the readiness gate: a present GPU with
+            // a half-populated kernel table is worse than no GPU, because it
+            // fails silently mid-forward (v0.2.0 shipped exactly that).
+            crate::cuda::Cuda::load_gated("qwen4exp")
+                .map_err(|e| anyhow::anyhow!(e))?
+                .map(Arc::new)
         };
         let w = Weights { g, cuda };
 

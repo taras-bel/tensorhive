@@ -12,7 +12,12 @@ use tensorhive::sample::GenParams;
 use tensorhive::tokenizer::Tokenizer;
 
 #[derive(Parser, Debug)]
-#[command(name = "tensorhive", version = "0.1.0",
+#[command(name = "tensorhive",
+          version = concat!(
+              env!("CARGO_PKG_VERSION"),
+              " (git ", env!("TENSORHIVE_GIT_SHA"),
+              ", ptx-manifest ", env!("TENSORHIVE_PTX_MANIFEST_SHA256"), ")"
+          ),
           about = "GGUF inference with RAM/SSD expert tiering (Strata-class engine, Rust)")]
 struct Cli {
     #[command(subcommand)]
@@ -297,6 +302,17 @@ enum Cmd {
     },
     /// List available compute backends (CPU, CUDA, OpenCL, NPU)
     Devices,
+    /// GPU kernel preflight: load the CUDA PTX module exactly the way the
+    /// engines do, verify that every required kernel resolves, and print the
+    /// full gap list when it does not. Exit code 0 only when device execution
+    /// is fully operational — this is the check release CI and users run to
+    /// prove a binary is not another v0.2.0 (129 of 204 kernels).
+    #[command(name = "preflight")]
+    Preflight {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
     /// Sweep expert-cache sizes and recommend the best one (Rust port of
     /// llama.cpp's moe-cache-tune.py)
     Tune {
@@ -676,6 +692,7 @@ fn main() -> Result<()> {
             host_memory_mb, &device, vram_share, json,
         ),
         Cmd::Devices => devices(),
+        Cmd::Preflight { json } => preflight(json),
         Cmd::Npu {
             model,
             prompt,
@@ -2309,11 +2326,10 @@ fn generate_mistral5(
     let cuda = if std::env::var_os("TENSORHIVE_M5_NOGPU").is_some() {
         None
     } else {
-        tensorhive::cuda::Cuda::load().map(std::sync::Arc::new)
+        tensorhive::cuda::Cuda::load_gated("mistral5")
+            .map_err(anyhow::Error::msg)?
+            .map(std::sync::Arc::new)
     };
-    if cuda.is_some() {
-        eprintln!("[mistral5] CUDA dense offload enabled");
-    }
     let w = M5Weights { g: Gguf::open(path)?, cuda };
     let ids = match ids_override {
         Some(v) => v,
@@ -3304,12 +3320,18 @@ fn devices() -> Result<()> {
         _ => println!("ram    : unknown (OS probe failed)"),
     }
     match tensorhive::cuda::Cuda::load() {
-        Some(c) => println!(
-            "cuda   : ready, {} device(s), {} MB VRAM, budget {} MB",
-            c.device_count,
-            c.total_mb(),
-            c.vram_mb().1
-        ),
+        Some(c) => {
+            println!(
+                "cuda   : present, {} device(s), {} MB VRAM, budget {} MB",
+                c.device_count,
+                c.total_mb(),
+                c.vram_mb().1
+            );
+            match c.require_ready() {
+                Ok(()) => println!("cuda   : kernels ready (all required PTX entries resolved)"),
+                Err(reason) => println!("cuda   : kernels NOT usable — {reason}"),
+            }
+        }
         None => println!("cuda   : unavailable (no driver/toolkit or TENSORHIVE_CUDA=0)"),
     }
     match tensorhive::opencl::OpenCl::load() {
@@ -3323,6 +3345,93 @@ fn devices() -> Result<()> {
     }
     println!("npu    : {}", tensorhive::npu::probe());
     Ok(())
+}
+
+/// GPU kernel preflight (T0): prove that the embedded PTX in THIS binary
+/// exports every kernel the engines require. Exists because v0.2.0 shipped a
+/// release zip whose vendored kernels.ptx predated 75 of the required entries
+/// and nothing in the pipeline noticed. Release CI runs this against the
+/// packaged artifact on a GPU runner; users run it after install.
+fn preflight(json: bool) -> Result<()> {
+    let version = env!("CARGO_PKG_VERSION");
+    let git = tensorhive::cuda::build_git_sha();
+    let manifest = tensorhive::cuda::build_ptx_manifest_sha256();
+    let base_arch = tensorhive::cuda::build_base_arch();
+    match tensorhive::cuda::Cuda::load() {
+        None => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "version": version,
+                        "git": git,
+                        "ptx_manifest_sha256": manifest,
+                        "cuda": "absent",
+                        "ready": false,
+                    })
+                );
+            } else {
+                println!("tensorhive {version} (git {git})");
+                println!("ptx manifest sha256: {manifest}");
+                println!("cuda   : unavailable (no driver/toolkit or TENSORHIVE_CUDA=0)");
+                println!("status : NOT READY — no CUDA device present");
+            }
+            std::process::exit(1);
+        }
+        Some(cu) => {
+            let missing = cu.missing_kernels();
+            let ready = cu.device_ready();
+            let mmq = cu.mmq_available();
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "version": version,
+                        "git": git,
+                        "ptx_manifest_sha256": manifest,
+                        "base_arch": base_arch,
+                        "cuda": "present",
+                        "cc": format!("{}.{}", cu.cc_major, cu.cc_minor),
+                        "devices": cu.device_count,
+                        "vram_mb": cu.total_mb(),
+                        "ready": ready,
+                        "mmq": mmq,
+                        "missing_kernels": missing,
+                        "missing_count": missing.len(),
+                    })
+                );
+            } else {
+                println!("tensorhive {version} (git {git})");
+                println!("ptx manifest sha256: {manifest}");
+                println!(
+                    "cuda   : present, {} device(s), cc {}.{}, {} MB VRAM, base-arch floor sm_{}",
+                    cu.device_count, cu.cc_major, cu.cc_minor, cu.total_mb(), base_arch
+                );
+                println!(
+                    "mmq    : {}",
+                    if mmq { "available" } else { "unavailable (dp4a fallback)" }
+                );
+                if ready {
+                    println!("kernels: all required entries resolved");
+                    println!("status : READY");
+                } else if missing.is_empty() {
+                    println!("kernels: PTX module did not load on this device");
+                    println!("status : NOT READY");
+                } else {
+                    println!("kernels: {} required entries MISSING:", missing.len());
+                    for chunk in missing.chunks(6) {
+                        println!("         {}", chunk.join(" "));
+                    }
+                    println!("status : NOT READY");
+                }
+            }
+            if ready {
+                Ok(())
+            } else {
+                std::process::exit(1);
+            }
+        }
+    }
 }
 
 fn simd_lanes() -> &'static str {
@@ -3606,7 +3715,13 @@ async fn serve_mistral5(path: &PathBuf, host: &str, port: u16, template: &str) -
             let cuda = if std::env::var_os("TENSORHIVE_M5_NOGPU").is_some() {
                 None
             } else {
-                tensorhive::cuda::Cuda::load().map(std::sync::Arc::new)
+                match tensorhive::cuda::Cuda::load_gated("mistral5-server") {
+                    Ok(c) => c.map(std::sync::Arc::new),
+                    Err(e) => {
+                        eprintln!("[mistral5-server] {e}");
+                        return;
+                    }
+                }
             };
             let g2 = match Gguf::open(&path2) {
                 Ok(g) => g,

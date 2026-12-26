@@ -1,6 +1,6 @@
 [package]
 name = "tensorhive"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 description = "TensorHive: GGUF inference engine with RAM/SSD expert tiering. Authorized testing only."
 license = "GPL-3.0-or-later"

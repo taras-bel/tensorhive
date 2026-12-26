@@ -281,11 +281,10 @@ impl G4Exp {
         let cuda = if std::env::var_os("TENSORHIVE_G4_NOGPU").is_some() {
             None
         } else {
-            crate::cuda::Cuda::load().map(Arc::new)
+            crate::cuda::Cuda::load_gated("gemma4")
+                .map_err(|e| anyhow::anyhow!(e))?
+                .map(Arc::new)
         };
-        if cuda.is_some() {
-            eprintln!("[gemma4] CUDA dense offload enabled");
-        }
         let w = G4Weights { g, cuda };
         let rope_full = w.vec_f32("rope_freqs.weight").unwrap_or_default();
         let mut layer_scale = Vec::with_capacity(cfg.n_layer);

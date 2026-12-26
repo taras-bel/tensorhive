@@ -5,6 +5,7 @@ pub mod dflash2;
 pub mod cont;
 pub mod crashtrace;
 pub mod engine;
+pub mod envcfg;
 pub mod gemma4;
 pub mod gguf;
 pub mod hub;
