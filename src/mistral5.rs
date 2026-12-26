@@ -915,6 +915,14 @@ impl M5Ctx {
         let c_dim = x.len();
         let mut seq: Vec<&[f32]> = hist.iter().map(|h| h.as_slice()).collect();
         seq.push(x);
+        // Short history (a fresh or reset conv state) is not a panic: the
+        // missing oldest taps are mathematically zeros, which is exactly what
+        // a zero-initialized state would have contributed. Padding here also
+        // removes the nhist-1 subtraction underflow the shift below had.
+        let zeros = vec![0f32; c_dim];
+        while seq.len() < ck {
+            seq.insert(0, zeros.as_slice());
+        }
         let mut out = vec![0f32; c_dim];
         for c in 0..c_dim {
             let cb = c * ck;
@@ -924,8 +932,14 @@ impl M5Ctx {
             }
             out[c] = silu(s);
         }
-        // shift history: drop oldest, append x
+        // shift history: drop oldest, append x. nhist==0 is not a valid
+        // conv state (the shift-and-append below would underflow); guard it
+        // explicitly instead of panicking on subtraction overflow.
         let nhist = hist.len();
+        if nhist == 0 {
+            hist.push(x.to_vec());
+            return out;
+        }
         for i in 0..nhist - 1 {
             hist[i] = hist[i + 1].clone();
         }
@@ -1189,7 +1203,7 @@ impl M5Ctx {
                             (base + biases[ei], ei)
                         })
                         .collect();
-                    sel.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+                    sel.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
                     let topk = cfg.expert_used;
                     let ranked: Vec<usize> = sel[..topk].iter().map(|t| t.1).collect();
                     let lsigs: Vec<f32> = ranked.iter().map(|&ei| logsigmoid(logits[ei])).collect();
@@ -1422,7 +1436,7 @@ impl M5Ctx {
         cu.launch_m5_moe_down_reduce(dev.routed_buf.ptr(), eg.y_dev.ptr(), k, ld)
     }
 
-    /// Device expert chain: upload missing expert slices    /// Device expert chain: upload missing expert slices    /// Device expert chain: upload missing expert slices, batched gemv on
+    /// Device expert chain: upload missing expert slices, batched gemv on
     /// device, sqrelu/accumulate on device, one readback per layer.
     /// Returns false when the path is unavailable (caller falls back).
     fn moe_experts_gpu(
@@ -1554,6 +1568,16 @@ impl M5Ctx {
         if !cu.launch_m5_moe_down(eg.y_dev.ptr(), eg.h_dev.ptr(), eg.ptrs_dev.ptr(), eg.wgt_dev.ptr(), k, fe, ld, eg.up_bytes) {
             return Ok(false);
         }
+        // T1-07: m5_moe_down writes one weighted PARTIAL per expert slot
+        // (layout out[ki*LD+row]); downloading y_dev[0..ld] directly yielded
+        // only expert slot 0's contribution — the model silently ran without
+        // the MoE sum. Reduce first. In-place is safe here by the kernel's
+        // access pattern: thread `row` reads every part[k*LD+row] strictly
+        // before its single write to out[row], and no thread ever touches
+        // another row — there is no cross-thread aliasing.
+        if !cu.launch_m5_moe_down_reduce(eg.y_dev.ptr(), eg.y_dev.ptr(), k, ld) {
+            return Ok(false);
+        }
         cu.sync_dev();
         let mut buf = vec![0u8; ld * 4];
         if !cu.download_ptr(eg.y_dev.ptr(), &mut buf) {
@@ -1638,7 +1662,7 @@ impl M5Ctx {
                     }
                     scored.push((sc, j));
                 }
-                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
                 sel = scored[..cfg.dsa_topk].iter().map(|t| t.1).collect();
                 sel.sort_unstable();
             } else {
@@ -1857,7 +1881,7 @@ impl M5Ctx {
                 (base + biases[e], e)
             })
             .collect();
-        sel.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+        sel.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let ranked: Vec<usize> = sel[..topk].iter().map(|t| t.1).collect();
 
         let lsigs: Vec<f32> = ranked.iter().map(|&e| logsigmoid(logits[e])).collect();
