@@ -44,7 +44,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          # windows-2022 pinned deliberately: windows-latest moved to
+          # VS2026, which CUDA 13.0's host_config.h rejects outright
+          # (dry-run finding). The conservative toolkit needs the VS2022
+          # toolchain, and pinning beats -allow-unsupported-compiler for
+          # binaries we ship to users.
+          - os: windows-2022
             asset: tensorhive-x86_64-windows.zip
             exe_suffix: .exe
           - os: ubuntu-latest
@@ -60,6 +65,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+
+      # The CUDA local installer binary links libxml2, which the ubuntu-24.04
+      # runner image does not carry — without this the toolkit step dies with
+      # 'libxml2.so.2: cannot open shared object file' (dry-run finding).
+      - name: CUDA installer prerequisite (libxml2)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxml2
 
       - name: Install CUDA toolkit
         if: runner.os != 'macOS'
