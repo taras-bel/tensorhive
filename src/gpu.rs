@@ -75,7 +75,29 @@ impl Gpu {
         let strict = crate::envcfg::env_bool("TENSORHIVE_GPU_STRICT", false);
         match device {
             Device::Cpu | Device::Npu => Ok(None),
-            Device::Cuda => Ok(load_cuda_gated(share, strict)?.map(Gpu::Cuda)),
+            // An explicit `--device cuda` is a demand, not a preference:
+            // silent CPU fallback on a broken device path is exactly the
+            // 3 tok/s surprise this gate exists to prevent. Only an explicit
+            // TENSORHIVE_GPU_STRICT=0 downgrades it back to fallback.
+            Device::Cuda => {
+                let explicit_strict =
+                    crate::envcfg::env_bool("TENSORHIVE_GPU_STRICT", true);
+                match load_cuda_gated(share, explicit_strict)? {
+                    Some(cu) => Ok(Some(Gpu::Cuda(cu))),
+                    None => {
+                        if explicit_strict {
+                            Err(anyhow::anyhow!(
+                                "--device cuda requested but no usable CUDA device path \
+                                 exists (no driver/runtime, or kernel table incomplete — \
+                                 see messages above). Use --device auto for fallback, or \
+                                 TENSORHIVE_GPU_STRICT=0 to force CPU tolerance."
+                            ))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                }
+            }
             Device::OpenCl => Ok(OpenCl::load_with(share).map(Gpu::OpenCl)),
             Device::Auto => {
                 if let Some(cu) = load_cuda_gated(share, strict)? {
