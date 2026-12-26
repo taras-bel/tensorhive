@@ -6439,6 +6439,11 @@ pub fn gemv_batch_dp4a_raw(
         if hd % 32 != 0 || hd > 128 || hd < 32 {
             return false;
         }
+        // Debug/verification gate: force the single-pass paged kernel so the
+        // decode attention reduction order matches prefill bit-for-bit.
+        if std::env::var("TENSORHIVE_NO_PSK").is_ok() {
+            return false;
+        }
         if !self.kernels.contains_key("attn_paged_sk") || !self.kernels.contains_key("attn_paged_sk_comb") {
             return false;
         }

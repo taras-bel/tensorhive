@@ -68,6 +68,21 @@ path = "examples/pfbisect.rs"
 required-features = ["lab"]
 
 [[example]]
+name = "winv"
+path = "examples/winv.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "gemmbit"
+path = "examples/gemmbit.rs"
+required-features = ["lab"]
+
+[[example]]
+name = "attnbit"
+path = "examples/attnbit.rs"
+required-features = ["lab"]
+
+[[example]]
 name = "batchvalid"
 path = "examples/batchvalid.rs"
 required-features = ["lab"]
